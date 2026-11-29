@@ -19,6 +19,13 @@ use crate::riso::{self, Img as Pixels, Plate, Rgb8, ink, print_icon};
 
 pub const SIZE: f32 = 190.0;
 
+/// Time between live garden frames: ~24 fps normally, ~15 fps in light mode ("Go easy on this
+/// Mac / PC") so the raining cloud, swaying flower and butterflies stay visibly alive during
+/// onboarding and downloads even on older PCs without spending much CPU.
+pub fn frame_interval(light_mode: bool) -> std::time::Duration {
+    std::time::Duration::from_millis(if light_mode { 66 } else { 42 })
+}
+
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
 pub enum Stage {
     Bud,
@@ -477,4 +484,23 @@ pub fn flower_raw(open: bool, scale: f32) -> Raw {
 pub fn flower_art(open: bool, scale: f32) -> Pixels {
     let r = flower_raw(open, scale);
     shown(&r, &format!("flower-{open}-{scale}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watering_garden_animates_across_time() {
+        let (w1, h1, a) = garden_rgba(Stage::Watering, 0.37, None, 1000.0, 1.0, 1.0);
+        let (w2, h2, b) = garden_rgba(Stage::Watering, 0.37, None, 1000.5, 1.0, 1.0);
+        assert_eq!((w1, h1), (w2, h2));
+        assert_ne!(a, b, "watering garden (rain, cloud, butterfly, flower sway) must move as t advances");
+    }
+
+    #[test]
+    fn light_mode_paces_garden_without_stopping_it() {
+        assert!(frame_interval(true) > frame_interval(false));
+        assert!(frame_interval(true) <= std::time::Duration::from_millis(100));
+    }
 }

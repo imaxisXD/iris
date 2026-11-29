@@ -76,6 +76,8 @@ pub struct Live {
     pub models: Vec<(String, String, bool)>,
     pub recommended: String,
     pub crossing: Option<String>,
+    /// Clock for the status band's garden (`1000.0` when held still).
+    pub garden_t: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +98,7 @@ struct Look {
     crossing: Option<String>,
     previewing: Option<String>,
     recommended: String,
+    garden_t: f64,
 }
 
 impl Look {
@@ -113,7 +116,7 @@ impl Look {
             Ok("not-downloaded") => (Engine::Resting, "lighter", both(true, false), None, None),
             _ => (Engine::Resting, "best", both(true, true), None, None),
         };
-        Look { engine, chosen: chosen.into(), offered, crossing, previewing, recommended: "best".into() }
+        Look { engine, chosen: chosen.into(), offered, crossing, previewing, recommended: "best".into(), garden_t: 1000.0 }
     }
 
     fn live(l: &Live) -> Look {
@@ -134,7 +137,7 @@ impl Look {
             E::Ready(_) => Engine::Resting,
             E::Failed(f) => Engine::Failed(f.sentence.clone()),
         };
-        Look { engine, chosen: l.chosen.clone(), offered, crossing: l.crossing.clone(), previewing: None, recommended: l.recommended.clone() }
+        Look { engine, chosen: l.chosen.clone(), offered, crossing: l.crossing.clone(), previewing: None, recommended: l.recommended.clone(), garden_t: l.garden_t }
     }
 
     fn on_disk(&self, id: &str) -> bool {
@@ -265,14 +268,14 @@ fn progress_track(f: f64, width: f32, scale: f32) -> Div {
 /// garden standing on its bottom edge (`.offset(y: 22)`), 12 points of room under it.
 fn band(look: &Look, w: f32, scale: f32) -> Div {
     let side = garden::SIZE * GARDEN_SCALE;
-    let (g, g_side) = garden::garden(look.stage(), look.progress(), None, 1000.0, GARDEN_SCALE * zoom(), scale);
+    let (g, g_side) = garden::garden(look.stage(), look.progress(), None, look.garden_t, GARDEN_SCALE * zoom(), scale);
     let g_side = g_side / zoom();
     let pad = garden::PAD * GARDEN_SCALE;
     // The garden's frame is taller than the band, so the ZStack is too, and `.frame(height: 112)`
     // centres it: everything in it rides up by half the difference, on a whole point.
     let lift = ((side - BAND_H) / 2.0).floor();
     let mut b = sized(w, BAND_H + 12.0)
-        .child(at(printed(w, BAND_H, &status_band(look.title(), w, scale)), 0.0, -lift));
+        .child(at(printed(w, BAND_H, &status_band(look.title(), w, look.garden_t, scale)), 0.0, -lift));
     if let Some(title) = look.action() {
         let act = band_action(look);
         let (action, _) = crate::controls::button(&crate::controls::Button::secondary(title).compact().id("model-band-action"), scale, act);
@@ -298,11 +301,13 @@ fn band_action(look: &Look) -> crate::interact::Act {
 }
 
 /// `StatusBand(height: 112, size: 84, drop: 22)`: the sky plate, the state in paper at 32%
-/// along its bottom edge (a ticker when too long, caught at its first moment), cut by hand.
-fn status_band(word: &str, w: f32, scale: f32) -> Img {
+/// along its bottom edge (a ticker when too long, scrolling smoothly when live), cut by hand.
+fn status_band(word: &str, w: f32, t: f64, scale: f32) -> Img {
     let word = word.to_uppercase();
     let plate = Plate { w, h: BAND_H, scale };
-    riso::cached(format!("settings-model-band-{word}-{w}"), &plate, || {
+    let word_w = shape(&word, GHOST_SIZE).1;
+    let ticker = word_w > w - 8.0 && (t - 1000.0).abs() > 1e-6;
+    let make = || {
         let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, BAND_H).skia().unwrap());
         // `ScreenPlate`: the screen at full grid and specks (not `PrintedInk`'s lighter touch).
         let mut out = riso::print_with(&plate, SKY, 13, 1.0, 1.0, &clip, 1.0, |c| c);
@@ -310,7 +315,6 @@ fn status_band(word: &str, w: f32, scale: f32) -> Img {
         let m = font.metrics(Size::new(GHOST_SIZE), LocationRef::default());
         // The word's box hangs 22 points under the band, its baseline a descent above that.
         let baseline = BAND_H + GHOST_DROP + m.descent + GHOST_LOWER;
-        let word_w = shape(&word, GHOST_SIZE).1;
         let mut glyphs = Mask::new(plate.px().0, plate.px().1).unwrap();
         let put = |glyphs: &mut Mask, s: &str, x: f32| {
             let mut pen = Outline { b: PathBuilder::new(), x, y: baseline };
@@ -322,9 +326,10 @@ fn status_band(word: &str, w: f32, scale: f32) -> Img {
         if word_w <= w - 8.0 {
             put(&mut glyphs, &word, -4.0);
         } else {
-            // Frozen at 0: the second of three copies starts at the band's left edge.
             let gap = GHOST_SIZE * 0.55;
-            let mut x = -(word_w + gap);
+            let cycle = word_w + gap;
+            let travelled = if ticker { ((t - 1000.0) as f32 % (cycle / 26.0)) * 26.0 } else { 0.0 };
+            let mut x = travelled - cycle;
             for _ in 0..3 {
                 put(&mut glyphs, &word, x);
                 x += word_w;
@@ -340,7 +345,13 @@ fn status_band(word: &str, w: f32, scale: f32) -> Img {
             }
         }
         out
-    })
+    };
+    if ticker {
+        let (pw, ph) = plate.px();
+        riso::frame_image(pw, ph, make())
+    } else {
+        riso::cached(format!("settings-model-band-{word}-{w}"), &plate, make)
+    }
 }
 
 /// How much lower SwiftUI sets Londrina than its metrics put it, at 84 points (measured).
@@ -449,7 +460,7 @@ fn model(look: &Look, c: &'static Choice, on_disk: bool, i: usize, big: bool, w:
         .child(name)
         .child(stacked_figure(&c.figure(), "GB", if on_disk { "on disk" } else { "to download" }, scale));
     if big {
-        option = option.child(mono_paragraph(crate::words::w(c.line), caption(), hue::I10, 210.0, 11.0 * MONO_LINE));
+        option = option.child(mono_paragraph(crate::words::w(c.line), caption(), hue::I10, (w - 16.0).clamp(140.0, 210.0), 11.0 * MONO_LINE));
     }
     let choose = {
         let id = c.id.to_string();
@@ -516,7 +527,7 @@ fn model(look: &Look, c: &'static Choice, on_disk: bool, i: usize, big: bool, w:
     stack = stack.child(buttons);
     let mut m = div().flex_none().relative().w(z(w)).child(stack);
     if c.id == look.recommended {
-        m = m.child(at(recommended_mark(scale), 104.0, 4.0));
+        m = m.child(at(recommended_mark(scale), (w - 135.0).clamp(76.0, 104.0), 4.0));
     }
     m
 }
@@ -725,6 +736,7 @@ mod tests {
             models,
             recommended: "best".into(),
             crossing: None,
+            garden_t: 1000.0,
         })
     }
 

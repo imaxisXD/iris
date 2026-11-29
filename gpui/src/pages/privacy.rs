@@ -27,7 +27,7 @@ pub fn content(_v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
 
 /// A row: the icon at 26 points, lifted 3, then the title over its detail.
 fn item(icon: Img, title: &str, detail: &str, w: f32) -> Div {
-    let words_w = w - 26.0 - 12.0;
+    let words_w = (w - 26.0 - 12.0).max(120.0);
     row().w(z(w)).gap(z(12.0)).items_start()
         .child(sized(26.0, 23.0).child(at(printed(26.0, 26.0, &icon), 0.0, -3.0)))
         .child(column().w(z(words_w)).gap(z(3.0))

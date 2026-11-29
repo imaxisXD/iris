@@ -56,7 +56,7 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
             .id("settings-undo-keys").aria_label(format!("{} Z undoes a Replace.", crate::keys::spoken_cap(&crate::keys::command("Z")[0]))));
     let (open_rec, open_w) = recorder(v, ACTION_OPEN, s);
     let (quick_rec, quick_w) = recorder(v, ACTION_QUICK_FIX, s);
-    let quick_detail = para_out("Fixes and replaces at once. Big rewrites still open the panel.", caption(), hue::I10, w - 16.0 - quick_w);
+    let quick_detail = para_out("Fixes and replaces at once. Big rewrites still open the panel.", caption(), hue::I10, (w - 16.0 - quick_w).max(120.0));
     let shortcuts = column().w(z(w)).gap(z(12.0))
         .child(shortcut_row("Open Iris", open_detail, open_rec, open_w, w))
         .child(hairline(HAIRLINE_SEED, w))
@@ -227,7 +227,7 @@ fn save(action: i64, combo: Option<crate::store::KeyCombo>) {
 
 /// `shortcutRow`: the name and what it does on the left, the recorder at the right, top-aligned.
 fn shortcut_row(title: &str, detail: Div, recorder: gpui::AnyElement, recorder_w: f32, w: f32) -> Div {
-    let words_w = w - 16.0 - recorder_w;
+    let words_w = (w - 16.0 - recorder_w).max(120.0);
     row().w(z(w)).gap(z(16.0)).items_start()
         .child(column().w(z(words_w)).gap(z(4.0)).child(t(title, body(), hue::I12)).child(detail))
         .child(recorder)

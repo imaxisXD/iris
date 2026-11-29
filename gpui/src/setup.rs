@@ -33,6 +33,8 @@ use crate::riso::{self, Img, Plate, Rgb8, col, hue, ink, over, str_seed};
 use crate::settings_kit::{martian_line, push_out};
 
 pub const WIDTH: f32 = 720.0;
+pub const MIN_WIDTH: f32 = 580.0;
+pub const MIN_HEIGHT: f32 = 440.0;
 const PLATE_H: f32 = 190.0;
 const SKY: Rgb8 = (120, 162, 220);
 /// The step list's column, and what the page keeps beside the step's own column.
@@ -539,19 +541,27 @@ impl Stack {
 
 // MARK: - The window
 
-/// What the page needs from the frame: its scale, and the widths it lays out at.
+/// What the page needs from the frame: its scale, layout widths, and the garden/dots clock.
 struct Look {
     scale: f32,
     /// The step's column.
     col: f32,
     /// The running head's room.
     head: f32,
+    /// The step list's width on the right.
+    list_w: f32,
+    /// Outer left/right margin of the page.
+    pad_x: f32,
+    /// Gap on each side of the vertical rule between step and list.
+    gap: f32,
+    /// Animation clock (`GARDEN_T` in snapshots / Reduce Motion; advances live).
+    t: f64,
 }
 
 /// The whole window for `state`, drawn as the snapshot draws it (unscrolled), `height` tall
 /// (its own height when `None`).
 pub fn window(state: &SetupState, height: Option<f32>, scale: f32) -> Div {
-    let (body, shift, slot, h) = laid_out(state, scale);
+    let (body, shift, slot, h) = laid_out(state, GARDEN_T, scale);
     let own = PLATE_H + slot;
     let height = height.unwrap_or(own);
     if std::env::var("IRIS_DEBUG").is_ok() {
@@ -562,40 +572,77 @@ pub fn window(state: &SetupState, height: Option<f32>, scale: f32) -> Div {
     sized(WIDTH, height).bg(col(ink::PAPER)).overflow_hidden()
         .child(at(grain, 0.0, 0.0))
         .child(at(body, shift, PLATE_H + (slot - h) / 2.0))
-        .child(at(plate(&p, scale), shift, 0.0))
+        .child(at(plate(&p, WIDTH, 40.0, 24.0, -14.0, GARDEN_T, scale), shift, 0.0))
 }
 
 /// The window's height (`OnboardingView.height`): it fits a 13-inch laptop's screen, and the
 /// model step's dots and its Download button are in view at once.
 pub const HEIGHT: f32 = 720.0;
 
-/// The live window, `HEIGHT` tall under its title bar: the plate stays put while the page scrolls under it, so
-/// the garden is always in sight.
-pub fn live_window(state: &SetupState, scale: f32, scroll: &gpui::ScrollHandle) -> Div {
-    let (body, shift, _, h) = laid_out(state, scale);
+/// The live window, fitted to its viewport `(win_w, win_h)`: the plate stays put while the page
+/// scrolls under it, so the garden is always in sight, and resizes cleanly on small or wide screens.
+pub fn live_window(state: &SetupState, viewport: (f32, f32), t: f64, scale: f32, scroll: &gpui::ScrollHandle) -> Div {
+    let win_w = viewport.0.max(320.0);
+    let win_h = viewport.1.max(200.0);
     let p = Progress(state.facts);
     // The window's title bar is paper too (`PaperWindow`): the page starts under it.
     let bar = crate::settings::TITLE_BAR;
-    let grain = printed(WIDTH, bar + HEIGHT, &riso::grain(WIDTH, bar + HEIGHT, scale, 0.22));
-    let page = div().id("setup-page").absolute().left_0().top(z(bar + PLATE_H)).w(z(WIDTH)).h(z(HEIGHT - PLATE_H))
+    let scroll_h = (win_h - bar - PLATE_H).max(160.0);
+    let (body, body_x, plate_el, h) = if (win_w - WIDTH).abs() < 0.5 {
+        let (body, shift, _, h) = laid_out(state, t, scale);
+        let pl = at(plate(&p, WIDTH, 40.0, 24.0, -14.0, t, scale), shift, bar);
+        (body, shift, pl, h)
+    } else if win_w > WIDTH {
+        let content_w = win_w.min(840.0);
+        let page_w = (BESIDE + fixed_w(&p, scale)).max(content_w);
+        let placed = Look { scale, col: page_w - BESIDE, head: (page_w - 80.0 - 120.0).max(240.0), list_w: LIST_W, pad_x: 40.0, gap: 26.0, t };
+        let (body, h) = page(&p, state, &placed);
+        let shift = (win_w - page_w) / 2.0;
+        let side_pad = ((win_w - content_w) / 2.0).max(0.0);
+        let pl = at(plate(&p, win_w, side_pad + 40.0, side_pad + 24.0, side_pad - 14.0, t, scale), 0.0, bar);
+        (body, shift, pl, h)
+    } else {
+        // Compact margins and step list when narrowed below 720pt so the step column keeps room.
+        let pad_x = (win_w - 640.0).clamp(20.0, 40.0);
+        let gap = (win_w - 660.0).clamp(14.0, 26.0);
+        let list_w = (win_w - 524.0).clamp(152.0, LIST_W);
+        let beside = pad_x * 2.0 + gap * 2.0 + 1.0 + list_w;
+        let col = (win_w - beside).max(220.0);
+        let placed = Look { scale, col, head: (win_w - pad_x * 2.0 - 96.0).max(220.0), list_w, pad_x, gap, t };
+        let (body, h) = page(&p, state, &placed);
+        let garden_right = (pad_x * 0.6).max(16.0);
+        let pl = at(plate(&p, win_w, pad_x, garden_right, -14.0, t, scale), 0.0, bar);
+        (body, 0.0, pl, h)
+    };
+    let page_view = div().id("setup-page").absolute().left_0().top(z(bar + PLATE_H)).w(z(win_w)).h(z(scroll_h))
         .overflow_y_scroll().track_scroll(scroll)
         // A scroll view lays the page out at its own height, from the top.
-        .child(sized(WIDTH, h).flex_none().child(at(body, shift, 0.0)));
-    sized(WIDTH, bar + HEIGHT).bg(col(ink::PAPER)).overflow_hidden()
-        .child(at(grain, 0.0, 0.0))
-        .child(page)
-        .child(at(plate(&p, scale), shift, bar))
+        .child(sized(win_w, h).flex_none().child(at(body, body_x, 0.0)));
+    let travel = (h - scroll_h).max(0.0);
+    let scrollbar = crate::settings_kit::ink_scrollbar("setup-scrollbar", "Scroll setup", scroll, (scroll_h - 16.0).max(0.0), travel, scale);
+    let drag = div().id("setup-title-band").w(z(win_w)).h(z(bar)).window_control_area(gpui::WindowControlArea::Drag);
+    #[cfg(not(windows))]
+    let drag = drag.on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move());
+    let mut root = sized(win_w, win_h).bg(col(ink::PAPER)).overflow_hidden()
+        .child(riso::grain_layer(scale, 0.22))
+        .child(at(drag, 0.0, 0.0))
+        .child(page_view)
+        .child(plate_el);
+    if let Some(sb) = scrollbar {
+        root = root.child(at(sb, win_w - 15.0, bar + PLATE_H + 8.0));
+    }
+    root
 }
 
 /// The page for `state`: its body, how far left it sits (a page wider than the window is
 /// centred on it), the height it was sized at, and its own height.
-fn laid_out(state: &SetupState, scale: f32) -> (Div, f32, f32, f32) {
+fn laid_out(state: &SetupState, t: f64, scale: f32) -> (Div, f32, f32, f32) {
     let p = Progress(state.facts);
     // SwiftUI sizes the page at 720 (the step's column 391), then lays it out as wide as its
     // fixed parts make it, centred on the window, the content centred in the height it had.
-    let sizing = Look { scale, col: WIDTH - BESIDE, head: WIDTH - 80.0 - 120.0 };
+    let sizing = Look { scale, col: WIDTH - BESIDE, head: WIDTH - 80.0 - 120.0, list_w: LIST_W, pad_x: 40.0, gap: 26.0, t };
     let page_w = (BESIDE + fixed_w(&p, scale)).max(WIDTH);
-    let placed = Look { scale, col: page_w - BESIDE, head: page_w - 80.0 - 120.0 };
+    let placed = Look { scale, col: page_w - BESIDE, head: page_w - 80.0 - 120.0, list_w: LIST_W, pad_x: 40.0, gap: 26.0, t };
     let (_, slot) = page(&p, state, &sizing);
     let (body, h) = page(&p, state, &placed);
     let shift = -(page_w - WIDTH) / 2.0;
@@ -629,23 +676,25 @@ fn fixed_w(p: &Progress, scale: f32) -> f32 {
 }
 
 fn page(p: &Progress, state: &SetupState, look: &Look) -> (Div, f32) {
-    let page_w = look.col + BESIDE;
+    let beside = look.pad_x * 2.0 + look.gap * 2.0 + 1.0 + look.list_w;
+    let page_w = look.col + beside;
+    let inner_w = page_w - look.pad_x * 2.0;
     let (head, head_h) = running_head(&["Setup", if p.is_returning() { "One step" } else { "About five minutes" }, crate::words::w("Everything runs on this Mac")], look.head);
     let (step, step_h) = step_page(p, state, look);
-    let (list, list_h) = step_list(p, look.scale);
+    let (list, list_h) = step_list(p, look.list_w, look.scale);
     let body_h = step_h.max(list_h);
     let rule = drawn(1.0, body_h, pen::hand_line_vertical(31, 0.7, 0.5, 0.0, body_h), Some(1.0), over(hue::I12, 0.3, ink::PAPER));
-    let body = sized(look.col + 26.0 * 2.0 + 1.0 + LIST_W, body_h)
+    let body = sized(look.col + look.gap * 2.0 + 1.0 + look.list_w, body_h)
         .child(at(step, 0.0, 0.0))
-        .child(at(rule, look.col + 26.0, 0.0))
-        .child(at(list, look.col + 53.0, 0.0));
-    let (foot, foot_h) = foot(p, state, page_w - 80.0, look.scale);
-    let mut s = Stack::new(page_w - 80.0, 16.0);
+        .child(at(rule, look.col + look.gap, 0.0))
+        .child(at(list, look.col + look.gap * 2.0 + 1.0, 0.0));
+    let (foot, foot_h) = foot(p, state, inner_w, look.scale);
+    let mut s = Stack::new(inner_w, 16.0);
     s.push((head, head_h));
     s.push((body, body_h));
     s.push((foot, foot_h));
     let (content, h) = s.done();
-    (sized(page_w, 14.0 + h + 26.0).child(at(content, 40.0, 14.0 + PAGE_DROP)), 14.0 + h + 26.0)
+    (sized(page_w, 14.0 + h + 26.0).child(at(content, look.pad_x, 14.0 + PAGE_DROP)), 14.0 + h + 26.0)
 }
 
 // MARK: - The plate
@@ -663,7 +712,7 @@ pub fn garden_stage(g: GardenStage) -> Stage {
 
 /// The zine's cover: a screen-printed sky plate, a giant ghost word cut off by the page, the
 /// wordmark, and the garden standing on the plate's edge and spilling over it.
-fn plate(p: &Progress, scale: f32) -> Div {
+fn plate(p: &Progress, width: f32, logo_x: f32, garden_right: f32, ghost_x: f32, t: f64, scale: f32) -> Div {
     let word = if p.is_returning() { "AGAIN" } else { "HELLO" };
     let (logo, _, logo_h) = letters::iris_logo(30.0, scale);
     let (stage, extra) = match p.garden() {
@@ -677,39 +726,45 @@ fn plate(p: &Progress, scale: f32) -> Div {
     let progress = if let Activity::Downloading(f) = p.0.activity { f } else { 0.0 };
     // Rune scales the garden's 190-point box 1.16 about its bottom middle: here it's printed
     // 1.16 times its size (with its stray room round it) and placed where that box lands.
-    let (g, side) = garden_print(stage, progress, extra, scale);
-    let (x0, y0) = (WIDTH - 24.0 - garden::SIZE, 30.0);
+    let (g, side) = garden_print(stage, progress, extra, t, scale);
+    let (x0, y0) = (width - garden_right - garden::SIZE, 30.0);
     let gx = x0 + garden::SIZE / 2.0 - (garden::SIZE / 2.0 + garden::PAD) * GARDEN_ZOOM;
     let gy = y0 + garden::SIZE - (garden::SIZE + garden::PAD) * GARDEN_ZOOM;
-    sized(WIDTH, PLATE_H)
-        .child(at(printed(WIDTH, PLATE_H, &sky_plate(word, scale)), 0.0, 0.0))
-        .child(at(logo, 40.0, PLATE_H - 26.0 - logo_h))
+    sized(width, PLATE_H)
+        .child(at(printed(width, PLATE_H, &sky_plate(word, width, ghost_x, scale)), 0.0, 0.0))
+        .child(at(logo, logo_x, PLATE_H - 26.0 - logo_h))
         .child(at(printed(side, side, &g), gx, gy))
 }
 
-/// The moment the garden is drawn at (the Swift snapshots catch it live, so its butterflies
-/// and the sun's turn fall where they fall).
-const GARDEN_T: f64 = 1000.0;
+/// The moment the garden is drawn at in snapshots and under Reduce Motion (live setup advances
+/// smoothly from here).
+pub const GARDEN_T: f64 = 1000.0;
 const GARDEN_ZOOM: f32 = 1.16;
 
 /// The garden printed `GARDEN_ZOOM` times its size, with, once Iris has been tried, two more
 /// butterflies (garden.rs flies two at most). Returns it and its side in points.
-fn garden_print(stage: Stage, progress: f64, extra: bool, scale: f32) -> (Img, f32) {
+fn garden_print(stage: Stage, progress: f64, extra: bool, t: f64, scale: f32) -> (Img, f32) {
     if !extra {
-        return garden::garden(stage, progress, None, GARDEN_T, GARDEN_ZOOM, scale);
+        return garden::garden(stage, progress, None, t, GARDEN_ZOOM, scale);
     }
     let side = (garden::SIZE + 2.0 * garden::PAD) * GARDEN_ZOOM;
     let plate = Plate { w: side, h: side, scale };
-    let img = riso::cached(format!("setup-garden-tried-{stage:?}"), &plate, || {
-        let (pw, ph, rgba) = garden::garden_rgba(stage, progress, None, GARDEN_T, GARDEN_ZOOM, scale);
+    let draw = || {
+        let (pw, ph, rgba) = garden::garden_rgba(stage, progress, None, t, GARDEN_ZOOM, scale);
         let mut sh = Sheet::new(plate, 0.0, 0.0, 0.0);
         sh.picture_at(&rgba, pw, ph, side, side, Transform::identity(), 1.0);
         let base = Transform::from_scale(GARDEN_ZOOM, GARDEN_ZOOM).pre_translate(garden::PAD, garden::PAD);
         for i in 2..4 {
-            butterfly(&mut sh, base, i, GARDEN_T);
+            butterfly(&mut sh, base, i, t);
         }
         sh.rgba()
-    });
+    };
+    let img = if (t - GARDEN_T).abs() < 1e-6 {
+        riso::cached(format!("setup-garden-tried-{stage:?}"), &plate, draw)
+    } else {
+        let (pw, ph) = plate.px();
+        riso::frame_image(pw, ph, draw())
+    };
     (img, side)
 }
 
@@ -737,11 +792,18 @@ fn butterfly(sh: &mut Sheet, base: Transform, i: usize, t: f64) {
 const GHOST_SIZE: f32 = 150.0;
 const GHOST_LOWER: f32 = 0.0;
 
-fn sky_plate(word: &str, scale: f32) -> Img {
-    let plate = Plate { w: WIDTH, h: PLATE_H, scale };
-    riso::cached(format!("setup-plate-{word}"), &plate, || {
+fn sky_plate(word: &str, width: f32, ghost_x: f32, scale: f32) -> Img {
+    let w = width.round().max(320.0);
+    let gx = ghost_x.round();
+    let plate = Plate { w, h: PLATE_H, scale };
+    let key = if (w - WIDTH).abs() < 0.5 && (gx + 14.0).abs() < 0.5 {
+        format!("setup-plate-{word}")
+    } else {
+        format!("setup-plate-{word}-{w}-{gx}")
+    };
+    riso::cached(key, &plate, || {
         let mut all = plate.mask();
-        all.fill_path(&PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, WIDTH, PLATE_H).unwrap()), FillRule::Winding, false, plate.transform());
+        all.fill_path(&PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, w, PLATE_H).unwrap()), FillRule::Winding, false, plate.transform());
         let mut out = riso::print_with(&plate, SKY, 11, 1.0, 1.0, &all, 1.0, |c| c);
         let font = FontRef::new(LONDRINA).unwrap();
         let m = font.metrics(Size::new(GHOST_SIZE), LocationRef::default());
@@ -751,7 +813,7 @@ fn sky_plate(word: &str, scale: f32) -> Img {
         let outlines = font.outline_glyphs();
         for (gid, x) in letters::shape_londrina(word, GHOST_SIZE).0 {
             if let Some(o) = outlines.get(skrifa::GlyphId::new(gid)) {
-                b.x = -14.0 + x;
+                b.x = gx + x;
                 let _ = o.draw(DrawSettings::unhinted(Size::new(GHOST_SIZE), LocationRef::default()), &mut b);
             }
         }
@@ -807,7 +869,7 @@ fn running_head(items: &[&str; 3], w: f32) -> (Div, f32) {
         for (k, l) in lines.iter().enumerate() {
             c = c.child(at(t(l.clone(), micro(), hue::I10), 0.0, k as f32 * HEAD_PITCH));
         }
-        c = c.child(at(pen_rule(40 + i as i64 * 7, 64.0, over(hue::I12, 0.35, ink::PAPER), 1.0), 0.0, th + 5.0));
+        c = c.child(at(pen_rule(40 + i as i64 * 7, cw.min(64.0), over(hue::I12, 0.35, ink::PAPER), 1.0), 0.0, th + 5.0));
         r = r.child(at(c, i as f32 * (cw + 18.0), 0.0));
         h = h.max(th + 8.0);
     }
@@ -1166,8 +1228,12 @@ fn allow_page(p: &Progress, look: &Look) -> (Div, f32) {
         st.push(body_para("macOS sometimes keeps an old copy of the permission. Clear it and add Iris again:", hue::I11, w, true));
         st.push(numbered_steps(&["In Accessibility, select Iris and press −.", "Press +, and choose Iris in Applications.", "Quit and reopen Iris."], w));
         let (open, ow) = primary("Open System Settings", None, Act::OpenSystemSettings, s);
-        let (quit, _) = secondary_button("Quit and reopen Iris", 32.0, Act::Relaunch, "relaunch", s);
-        st.push((sized(w, 32.0).child(at(open, 0.0, 0.0)).child(at(quit, ow + 14.0, 0.0)), 32.0));
+        let (quit, qw) = secondary_button("Quit and reopen Iris", 32.0, Act::Relaunch, "relaunch", s);
+        if ow + 14.0 + qw <= w + 0.5 {
+            st.push((sized(w, 32.0).child(at(open, 0.0, 0.0)).child(at(quit, ow + 14.0, 0.0)), 32.0));
+        } else {
+            st.push((sized(w, 74.0).child(at(open, 0.0, 0.0)).child(at(quit, 0.0, 42.0)), 74.0));
+        }
     } else {
         let words = if p.is_returning() {
             "macOS turned off Iris's permission, often after an update. Everything else is as you left it."
@@ -1176,9 +1242,14 @@ fn allow_page(p: &Progress, look: &Look) -> (Div, f32) {
         };
         st.push(body_para(words, hue::I11, w, true));
         let (open, ow) = primary("Open System Settings", None, Act::OpenSystemSettings, s);
-        let (note, _, nh) = hand_note("then turn Iris on", 19.0, 5, false, (34.0, 18.0), false, s);
-        let h = nh.max(32.0);
-        st.push((sized(w, h).child(at(open, 0.0, (h - 32.0) / 2.0)).child(at(note, ow + 14.0, (h - nh) / 2.0)), h));
+        let (note, nw, nh) = hand_note("then turn Iris on", 19.0, 5, false, (34.0, 18.0), false, s);
+        if ow + 14.0 + nw <= w + 0.5 {
+            let h = nh.max(32.0);
+            st.push((sized(w, h).child(at(open, 0.0, (h - 32.0) / 2.0)).child(at(note, ow + 14.0, (h - nh) / 2.0)), h));
+        } else {
+            let h = 32.0 + 8.0 + nh;
+            st.push((sized(w, h).child(at(open, 0.0, 0.0)).child(at(note, 0.0, 40.0)), h));
+        }
         st.push(caption_para("Privacy & Security › Accessibility › Iris. This page turns to step 2 by itself. On a company Mac, IT may need to allow it.", hue::I10, w, false));
     }
     st.done()
@@ -1200,9 +1271,10 @@ fn model_page(p: &Progress, state: &SetupState, look: &Look) -> (Div, f32) {
             st.push((stop, 32.0));
         }
         Activity::Loading => {
-            // The dots caught at the moment the Swift picture caught them (measured: the first
-            // darkest, the middle palest), `sin(5t − 0.9i)` at 5t = 5.86.
-            let dots = ink_dots_at(hue::I11, 4.0, 5.86 / 5.0);
+            // The dots caught at the moment the Swift picture caught them in snapshots (`5t = 5.86`),
+            // and pulsing smoothly when setup is live.
+            let dot_t = if (look.t - GARDEN_T).abs() < 1e-6 { 5.86 / 5.0 } else { (look.t - GARDEN_T) as f32 };
+            let dots = ink_dots_at(hue::I11, 4.0, dot_t);
             let e = sized(w, 15.0)
                 .child(at(dots, 0.0, (15.0 - 4.0) / 2.0))
                 .child(at(t("Waking it up. A few seconds.", body(), hue::I11), 4.0 * 3.0 + 3.2 * 2.0 + 6.0, 0.0));
@@ -1222,7 +1294,14 @@ fn model_page(p: &Progress, state: &SetupState, look: &Look) -> (Div, f32) {
             }
         }
         _ => {
-            st.push(model_chooser(state, s));
+            const CHOOSER_W: f32 = 190.0 * 2.0 + 18.0;
+            if w < CHOOSER_W - 0.5 {
+                let k = (w / CHOOSER_W).clamp(0.7, 1.0);
+                let (ch, ch_h) = with_zoom(zoom() * k, || model_chooser(state, s));
+                st.push((ch, ch_h * k));
+            } else {
+                st.push(model_chooser(state, s));
+            }
             // Why one is recommended, and what the dots measure (`ModelPipsNote`).
             let note_lines = crate::settings_kit::wrap_mono(&format!("{} Dots: how often an answer was good enough to send, in blind tests.",
                 crate::model_compare::recommendation_line(crate::model_compare::mac_memory_gb())), 11.0 * MONO_ADVANCE, w).len();
@@ -1230,10 +1309,19 @@ fn model_page(p: &Progress, state: &SetupState, look: &Look) -> (Div, f32) {
             let title = format!("Download {}", m.name.to_lowercase());
             let (b, bw) = primary(&title, Some("arrow.down"), Act::Download, s);
             let note = format!("One time, {}.", m.download_size());
-            let e = sized(w, 32.0)
-                .child(at(b, 0.0, 0.0))
-                .child(at(t(note, caption(), hue::I10), bw + 14.0, (32.0 - 11.0 * MONO_LINE) / 2.0));
-            st.push((e, 32.0));
+            let nw = mono_w(&note, 11.0, 0.0);
+            if bw + 14.0 + nw <= w + 0.5 {
+                let e = sized(w, 32.0)
+                    .child(at(b, 0.0, 0.0))
+                    .child(at(t(note, caption(), hue::I10), bw + 14.0, (32.0 - 11.0 * MONO_LINE) / 2.0));
+                st.push((e, 32.0));
+            } else {
+                let nh = 11.0 * MONO_LINE;
+                let e = sized(w, 32.0 + 6.0 + nh)
+                    .child(at(b, 0.0, 0.0))
+                    .child(at(t(note, caption(), hue::I10), 0.0, 38.0));
+                st.push((e, 32.0 + 6.0 + nh));
+            }
         }
     }
     st.done()
@@ -1380,7 +1468,7 @@ fn done_page(state: &SetupState, look: &Look) -> (Div, f32) {
 // MARK: - The step list
 
 /// `StepList`: the three steps on pen rules: where you are and what comes next.
-fn step_list(p: &Progress, scale: f32) -> (Div, f32) {
+fn step_list(p: &Progress, list_w: f32, scale: f32) -> (Div, f32) {
     let mut e = div();
     let mut y = 0.0;
     let title_h = brush_line_h(21.0, scale);
@@ -1392,39 +1480,39 @@ fn step_list(p: &Progress, scale: f32) -> (Div, f32) {
         let shown = step.number();
         // The folio on the title's first baseline.
         let folio_y = brush_base(21.0, scale) - mono_base(11.0);
-        let mut title = sized(LIST_W - 30.0, title_h);
+        let mut title = sized(list_w - 30.0, title_h);
         if strong {
             let tw = brush_w(step.title(), 21.0);
             let (m, pad) = marker_swipe(tw + 6.0, 7.0, 8 + n, 0.0, scale);
             title = title.child(at(m, -3.0, title_h - 9.0 - 2.0 - pad));
         }
         title = title.child(at(t(step.title(), brush_px(21.0, scale), if strong { hue::I12 } else { hue::I10 }), 0.0, 0.0));
-        let (word, word_h) = status_word(status, step, scale);
+        let (word, word_h) = status_word(status, step, list_w, scale);
         // SwiftUI sets the word under the title a little higher than its boxes say (measured:
         // a point for brush, half for mono), and the row half a point shorter.
         let gap = if status == Status::Later { 2.5 } else { 2.0 };
-        let words = sized(LIST_W - 30.0, title_h + gap + word_h)
+        let words = sized(list_w - 30.0, title_h + gap + word_h)
             .child(at(title, 0.0, 0.0))
             .child(at(word, 0.0, title_h + gap));
         let folio_w = mono_w("01", 11.0, 0.0);
         let row_h = 10.0 + title_h + 3.0 + word_h + 10.0 - if status == Status::Later { 1.0 } else { 1.5 };
-        let row = sized(LIST_W, row_h)
+        let row = sized(list_w, row_h)
             .child(at(t(format!("{shown:02}"), caption(), ink::PINK_TEXT), 0.0, 10.0 + folio_y))
             .child(at(words, folio_w + 10.0, 10.0));
         e = e.child(at(labelled(row, format!("setup-step-{n}"), Role::Label, format!("Step {shown}, {}", step.title())), 0.0, y));
         y += row_h;
-        e = e.child(at(pen_rule(60 + n * 3, LIST_W, over(hue::I12, 0.3, ink::PAPER), 1.0), 0.0, y));
+        e = e.child(at(pen_rule(60 + n * 3, list_w, over(hue::I12, 0.3, ink::PAPER), 1.0), 0.0, y));
         y += 3.0;
     }
-    (e.relative().flex_none().w(z(LIST_W)).h(z(y)), y)
+    (e.relative().flex_none().w(z(list_w)).h(z(y)), y)
 }
 
-fn status_word(status: Status, step: Step, scale: f32) -> (Div, f32) {
+fn status_word(status: Status, step: Step, list_w: f32, scale: f32) -> (Div, f32) {
     let bh = brush_line_h(18.0, scale);
     match status {
         Status::Done => {
             let tick = drawn(13.0, 10.0, pen::hand_tick(13.0, 10.0), Some(2.0), col(ink::PINK_TEXT));
-            (sized(LIST_W - 30.0, bh).child(at(tick, 0.0, (bh - 10.0) / 2.0)).child(at(t("done", brush_px(18.0, scale), ink::PINK_TEXT), 17.0, 0.0)), bh)
+            (sized(list_w - 30.0, bh).child(at(tick, 0.0, (bh - 10.0) / 2.0)).child(at(t("done", brush_px(18.0, scale), ink::PINK_TEXT), 17.0, 0.0)), bh)
         }
         Status::Now => (t("now", brush_px(18.0, scale), ink::PINK_TEXT), bh),
         Status::Stuck => (t(step.stuck_word(), brush_px(18.0, scale), hue::RED_TEXT), bh),

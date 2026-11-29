@@ -3,9 +3,9 @@
 //! moves as the Swift one does (`settings_live`, `settings_controls`). Opened without taking the
 //! keyboard from the app in front unless `IRIS_TAKE_KEYS` is set.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::*;
 
@@ -19,6 +19,11 @@ pub struct SettingsView {
     pub anim: Rc<RefCell<Anim>>,
     shown: Page,
     reduce_motion: bool,
+    start: Instant,
+    scroll: ScrollHandle,
+    rail_scroll: ScrollHandle,
+    last_max_scroll: Rc<Cell<f32>>,
+    focus: FocusHandle,
     fields: [Entity<TextField>; 4],
     /// The recorders' keyboard: where keys go while one listens.
     keys: [FocusHandle; 2],
@@ -60,7 +65,56 @@ impl SettingsView {
         }
         // About starts playing again, its phrases at their first catch.
         crate::pages::about::reset();
-        SettingsView { page, values: Values::default(), anim: Rc::default(), shown: page, reduce_motion: crate::live_slip::reduce_motion(), fields, keys }
+        let reduce_motion = crate::live_slip::reduce_motion();
+        // Animate Settings › Model & memory's garden (and ticker) smoothly at a steady cadence;
+        // in light mode, stay quiet at rest but still animate active downloads and wake-ups.
+        if !reduce_motion && !crate::driven::on() {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let active = this.read_with(cx, |v, cx| {
+                        if v.page != Page::Model {
+                            return None;
+                        }
+                        let light = crate::app::settings().light_mode_active();
+                        let working = crate::brain::get(cx).is_some_and(|b| {
+                            matches!(b.read(cx).engine, crate::brain::Engine::Downloading(_) | crate::brain::Engine::Loading)
+                        });
+                        if working || !light {
+                            Some(crate::garden::frame_interval(light))
+                        } else {
+                            None
+                        }
+                    });
+                    match active {
+                        Ok(Some(interval)) => {
+                            cx.background_executor().timer(interval).await;
+                            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => {
+                            cx.background_executor().timer(Duration::from_millis(200)).await;
+                        }
+                        Err(_) => return,
+                    }
+                }
+            })
+            .detach();
+        }
+        SettingsView {
+            page,
+            values: Values::default(),
+            anim: Rc::default(),
+            shown: page,
+            reduce_motion,
+            start: Instant::now(),
+            scroll: ScrollHandle::new(),
+            rail_scroll: ScrollHandle::new(),
+            last_max_scroll: Rc::new(Cell::new(-1.0)),
+            focus: cx.focus_handle(),
+            fields,
+            keys,
+        }
     }
 }
 
@@ -74,7 +128,7 @@ impl Drop for SettingsView {
 }
 
 /// The values the page draws, from the settings saved on this Mac and the brain.
-fn values(anim: &Anim, reduce_motion: bool, page: Page, cx: &App) -> Values {
+fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App) -> Values {
     let brain = crate::brain::get(cx).map(|b| b.read(cx));
     use crate::pages::notes::{self, NOTES};
     let s = crate::app::settings();
@@ -125,6 +179,7 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, cx: &App) -> Values {
             models: b.models.iter().map(|m| (m.id.clone(), m.download_size.clone(), m.downloaded)).collect(),
             recommended: b.recommended.clone().unwrap_or_else(|| "best".into()),
             crossing: m.crossing.clone(),
+            garden_t,
         });
     });
     v
@@ -141,13 +196,24 @@ impl Render for SettingsView {
             crate::pages::shortcuts::stop(None);
             self.anim.borrow_mut().reset();
             crate::pages::about::reset();
+            self.scroll.set_offset(point(px(0.0), px(0.0)));
+            self.last_max_scroll.set(-1.0);
             // Unmounted fields stop blinking instead of waking Settings every 530 ms.
             for f in &self.fields {
                 f.update(cx, |f, _| f.clear_focus_state());
             }
             self.shown = self.page;
         }
-        self.values = values(&self.anim.borrow(), self.reduce_motion, self.page, cx);
+        let light = crate::app::settings().light_mode_active();
+        let model_working = crate::brain::get(cx).is_some_and(|b| {
+            matches!(b.read(cx).engine, crate::brain::Engine::Downloading(_) | crate::brain::Engine::Loading)
+        });
+        let garden_t = if self.reduce_motion || crate::driven::on() || (light && !model_working) {
+            1000.0
+        } else {
+            1000.0 + self.start.elapsed().as_secs_f64()
+        };
+        self.values = values(&self.anim.borrow(), self.reduce_motion, self.page, garden_t, cx);
         let t_values = began.elapsed().as_secs_f64() * 1000.0;
         let [word, tone_name, tone_how, rule] = &self.fields;
         let field = |e: &Entity<TextField>| Field::of(e, window, cx);
@@ -159,32 +225,69 @@ impl Render for SettingsView {
         };
         let turn = Turn { press: &press };
         let scale = window.scale_factor();
+        let vp = window.viewport_size();
+        let viewport = (f32::from(vp.width), f32::from(vp.height));
         let (anim, values, page_) = (self.anim.clone(), &self.values, self.page);
-        let page = interact::build(&anim, self.reduce_motion, window, cx, || settings::window_live(page_, values, &turn, &Ctx { scale }));
+        let scroll = &self.scroll;
+        let rail_scroll = &self.rail_scroll;
+        let page = interact::build(&anim, self.reduce_motion, window, cx, || {
+            settings::window_live(page_, values, &turn, viewport, Some(scroll), Some(rail_scroll), &Ctx { scale })
+        });
         let t_build = began.elapsed().as_secs_f64() * 1000.0;
         // The note demo plays: draw the next frame too (held still under Reduce Motion or light mode).
-        if self.page == Page::General && !self.reduce_motion && !crate::app::settings().light_mode_active() {
+        if self.page == Page::General && !self.reduce_motion && !light {
             window.request_animation_frame();
         }
+        // After layout, refresh once if the scroll travel changed (first frame, page turn, or
+        // resize) so the ink scrollbar reflects the new page height immediately.
+        let scroll_ref = self.scroll.clone();
+        let seen = self.last_max_scroll.clone();
+        let sync_scroll = canvas(|_, _, _| (), move |_, _, window, _| {
+            let now = f32::from(scroll_ref.max_offset().y).max(0.0);
+            if (now - seen.get()).abs() > 1.0 {
+                seen.set(now);
+                window.refresh();
+            }
+        }).absolute().size_0();
         // `IRIS_TRACE`: the main thread's time for this frame, building to painting.
         let trace = std::env::var("IRIS_TRACE").is_ok().then(|| canvas(|_, _, _| (), move |_, _, _, _| {
             eprintln!("settings frame cpu_ms={:.3} values={t_values:.2} built={t_build:.2}", began.elapsed().as_secs_f64() * 1000.0);
         }).absolute().size_0());
-        div().size_full()
-            .child(page).children(crate::windows_chrome(scale)).child(crate::confirm::layer(window, cx)).children(trace)
+        let scroll_step = (viewport.1 - settings::TITLE_BAR).max(160.0);
+        div().size_full().track_focus(&self.focus)
+            .on_key_down(cx.listener(move |v, e: &KeyDownEvent, window, cx| {
+                let typing = v.fields.iter().any(|f| f.read(cx).focus_handle().is_focused(window))
+                    || v.keys.iter().any(|k| k.is_focused(window));
+                if typing || e.keystroke.modifiers.platform || e.keystroke.modifiers.control || e.keystroke.modifiers.alt {
+                    return;
+                }
+                if crate::settings_kit::scroll_key(e.keystroke.key.as_str(), &v.scroll, scroll_step) {
+                    cx.notify();
+                }
+            }))
+            .child(page).children(crate::windows_chrome(scale, window.is_maximized())).child(crate::confirm::layer(window, cx)).child(sync_scroll).children(trace)
     }
 }
 
-/// Opens Settings at `page`, its top left at `origin` (screen points).
+/// Opens Settings at `page`, its top left at `origin` (screen points) at the preferred size.
 pub fn open(origin: Point<Pixels>, page: Page, cx: &mut App) -> Option<WindowHandle<SettingsView>> {
+    open_bounds(Bounds { origin, size: size(px(settings::WIDTH), px(settings::TITLE_BAR + settings::LIVE_H)) }, page, cx)
+}
+
+/// Opens Settings at `page` inside `bounds` (screen points), resizable with minimum bounds.
+pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) -> Option<WindowHandle<SettingsView>> {
+    let w: f32 = bounds.size.width.into();
+    let h: f32 = bounds.size.height.into();
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size: size(px(settings::WIDTH), px(settings::TITLE_BAR + settings::LIVE_H)) })),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
         // A see-through title bar over the page's own paper band, with the window's buttons on it.
         titlebar: Some(TitlebarOptions { title: Some("Iris Settings".into()), appears_transparent: true, traffic_light_position: None }),
         focus: crate::takes_keys(),
         show: true,
         kind: WindowKind::Normal,
-        is_resizable: false,
+        is_resizable: true,
+        is_minimizable: true,
+        window_min_size: Some(size(px(settings::MIN_WIDTH.min(w)), px(settings::MIN_HEIGHT.min(h)))),
         ..Default::default()
     };
     let h = cx.open_window(options, |window, cx| {

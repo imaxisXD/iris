@@ -12,6 +12,17 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.6.1 · Fits any screen
+date: 2026-11-29
+
+## Settings and setup fit any screen
+Settings and first-time setup open sized to fit your screen, can be resized to any width or height, and show a small ink scrollbar whenever a page has more below, so you can always reach the bottom on smaller laptops or zoomed displays.
+
+## The setup garden grows live while you download
+During first-time setup and model downloads in Settings › Model & memory, the cloud rains, the flower sways, and the butterflies fly live, even on older computers with light mode turned on.
+
+- On Windows, Settings and setup include ink minimize, maximize, and close buttons in the corner and support dragging, resizing, and double-clicking the top edge.
+
 # 0.6.0 · Room to breathe
 date: 2026-11-25
 

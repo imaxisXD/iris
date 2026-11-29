@@ -560,6 +560,44 @@ pub fn grain(w: f32, h: f32, scale: f32, opacity: f32) -> Img {
     cached(format!("grain-{opacity}"), &plate, || grain_rgba(w, h, scale, opacity))
 }
 
+/// One seamless tile of paper grain (256 × 256 points = 4 × 4 periods of the 64-point noise
+/// pattern), cached once per scale so resizing a window never re-renders multi-megabyte grain.
+pub fn grain_tile(scale: f32, opacity: f32) -> Img {
+    grain(256.0, 256.0, scale, opacity)
+}
+
+/// Full-bleed paper grain that fills whatever bounds its parent lays out, tiling `grain_tile`
+/// cleanly at paint time so live window resizing stays instant and cache-friendly.
+pub fn grain_layer(scale: f32, opacity: f32) -> gpui::AnyElement {
+    use gpui::{Bounds, ContentMask, IntoElement, Styled, canvas, point, px, size};
+    canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let img = grain_tile(scale, opacity);
+        let step = 256.0f32;
+        let w = f32::from(bounds.size.width);
+        let h = f32::from(bounds.size.height);
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            let mut y = 0.0f32;
+            while y < h {
+                let mut x = 0.0f32;
+                while x < w {
+                    let tile = Bounds {
+                        origin: point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                        size: size(px(step), px(step)),
+                    };
+                    let _ = window.paint_image(tile, tile, Default::default(), img.clone(), 0, false);
+                    x += step;
+                }
+                y += step;
+            }
+        });
+    })
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
+}
+
 /// The grain's straight-alpha RGBA, `w`×`h` points at `scale`.
 pub fn grain_rgba(w: f32, h: f32, scale: f32, opacity: f32) -> Vec<u8> {
     let plate = Plate { w, h, scale };
@@ -762,5 +800,23 @@ mod tests {
         assert_eq!(evicted2.len(), 1);
         assert_eq!(evicted2[0].0, 1);
         assert!(evicted2[0].1.contains(&20) && !evicted2[0].1.contains(&10));
+    }
+
+    #[test]
+    fn grain_tile_repeats_seamlessly_across_scales() {
+        // 256pt is 4 full periods of the 64pt noise tile at 1x, 1.25x, 1.5x, and 2x.
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let tile = super::grain_rgba(256.0, 256.0, scale, 0.22);
+            let full = super::grain_rgba(512.0, 512.0, scale, 0.22);
+            let tw = (256.0 * scale).round() as usize;
+            let fw = (512.0 * scale).round() as usize;
+            for y in [0usize, 17, tw - 1, tw, tw + 17, fw - 1] {
+                for x in [0usize, 29, tw - 1, tw, tw + 29, fw - 1] {
+                    let a = &full[(y * fw + x) * 4..(y * fw + x) * 4 + 4];
+                    let b = &tile[((y % tw) * tw + (x % tw)) * 4..((y % tw) * tw + (x % tw)) * 4 + 4];
+                    assert_eq!(a, b, "seam mismatch at scale={scale} ({x},{y})");
+                }
+            }
+        }
     }
 }

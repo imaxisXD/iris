@@ -23,11 +23,20 @@ use crate::settings_kit::*;
 /// The page's sections, `w` points wide.
 pub fn content(_v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let s = cx.scale;
-    let story = column().w(z(w)).gap(z(8.0))
-        .child(div().flex_none().py(z(4.0)).child(match moving_live() {
+    let meadow_box = if w < W - 0.5 {
+        let k = (w / W).clamp(0.5, 1.0);
+        with_zoom(zoom() * k, || match moving_live() {
             Some(live) => meadow_live(&live, s).into_any_element(),
             None => meadow(s).into_any_element(),
-        }))
+        })
+    } else {
+        match moving_live() {
+            Some(live) => meadow_live(&live, s).into_any_element(),
+            None => meadow(s).into_any_element(),
+        }
+    };
+    let story = column().w(z(w)).gap(z(8.0))
+        .child(div().flex_none().py(z(4.0)).child(meadow_box))
         .child(column().w(z(w)).gap(z(14.0)).pt(z(10.0)).pb(z(6.0)).child(makers_note(w, s)).child(signature(w, s)));
     let rows = column().w(z(w)).gap(z(12.0))
         .child(fact(Icon::Words, "Free and open source", "MIT licence. Anyone can read how Iris works or suggest a change.", Some("The code"), w, s))

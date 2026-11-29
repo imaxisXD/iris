@@ -21,6 +21,8 @@ use crate::riso::{self, Plate, Rgb8, col, hue, ink, over};
 use crate::settings_kit::*;
 
 pub const WIDTH: f32 = 940.0;
+pub const MIN_WIDTH: f32 = 680.0;
+pub const MIN_HEIGHT: f32 = 420.0;
 pub const RAIL: f32 = 214.0;
 const PAGE_MAX: f32 = 700.0;
 const LETTERING_INSET: f32 = 87.0;
@@ -185,12 +187,18 @@ impl Default for Values {
 /// The notes people can turn off (`AppSettings.Note`), in the rows' order, by their stored names.
 pub const NOTE_NAMES: [&str; 5] = ["undo", "undoKeys", "checking", "clean", "excluded"];
 
+/// The size a headless snapshot asked for (`--size WxH`), if given.
+pub fn asked_size() -> Option<(f32, f32)> {
+    let args: Vec<String> = std::env::args().collect();
+    let i = args.iter().position(|a| a == "--size")?;
+    let (w, h) = args.get(i + 1)?.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
 /// The height a headless snapshot asked for (`--size WxH`), so the page is laid out as tall as
 /// the picture it's drawn into.
 pub fn asked_height() -> Option<f32> {
-    let args: Vec<String> = std::env::args().collect();
-    let i = args.iter().position(|a| a == "--size")?;
-    args.get(i + 1)?.split('x').nth(1)?.parse().ok()
+    asked_size().map(|(_, h)| h)
 }
 
 pub struct Ctx {
@@ -205,11 +213,11 @@ pub struct Turn<'a> {
 /// The whole window as the snapshots draw it: rail, rule, page, `height` tall (the page whole).
 pub fn window(page: Page, v: &Values, height: f32, cx: &Ctx) -> Div {
     let content_w = WIDTH - RAIL - 3.0;
-    let body = page_body(page, v, cx);
+    let body = page_body(page, v, content_w, cx);
     let grain = printed(WIDTH, height, &riso::grain(WIDTH, height, cx.scale, 0.22));
     let page_col = column().w(z(content_w)).h(z(height)).child(body).child(grow()).child(page_foot(page, content_w, cx.scale));
     let body = row().w(z(WIDTH)).h(z(height)).items_start()
-        .child(rail(page, height, None, cx))
+        .child(rail(page, height, None, None, cx))
         .child(divider(height, cx))
         .child(page_col);
     sized(WIDTH, height).bg(col(ink::PAPER))
@@ -219,35 +227,60 @@ pub fn window(page: Page, v: &Values, height: f32, cx: &Ctx) -> Div {
 }
 
 /// The Settings window live: a paper title band the window drags by, then the rail and the
-/// page, the page scrolling inside a fixed height (`LIVE_H`), its pink foot at its end. The
-/// rail's rows turn the page through `turn`. The window is `WIDTH` × `TITLE_BAR + LIVE_H`.
-pub fn window_live(page: Page, v: &Values, turn: &Turn, cx: &Ctx) -> Div {
-    let height = LIVE_H;
-    let content_w = WIDTH - RAIL - 3.0;
-    let body = page_body(page, v, cx);
+/// page, adapting to its live viewport `(win_w, win_h)` so the user can resize it freely and
+/// scroll cleanly on any screen size.
+pub fn window_live(
+    page: Page,
+    v: &Values,
+    turn: &Turn,
+    viewport: (f32, f32),
+    scroll: Option<&gpui::ScrollHandle>,
+    rail_scroll: Option<&gpui::ScrollHandle>,
+    cx: &Ctx,
+) -> Div {
+    let win_w = viewport.0.max(320.0);
+    let win_h = viewport.1.max(200.0);
+    let height = (win_h - TITLE_BAR).max(160.0);
+    let content_w = (win_w - RAIL - 3.0).max(200.0);
+    let body = page_body(page, v, content_w, cx);
     let page_col = column().w(z(content_w)).min_h(z(height)).child(body).child(grow()).child(page_foot(page, content_w, cx.scale));
     // A scroll view per page, keyed by the page, so a page you turn to opens at its top.
-    let scroller = div().id(gpui::SharedString::from(format!("settings-page-{}", page.index())))
+    let mut scroller = div().id(gpui::SharedString::from(format!("settings-page-{}", page.index())))
         .flex_none().w(z(content_w)).h(z(height)).overflow_y_scroll().child(page_col);
-    let grain = printed(WIDTH, height + TITLE_BAR, &riso::grain(WIDTH, height + TITLE_BAR, cx.scale, 0.22));
-    let body = row().w(z(WIDTH)).h(z(height)).items_start()
-        .child(rail(page, height, Some(turn), cx))
+    if let Some(s) = scroll {
+        scroller = scroller.track_scroll(s);
+    }
+    let scrollbar = scroll.and_then(|s| {
+        let travel = (f32::from(s.max_offset().y) / zoom()).max(0.0);
+        ink_scrollbar("settings-scrollbar", "Scroll settings", s, (height - 16.0).max(0.0), travel, cx.scale)
+    });
+    let mut page_area = sized(content_w, height).child(at(scroller, 0.0, 0.0));
+    if let Some(sb) = scrollbar {
+        page_area = page_area.child(at(sb, content_w - 15.0, 8.0));
+    }
+    let body = row().w(z(win_w)).h(z(height)).items_start()
+        .child(rail(page, height, Some(turn), rail_scroll, cx))
         .child(divider(height, cx))
-        .child(scroller);
-    let drag = div().id("settings-title-band").w(z(WIDTH)).h(z(TITLE_BAR)).window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move());
-    sized(WIDTH, height + TITLE_BAR).bg(col(ink::PAPER))
-        .child(at(grain, 0.0, 0.0))
+        .child(page_area);
+    let drag = div().id("settings-title-band").w(z(win_w)).h(z(TITLE_BAR)).window_control_area(WindowControlArea::Drag);
+    // On Windows, `WindowControlArea::Drag` already handles drag, Aero Snap, and double-click
+    // maximize; hooking mouse-down here would intercept double-click-to-maximize.
+    #[cfg(not(windows))]
+    let drag = drag.on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move());
+    sized(win_w, win_h).bg(col(ink::PAPER)).overflow_hidden()
+        .child(riso::grain_layer(cx.scale, 0.22))
         .child(at(drag, 0.0, 0.0))
         .child(at(body, 0.0, TITLE_BAR))
 }
 
 // MARK: - The rail
 
-fn rail(current: Page, height: f32, turn: Option<&Turn>, cx: &Ctx) -> Div {
+fn rail(current: Page, height: f32, turn: Option<&Turn>, rail_scroll: Option<&gpui::ScrollHandle>, cx: &Ctx) -> gpui::AnyElement {
     let (logo, _, _) = letters::iris_logo(26.0, cx.scale);
-    let mut r = column().w(z(RAIL)).h(z(height)).px(z(10.0)).gap(z(1.0))
-        .child(div().flex_none().pl(z(8.0)).pt(z(40.0)).pb(z(18.0)).child(logo));
+    let compact = turn.is_some() && height < 474.0;
+    let (logo_top, logo_bot, foot_bot) = if compact { (18.0, 12.0, 14.0) } else { (40.0, 18.0, 26.0) };
+    let mut r = column().w(z(RAIL)).min_h(z(height)).px(z(10.0)).gap(z(1.0))
+        .child(div().flex_none().pl(z(8.0)).pt(z(logo_top)).pb(z(logo_bot)).child(logo));
     let l = crate::interact::get();
     for p in PAGES {
         let here = p == current;
@@ -272,7 +305,17 @@ fn rail(current: Page, height: f32, turn: Option<&Turn>, cx: &Ctx) -> Div {
         };
         r = r.child(item.role(Role::Tab).aria_label(p.title()).aria_selected(here));
     }
-    r.child(grow().min_h(z(12.0))).child(div().flex_none().pb(z(26.0)).child(report_bug(cx.scale)))
+    let col_el = r.child(grow().min_h(z(12.0))).child(div().flex_none().pb(z(foot_bot)).child(report_bug(cx.scale)));
+    if turn.is_some() {
+        // Live: allow the rail to scroll on very short windows so Report a bug is never clipped.
+        let mut s = div().id("settings-rail-scroll").flex_none().w(z(RAIL)).h(z(height)).overflow_y_scroll().child(col_el);
+        if let Some(h) = rail_scroll {
+            s = s.track_scroll(h);
+        }
+        s.into_any_element()
+    } else {
+        col_el.h(z(height)).into_any_element()
+    }
 }
 
 /// Report a bug, at the rail's foot under a short pen line (`ReportBugRow`): live, the rail's
@@ -368,11 +411,13 @@ fn edge_strip(s: &str, scale: f32) -> (f32, f32, riso::Img) {
 
 // MARK: - The page
 
-fn page_body(page: Page, v: &Values, cx: &Ctx) -> Div {
-    let inner = PAGE_MAX - 88.0;
-    let head = running_head(&page.running_head(), inner - 150.0);
+fn page_body(page: Page, v: &Values, content_w: f32, cx: &Ctx) -> Div {
+    let page_w = content_w.min(PAGE_MAX).max(240.0);
+    let pad_x = if page_w >= 640.0 { 44.0 } else { (page_w - 552.0).clamp(20.0, 44.0) };
+    let inner = (page_w - 2.0 * pad_x).max(200.0);
+    let head = running_head(&page.running_head(), (inner - 150.0).max(160.0));
     let title = page_title(&page.heading(), cx.scale);
-    let mut stack = column().w(z(PAGE_MAX)).px(z(44.0)).pt(z(44.0)).pb(z(52.0)).gap(z(30.0))
+    let mut stack = column().w(z(page_w)).px(z(pad_x)).pt(z(44.0)).pb(z(52.0)).gap(z(30.0))
         .child(column().gap(z(26.0)).child(head).child(title));
     for section in page_content(page, v, inner, cx) {
         stack = stack.child(section);
@@ -382,12 +427,22 @@ fn page_body(page: Page, v: &Values, cx: &Ctx) -> Div {
     let (gpx, gw, gh) = letters::ghost_word(ghost, GHOST_SIZE, ink_, cx.scale);
     let size = if word.len() > 5 { 41.0 } else { 50.0 };
     let (hpx, hw, hh) = letters::hand_word(word, size, page.index() as i64 * 7, &[], 1.0, cx.scale);
-    let centre = PAGE_MAX - LETTERING_INSET;
+    let centre = page_w - LETTERING_INSET.min(page_w * 0.16);
+    let hand_x = if page_w < PAGE_MAX - 0.5 {
+        (centre - hw / 2.0).min(page_w - hw - 12.0)
+    } else {
+        centre - hw / 2.0
+    };
+    let ghost_x = if page_w < PAGE_MAX - 0.5 {
+        (hand_x + hw / 2.0) - gw / 2.0
+    } else {
+        centre - gw / 2.0
+    };
     let ghost_y = if ghost.len() < 4 { 57.0 } else { 14.0 };
-    div().flex_none().relative().w(z(PAGE_MAX))
-        .child(at(printed(gw, gh, &gpx), centre - gw / 2.0, ghost_y))
+    div().flex_none().relative().w(z(page_w))
+        .child(at(printed(gw, gh, &gpx), ghost_x, ghost_y))
         .child(stack)
-        .child(at(printed(hw, hh, &hpx), centre - hw / 2.0, 102.0))
+        .child(at(printed(hw, hh, &hpx), hand_x, 102.0))
 }
 
 /// `RunningHead`: small columns over short pen rules.
@@ -397,7 +452,7 @@ fn running_head(items: &[String; 3], w: f32) -> Div {
     for (i, item) in items.iter().enumerate() {
         r = r.child(column().w(z(cw)).gap(z(5.0))
             .child(para_out(item, martian(9.5, 450), hue::I10, cw))
-            .child(pen_rule(40 + i as i64 * 7, 64.0, over(hue::I12, 0.35, ink::PAPER), 1.0)));
+            .child(pen_rule(40 + i as i64 * 7, cw.min(64.0), over(hue::I12, 0.35, ink::PAPER), 1.0)));
     }
     r
 }
@@ -416,10 +471,11 @@ fn page_title(lines_: &[&str; 2], scale: f32) -> gpui::Stateful<Div> {
 /// `PageFoot`: printed solid pink, a stepped sign-off, the folio big.
 fn page_foot(page: Page, w: f32, scale: f32) -> Div {
     let folio = format!("/{:02}", page.index() + 1);
-    let plate = Plate { w, h: FOOT_H, scale };
-    let pink = riso::cached(format!("settings-foot-{folio}-{w}"), &plate, || {
+    let w_q = w.round().max(120.0);
+    let plate = Plate { w: w_q, h: FOOT_H, scale };
+    let pink = riso::cached(format!("settings-foot-{folio}-{}", w_q as i32), &plate, || {
         let mut m = plate.mask();
-        m.fill_path(&PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, w, FOOT_H).unwrap()), FillRule::Winding, false, plate.transform());
+        m.fill_path(&PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, w_q, FOOT_H).unwrap()), FillRule::Winding, false, plate.transform());
         riso::print_with(&plate, (236, 110, 176), folio.len() as i64 * 5 + 3, 1.0, 1.0, &m, 1.0, |c| c)
     });
     let light = (255, 251, 247);

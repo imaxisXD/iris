@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::*;
 
@@ -177,21 +177,28 @@ pub fn show(cx: &mut App) {
         }
         return;
     }
-    let (x, y) = crate::test_display().map(|(x, y)| (x + 60.0, y + 30.0)).unwrap_or_else(|| {
-        // Centred on the main screen, a little above the middle.
-        cx.primary_display().map(|d| {
-            let b = d.bounds();
-            let (w, h): (f32, f32) = (b.size.width.into(), b.size.height.into());
-            (((w - setup::WIDTH) / 2.0).max(0.0) as f64, ((h - setup::HEIGHT) / 3.0).max(30.0) as f64)
-        }).unwrap_or((240.0, 80.0))
-    });
+    let (x, y, w, h) = crate::test_display()
+        .map(|(dx, dy)| (dx as f32 + 60.0, dy as f32 + 30.0, setup::WIDTH, crate::settings::TITLE_BAR + setup::HEIGHT))
+        .unwrap_or_else(|| {
+            // Fitted inside the main screen's usable work area, centred a little above the middle.
+            crate::fit_window_bounds(
+                crate::primary_work_area(cx),
+                setup::WIDTH,
+                crate::settings::TITLE_BAR + setup::HEIGHT,
+                setup::MIN_WIDTH,
+                setup::MIN_HEIGHT,
+                1.0 / 3.0,
+            )
+        });
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(x as f32), px(y as f32)), size: size(px(setup::WIDTH), px(crate::settings::TITLE_BAR + setup::HEIGHT)) })),
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) })),
         titlebar: Some(TitlebarOptions { title: Some("Set up Iris".into()), appears_transparent: true, traffic_light_position: None }),
         focus: crate::takes_keys(),
         show: true,
         kind: WindowKind::Normal,
-        is_resizable: false,
+        is_resizable: true,
+        is_minimizable: true,
+        window_min_size: Some(size(px(setup::MIN_WIDTH.min(w)), px(setup::MIN_HEIGHT.min(h)))),
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
@@ -336,6 +343,8 @@ pub struct SetupLive {
     practice: Entity<crate::text_field::TextField>,
     shown_step: Option<Option<Step>>,
     scroll: ScrollHandle,
+    focus: FocusHandle,
+    start: Instant,
     /// Its controls' hover and press, as they move.
     anim: Rc<RefCell<crate::interact::Anim>>,
     reduce_motion: bool,
@@ -368,11 +377,27 @@ impl SetupLive {
             }
         })
         .detach();
+        let reduce_motion = crate::live_slip::reduce_motion();
+        // Animate the sky-plate garden (bud sway, rain, butterflies, rising sun) and loading dots
+        // smoothly at a steady cadence, paced gentler in light mode so older PCs still see the
+        // download garden alive without hammering CPU.
+        if !reduce_motion && !crate::driven::on() {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let interval = crate::garden::frame_interval(crate::app::settings().light_mode_active());
+                    cx.background_executor().timer(interval).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
         let mut v = SetupLive {
             tried: false, back_untrusted: false, sent_to_settings: false, trusted: trusted(), preloaded: false,
             practice: { crate::text_field::init(cx); crate::text_field::TextField::new_multiline(setup::PRACTICE_SAMPLE, cx) },
-            shown_step: None, scroll: ScrollHandle::new(),
-            anim: Rc::new(RefCell::new(crate::interact::Anim::default())), reduce_motion: crate::live_slip::reduce_motion(), _watch: watch,
+            shown_step: None, scroll: ScrollHandle::new(), focus: cx.focus_handle(), start: Instant::now(),
+            anim: Rc::new(RefCell::new(crate::interact::Anim::default())), reduce_motion, _watch: watch,
         };
         v.preload_if_ready(cx);
         v
@@ -561,8 +586,27 @@ impl Render for SetupLive {
             crate::app::change(|s| s.onboarded = true);
         }
         let scale = window.scale_factor();
+        let vp = window.viewport_size();
+        let viewport = (f32::from(vp.width), f32::from(vp.height));
+        let t = if self.reduce_motion || crate::driven::on() {
+            setup::GARDEN_T
+        } else {
+            setup::GARDEN_T + self.start.elapsed().as_secs_f64()
+        };
         let anim = self.anim.clone();
-        let page = crate::interact::build(&anim, self.reduce_motion, window, cx, || setup::live_window(&state, scale, &self.scroll));
-        div().size_full().child(page).children(crate::windows_chrome(scale)).child(crate::confirm::layer(window, cx))
+        let page = crate::interact::build(&anim, self.reduce_motion, window, cx, || setup::live_window(&state, viewport, t, scale, &self.scroll));
+        let scroll_step = (viewport.1 - crate::settings::TITLE_BAR - 190.0).max(160.0);
+        div().size_full().track_focus(&self.focus)
+            .on_key_down(cx.listener(move |v, e: &KeyDownEvent, window, cx| {
+                if v.practice.read(cx).focus_handle().is_focused(window)
+                    || e.keystroke.modifiers.platform || e.keystroke.modifiers.control || e.keystroke.modifiers.alt
+                {
+                    return;
+                }
+                if crate::settings_kit::scroll_key(e.keystroke.key.as_str(), &v.scroll, scroll_step) {
+                    cx.notify();
+                }
+            }))
+            .child(page).children(crate::windows_chrome(scale, window.is_maximized())).child(crate::confirm::layer(window, cx))
     }
 }

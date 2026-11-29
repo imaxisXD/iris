@@ -228,7 +228,7 @@ fn version_notes(issues: &[Issue], installed: &str, start: Option<&str>, w: f32,
     let shown = start.and_then(|v| issues.iter().find(|i| same(&i.version, v))).unwrap_or(newest);
     let others: Vec<&Issue> = issues.iter().filter(|i| i.version != shown.version).collect();
     let cover_w = 118.0;
-    let notes_w = w - cover_w - 28.0;
+    let notes_w = (w - cover_w - 28.0).max(140.0);
     let mut c = column().w(z(w)).gap(z(12.0))
         .child(row().gap(z(28.0)).items_start()
             .child(div().flex_none().pt(z(14.0)).child(issue_cover(shown, cover_w, same(&shown.version, installed), -3.0, s)))
@@ -577,7 +577,7 @@ fn your_copy(check: &Check, w: f32, s: f32) -> Div {
     }
     let title_ink = if warning { hue::RED_TEXT } else { hue::I12 };
     let spoken = format!("{title}. {lead}");
-    let words_w = w - actions_w - 16.0;
+    let words_w = (w - actions_w - 16.0).max(100.0);
     let words = column().gap(z(3.0)).w(z(words_w))
         .child(t(title, body(), title_ink))
         .child(para_floor(&lead, caption(), hue::I10, words_w));

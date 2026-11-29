@@ -80,6 +80,27 @@ impl SlipView {
             _watch: crate::brain::get(cx).map(|b| cx.observe(&b, |v, _, cx| { v.sync(cx); cx.notify() })),
         };
         v.sync(cx);
+        // Pace the slip's garden gently instead of spinning at 60–120 Hz; while downloading,
+        // loading or updating, keep it alive at 15 fps even in light mode so progress reads clearly.
+        if !v.reduce_motion && !crate::driven::on() {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let light = crate::app::settings().light_mode_active();
+                    cx.background_executor().timer(crate::garden::frame_interval(light)).await;
+                    let ok = this.update(cx, |v, cx| {
+                        let active = matches!(v.engine, Engine::Downloading(_) | Engine::Loading)
+                            || matches!(v.update, crate::updater::Phase::Updating(_));
+                        if !light || active {
+                            cx.notify();
+                        }
+                    });
+                    if ok.is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
         v
     }
 
@@ -225,12 +246,13 @@ impl Render for SlipView {
         let began = Instant::now();
         crate::riso::let_go_of_last_frame(window);
         let scale = window.scale_factor();
-        // The garden lives while the slip is up; Reduce Motion and light mode hold it still.
-        let quiet = self.reduce_motion || crate::app::settings().light_mode_active();
+        // The garden lives while the slip is up (paced by our timer in `new`). Under Reduce Motion
+        // it holds still; in light mode it holds still at rest, but keeps raining/growing during
+        // downloads, loading and updates so progress stays visible on slower PCs.
+        let active = matches!(self.engine, Engine::Downloading(_) | Engine::Loading)
+            || matches!(self.update, crate::updater::Phase::Updating(_));
+        let quiet = self.reduce_motion || crate::driven::on() || (crate::app::settings().light_mode_active() && !active);
         let t = if quiet { 1000.0 } else { 1000.0 + self.start.elapsed().as_secs_f64() };
-        if !quiet {
-            window.request_animation_frame();
-        }
         let entity = cx.entity();
         let hover = {
             let e = entity.clone();

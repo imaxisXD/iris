@@ -30,9 +30,10 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         })
     });
     let (add_btn, add_w) = c::button(&Button::primary("Add").enabled(!typed.is_empty()), s, add.clone().unwrap_or_else(|| act(|_, _| {})));
+    let well_w = (w - 8.0 - add_w).max(120.0);
     let well = match (&field, add) {
-        (Some(f), Some(a)) => crate::text_field::view(f, "Add a word or phrase", w - 8.0 - add_w, a),
-        _ => well_field("Add a word or phrase", w - 8.0 - add_w).into_any_element(),
+        (Some(f), Some(a)) => crate::text_field::view(f, "Add a word or phrase", well_w, a),
+        _ => well_field("Add a word or phrase", well_w).into_any_element(),
     };
     let field = row().w(z(w)).gap(z(8.0)).items_center().child(well).child(add_btn);
     let list = if v.glossary.is_empty() {

@@ -485,7 +485,8 @@ thread_local! {
 }
 
 /// Settings at `page`: on the test display when `IRIS_TEST_DISPLAY` says where it is (tests
-/// never put a window on someone's screen), else near the top left of the main screen.
+/// never put a window on someone's screen), else fitted and centred inside the main screen's
+/// usable work area.
 pub fn open_settings(page: settings::Page, cx: &mut App) {
     thread_local! { static OPEN: RefCell<Option<WindowHandle<live_settings::SettingsView>>> = const { RefCell::new(None) }; }
     // Already open: turned to the page and brought forward, never a second window.
@@ -496,14 +497,54 @@ pub fn open_settings(page: settings::Page, cx: &mut App) {
         cx.notify();
     }).is_ok());
     if !reused {
-        let (x, y) = test_display().map(|(x, y)| (x + 40.0, y + 40.0)).unwrap_or((240.0, 120.0));
-        let h = live_settings::open(point(px(x as f32), px(y as f32)), page, cx);
+        let (x, y, w, h) = test_display()
+            .map(|(dx, dy)| (dx as f32 + 40.0, dy as f32 + 40.0, settings::WIDTH, settings::TITLE_BAR + settings::LIVE_H))
+            .unwrap_or_else(|| {
+                fit_window_bounds(
+                    primary_work_area(cx),
+                    settings::WIDTH,
+                    settings::TITLE_BAR + settings::LIVE_H,
+                    settings::MIN_WIDTH,
+                    settings::MIN_HEIGHT,
+                    0.45,
+                )
+            });
+        let h = live_settings::open_bounds(Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) }, page, cx);
         OPEN.with(|o| *o.borrow_mut() = h);
     }
     // Settings is a window you work in: Iris comes to the front with it (never under test).
     if !textbridge::under_test() {
         cx.activate(true);
     }
+}
+
+/// The main screen's usable work area (excluding menu bar / Dock / taskbar), in screen points:
+/// `[x, y, w, h]`. Uses GPUI's `visible_bounds` (DPI-scaled on macOS and Windows) with a
+/// fallback to `visible_frame_at`.
+pub fn primary_work_area(cx: &App) -> [f64; 4] {
+    if let Some(d) = cx.primary_display() {
+        let b = d.visible_bounds();
+        let (x, y, w, h): (f32, f32, f32, f32) = (b.origin.x.into(), b.origin.y.into(), b.size.width.into(), b.size.height.into());
+        if w > 100.0 && h > 100.0 {
+            return [x as f64, y as f64, w as f64, h as f64];
+        }
+    }
+    visible_frame_at(0.0, 0.0)
+}
+
+/// Fits a window of preferred size `(pref_w, pref_h)` inside a display's usable work area
+/// `[wx, wy, ww, wh]`, keeping a breathing margin when the screen has room, never overflowing
+/// the work area, and centering horizontally with `y_bias` vertical placement.
+pub fn fit_window_bounds(work: [f64; 4], pref_w: f32, pref_h: f32, min_w: f32, min_h: f32, y_bias: f32) -> (f32, f32, f32, f32) {
+    let (wx, wy, ww, wh) = (work[0] as f32, work[1] as f32, (work[2] as f32).max(320.0), (work[3] as f32).max(240.0));
+    let margin = 24.0;
+    let max_w = if ww > min_w + margin * 2.0 { ww - margin * 2.0 } else { ww };
+    let max_h = if wh > min_h + margin * 2.0 { wh - margin * 2.0 } else { wh };
+    let w = pref_w.min(max_w).max(min_w.min(ww));
+    let h = pref_h.min(max_h).max(min_h.min(wh));
+    let x = (wx + (ww - w) / 2.0).clamp(wx, wx + (ww - w).max(0.0));
+    let y = (wy + (wh - h) * y_bias.clamp(0.0, 1.0)).clamp(wy, wy + (wh - h).max(0.0));
+    (x.round(), y.round(), w.round(), h.round())
 }
 
 /// A click on the flower (its frame in screen points): hangs the slip from it, centred under
@@ -965,8 +1006,19 @@ fn main() {
             start(cx);
             // The settings saved in `IRIS_HOME`, the brain told of changes, the control socket.
             app::serve_settings(cx);
-            let (x, y) = origin.unwrap_or((240.0, 120.0));
-            live_settings::open(point(px(x), px(y)), page, cx);
+            if let Some((x, y)) = origin {
+                live_settings::open(point(px(x), px(y)), page, cx);
+            } else {
+                let (x, y, w, h) = fit_window_bounds(
+                    primary_work_area(cx),
+                    settings::WIDTH,
+                    settings::TITLE_BAR + settings::LIVE_H,
+                    settings::MIN_WIDTH,
+                    settings::MIN_HEIGHT,
+                    0.45,
+                );
+                live_settings::open_bounds(Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) }, page, cx);
+            }
             cx.on_window_closed(|cx, _| cx.quit()).detach();
         });
         return;
@@ -1018,22 +1070,111 @@ fn main() {
 }
 
 /// Windows: Settings and setup have no title bar (their paper runs to the top edge, as on the
-/// Mac), so a strip along the top drags the window and an ink brush X at the top right closes
-/// it. Both are Windows' own controls through GPUI's window control areas (snapping, a
-/// double-click, Alt+F4 all behave). Nothing on the Mac, where the traffic lights are.
-pub fn windows_chrome(scale: f32) -> Option<AnyElement> {
+/// Mac), so a strip along the top drags the window (and double-clicks to maximize/restore) and
+/// hand-drawn ink controls at the top right minimize, maximize/restore, and close it. All use
+/// Windows' own window control areas (Snap Layouts, Aero Snap, Alt+F4 all behave natively).
+/// Nothing on the Mac, where the traffic lights are.
+pub fn windows_chrome(scale: f32, maximized: bool) -> Option<AnyElement> {
     if keys::is_mac() {
         return None;
     }
+    let ink = col(hue::I12);
+    let mut min_p = pen::Pen::new();
+    min_p.m(1.5, 7.6);
+    min_p.q(6.0, 7.2, 10.5, 7.7);
+    let min_icon = parts::drawn(12.0, 12.0, min_p, Some(1.6), ink);
+    let max_icon = if maximized {
+        // Restore: two overlapping hand-drawn ink squares.
+        let mut p = pen::Pen::new();
+        p.m(1.2, 3.6);
+        p.q(5.0, 3.3, 8.6, 3.6);
+        p.q(8.9, 7.2, 8.5, 10.8);
+        p.q(4.8, 11.1, 1.3, 10.7);
+        p.q(1.0, 7.2, 1.2, 3.6);
+        p.m(3.4, 3.4);
+        p.l(3.5, 1.4);
+        p.q(7.2, 1.1, 10.8, 1.5);
+        p.q(11.1, 5.2, 10.7, 8.8);
+        p.l(8.8, 8.7);
+        parts::drawn(12.0, 12.0, p, Some(1.4), ink)
+    } else {
+        let mut p = pen::Pen::new();
+        p.m(1.6, 1.8);
+        p.q(6.0, 1.4, 10.4, 1.7);
+        p.q(10.7, 6.0, 10.3, 10.4);
+        p.q(6.0, 10.7, 1.7, 10.3);
+        p.q(1.4, 6.0, 1.6, 1.8);
+        parts::drawn(12.0, 12.0, p, Some(1.5), ink)
+    };
     let cross = crate::toast::brush_cross(31, 12.0, 12.0, scale);
-    Some(div().absolute().top_0().left_0().w_full().h(px(44.0))
-        .child(div().id("window-drag").absolute().top_0().left_0().right(px(52.0)).h(px(30.0))
+    let wash = col(hue::I3);
+    let close_wash = riso::over(riso::ink::RED, 0.14, riso::ink::PAPER);
+    Some(div().absolute().top_0().left_0().w_full().h(px(settings::TITLE_BAR))
+        .child(div().id("window-drag").absolute().top_0().left_0().right(px(116.0)).h(px(settings::TITLE_BAR))
             .window_control_area(WindowControlArea::Drag))
-        .child(div().id("window-close").absolute().top(px(6.0)).right(px(8.0)).size(px(32.0))
+        .child(div().id("window-minimize").role(Role::Button).aria_label("Minimize")
+            .absolute().top(px(2.0)).right(px(78.0)).w(px(32.0)).h(px(24.0)).rounded(px(5.0))
             .flex().items_center().justify_center().cursor_pointer()
-            // Over Settings' own title band, which starts a window move on any press: the X
-            // keeps its clicks.
+            .hover(move |s| s.bg(wash))
+            .occlude()
+            .window_control_area(WindowControlArea::Min).child(min_icon))
+        .child(div().id("window-maximize").role(Role::Button).aria_label(if maximized { "Restore" } else { "Maximize" })
+            .absolute().top(px(2.0)).right(px(42.0)).w(px(32.0)).h(px(24.0)).rounded(px(5.0))
+            .flex().items_center().justify_center().cursor_pointer()
+            .hover(move |s| s.bg(wash))
+            .occlude()
+            .window_control_area(WindowControlArea::Max).child(max_icon))
+        .child(div().id("window-close").role(Role::Button).aria_label("Close")
+            .absolute().top(px(2.0)).right(px(6.0)).w(px(32.0)).h(px(24.0)).rounded(px(5.0))
+            .flex().items_center().justify_center().cursor_pointer()
+            .hover(move |s| s.bg(close_wash))
             .occlude()
             .window_control_area(WindowControlArea::Close).child(cross))
         .into_any_element())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_window_bounds;
+
+    #[test]
+    fn fit_window_bounds_keeps_preferred_size_on_large_display() {
+        let (x, y, w, h) = fit_window_bounds([0.0, 0.0, 1920.0, 1040.0], 940.0, 768.0, 680.0, 420.0, 0.45);
+        assert_eq!((w, h), (940.0, 768.0));
+        assert!(x >= 0.0 && x + w <= 1920.0);
+        assert!(y >= 0.0 && y + h <= 1040.0);
+    }
+
+    #[test]
+    fn fit_window_bounds_clamps_on_small_laptop_and_scaled_windows_screens() {
+        // 1366x768 laptop minus 40px taskbar -> 1366x728 work area.
+        let (x, y, w, h) = fit_window_bounds([0.0, 0.0, 1366.0, 728.0], 940.0, 768.0, 680.0, 420.0, 0.45);
+        assert_eq!(w, 940.0);
+        assert!(h <= 728.0 && h >= 420.0);
+        assert!(x >= 0.0 && x + w <= 1366.0);
+        assert!(y >= 0.0 && y + h <= 728.0);
+
+        // 1920x1080 at 150% DPI scaling minus 48pt taskbar -> 1280x672 work area (Setup & Settings).
+        for (pw, ph, mw, mh) in [(940.0, 768.0, 680.0, 420.0), (720.0, 748.0, 580.0, 440.0)] {
+            let (x, y, w, h) = fit_window_bounds([0.0, 0.0, 1280.0, 672.0], pw, ph, mw, mh, 1.0 / 3.0);
+            assert!(x >= 0.0 && x + w <= 1280.0, "x={x} w={w}");
+            assert!(y >= 0.0 && y + h <= 672.0, "y={y} h={h}");
+            assert!(h <= 672.0 && h >= mh);
+        }
+    }
+
+    #[test]
+    fn fit_window_bounds_handles_tiny_and_offset_displays() {
+        // Smaller than preferred and even smaller than min width/height.
+        let (x, y, w, h) = fit_window_bounds([-800.0, 25.0, 640.0, 440.0], 940.0, 768.0, 680.0, 420.0, 0.5);
+        assert_eq!((w, h), (640.0, 440.0));
+        assert_eq!((x, y), (-800.0, 25.0));
+
+        // 800x560 netbook / 200% scaled display.
+        let (x, y, w, h) = fit_window_bounds([0.0, 0.0, 800.0, 560.0], 940.0, 768.0, 680.0, 420.0, 0.45);
+        assert!(w <= 800.0 && w >= 680.0);
+        assert!(h <= 560.0 && h >= 420.0);
+        assert!(x >= 0.0 && x + w <= 800.0);
+        assert!(y >= 0.0 && y + h <= 560.0);
+    }
 }

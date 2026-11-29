@@ -33,7 +33,7 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     // 01: the table.
     let cols: [(&str, Option<f32>); 5] = [("Key", Some(28.0)), ("Tone", Some(118.0)), ("How it sounds", None), ("", Some(72.0)), ("Show", Some(34.0))];
     // Every row is six items 12 apart; what's left after the fixed columns is the words'.
-    let words_w = w - 24.0 - (28.0 + 118.0 + 72.0 + 34.0) - 5.0 * 12.0;
+    let words_w = (w - 24.0 - (28.0 + 118.0 + 72.0 + 34.0) - 5.0 * 12.0).max(60.0);
     let mut table = column().w(z(w)).child(table_header(&cols, w));
     let fix = row().gap(z(12.0)).items_center()
         .child(cell(28.0).child(t("1", caption(), hue::I10)))

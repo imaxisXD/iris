@@ -253,7 +253,7 @@ pub fn section(number: Option<usize>, title: &str, detail: Option<&str>, actions
     let folio_box = line_box(13.5, MONO_LINE);
     let folio_base = (folio_box - 13.5 * MONO_LINE) / 2.0 + 13.5;
     let mut head = row().w(z(w)).gap(z(12.0)).items_start();
-    let mut text_w = w - 16.0;
+    let mut text_w = (w - 16.0).max(80.0);
     if let Some(n) = number {
         head = head.child(folio(n, scale).mt(z(title_base - folio_base)));
         text_w -= 12.0 + 3.0 * 13.5 * MONO_ADVANCE;
@@ -261,6 +261,7 @@ pub fn section(number: Option<usize>, title: &str, detail: Option<&str>, actions
     if let Some((_, aw)) = &actions {
         text_w -= 24.0 + aw;
     }
+    let text_w = text_w.max(80.0);
     let mut words = column().gap(z(4.0))
         .child(div().id(gpui::SharedString::from(format!("heading-{title}"))).role(Role::Heading).aria_label(title.to_string())
             .child(t(title, brush(24.0).line(brush_box), hue::I12)));
@@ -295,7 +296,7 @@ pub fn section_wrapped(number: usize, title: &str, detail: Option<&str>, actions
     let folio_base = (line_box(13.5, MONO_LINE) - 13.5 * MONO_LINE) / 2.0 + 13.5;
     let label = format!("{number:02}");
     let actions_w = actions.as_ref().map_or(0.0, |a| 12.0 + a.1);
-    let text_w = w - mono_w(&label, 13.5, 0.0) - 12.0 - 12.0 - 16.0 - actions_w;
+    let text_w = (w - mono_w(&label, 13.5, 0.0) - 12.0 - 12.0 - 16.0 - actions_w).max(80.0);
     let mut words = column().gap(z(4.0))
         .child(div().id(gpui::SharedString::from(format!("heading-{title}"))).role(Role::Heading).aria_label(title.to_string())
             .h(z(HEADING_H)).child(t(title, brush(24.0), hue::I12)));
@@ -321,7 +322,7 @@ pub fn section_wrapped(number: usize, title: &str, detail: Option<&str>, actions
 
 /// `SettingRow`: words on the left, the control at the right.
 pub fn setting_row(title: &str, detail: Option<&str>, control: impl gpui::IntoElement, control_w: f32, w: f32) -> Div {
-    let words_w = w - control_w - 16.0;
+    let words_w = (w - control_w - 16.0).max(80.0);
     let mut words = column().gap(z(3.0)).w(z(words_w)).child(t(title, body(), hue::I12));
     if let Some(d) = detail {
         words = words.child(para_out(d, caption(), hue::I10, words_w));
@@ -761,4 +762,114 @@ pub fn loop_line(seed: i64, w: f32, h: f32, width: f32) -> Vec<[f32; 2]> {
         let o = (a * 3.0 + phase).sin();
         [ix + rw / 2.0 + (rw / 2.0 * grow + o) * a.cos(), iy + rh / 2.0 + (rh / 2.0 * grow + o) * a.sin()]
     }).collect()
+}
+
+// MARK: - Ink scrollbar (shared by Settings and Setup)
+
+/// Draggable riso ink scrollbar (faint pen track + frayed printed ink thumb), matching the panel's
+/// scrollbar. Returns `None` when the content fits without scrolling (`travel <= 0.5`).
+pub fn ink_scrollbar(
+    id: &'static str,
+    aria: &'static str,
+    handle: &gpui::ScrollHandle,
+    room: f32,
+    travel: f32,
+    scale: f32,
+) -> Option<gpui::AnyElement> {
+    use gpui::{DispatchPhase, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, canvas, point};
+    if !(room > 32.0 && travel > 0.5) {
+        return None;
+    }
+    thread_local! {
+        static DRAG: std::cell::RefCell<Option<(&'static str, f32)>> = const { std::cell::RefCell::new(None) };
+    }
+    const W: f32 = 10.0;
+    let whole = room + travel;
+    let shown = (-f32::from(handle.offset().y) / zoom()).clamp(0.0, travel);
+    let len = (room * room / whole).max(28.0).min(room);
+    let top = if travel > 0.0 { shown / travel * (room - len) } else { 0.0 };
+    let live = crate::interact::get();
+    let hv = live.as_ref().filter(|l| l.view.is_some()).map_or(0.0, |l| l.hover(id));
+    let track = drawn(W, room, pen::hand_line_vertical(53, 0.5, W / 2.0, 0.0, room), Some(1.0), over(hue::I12, 0.3, ink::PAPER));
+    let stroke = scroll_thumb(len, scale);
+    let mut bar = div().id(id).relative().w(z(W)).h(z(room)).cursor_pointer()
+        .child(at(crate::controls::wash(59, W, room, hv, false), 0.0, 0.0))
+        .child(at(track, 0.0, 0.0))
+        .child(at(stroke, W / 2.0 - 3.0, top));
+    if let Some(l) = live.filter(|l| l.view.is_some()) {
+        bar = bar.on_hover(l.hover_handler(id, None));
+    }
+    let handle_down = handle.clone();
+    let handle_move = handle.clone();
+    let drag = canvas(|_, _, _| (), move |b, _, window, _| {
+        let k = zoom();
+        let (y0, h) = (f32::from(b.origin.y) / k, f32::from(b.size.height) / k);
+        let span = (h - len).max(1.0);
+        let set_to = move |hdl: &gpui::ScrollHandle, y: f32, grab: f32| {
+            let t = ((y - y0 - grab) / span).clamp(0.0, 1.0);
+            hdl.set_offset(point(z(0.0), z(-t * travel)));
+        };
+        let hd = handle_down.clone();
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, _| {
+            if phase != DispatchPhase::Bubble || e.button != MouseButton::Left || !b.contains(&e.position) {
+                return;
+            }
+            let y = f32::from(e.position.y) / k;
+            let grab = if y >= y0 + top && y <= y0 + top + len { y - y0 - top } else { len / 2.0 };
+            DRAG.with(|d| *d.borrow_mut() = Some((id, grab)));
+            set_to(&hd, y, grab);
+            window.refresh();
+        });
+        let hm = handle_move.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, _, window, _| {
+            let active = DRAG.with(|d| d.borrow().and_then(|(who, g)| (who == id).then_some(g)));
+            if let (Some(grab), true) = (active, e.dragging()) {
+                set_to(&hm, f32::from(e.position.y) / k, grab);
+                window.refresh();
+            }
+        });
+        window.on_mouse_event(move |_: &MouseUpEvent, _, _, _| {
+            DRAG.with(|d| {
+                if d.borrow().is_some_and(|(who, _)| who == id) {
+                    *d.borrow_mut() = None;
+                }
+            });
+        });
+    }).absolute().top_0().left_0().size_full();
+    Some(bar.role(Role::ScrollBar).aria_label(aria).child(drag).into_any_element())
+}
+
+fn scroll_thumb(len: f32, scale: f32) -> gpui::AnyElement {
+    let (w, len) = (6.0, len.round().max(12.0));
+    let plate = Plate { w, h: len, scale };
+    let img = riso::cached(format!("scroll-stroke-{len}"), &plate, || {
+        let line: Vec<[f32; 2]> = (0..=12).map(|i| {
+            let t = i as f32 / 12.0;
+            [w / 2.0 + 0.35 * (t * 5.0).sin(), 1.5 + t * (len - 5.0)]
+        }).collect();
+        let mask = plate.fill(&ribbon(&line, 3.4, 0.55, 0.35, true).skia().unwrap());
+        riso::print(&plate, ink::INK, 61, &mask, 0.85)
+    });
+    printed(w, len, &img)
+}
+
+/// Scrolls a `ScrollHandle` by keyboard navigation keys (`pagedown`, `pageup`, `home`, `end`,
+/// `down`, `up`). Returns true if the key scrolled the view.
+pub fn scroll_key(key: &str, handle: &gpui::ScrollHandle, page_step: f32) -> bool {
+    let max_y = f32::from(handle.max_offset().y).max(0.0);
+    if max_y <= 0.5 {
+        return false;
+    }
+    let cur = (-f32::from(handle.offset().y)).clamp(0.0, max_y);
+    let next = match key {
+        "pagedown" | "space" => (cur + page_step * 0.85).min(max_y),
+        "pageup" => (cur - page_step * 0.85).max(0.0),
+        "down" => (cur + 48.0).min(max_y),
+        "up" => (cur - 48.0).max(0.0),
+        "home" => 0.0,
+        "end" => max_y,
+        _ => return false,
+    };
+    handle.set_offset(gpui::point(gpui::px(0.0), gpui::px(-next)));
+    true
 }

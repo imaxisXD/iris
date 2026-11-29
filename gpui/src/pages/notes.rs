@@ -76,7 +76,12 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> El {
     let shows = |n: Note| v.notes[NOTES.iter().position(|x| *x == n).unwrap_or(0)];
     let shows_note = if v.demo.is_none() { v.notes[0] } else { shows(if note == Note::UndoKeys { Note::Replaced } else { note }) };
     let d = Demo { note, t, keys: &v.demo_keys, shows_note, shows_undo_keys: v.notes[1] };
-    demo(&d, w, cx.scale)
+    if w < WINDOW_W + 24.0 {
+        let k = (w / 612.0).clamp(0.5, 1.0);
+        with_zoom(zoom() * k, || demo(&d, 612.0, cx.scale))
+    } else {
+        demo(&d, w, cx.scale)
+    }
 }
 
 /// One clip at one moment.

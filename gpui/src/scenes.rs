@@ -51,11 +51,28 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         "live-slip" => div().pl(px(18.0)).pr(px(18.0)).pb(px(26.0))
             .child(slip::slip(&live_slip_state(), 1000.0 + at, scale)).into_any_element(),
         // The live window (`settings::window_live`) as it opens, its page scrolled to the top:
-        // `--size 940x768`.
+        // `--size 940x768` (or any resized viewport, optionally `settings-live-<page>`).
         "settings-live" => {
             let press = |_: crate::settings::Page| -> Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)> { Box::new(|_, _, _| {}) };
             let turn = crate::settings::Turn { press: &press };
-            crate::settings::window_live(crate::settings::Page::General, &crate::settings::Values::default(), &turn, &crate::settings::Ctx { scale }).into_any_element()
+            let viewport = crate::settings::asked_size().unwrap_or((crate::settings::WIDTH, crate::settings::TITLE_BAR + crate::settings::LIVE_H));
+            crate::settings::window_live(crate::settings::Page::General, &crate::settings::Values::default(), &turn, viewport, None, None, &crate::settings::Ctx { scale }).into_any_element()
+        }
+        _ if name.strip_prefix("settings-live-").and_then(crate::settings::Page::from_slug).is_some() => {
+            let page = crate::settings::Page::from_slug(&name["settings-live-".len()..])?;
+            let press = |_: crate::settings::Page| -> Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)> { Box::new(|_, _, _| {}) };
+            let turn = crate::settings::Turn { press: &press };
+            let viewport = crate::settings::asked_size().unwrap_or((crate::settings::WIDTH, crate::settings::TITLE_BAR + crate::settings::LIVE_H));
+            let scroll = gpui::ScrollHandle::new();
+            crate::settings::window_live(page, &crate::settings::Values::default(), &turn, viewport, Some(&scroll), None, &crate::settings::Ctx { scale }).into_any_element()
+        }
+        // Setup live at any viewport size and garden time (`--scene setup-live-2-downloading --size 580x500 --at 1.5`).
+        _ if name.starts_with("setup-live-") => {
+            let id = &name["setup-live-".len()..];
+            let state = crate::setup::states().into_iter().find(|s| s.id == id)?;
+            let viewport = crate::settings::asked_size().unwrap_or((crate::setup::WIDTH, crate::settings::TITLE_BAR + crate::setup::HEIGHT));
+            let scroll = gpui::ScrollHandle::new();
+            crate::setup::live_window(&state, viewport, crate::setup::GARDEN_T + at, scale, &scroll).into_any_element()
         }
         // The README's picture of Words (`ReadmeImages`): the page with sample words in it.
         "readme-words" => {
