@@ -245,11 +245,28 @@ mod win {
         m
     }
 
-    /// Registers `k` for `id`; Ok, or whether another app holds it.
-    pub fn register(k: KeyCombo, id: i32) -> Result<(), bool> {
-        let Some(code) = vk(k) else { return Err(false) };
+    pub enum RegErr {
+        Taken,
+        Other(String),
+    }
+
+    /// Registers `k` for `id`.
+    pub fn register(k: KeyCombo, id: i32) -> Result<(), RegErr> {
+        let Some(code) = vk(k) else {
+            return Err(RegErr::Other(format!("unmapped key code {}", k.key_code)));
+        };
+        let hwnd = window();
+        if hwnd.0.is_null() {
+            return Err(RegErr::Other("no message window".into()));
+        }
         unsafe {
-            RegisterHotKey(Some(window()), id, mods(k), code).map_err(|_| GetLastError().0 == TAKEN)
+            RegisterHotKey(Some(hwnd), id, mods(k), code).map_err(|err| {
+                if err.code() == windows::core::HRESULT::from_win32(TAKEN) {
+                    RegErr::Taken
+                } else {
+                    RegErr::Other(format!("{err}"))
+                }
+            })
         }
     }
 
@@ -317,9 +334,21 @@ pub fn apply(open: KeyCombo, quick_fix: Option<KeyCombo>) -> bool {
         let _ = &INSTALLED;
         win::unregister(Action::Open as i32);
         win::unregister(Action::QuickFix as i32);
-        let taken = win::register(open, Action::Open as i32) == Err(true);
-        if let Some(q) = quick_fix {
-            let _ = win::register(q, Action::QuickFix as i32);
+        let taken = match win::register(open, Action::Open as i32) {
+            Ok(()) => false,
+            Err(win::RegErr::Taken) => true,
+            Err(win::RegErr::Other(err)) => {
+                eprintln!("hotkey: open shortcut registration failed ({err})");
+                true
+            }
+        };
+        if let Some(q) = quick_fix
+            && let Err(err) = win::register(q, Action::QuickFix as i32)
+        {
+            match err {
+                win::RegErr::Taken => eprintln!("hotkey: quick-fix shortcut is taken by another app"),
+                win::RegErr::Other(msg) => eprintln!("hotkey: quick-fix shortcut registration failed ({msg})"),
+            }
         }
         taken
     }

@@ -9,7 +9,9 @@ extension ModelChoice {
     var plainName: String {
         switch self {
         case .best: "Best quality"
-        case .lighter: "Lighter"
+        case .fast: "Fast"
+        case .tiny: "Tiny"
+        case .lighter: "Earlier lighter model"
         case .e4b: "Earlier best quality"
         case .e2b: "Earlier faster model"
         }
@@ -18,17 +20,22 @@ extension ModelChoice {
     /// One short line on what each is for, under its drawing.
     var shortLine: String {
         switch self {
-        case .best: "Trained for Iris. The best in English and Hindi. For Macs with \(Self.roomyMemoryGB) GB or more."
-        case .lighter: "Trained for Iris. Nearly as good in English, weaker in Hindi. For Macs with 8 GB."
-        case .e4b, .e2b: "The model Iris used before. Not trained for Iris."
+        case .best: "Best in English and Hindi."
+        case .fast: "Quick, light, and strong in English."
+        case .tiny: "Smallest download and fastest replies."
+        case .lighter: "Replaced by Fast, which is smaller and quicker."
+        case .e4b, .e2b: "The model Iris used before."
         }
     }
 
-    /// "2.7 of 5.4 GB": how much is in, out of the size the download button promised. The
-    /// engine's fraction is of the model alone (its drafter follows once the model is ready),
-    /// so that's what's counted, never more than is really there.
+    /// "2.7 of 4.8 GB" or "220 of 444 MB": how much is in, out of the size the download button
+    /// promised. The engine's fraction is of the model alone (Gemma's drafter follows once the
+    /// model is ready), so that's what's counted, never more than is really there.
     func downloaded(_ fraction: Double) -> String {
-        String(format: "%.1f of %.1f GB", Double(modelBytes) * fraction / 1e9, Double(downloadBytes) / 1e9)
+        if downloadBytes < 1_000_000_000 {
+            return String(format: "%.0f of %.0f MB", Double(modelBytes) * fraction / 1e6, Double(downloadBytes) / 1e6)
+        }
+        return String(format: "%.1f of %.1f GB", Double(modelBytes) * fraction / 1e9, Double(downloadBytes) / 1e9)
     }
 }
 

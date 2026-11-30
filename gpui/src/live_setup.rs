@@ -488,6 +488,12 @@ impl SetupLive {
                 crate::app::change(|s| s.model = Some(setup::model_id(i).to_string()));
                 brain::configure(cx);
             }
+            Act::DownloadModel(i) => {
+                PRETEND_NO_MODEL.set(false);
+                crate::app::change(|s| s.model = Some(setup::model_id(i).to_string()));
+                brain::configure(cx);
+                brain::load(true);
+            }
             Act::ChangeShortcut => crate::open_settings(crate::settings::Page::Shortcuts, cx),
             Act::Done => {
                 if !crate::app::settings().onboarded {
@@ -515,18 +521,19 @@ impl SetupLive {
 
     fn state(&self, window: &Window, cx: &App) -> SetupState {
         let s = crate::app::settings();
+        let fallback_rec = setup::model_index(crate::model_compare::recommended(crate::model_compare::mac_memory_gb())).unwrap_or(0);
         let (recommended, on_disk) = match brain::get(cx) {
             Some(b) => {
                 let b = b.read(cx);
-                let mut on_disk = [false; 2];
+                let mut on_disk = [false; 3];
                 for m in &b.models {
                     if let Some(i) = setup::model_index(&m.id) {
                         on_disk[i] = m.downloaded && !(under_test() && PRETEND_NO_MODEL.get());
                     }
                 }
-                (b.recommended.as_deref().and_then(setup::model_index).unwrap_or(0), on_disk)
+                (b.recommended.as_deref().and_then(setup::model_index).unwrap_or(fallback_rec), on_disk)
             }
-            None => (0, [false; 2]),
+            None => (fallback_rec, [false; 3]),
         };
         let chosen = chosen_id(cx).as_deref().and_then(setup::model_index).unwrap_or(recommended);
         SetupState {

@@ -17,6 +17,8 @@ struct ModelStrengths: Equatable {
     static func of(_ choice: ModelChoice) -> ModelStrengths? {
         switch choice {
         case .best: ModelStrengths(english: 91, hindi: 85, seconds: 0.3, memoryGB: 3.7)
+        case .fast: ModelStrengths(english: 87, hindi: 59, seconds: 0.15, memoryGB: 1.4)
+        case .tiny: ModelStrengths(english: 78, hindi: 20, seconds: 0.08, memoryGB: 0.9)
         case .lighter: ModelStrengths(english: 87, hindi: 59, seconds: 0.2, memoryGB: 2.9)
         // Judged in the same rounds as Iris's own; memory as measured with Iris before.
         case .e4b: ModelStrengths(english: 71, hindi: 81, seconds: 0.45, memoryGB: 5.2)
@@ -33,7 +35,7 @@ struct ModelStrengths: Equatable {
 func recommendationLine(memoryGB: Int) -> String {
     ModelChoice.recommended(memoryGB: memoryGB) == .best
         ? "This Mac has \(memoryGB) GB of memory, room for best quality."
-        : "This Mac has \(memoryGB) GB of memory. Lighter leaves room for your other apps."
+        : "This Mac has \(memoryGB) GB of memory. Fast leaves room for your other apps."
 }
 
 /// One model's strengths as printed dots out of five, like a recipe card: English, Hindi,

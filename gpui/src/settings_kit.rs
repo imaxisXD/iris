@@ -516,6 +516,12 @@ pub fn pen_glyph(name: &str, size: f32) -> Pen {
         }
     };
     match name {
+        "arrow.down" => {
+            let (a, b, c) = (pt(0.5, 0.04), pt(0.46, 0.5), pt(0.52, 0.9));
+            p.m(a.0, a.1);
+            p.q(b.0, b.1, c.0, c.1);
+            poly(&mut p, &[(0.16, 0.58), (0.52, 0.94), (0.86, 0.56)]);
+        }
         "plus" => {
             let (a, b, c) = (pt(0.5, 0.06), pt(0.47, 0.5), pt(0.53, 0.95));
             p.m(a.0, a.1);

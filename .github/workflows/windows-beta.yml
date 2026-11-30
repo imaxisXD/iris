@@ -97,7 +97,7 @@ jobs:
           swift run -c release 2>&1 | Tee-Object "$env:RUNNER_TEMP\swift-probe.txt"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The brain for Windows: the rules and llama.cpp's engine, no MLX. It must start and
-      # answer hello with Windows' two models (no model file needed for that).
+      # answer hello with Windows' three offered models (no model file needed for that).
       - name: Build the Windows brain
         if: always()
         shell: pwsh
@@ -108,7 +108,7 @@ jobs:
           $bin = swift build -c release --show-bin-path
           $hello = '{"op":"hello"}' | & "$bin\iris-brain.exe" 2>&1 | Out-String
           $hello
-          if ($hello -notmatch '"event":"hello"' -or $hello -notmatch '"lighter"') { throw "the brain didn't answer hello" }
+          if ($hello -notmatch '"event":"hello"' -or $hello -notmatch '"fast"' -or $hello -notmatch '"tiny"') { throw "the brain didn't answer hello" }
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\brain" | Out-Null
           Copy-Item "$bin\iris-brain.exe" "$env:RUNNER_TEMP\brain\"
           Get-ChildItem "$bin\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$env:RUNNER_TEMP\brain\"

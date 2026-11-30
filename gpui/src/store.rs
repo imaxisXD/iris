@@ -97,6 +97,11 @@ pub struct Settings {
     /// The start of the day it last arrived, in seconds since 1970 (`budLastDay`, as Swift
     /// stored it: local midnight).
     pub bud_last_day: Option<f64>,
+    /// One-time migration marker on Windows: earlier beta builds (0.5.0–0.6.1) stored `Ctrl+Win+G`
+    /// (`Ctrl+Win+Shift+G`) as the default before moving to `Ctrl+Alt+G` (`Ctrl+Alt+Shift+G`).
+    /// Marked `true` once checked so someone who intentionally chooses `Ctrl+Win+G` later keeps it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub migrated_win_ctrl_alt: bool,
 }
 
 /// Whether this is the Iris people install (`local.iris.app`), not a development build. A
@@ -148,6 +153,7 @@ impl Default for Settings {
             onboarded: false,
             bud_arrivals: None,
             bud_last_day: None,
+            migrated_win_ctrl_alt: false,
         }
     }
 }
@@ -168,6 +174,43 @@ impl Settings {
         bundle_id.is_some_and(|b| self.excluded_apps.iter().any(|a| a.bundle_id == b))
     }
 
+    /// One-time migration for Windows installs upgrading from the earlier beta default
+    /// (`Ctrl+Win+G` / `Ctrl+Win+Shift+G`, or `Ctrl+Win+I` / `Ctrl+Win+Shift+I` for dev builds)
+    /// to `Ctrl+Alt+G` / `Ctrl+Alt+Shift+G`. Custom shortcuts stay untouched, and once marked
+    /// migrated, an explicit choice of `Ctrl+Win+G` later is preserved.
+    pub fn migrate_windows_shortcuts(&mut self, installed: bool) -> bool {
+        if self.migrated_win_ctrl_alt {
+            return false;
+        }
+        self.migrated_win_ctrl_alt = true;
+        let key_code = if installed { carbon::KEY_G } else { carbon::KEY_I };
+        let old_open = KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::CMD };
+        let old_quick = KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::CMD | carbon::SHIFT };
+        let new_open = KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::OPTION };
+        let new_quick = KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::OPTION | carbon::SHIFT };
+        if self.open_shortcut == old_open {
+            self.open_shortcut = new_open;
+        }
+        if self.quick_fix_shortcut == Some(old_quick) {
+            self.quick_fix_shortcut = Some(new_quick);
+        }
+        true
+    }
+
+    /// Defaults for a fresh settings file (already on the current Windows shortcut scheme).
+    fn fresh_defaults() -> Settings {
+        #[cfg(windows)]
+        {
+            let mut s = Settings::default();
+            s.migrated_win_ctrl_alt = true;
+            s
+        }
+        #[cfg(not(windows))]
+        {
+            Settings::default()
+        }
+    }
+
     /// The settings saved on this Mac, or the defaults (a file that can't be read is kept
     /// aside as `.unreadable`, and the defaults used).
     pub fn load() -> Settings {
@@ -181,14 +224,21 @@ impl Settings {
                 let _ = s.save();
                 return s;
             }
-            return Settings::default();
+            return Self::fresh_defaults();
         };
         match Settings::parse(&bytes) {
-            Ok(s) => s,
+            #[allow(unused_mut)]
+            Ok(mut s) => {
+                #[cfg(windows)]
+                if s.migrate_windows_shortcuts(is_installed_iris()) {
+                    let _ = s.save();
+                }
+                s
+            }
             Err(e) => {
                 eprintln!("settings: can't read {}: {e}; using the defaults", path.display());
                 let _ = std::fs::rename(&path, path.with_extension("unreadable"));
-                Settings::default()
+                Self::fresh_defaults()
             }
         }
     }
@@ -451,5 +501,30 @@ mod tests {
         assert!(s.onboarded && s.bud_arrivals.is_none() && s.bud_last_day.is_none());
         let s = swift_shapes(serde_json::from_str(r#"{"onboarded": true}"#).unwrap()).unwrap();
         assert_eq!(s.quick_fix_shortcut, Settings::default().quick_fix_shortcut);
+    }
+
+    #[test]
+    fn migrates_legacy_windows_ctrl_win_g_once_and_keeps_custom() {
+        // Legacy 0.5.0–0.6.1 Windows settings.json with untouched Ctrl+Win+G / Ctrl+Win+Shift+G.
+        let legacy_json = br#"{"openShortcut":{"keyCode":5,"modifiers":4352},"quickFixShortcut":{"keyCode":5,"modifiers":4864}}"#;
+        let mut s = Settings::parse(legacy_json).unwrap();
+        assert!(!s.migrated_win_ctrl_alt);
+        assert!(s.migrate_windows_shortcuts(true));
+        assert!(s.migrated_win_ctrl_alt);
+        assert_eq!(s.open_shortcut, KeyCombo::OPEN);
+        assert_eq!(s.quick_fix_shortcut, Some(KeyCombo::QUICK_FIX));
+        // Once migrated and saved, an explicit choice of Ctrl+Win+G is preserved on future loads.
+        let saved = serde_json::to_vec(&s).unwrap();
+        let mut reloaded = Settings::parse(&saved).unwrap();
+        let ctrl_win_g = KeyCombo { key_code: carbon::KEY_G, modifiers: carbon::CONTROL | carbon::CMD };
+        reloaded.open_shortcut = ctrl_win_g;
+        assert!(!reloaded.migrate_windows_shortcuts(true));
+        assert_eq!(reloaded.open_shortcut, ctrl_win_g);
+        // Custom shortcut and disabled Quick Fix stay untouched.
+        let custom_json = br#"{"openShortcut":{"keyCode":40,"modifiers":4608},"quickFixShortcut":null}"#;
+        let mut custom = Settings::parse(custom_json).unwrap();
+        assert!(custom.migrate_windows_shortcuts(true));
+        assert_eq!(custom.open_shortcut, KeyCombo { key_code: 40, modifiers: 4608 });
+        assert_eq!(custom.quick_fix_shortcut, None);
     }
 }

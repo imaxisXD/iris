@@ -2,11 +2,11 @@
 //! no lesson was written from (the share a person would send), answer time and memory. Shown as
 //! printed dots under each model in setup and Settings › Model & memory.
 
-use gpui::{Div, FontWeight, HighlightStyle, InteractiveElement, ParentElement, Role, StatefulInteractiveElement, Styled, StyledText, div};
+use gpui::{Div, InteractiveElement, ParentElement, Role, StatefulInteractiveElement, Styled, div};
 
 use crate::parts::*;
 use crate::pen;
-use crate::riso::{self, Plate, col, hue, ink, over};
+use crate::riso::{self, Plate, hue, ink, over};
 
 /// `ModelStrengths`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,16 +24,20 @@ pub struct Strengths {
 impl Strengths {
     /// By the model's id (`ModelChoice`'s raw value).
     pub fn of(id: &str) -> Option<Strengths> {
-        // Windows: llama.cpp on the CPU, memory measured there (the server's working set).
+        // Windows: llama.cpp on the CPU, memory measured on Windows 11 (llama-server peak working set).
         if !crate::keys::is_mac() {
             return match id {
                 "best" => Some(Strengths { english: 91, hindi: 85, seconds: 1.4, memory_gb: 5.5 }),
+                "fast" => Some(Strengths { english: 87, hindi: 59, seconds: 0.4, memory_gb: 1.6 }),
+                "tiny" => Some(Strengths { english: 78, hindi: 20, seconds: 0.2, memory_gb: 0.9 }),
                 "lighter" => Some(Strengths { english: 87, hindi: 59, seconds: 0.6, memory_gb: 2.9 }),
                 _ => None,
             };
         }
         match id {
             "best" => Some(Strengths { english: 91, hindi: 85, seconds: 0.3, memory_gb: 3.7 }),
+            "fast" => Some(Strengths { english: 87, hindi: 59, seconds: 0.15, memory_gb: 1.4 }),
+            "tiny" => Some(Strengths { english: 78, hindi: 20, seconds: 0.08, memory_gb: 0.9 }),
             "lighter" => Some(Strengths { english: 87, hindi: 59, seconds: 0.2, memory_gb: 2.9 }),
             // Judged in the same rounds as Iris's own; memory as measured with Iris before.
             "e4b" => Some(Strengths { english: 71, hindi: 81, seconds: 0.45, memory_gb: 5.2 }),
@@ -80,26 +84,14 @@ unsafe extern "C" {
     fn libc_sysctlbyname(name: *const std::ffi::c_char, oldp: *mut std::ffi::c_void, oldlenp: *mut usize, newp: *mut std::ffi::c_void, newlen: usize) -> i32;
 }
 
-/// `ModelChoice.recommended(memoryGB:)`: best quality with 16 GB or more (`roomyMemoryGB`).
-/// Windows: Lighter, whatever the memory (`LlamaModel.recommended`): on a CPU, Best came near its
-/// time limits on long drafts.
+/// `ModelChoice.recommended(memoryGB:)`: Best quality with 16 GB or more, Fast below that.
+/// Windows (`LlamaModel.recommended(memoryGB:)`): Tiny on 4 GB PCs, Fast above 4 GB (on a CPU,
+/// Best still comes near its time limits on long drafts).
 pub fn recommended(memory_gb: u32) -> &'static str {
     if !crate::keys::is_mac() {
-        return "lighter";
+        return if memory_gb <= 4 { "tiny" } else { "fast" };
     }
-    if memory_gb >= 16 { "best" } else { "lighter" }
-}
-
-/// Why the recommended model suits this Mac (`recommendationLine`).
-pub fn recommendation_line(memory_gb: u32) -> String {
-    if !crate::keys::is_mac() {
-        return format!("This PC has {memory_gb} GB of memory. Lighter answers quicker on its processor; Best writes a little better, more slowly.");
-    }
-    if recommended(memory_gb) == "best" {
-        crate::words::ws(format!("This Mac has {memory_gb} GB of memory, room for best quality."))
-    } else {
-        crate::words::ws(format!("This Mac has {memory_gb} GB of memory. Lighter leaves room for your other apps."))
-    }
+    if memory_gb >= 16 { "best" } else { "fast" }
 }
 
 /// One dot (`Pip`): a pen circle, filled with the pink plate to `fill` (0, half or whole).
@@ -154,13 +146,20 @@ pub fn pips(st: &Strengths, seed: i64, scale: f32) -> gpui::Stateful<Div> {
         .id(gpui::SharedString::from(format!("model-pips-{seed}"))).role(Role::Label).aria_label(spoken)
 }
 
-/// `ModelPipsNote`: why one is recommended (in the darker ink), and what the dots measure,
-/// wrapped in `w` points as one caption paragraph.
-pub fn pips_note(w: f32) -> Div {
-    let first = recommendation_line(mac_memory_gb());
-    let text = format!("{first} Dots: how often an answer was good enough to send, in blind tests.");
-    let split = first.len();
-    let quiet = HighlightStyle { color: Some(col(hue::I10).into()), font_weight: Some(FontWeight::NORMAL), ..Default::default() };
-    styled(caption(), hue::I11).whitespace_normal().w(z(w))
-        .child(StyledText::new(text.clone()).with_highlights(vec![(split..text.len(), quiet)]))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recommended_follows_system_memory() {
+        if crate::keys::is_mac() {
+            assert_eq!(recommended(8), "fast");
+            assert_eq!(recommended(16), "best");
+            assert_eq!(recommended(48), "best");
+        } else {
+            assert_eq!(recommended(4), "tiny");
+            assert_eq!(recommended(8), "fast");
+            assert_eq!(recommended(16), "fast");
+        }
+    }
 }

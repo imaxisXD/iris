@@ -173,11 +173,12 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
         v.recording = m.recording.clone();
         // Check for Updates, as the app's one check has it (the slip shows the same).
         v.update_check = m.update_check.or_else(|| Some(crate::pages::updates::from_phase(&crate::updater::phase(cx))));
+        let dynamic_rec = crate::model_compare::recommended(crate::model_compare::mac_memory_gb());
         v.model = brain.map(|b| crate::pages::model::Live {
             engine: b.engine.clone(),
-            chosen: s.model.clone().or_else(|| b.chosen.clone()).unwrap_or_else(|| b.recommended.clone().unwrap_or_else(|| "best".into())),
+            chosen: s.model.clone().or_else(|| b.chosen.clone()).unwrap_or_else(|| b.recommended.clone().unwrap_or_else(|| dynamic_rec.into())),
             models: b.models.iter().map(|m| (m.id.clone(), m.download_size.clone(), m.downloaded)).collect(),
-            recommended: b.recommended.clone().unwrap_or_else(|| "best".into()),
+            recommended: b.recommended.clone().unwrap_or_else(|| dynamic_rec.into()),
             crossing: m.crossing.clone(),
             garden_t,
         });

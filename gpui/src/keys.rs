@@ -5,11 +5,11 @@
 //! - A command inside Iris (Try again, Undo, Paste, Settings): `command("R")`. ⌘ on the Mac,
 //!   Ctrl on Windows: what Zed calls the "secondary" modifier and VS Code `CtrlCmd`.
 //! - A shortcut that works everywhere (open Iris, Quick Fix): a `KeyCombo`, stored as the Swift
-//!   app stores it (a Carbon key code and modifier bits, on both systems). These can't be turned
-//!   from one system's into the other's: ⌃⌥G read as Win+Alt+G is the Xbox Game Bar's, and
-//!   Ctrl+Alt is AltGr on many keyboards. So each system has its own defaults (`open_default`),
-//!   measured free with RegisterHotKey on Windows 11, and the bit that is ⌘ on the Mac is the
-//!   Windows key on Windows.
+//!   app stores it (a Carbon key code and modifier bits, on both systems). On Windows, Iris uses
+//!   Ctrl+Alt+G and Ctrl+Alt+Shift+G (the same physical modifiers as the Mac's ⌃⌥G / ⌃⌥⇧G):
+//!   Win+G and Win+Alt+G belong to the Xbox Game Bar, Win-key chords are frequently intercepted by
+//!   the OS or browsers, and AltGr+G is unassigned on standard European keyboard layouts. The bit
+//!   that is ⌘ on the Mac is the Windows key on Windows.
 //!
 //! `IRIS_PLATFORM=windows` makes a Mac build write Windows' keys, to see them in snapshots.
 
@@ -38,16 +38,16 @@ pub fn is_mac() -> bool {
 }
 
 /// The modifiers in the order each system writes them, with the Carbon bit each one is.
-fn modifiers() -> [(u32, &'static str); 4] {
-    match os() {
+fn modifiers_for(os: Os) -> [(u32, &'static str); 4] {
+    match os {
         Os::Mac => [(carbon::CONTROL, "⌃"), (carbon::OPTION, "⌥"), (carbon::SHIFT, "⇧"), (carbon::CMD, "⌘")],
-        Os::Windows => [(carbon::CONTROL, "Ctrl"), (carbon::CMD, "Win"), (carbon::OPTION, "Alt"), (carbon::SHIFT, "Shift")],
+        Os::Windows => [(carbon::CONTROL, "Ctrl"), (carbon::OPTION, "Alt"), (carbon::SHIFT, "Shift"), (carbon::CMD, "Win")],
     }
 }
 
-/// A key's own name on this system (the Mac's glyphs for Return, Tab and Delete).
-pub fn key(name: &str) -> String {
-    match (os(), name) {
+/// A key's own name on `os` (the Mac's glyphs for Return, Tab and Delete).
+fn key_for(os: Os, name: &str) -> String {
+    match (os, name) {
         (Os::Windows, "↩" | "↵") => "Enter".into(),
         (Os::Windows, "⇥") => "Tab".into(),
         (Os::Windows, "⌫") => "Backspace".into(),
@@ -56,16 +56,26 @@ pub fn key(name: &str) -> String {
     }
 }
 
+/// A key's own name on this system (the Mac's glyphs for Return, Tab and Delete).
+pub fn key(name: &str) -> String {
+    key_for(os(), name)
+}
+
 /// Shift and the key, as one chip's text: "⇧⇥" on the Mac, "Shift+Tab" on Windows.
 pub fn shifted_chip(key_name: &str) -> String {
     if is_mac() { format!("⇧{key_name}") } else { format!("Shift+{}", key(key_name)) }
 }
 
+/// A shortcut as caps for `os`, one per key.
+fn caps_for(os: Os, k: KeyCombo) -> Vec<String> {
+    let mut out: Vec<String> = modifiers_for(os).iter().filter(|(bit, _)| k.modifiers & bit != 0).map(|(_, c)| c.to_string()).collect();
+    out.push(key_for(os, &crate::app::key_name(k.key_code)));
+    out
+}
+
 /// A shortcut as caps, one per key, the way this system prints it.
 pub fn caps(k: KeyCombo) -> Vec<String> {
-    let mut out: Vec<String> = modifiers().iter().filter(|(bit, _)| k.modifiers & bit != 0).map(|(_, c)| c.to_string()).collect();
-    out.push(key(&crate::app::key_name(k.key_code)));
-    out
+    caps_for(os(), k)
 }
 
 /// A command inside Iris: ⌘ and the key on the Mac, Ctrl and the key on Windows.
@@ -79,7 +89,7 @@ pub fn command_chip(key_name: &str) -> String {
     command(key_name).join(if is_mac() { "" } else { "+" })
 }
 
-/// A shortcut written in a sentence: "⌃⌥G" on the Mac, "Ctrl+Win+G" on Windows.
+/// A shortcut written in a sentence: "⌃⌥G" on the Mac, "Ctrl+Alt+G" on Windows.
 pub fn inline(k: KeyCombo) -> String {
     caps(k).join(if is_mac() { "" } else { "+" })
 }
@@ -128,21 +138,30 @@ pub fn needed_modifiers() -> &'static str {
     if is_mac() { "⌃, ⌥, or ⌘" } else { "Ctrl, Alt or Win" }
 }
 
-/// The shortcut that opens Iris when none is chosen: ⌃⌥G on the Mac, Ctrl+Win+G on Windows
-/// (Win+Alt+G, the Mac's turned over, is the Xbox Game Bar's).
-pub fn open_default() -> KeyCombo {
-    match os() {
+/// The shortcut that opens Iris when none is chosen: ⌃⌥G on the Mac, Ctrl+Alt+G on Windows.
+pub fn open_default_for(os: Os) -> KeyCombo {
+    match os {
         Os::Mac => KeyCombo::OPEN,
-        Os::Windows => KeyCombo { key_code: carbon::KEY_G, modifiers: carbon::CONTROL | carbon::CMD },
+        Os::Windows => KeyCombo { key_code: carbon::KEY_G, modifiers: carbon::CONTROL | carbon::OPTION },
     }
 }
 
-/// Quick Fix's: ⌃⌥⇧G on the Mac, Ctrl+Win+Shift+G on Windows.
-pub fn quick_fix_default() -> KeyCombo {
-    match os() {
+/// The shortcut that opens Iris when none is chosen: ⌃⌥G on the Mac, Ctrl+Alt+G on Windows.
+pub fn open_default() -> KeyCombo {
+    open_default_for(os())
+}
+
+/// Quick Fix's: ⌃⌥⇧G on the Mac, Ctrl+Alt+Shift+G on Windows.
+pub fn quick_fix_default_for(os: Os) -> KeyCombo {
+    match os {
         Os::Mac => KeyCombo::QUICK_FIX,
-        Os::Windows => KeyCombo { key_code: carbon::KEY_G, modifiers: carbon::CONTROL | carbon::CMD | carbon::SHIFT },
+        Os::Windows => KeyCombo { key_code: carbon::KEY_G, modifiers: carbon::CONTROL | carbon::OPTION | carbon::SHIFT },
     }
+}
+
+/// Quick Fix's: ⌃⌥⇧G on the Mac, Ctrl+Alt+Shift+G on Windows.
+pub fn quick_fix_default() -> KeyCombo {
+    quick_fix_default_for(os())
 }
 
 #[cfg(test)]
@@ -162,5 +181,17 @@ mod tests {
         assert_eq!(open_default(), KeyCombo::OPEN);
         assert_eq!(labelled("⌃".into()), (Some("⌃".to_string()), "control".to_string()));
         assert_eq!(labelled("G".into()), (None, "G".to_string()));
+    }
+
+    #[test]
+    fn windows_uses_ctrl_alt_g_and_ctrl_alt_shift_g() {
+        let open = open_default_for(Os::Windows);
+        let quick = quick_fix_default_for(Os::Windows);
+        assert_eq!(caps_for(Os::Windows, open), ["Ctrl", "Alt", "G"]);
+        assert_eq!(caps_for(Os::Windows, quick), ["Ctrl", "Alt", "Shift", "G"]);
+        assert_eq!(caps_for(Os::Windows, open).join("+"), "Ctrl+Alt+G");
+        assert_eq!(caps_for(Os::Windows, quick).join("+"), "Ctrl+Alt+Shift+G");
+        let win_g = KeyCombo { key_code: carbon::KEY_G, modifiers: carbon::CONTROL | carbon::CMD };
+        assert_eq!(caps_for(Os::Windows, win_g), ["Ctrl", "Win", "G"]);
     }
 }

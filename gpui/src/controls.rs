@@ -664,7 +664,7 @@ pub fn recorder(r: &Recorder, scale: f32, acts: Option<RecorderActs>) -> (AnyEle
         let mut waiting: Vec<_> = r.keys.map(crate::tones::caps).unwrap_or_default();
         waiting.pop();
         if r.keys.is_none() {
-            // The default's modifiers (⌃ ⌥ on the Mac, Ctrl Win on Windows).
+            // The default's modifiers (⌃ ⌥ on the Mac, Ctrl Alt on Windows).
             waiting = crate::tones::caps(crate::keys::open_default());
             waiting.pop();
         }
@@ -705,7 +705,7 @@ pub fn recorder(r: &Recorder, scale: f32, acts: Option<RecorderActs>) -> (AnyEle
     let mut col_ = kit::column().items_end().gap(z(6.0)).child(el);
     let mut w = face_w;
     if r.listening {
-        // The example: the default's modifiers with K (⌃⌥K on the Mac, Ctrl+Win+K on Windows).
+        // The example: the default's modifiers with K (⌃⌥K on the Mac, Ctrl+Alt+K on Windows).
         let example = crate::keys::caps(crate::store::KeyCombo { key_code: 40, modifiers: crate::keys::open_default().modifiers });
         let mut line1 = row().gap(z(4.0)).items_center()
             .child(t("Now press your new keys, like", caption(), ink::PINK_TEXT));

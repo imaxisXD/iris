@@ -140,7 +140,8 @@ pub fn rows(shortcut_taken: bool, setup_complete: bool, model_ready: bool) -> Ve
 }
 
 pub fn shortcut_taken_line() -> String {
-    format!("Another app uses {}, so it does nothing in Iris. Change it here.", open_keys().concat())
+    let sep = if crate::keys::is_mac() { "" } else { "+" };
+    format!("Another app uses {}, so it does nothing in Iris. Change it here.", open_keys().join(sep))
 }
 
 impl Slip {

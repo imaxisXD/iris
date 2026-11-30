@@ -9,47 +9,51 @@ import MLX
 /// Which models people see and start on, and how each is asked. The trap these guard: an
 /// update that leaves someone who set Iris up before on a model that isn't on their Mac.
 @Suite struct ModelChoiceTests {
-    @Test func newMacsAreOfferedOnlyIrisOwnModels() {
-        #expect(ModelChoice.offered(onDisk: { _ in false }) == [.best, .lighter])
+    @Test func newMacsAreOfferedOnlyIrisCurrentModels() {
+        #expect(ModelChoice.offered(onDisk: { _ in false }) == [.best, .fast, .tiny])
     }
 
     @Test func anEarlierModelOnDiskStaysListed() {
-        #expect(ModelChoice.offered(onDisk: { $0 == .e4b }) == [.best, .lighter, .e4b])
-        #expect(ModelChoice.offered(onDisk: { $0 == .e2b || $0 == .best }) == [.best, .lighter, .e2b])
+        #expect(ModelChoice.offered(onDisk: { $0 == .lighter }) == [.best, .fast, .tiny, .lighter])
+        #expect(ModelChoice.offered(onDisk: { $0 == .e4b }) == [.best, .fast, .tiny, .e4b])
+        #expect(ModelChoice.offered(onDisk: { $0 == .e2b || $0 == .best }) == [.best, .fast, .tiny, .e2b])
     }
 
     @Test func recommendationFollowsMemory() {
-        #expect(ModelChoice.recommended(memoryGB: 8) == .lighter)
+        #expect(ModelChoice.recommended(memoryGB: 8) == .fast)
         #expect(ModelChoice.recommended(memoryGB: 16) == .best)
         #expect(ModelChoice.recommended(memoryGB: 36) == .best)
     }
 
     @Test func someoneNewStartsOnTheOneThatSuitsTheirMac() {
-        #expect(ModelChoice.starting(setUpBefore: false, onDisk: { _ in false }, memoryGB: 8) == .lighter)
+        #expect(ModelChoice.starting(setUpBefore: false, onDisk: { _ in false }, memoryGB: 8) == .fast)
         #expect(ModelChoice.starting(setUpBefore: false, onDisk: { _ in false }, memoryGB: 32) == .best)
         // Not set up yet, even with an old download lying around: the new list, the new pick.
         #expect(ModelChoice.starting(setUpBefore: false, onDisk: { $0 == .e4b }, memoryGB: 32) == .best)
     }
 
-    /// The update must not take away the model they have: they keep Google's until they choose.
+    /// The update must not take away the model they have: they keep their earlier download until they choose.
     @Test func someoneSetUpBeforeKeepsTheModelOnTheirMac() {
+        #expect(ModelChoice.starting(setUpBefore: true, onDisk: { $0 == .lighter }, memoryGB: 8) == .lighter)
         #expect(ModelChoice.starting(setUpBefore: true, onDisk: { $0 == .e4b }, memoryGB: 32) == .e4b)
         #expect(ModelChoice.starting(setUpBefore: true, onDisk: { $0 == .e2b }, memoryGB: 16) == .e2b)
         // They'd switched to the other size at some point and that's the one on disk.
         #expect(ModelChoice.starting(setUpBefore: true, onDisk: { $0 == .e2b }, memoryGB: 32) == .e2b)
         // Nothing on disk any more: no point holding on to a model they'd have to fetch again.
-        #expect(ModelChoice.starting(setUpBefore: true, onDisk: { _ in false }, memoryGB: 8) == .lighter)
+        #expect(ModelChoice.starting(setUpBefore: true, onDisk: { _ in false }, memoryGB: 8) == .fast)
     }
 
     @Test func trainedModelsAreAskedTheWayTheyWereTaught() {
         #expect(ModelChoice.best.promptStyle == .trained)
+        #expect(ModelChoice.fast.promptStyle == .trained)
+        #expect(ModelChoice.tiny.promptStyle == .trained)
         #expect(ModelChoice.lighter.promptStyle == .trained)
         #expect(ModelChoice.e4b.promptStyle == .taught)
         #expect(ModelChoice.e2b.promptStyle == .taught)
     }
 
-    /// Iris's own models and Google's earlier ones share drafters. Deleting one must leave the
-    /// drafter for the other, or the model left behind loses its speed-up.
+    /// Iris's own Gemma models and Google's earlier ones share drafters. Deleting one must leave the
+    /// drafter for the other, or the model left behind loses its speed-up. Qwen models have no drafter.
     @Test func deletingKeepsADrafterAnotherModelUses() {
         let best = ModelChoice.best.cacheDirectories(keepingFor: { $0 == .e4b })
         #expect(best.count == 1)
@@ -59,6 +63,11 @@ import MLX
         #expect(ModelChoice.best.cacheDirectories(keepingFor: { _ in false }).count == 2)
         // Lighter's drafter is E2B's, not E4B's.
         #expect(ModelChoice.lighter.cacheDirectories(keepingFor: { $0 == .e4b }).count == 2)
+        // Fast and Tiny have no separate drafter.
+        #expect(ModelChoice.fast.cacheDirectories(keepingFor: { _ in false }).count == 1)
+        #expect(ModelChoice.tiny.cacheDirectories(keepingFor: { _ in false }).count == 1)
+        #expect(ModelChoice.tiny.downloadSize == "444 MB")
+        #expect(ModelChoice.fast.downloadSize == "1.1 GB")
     }
 
     @Test func irisModelsArePinnedToTheTestedUpload() {
@@ -68,15 +77,17 @@ import MLX
             } else {
                 Issue.record("\(choice) isn't a Hugging Face model")
             }
-            if case .id(_, let revision) = choice.drafter.id {
-                #expect(revision.count == 40, "\(choice) drafter revision isn't pinned")
-            } else {
-                Issue.record("\(choice) drafter isn't a Hugging Face model")
+            if let drafter = choice.drafter {
+                if case .id(_, let revision) = drafter.id {
+                    #expect(revision.count == 40, "\(choice) drafter revision isn't pinned")
+                } else {
+                    Issue.record("\(choice) drafter isn't a Hugging Face model")
+                }
             }
         }
-        for choice in [ModelChoice.best, .lighter] {
+        for choice in [ModelChoice.best, .fast, .tiny, .lighter] {
             if case .id(let id, _) = choice.configuration.id {
-                #expect(id.hasPrefix("ImAXISOG/iris-gemma-4-"))
+                #expect(id.hasPrefix("ImAXISOG/iris-"))
             }
         }
     }

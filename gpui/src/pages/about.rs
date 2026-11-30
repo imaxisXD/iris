@@ -41,11 +41,11 @@ pub fn content(_v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let rows = column().w(z(w)).gap(z(12.0))
         .child(fact(Icon::Words, "Free and open source", "MIT licence. Anyone can read how Iris works or suggest a change.", Some("The code"), w, s))
         .child(hairline(941, w))
-        .child(fact(Icon::Model, "Writes with Gemma 4", crate::words::w("Google's open model, running right on this Mac. Its terms and the fonts' licences are in the credits."), Some("Credits"), w, s))
+        .child(fact(Icon::Model, "Writes with Gemma 4 & Qwen 3.5", crate::words::w("Open models trained for Iris, running right on this Mac. Their terms and the fonts' licences are in the credits."), Some("Credits"), w, s))
         .child(hairline(942, w))
         .child(fact(Icon::About, "Other work", "Abhishek's other projects, all on GitHub.", Some("More by Abhishek"), w, s))
         .child(hairline(943, w))
-        .child(fact(Icon::Updates, "This copy", &crate::words::ws(format!("Iris dev with Gemma 4, on macOS {}.", mac_os())), None, w, s));
+        .child(fact(Icon::Updates, "This copy", &crate::words::ws(format!("Iris dev with Gemma 4 & Qwen 3.5, on macOS {}.", mac_os())), None, w, s));
     // Both sections in one stack: the page puts 30 between what it's given, About has 34.
     vec![column().w(z(w)).gap(z(34.0))
         .child(section(Some(1), "Where Iris comes from", None, None, Some(story), w, s))

@@ -168,7 +168,7 @@ fn keep(s: String) -> &'static str {
 }
 
 /// `KeyCombo.keycaps`: the modifiers with their words, then the key, as this system writes them
-/// (`keys::caps`: ⌃ ⌥ ⇧ ⌘ on the Mac, Ctrl Win Alt Shift on Windows).
+/// (`keys::caps`: ⌃ ⌥ ⇧ ⌘ on the Mac, Ctrl Alt Shift Win on Windows).
 pub fn caps(k: KeyCombo) -> Vec<Cap> {
     crate::keys::caps(k).into_iter().map(|cap| match cap.as_str() {
         "⌃" => (Some("⌃"), "control"),
@@ -322,5 +322,7 @@ mod tests {
         assert_eq!(Problem::check(KeyCombo { key_code: 5, modifiers: 0 }, None), Some(Problem::NeedsModifier));
         assert!(!Problem::check(KeyCombo { key_code: 40, modifiers: carbon::CMD }, None).unwrap().is_blocking());
         assert_eq!(Problem::check(KeyCombo::OPEN, None), None);
+        assert_eq!(Problem::check_windows(crate::keys::open_default_for(crate::keys::Os::Windows)), None);
+        assert_eq!(Problem::check_windows(crate::keys::quick_fix_default_for(crate::keys::Os::Windows)), None);
     }
 }

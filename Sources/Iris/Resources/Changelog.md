@@ -12,6 +12,17 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.7.0 · Light on its feet
+date: 2026-11-30
+
+## Fast and Tiny models for 4 GB and 8 GB computers
+Iris now offers two smaller models alongside Best quality: Fast (1.1 GB on Mac, 1.2 GB on Windows) and Tiny (444 MB on Mac, 505 MB on Windows). Fast matches the earlier lighter model in English at half the download and memory, and Tiny brings Iris comfortably to 4 GB Windows laptops. Anyone who already downloaded the earlier lighter model keeps it until they choose to switch.
+
+## Ctrl+Alt+G opens Iris on Windows
+On Windows, Iris now opens with Ctrl+Alt+G and runs Quick Fix with Ctrl+Alt+Shift+G, matching the Mac keys and avoiding conflicts with the Windows key. Anyone who kept the earlier default switches over automatically, while custom shortcuts stay as you set them.
+
+- If another app already holds your Windows shortcut, Iris always notices and lets you know right away.
+
 # 0.6.1 · Fits any screen
 date: 2026-11-29
 

@@ -9,12 +9,14 @@ import MLXVLM
 import Tokenizers
 import os
 
-/// The models Iris can use. `best` and `lighter` are Iris's own: Gemma 4 trained on writing
-/// lessons, published on Hugging Face. `e4b` and `e2b` are Google's untrained Gemma 4, which
-/// Iris used before; people who downloaded one keep it until they switch, and new Macs are
-/// never offered them (`offered`).
+/// The models Iris can use. `best`, `fast` and `tiny` are Iris's current trained models,
+/// published on Hugging Face. `lighter` is Iris's earlier trained Gemma 4 E2B, and `e4b`/`e2b`
+/// are Google's untrained Gemma 4; people who already downloaded an earlier model keep it until
+/// they switch, and new Macs are only offered the current three (`offered`).
 public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     case best
+    case fast
+    case tiny
     case lighter
     case e4b
     case e2b
@@ -22,7 +24,10 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     public var id: String { rawValue }
 
     /// Iris's own trained models, asked with the short prompts they learned with.
-    public var isTrained: Bool { self == .best || self == .lighter }
+    public var isTrained: Bool { self == .best || self == .fast || self == .tiny || self == .lighter }
+
+    /// The current models offered to every Mac; earlier ones stay listed only while on disk.
+    public var isOffered: Bool { self == .best || self == .fast || self == .tiny }
 
     /// How the model is asked (`Prompts`): trained models already know the jobs.
     public var promptStyle: PromptStyle { isTrained ? .trained : .taught }
@@ -33,6 +38,10 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
         switch self {
         case .best: ModelConfiguration(id: "ImAXISOG/iris-gemma-4-e4b-it-mlx",
                                        revision: "d7b746bea65153a385e18cd9a0f5549a2cf7e0bf", extraEOSTokens: ["<turn|>"])
+        case .fast: ModelConfiguration(id: "ImAXISOG/iris-qwen-3.5-2b-mlx",
+                                       revision: "a5a0c07c5d2075f05b00b6129c86a973550b01ef", extraEOSTokens: ["<|im_end|>"])
+        case .tiny: ModelConfiguration(id: "ImAXISOG/iris-qwen-3.5-0.8b-mlx",
+                                       revision: "064ebca065d53ca7c45d35e8a80f467b79a89182", extraEOSTokens: ["<|im_end|>"])
         case .lighter: ModelConfiguration(id: "ImAXISOG/iris-gemma-4-e2b-it-mlx",
                                           revision: "b0a6390530ea4580ef7607967d1134e1b2ada58e", extraEOSTokens: ["<turn|>"])
         case .e4b: ModelConfiguration(id: "mlx-community/gemma-4-e4b-it-4bit",
@@ -44,22 +53,26 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
-    /// Google's MTP drafter trained for these weights (see `Engine.drafter`). The trained
-    /// models share the drafter of the Gemma they were trained from.
-    var drafter: ModelConfiguration {
+    /// Google's MTP drafter trained for Gemma 4 weights (see `Engine.drafter`). Trained Gemma 4
+    /// models share the drafter of the Gemma they were trained from; Qwen 3.5 models decode
+    /// fast natively without a separate drafter.
+    var drafter: ModelConfiguration? {
         switch self {
         case .best, .e4b: ModelConfiguration(id: "mlx-community/gemma-4-E4B-it-assistant-bf16",
                                              revision: "844e008e06ef5562bdb89428d851d0634d119dcd")
         case .lighter, .e2b: ModelConfiguration(id: "mlx-community/gemma-4-E2B-it-qat-assistant-bf16",
                                                 revision: "52e23b80eba4a664562ccd71ddc47984aee294fe")
+        case .fast, .tiny: nil
         }
     }
 
-    /// Bytes of the model itself, for the free-space check (the drafter follows in the
+    /// Bytes of the model itself, for the free-space check (Gemma's drafter follows in the
     /// background once the model is ready).
     public var modelBytes: Int64 {
         switch self {
         case .best: 4_580_000_000
+        case .fast: 1_080_000_000
+        case .tiny: 444_000_000
         case .lighter: 3_770_000_000
         case .e4b: 5_180_000_000
         case .e2b: 4_360_000_000
@@ -67,15 +80,18 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     }
     private static let drafterBytes: Int64 = 200_000_000
 
-    /// Everything it puts on disk, the model and its drafter: what the download button
+    /// Everything it puts on disk, the model and its drafter (if any): what the download button
     /// promises, what progress counts towards and what Delete frees.
-    public var downloadBytes: Int64 { modelBytes + Self.drafterBytes }
+    public var downloadBytes: Int64 { modelBytes + (drafter == nil ? 0 : Self.drafterBytes) }
 
-    /// `downloadBytes` as people read it: ("5.4", "GB").
+    /// `downloadBytes` as people read it: ("4.8", "GB") or ("444", "MB").
     public var downloadFigure: (value: String, unit: String) {
-        (String(format: "%.1f", Double(downloadBytes) / 1e9), "GB")
+        if downloadBytes < 1_000_000_000 {
+            return (String(format: "%.0f", Double(downloadBytes) / 1e6), "MB")
+        }
+        return (String(format: "%.1f", Double(downloadBytes) / 1e9), "GB")
     }
-    /// "5.4 GB".
+    /// "4.8 GB" or "444 MB".
     public var downloadSize: String { "\(downloadFigure.value) \(downloadFigure.unit)" }
 
     /// The best model wants a Mac with at least this much memory, alongside everything else.
@@ -85,28 +101,31 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     public static var macMemoryGB: Int { Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824).rounded()) }
 
     /// The model that suits a Mac with this much memory.
-    public static func recommended(memoryGB: Int) -> ModelChoice { memoryGB >= roomyMemoryGB ? .best : .lighter }
+    public static func recommended(memoryGB: Int) -> ModelChoice { memoryGB >= roomyMemoryGB ? .best : .fast }
 
     /// The model that suits this Mac.
     public static var recommended: ModelChoice { recommended(memoryGB: macMemoryGB) }
 
-    /// What Settings and setup list: Iris's own models, and an earlier model only while it's
+    /// What Settings and setup list: Iris's current models, and an earlier model only while it's
     /// on this Mac (someone who used Iris before), so it can still be used or deleted.
     public static func offered(onDisk: (ModelChoice) -> Bool) -> [ModelChoice] {
-        allCases.filter { $0.isTrained || onDisk($0) }
+        allCases.filter { $0.isOffered || onDisk($0) }
     }
     public static var offered: [ModelChoice] { offered(onDisk: \.isDownloaded) }
 
-    /// The model to use when none was ever chosen. Someone who set Iris up before this
-    /// release has Google's model on disk and keeps it (the size Iris picked for them then)
-    /// until they choose another; everyone else starts on the one that suits this Mac.
+    /// The model to use when none was ever chosen. Someone who set Iris up before keeps the
+    /// earlier model already on disk until they choose another; everyone else starts on the one
+    /// that suits this Mac.
     public static func starting(setUpBefore: Bool, onDisk: (ModelChoice) -> Bool, memoryGB: Int) -> ModelChoice {
+        let rec = recommended(memoryGB: memoryGB)
         if setUpBefore {
+            if onDisk(rec) { return rec }
+            if onDisk(.lighter) { return .lighter }
             let earlier: ModelChoice = memoryGB >= 24 ? .e4b : .e2b
             if onDisk(earlier) { return earlier }
             if let other = [ModelChoice.e4b, .e2b].first(where: onDisk) { return other }
         }
-        return recommended(memoryGB: memoryGB)
+        return rec
     }
 
     /// Where the Hugging Face client keeps these weights.
@@ -115,7 +134,8 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     /// Every folder deleting this model frees: the model, and its drafter unless another
     /// model on this Mac still needs it (an earlier model and Iris's own share one).
     public func cacheDirectories(keepingFor onDisk: (ModelChoice) -> Bool) -> [URL] {
-        let drafterShared = Self.allCases.contains { $0 != self && $0.drafter.name == drafter.name && onDisk($0) }
+        guard let drafter else { return [cacheDirectory] }
+        let drafterShared = Self.allCases.contains { $0 != self && $0.drafter?.name == drafter.name && onDisk($0) }
         return drafterShared ? [cacheDirectory] : [cacheDirectory, Self.cacheDirectory(for: drafter.name)]
     }
     public var cacheDirectories: [URL] { cacheDirectories(keepingFor: \.isDownloaded) }
@@ -128,12 +148,12 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     /// count (see `ModelFiles`).
     public var isDownloaded: Bool { ModelFiles.complete(in: cacheDirectory) }
 
-    /// Where Iris's own models keep their weights once downloaded: the pinned commit's
-    /// `model.safetensors`. Loaded text-only from it (`Gemma4TextOnly`): the per-layer word
-    /// table is read from this file row by row and the picture encoder left out, about 1.6 to
-    /// 1.9 GB less memory with the same answers. Nil for Google's models, loaded as they were.
+    /// Where Iris's Gemma 4 trained models keep their weights once downloaded: the pinned
+    /// commit's `model.safetensors`. Loaded text-only from it (`Gemma4TextOnly`): the per-layer
+    /// word table is read from this file row by row and the picture encoder left out, about 1.6
+    /// to 1.9 GB less memory with the same answers. Nil for Qwen 3.5 and Google's earlier models.
     var wordTableFile: URL? {
-        guard isTrained, case .id(_, let revision) = configuration.id else { return nil }
+        guard (self == .best || self == .lighter), case .id(_, let revision) = configuration.id else { return nil }
         return cacheDirectory.appendingPathComponent("snapshots/\(revision)/model.safetensors")
     }
 
@@ -407,9 +427,10 @@ public actor Engine: TextGenerator {
                         configuration: configuration, progressHandler: progressHandler)
                 }
             }
-            // Labelled on purpose: the macro only reads a `progressHandler:` argument and
-            // silently drops a trailing closure, which left the download stuck at 0%.
-            return try await #huggingFaceLoadModelContainer(
+            // Text-only language models (Qwen 3.5, etc.): load explicitly through LLMModelFactory
+            // so VLMModelFactory never claims `model_type: "qwen3_5"` looking for stripped vision weights.
+            return try await LLMModelFactory.shared.loadContainer(
+                from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
                 configuration: configuration, progressHandler: progressHandler)
         }
         residency = .loading(choice, task!, id: id)
@@ -424,7 +445,12 @@ public actor Engine: TextGenerator {
             state = .ready(choice)
             lastActivity = Date()
             scheduleIdleUnload()
-            if let drafterConfiguration { loadDrafter(drafterConfiguration, load: id) }
+            if let drafterConfiguration {
+                loadDrafter(drafterConfiguration, load: id)
+            } else {
+                drafterLoad = id
+                drafterTask = Task { await self.warmUpShaders(load: id) }
+            }
             Self.log.info("loaded \(choice.rawValue, privacy: .public)")
             return container
         } catch {

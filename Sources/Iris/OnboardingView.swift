@@ -201,7 +201,6 @@ struct OnboardingView: View {
                 failed(failure)
             default:
                 ModelChooser(settings: settings, frozen: model.frozen != nil)
-                ModelPipsNote()
                 HStack(spacing: 14) {
                     TactileButton(title: "Download \(settings.model.plainName.lowercased())", role: .primary, icon: "arrow.down") {
                         model.download()

@@ -847,14 +847,13 @@ struct ModelPage: View {
 
     private var models: some View {
         let offered = ModelChoice.offered(onDisk: onDisk)
-        let earlier = offered.filter { !$0.isTrained }
+        let earlier = offered.filter { !$0.isOffered }
         return VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: 0) {
-                ForEach(Array(offered.filter(\.isTrained).enumerated()), id: \.element) { i, choice in
+                ForEach(Array(offered.filter(\.isOffered).enumerated()), id: \.element) { i, choice in
                     model(choice, index: i)
                 }
             }
-            ModelPipsNote()
             // Google's models Iris used before, while they're still on this Mac: smaller, so the
             // choice stays the two above. Use one, or delete it to free the disk.
             if !earlier.isEmpty {

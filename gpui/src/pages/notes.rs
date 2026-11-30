@@ -36,7 +36,7 @@ pub const NOTES: [Note; 5] = [Note::Replaced, Note::UndoKeys, Note::Checking, No
 pub type Cap = (Option<&'static str>, &'static str);
 
 /// Quick Fix's keys out of the box (`KeyCombo.quickFixDefault.keycaps`).
-/// Quick Fix's default keys, as the demo shows them (⌃⌥⇧G on the Mac, Ctrl+Win+Shift+G on Windows).
+/// Quick Fix's default keys, as the demo shows them (⌃⌥⇧G on the Mac, Ctrl+Alt+Shift+G on Windows).
 pub fn quick_fix_caps() -> Vec<Cap> {
     crate::tones::caps(crate::keys::quick_fix_default())
 }

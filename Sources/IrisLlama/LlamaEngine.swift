@@ -20,14 +20,20 @@ import IrisCore
 
 // MARK: - The models
 
-/// A model Iris offers on Windows: the same two trained Gemmas as on the Mac, as GGUF files.
+/// A model Iris offers on Windows, as a single GGUF file: Best quality (Gemma 4 E4B),
+/// Fast (Qwen 3.5 2B), Tiny (Qwen 3.5 0.8B), plus the earlier Lighter (Gemma 4 E2B) for
+/// PCs that already have it on disk.
 public enum LlamaModel: String, CaseIterable, Sendable {
     case best
+    case fast
+    case tiny
     case lighter
 
     var repo: String {
         switch self {
         case .best: "ImAXISOG/iris-gemma-4-e4b-it-gguf"
+        case .fast: "ImAXISOG/iris-qwen-3.5-2b-gguf"
+        case .tiny: "ImAXISOG/iris-qwen-3.5-0.8b-gguf"
         case .lighter: "ImAXISOG/iris-gemma-4-e2b-it-gguf"
         }
     }
@@ -35,6 +41,8 @@ public enum LlamaModel: String, CaseIterable, Sendable {
     var fileName: String {
         switch self {
         case .best: "iris-gemma-4-e4b-it-Q4_K_M.gguf"
+        case .fast: "iris-qwen-3.5-2b-Q4_K_S.gguf"
+        case .tiny: "iris-qwen-3.5-0.8b-Q4_K_S.gguf"
         case .lighter: "iris-gemma-4-e2b-it-Q4_K_M.gguf"
         }
     }
@@ -43,15 +51,19 @@ public enum LlamaModel: String, CaseIterable, Sendable {
     public var downloadBytes: Int64 {
         switch self {
         case .best: 4_575_609_696
+        case .fast: 1_246_309_152
+        case .tiny: 505_253_760
         case .lighter: 2_810_565_568
         }
     }
 
-    /// Memory in use while checking, measured on Windows (the server's working set): Lighter
-    /// 2.0 to 2.9 GB, Best 5.5 GB.
+    /// Memory in use while checking, measured on Windows 11 (llama-server peak working set):
+    /// Tiny 0.9 GB, Fast 1.6 GB, Lighter 2.9 GB, Best 5.5 GB.
     public var modelBytes: Int64 {
         switch self {
         case .best: 5_500_000_000
+        case .fast: 1_600_000_000
+        case .tiny: 900_000_000
         case .lighter: 2_900_000_000
         }
     }
@@ -60,11 +72,18 @@ public enum LlamaModel: String, CaseIterable, Sendable {
     var sha256: String {
         switch self {
         case .best: "467320c9e7dc9fd5a2935a90ac4cd433d90d6f3b6b057044de9b303afee0c54d"
+        case .fast: "4f7767e23a5f4330ecd4516ba5eeeb24886ba4c8edd3d4ecabbf9e165fa55023"
+        case .tiny: "8c03c83ea019e6f4a9493669287f36633f6b4497a9d7c643f9c2d80043b60596"
         case .lighter: "729a89ccf950f17cdf85daef79cd8d474ccad52ac049ef37da51e5b21ee93bdd"
         }
     }
 
-    public var downloadSize: String { String(format: "%.1f GB", Double(downloadBytes) / 1_000_000_000) }
+    public var downloadSize: String {
+        if downloadBytes < 1_000_000_000 {
+            return String(format: "%.0f MB", Double(downloadBytes) / 1_000_000)
+        }
+        return String(format: "%.1f GB", Double(downloadBytes) / 1_000_000_000)
+    }
 
     var url: URL { URL(string: "https://huggingface.co/\(repo)/resolve/main/\(fileName)")! }
 
@@ -75,16 +94,22 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         return size == downloadBytes
     }
 
-    /// Without a graphics card measured fast enough, Lighter: Best on a CPU came within 4 s of
-    /// its time limit on a 3,700-character draft, on a fast Mac.
-    public static var recommended: LlamaModel { .lighter }
+    /// On 4 GB PCs, Tiny leaves ~1.5 GB free RAM and answers in ~1.5 s on 2 cores; above 4 GB,
+    /// Fast ties the older 2.8 GB model in English at half the download and ~1.4× the speed.
+    public static func recommended(memoryGB: Int) -> LlamaModel {
+        memoryGB <= 4 ? .tiny : .fast
+    }
+
+    public static var recommended: LlamaModel { recommended(memoryGB: memoryGB) }
 
     public static var memoryGB: Int { Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824).rounded()) }
 
-    /// The model to start on: one already on this PC, else the recommended one.
-    public static func starting(onDisk: (LlamaModel) -> Bool) -> LlamaModel {
-        if onDisk(recommended) { return recommended }
-        return allCases.first(where: onDisk) ?? recommended
+    /// The model to start on: the recommended one if on disk, else one already on this PC
+    /// (so existing installs keep their downloaded model), else the recommended one.
+    public static func starting(onDisk: (LlamaModel) -> Bool, memoryGB: Int = LlamaModel.memoryGB) -> LlamaModel {
+        let rec = recommended(memoryGB: memoryGB)
+        if onDisk(rec) { return rec }
+        return [LlamaModel.fast, .tiny, .lighter, .best].first(where: onDisk) ?? rec
     }
 }
 
@@ -512,8 +537,14 @@ final class Server: @unchecked Sendable {
             #if os(macOS)
             if env["IRIS_LLAMA_GPU_LAYERS"] == nil { args += ["-dev", "none"] }
             #endif
-            // Below 12 GB (or in light mode), weights aren't repacked in RAM: ~0.9 GB less memory.
-            if budget.noRepack { args.append("--no-repack") }
+            // Below 12 GB (or in light mode), weights aren't repacked in RAM, and Qwen 3.5 models
+            // quantize their attention KV cache to Q8_0 for lower RAM and faster CPU decode.
+            if budget.noRepack {
+                args.append("--no-repack")
+                if model == .fast || model == .tiny {
+                    args += ["-ctk", "q8_0", "-ctv", "q8_0"]
+                }
+            }
             p.arguments = args
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice

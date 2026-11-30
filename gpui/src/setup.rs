@@ -242,7 +242,7 @@ pub struct Live {
     /// Which of `MODELS` is chosen, and which suits this Mac.
     pub chosen: usize,
     pub recommended: usize,
-    pub on_disk: [bool; 2],
+    pub on_disk: [bool; 3],
     /// The shortcuts as keys: (symbol, word).
     pub open_keys: Vec<(Option<String>, String)>,
     pub quick_keys: Option<Vec<(Option<String>, String)>>,
@@ -262,6 +262,8 @@ pub enum Act {
     OpenStorage,
     /// Use this model (an index into `MODELS`).
     Use(usize),
+    /// Select and start downloading this model (an index into `MODELS`).
+    DownloadModel(usize),
     ChangeShortcut,
     Done,
     Later,
@@ -360,34 +362,37 @@ pub fn scene(id: &str, scale: f32) -> Option<Div> {
 
 // MARK: - The settings setup reads (as the snapshots find them)
 
-/// Iris's two models (`ModelChoice.offered`), Best quality then Lighter, with today's sizes.
+/// Iris's current three models (`ModelChoice.offered`), Best quality, Fast, and Tiny.
 struct Model {
     id: &'static str,
     name: &'static str,
+    /// Separate horizontal system-fit label ("16 GB+ Macs", "4 GB PCs").
+    best_for: &'static str,
     /// `modelBytes`, `downloadBytes`.
     model_bytes: f64,
     download_bytes: f64,
 }
 
-const MODELS: [Model; 2] = [
-    Model { id: "best", name: "Best quality", model_bytes: 4.58e9, download_bytes: 4.78e9 },
-    Model { id: "lighter", name: "Lighter", model_bytes: 3.77e9, download_bytes: 3.97e9 },
+const MODELS: [Model; 3] = [
+    Model { id: "best", name: "Best quality", best_for: "16 GB+ Macs", model_bytes: 4.58e9, download_bytes: 4.78e9 },
+    Model { id: "fast", name: "Fast", best_for: "8 GB Macs", model_bytes: 1.08e9, download_bytes: 1.08e9 },
+    Model { id: "tiny", name: "Tiny", best_for: "Lightest memory", model_bytes: 4.44e8, download_bytes: 4.44e8 },
 ];
 
-/// Windows' models: the same two, as the GGUF files llama.cpp reads (one file each, no drafter).
-const WINDOWS_MODELS: [Model; 2] = [
-    Model { id: "best", name: "Best quality", model_bytes: 4.58e9, download_bytes: 4.58e9 },
-    Model { id: "lighter", name: "Lighter", model_bytes: 2.81e9, download_bytes: 2.81e9 },
+/// Windows' models: the same three, as single GGUF files llama.cpp reads (no separate drafter).
+const WINDOWS_MODELS: [Model; 3] = [
+    Model { id: "best", name: "Best quality", best_for: "16 GB+ PCs", model_bytes: 4.58e9, download_bytes: 4.58e9 },
+    Model { id: "fast", name: "Fast", best_for: "8 GB+ PCs", model_bytes: 1.25e9, download_bytes: 1.25e9 },
+    Model { id: "tiny", name: "Tiny", best_for: "4 GB PCs", model_bytes: 5.05e8, download_bytes: 5.05e8 },
 ];
 
 /// The models this computer's setup offers.
-fn models() -> &'static [Model; 2] {
+fn models() -> &'static [Model; 3] {
     if crate::keys::is_mac() { &MODELS } else { &WINDOWS_MODELS }
 }
-/// Without the app's facts (a snapshot): Best on the Mac, Lighter on Windows, where Best on a
-/// CPU came near its time limits.
+/// Without the app's facts (a snapshot): dynamically recommended from this computer's memory.
 fn default_model() -> usize {
-    if crate::keys::is_mac() { 0 } else { 1 }
+    model_index(crate::model_compare::recommended(crate::model_compare::mac_memory_gb())).unwrap_or(0)
 }
 
 /// Where the model named `id` is in `MODELS`.
@@ -401,15 +406,24 @@ pub fn model_id(i: usize) -> &'static str {
 }
 
 impl Model {
-    fn figure(&self) -> String {
-        format!("{:.1}", self.download_bytes / 1e9)
+    fn figure_and_unit(&self) -> (String, &'static str) {
+        if self.download_bytes < 1e9 {
+            (format!("{:.0}", self.download_bytes / 1e6), "MB")
+        } else {
+            (format!("{:.1}", self.download_bytes / 1e9), "GB")
+        }
     }
     fn download_size(&self) -> String {
-        format!("{} GB", self.figure())
+        let (v, u) = self.figure_and_unit();
+        format!("{v} {u}")
     }
-    /// "1.9 of 5.4 GB".
+    /// "1.9 of 4.8 GB" or "220 of 444 MB".
     fn downloaded(&self, f: f64) -> String {
-        format!("{:.1} of {:.1} GB", self.model_bytes * f / 1e9, self.download_bytes / 1e9)
+        if self.download_bytes < 1e9 {
+            format!("{:.0} of {:.0} MB", self.model_bytes * f / 1e6, self.download_bytes / 1e6)
+        } else {
+            format!("{:.1} of {:.1} GB", self.model_bytes * f / 1e9, self.download_bytes / 1e9)
+        }
     }
 }
 
@@ -1258,7 +1272,7 @@ fn allow_page(p: &Progress, look: &Look) -> (Div, f32) {
 fn model_page(p: &Progress, state: &SetupState, look: &Look) -> (Div, f32) {
     let (w, s) = (look.col, look.scale);
     let m = &models()[chosen(state)];
-    let mut st = Stack::new(w, 10.0);
+    let mut st = Stack::new(w, 8.0);
     let drawing = (p.0.activity != Activity::None).then(|| crate::pages::model::chip(76, DRAWING_TURN, s));
     st.push(headline(["Get", "✻ the model"], drawing, w, s));
     match p.0.activity {
@@ -1294,18 +1308,14 @@ fn model_page(p: &Progress, state: &SetupState, look: &Look) -> (Div, f32) {
             }
         }
         _ => {
-            const CHOOSER_W: f32 = 190.0 * 2.0 + 18.0;
+            const CHOOSER_W: f32 = 398.0;
             if w < CHOOSER_W - 0.5 {
-                let k = (w / CHOOSER_W).clamp(0.7, 1.0);
-                let (ch, ch_h) = with_zoom(zoom() * k, || model_chooser(state, s));
+                let k = (w / CHOOSER_W).clamp(0.75, 1.0);
+                let (ch, ch_h) = with_zoom(zoom() * k, || model_chooser(state, CHOOSER_W, s));
                 st.push((ch, ch_h * k));
             } else {
-                st.push(model_chooser(state, s));
+                st.push(model_chooser(state, w, s));
             }
-            // Why one is recommended, and what the dots measure (`ModelPipsNote`).
-            let note_lines = crate::settings_kit::wrap_mono(&format!("{} Dots: how often an answer was good enough to send, in blind tests.",
-                crate::model_compare::recommendation_line(crate::model_compare::mac_memory_gb())), 11.0 * MONO_ADVANCE, w).len();
-            st.push((crate::model_compare::pips_note(w), note_lines as f32 * CAPTION_PITCH));
             let title = format!("Download {}", m.name.to_lowercase());
             let (b, bw) = primary(&title, Some("arrow.down"), Act::Download, s);
             let note = format!("One time, {}.", m.download_size());
@@ -1327,49 +1337,64 @@ fn model_page(p: &Progress, state: &SetupState, look: &Look) -> (Div, f32) {
     st.done()
 }
 
-/// `ModelChooser`: the two models drawn side by side, the chosen one ringed in pink, the one
-/// that suits this Mac marked recommended, Use this one under the other.
-fn model_chooser(state: &SetupState, scale: f32) -> (Div, f32) {
-    use crate::pages::model::{chip, recommended_mark, ring, stacked_figure};
-    let mut r = div();
-    let mut h: f32 = 0.0;
+/// `ModelChooser`: the three current models stacked as horizontal rows across `w`, stepping down
+/// in chip size from Best to Fast to Tiny, the chosen one ringed in pink, the one that suits this
+/// computer stamped recommended, with measured dots on the right.
+fn model_chooser(state: &SetupState, w: f32, scale: f32) -> (Div, f32) {
+    use crate::pages::model::{chip, download_model_button, recommended_mark, ring, stacked_figure_sized, system_fit_strip, use_model_button};
+    const ROW_H: f32 = 74.0;
+    const RULE_GAP: f32 = 4.0;
+    const FIG_W: f32 = 68.0;
+    const FIG_H: f32 = 62.0;
+    const PIPS_W: f32 = 150.0;
+    let rec = state.live.as_ref().map_or_else(default_model, |l| l.recommended);
+    let mid_x = FIG_W + 10.0;
+    let pips_x = (w - PIPS_W).max(mid_x + 150.0);
+    let mut stack = Stack::new(w, RULE_GAP);
     for (i, m) in models().iter().enumerate() {
+        if i > 0 {
+            stack.push((pen_rule(840 + i as i64, w, over(hue::I12, 0.25, ink::PAPER), 1.0), 1.0));
+        }
         let chosen = i == self::chosen(state);
         let on_disk = state.live.as_ref().is_some_and(|l| l.on_disk[i]);
-        let first = i == 0;
-        let size = if first { 74 } else { 60 };
+        let size = match i { 0 => 50, 1 => 42, _ => 34 };
+        let angle = match i { 0 => -6.0, 1 => 5.0, _ => -4.0 };
         let sz = size as f32;
-        let mut figure = sized(104.0, 88.0)
-            .child(at(chip(size, if first { -6.0 } else { 5.0 }, scale), (104.0 - sz) / 2.0, (88.0 - sz) / 2.0));
+        let mut figure = sized(FIG_W, FIG_H)
+            .child(at(chip(size, angle, scale), (FIG_W - sz) / 2.0, (FIG_H - sz) / 2.0));
         if chosen {
-            figure = figure.child(ring(13 + i as i64, 98.0, 86.0, 52.0, 44.0, scale));
+            figure = figure.child(ring(13 + i as i64, 64.0, 58.0, FIG_W / 2.0, FIG_H / 2.0, scale));
         }
-        // The drawing, its name and its size are one button: choosing it (`ModelOption`).
-        let mut option = Stack::new(190.0, 8.0);
-        option.push((figure, 88.0));
-        option.push((t(m.name, body(), hue::I12), 12.5 * MONO_LINE));
-        option.push((stacked_figure(&m.figure(), "GB", if on_disk { "on disk" } else { "to download" }, scale), 26.0 * MONO_LINE));
-        let (option, option_h) = option.done();
-        let mut opt = Stack::new(190.0, 8.0);
-        opt.push((clickable(option, &format!("model-{}", m.id), Act::Use(i)), option_h));
-        // What it's good at, as dots (`ModelPips`, 2 below the figure).
+        let (fig, unit) = m.figure_and_unit();
+        let mut mid = Stack::new(pips_x - mid_x - 8.0, 2.0);
+        mid.push((t(m.name, body(), hue::I12), 12.5 * MONO_LINE));
+        mid.push((with_zoom(zoom() * 0.82, || system_fit_strip(m.best_for, 820 + i as i64, scale)), 17.2));
+        mid.push((stacked_figure_sized(&fig, unit, if on_disk { "on disk" } else { "to download" }, 16.5, scale), 16.5 * MONO_LINE));
+        if !chosen {
+            let b = if on_disk {
+                with_zoom(zoom() * 0.82, || use_model_button(&format!("setup-use-{}", m.id), &format!("Use {}", m.name.to_lowercase()), false, scale, on(Act::Use(i))))
+            } else {
+                with_zoom(zoom() * 0.82, || download_model_button(&format!("setup-download-{}", m.id), "Download", &format!("Download {}", m.name.to_lowercase()), false, scale, on(Act::DownloadModel(i))))
+            };
+            mid.push((b, 21.5));
+        } else if i == rec {
+            mid.push((with_zoom(zoom() * 0.48, || recommended_mark(scale)), 23.0));
+        }
+        let (mid_el, mid_h) = mid.done();
+        let row_h = ROW_H.max(mid_h);
+        let mut band = sized(w, row_h)
+            .child(at(figure, 0.0, (row_h - FIG_H) / 2.0))
+            .child(at(mid_el, mid_x, (row_h - mid_h) / 2.0));
+        if i == rec && !chosen {
+            band = band.child(at(with_zoom(zoom() * 0.48, || recommended_mark(scale)), mid_x + mono_w(m.name, 12.5, 0.0) + 6.0, -3.0));
+        }
         if let Some(st) = crate::model_compare::Strengths::of(m.id) {
             let ph = 4.0 * 11.0 * MONO_LINE + 3.0 * 5.0;
-            opt.push((div().pt(z(2.0)).child(crate::model_compare::pips(&st, i as i64, scale)), ph + 2.0));
+            band = band.child(at(crate::model_compare::pips(&st, i as i64, scale), pips_x, (row_h - ph) / 2.0));
         }
-        if !chosen {
-            let (b, _) = secondary_button("Use this one", 26.0, Act::Use(i), &format!("use-{}", m.id), scale);
-            opt.push((b, 26.0));
-        }
-        let (mut o, oh) = opt.done();
-        if i == state.live.as_ref().map_or_else(default_model, |l| l.recommended) {
-            // Rune scales the mark 0.85 from its top left: laid out at 0.85 here.
-            o = o.child(at(with_zoom(0.85, || recommended_mark(scale)), 84.0, 0.0));
-        }
-        r = r.child(at(o, i as f32 * (190.0 + 18.0), 0.0));
-        h = h.max(oh);
+        stack.push((clickable(band, &format!("model-{}", m.id), Act::Use(i)), row_h));
     }
-    (r.relative().flex_none().w(z(190.0 * 2.0 + 18.0)).h(z(h)), h)
+    stack.done()
 }
 
 fn try_page(state: &SetupState, look: &Look) -> (Div, f32) {
@@ -1379,7 +1404,8 @@ fn try_page(state: &SetupState, look: &Look) -> (Div, f32) {
     let open = open_keys(state);
     if state.shortcut_taken {
         st.push(problem_line("another app took these keys", s));
-        let shown: String = open.iter().map(|(sym, word)| sym.as_deref().unwrap_or(word.as_str())).collect();
+        let sep = if crate::keys::is_mac() { "" } else { "+" };
+        let shown = open.iter().map(|(sym, word)| sym.as_deref().unwrap_or(word.as_str())).collect::<Vec<_>>().join(sep);
         st.push(body_para(&format!("{shown} is in use by another app, so it can't open Iris. Pick other keys, then come back."), hue::I11, w, true));
         let (b, _) = primary("Change shortcut", None, Act::ChangeShortcut, s);
         st.push((b, 32.0));
