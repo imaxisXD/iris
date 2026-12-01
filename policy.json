@@ -1,0 +1,9 @@
+{
+  "payload": "eyJwbGF0Zm9ybXMiOnsibWFjb3MtYXJtNjQiOnsiYmxvY2tlZCI6W10sImxhdGVzdCI6IjAuNy4wIiwibGV2ZWwiOiJzb2Z0IiwibWluX29zIjoiMTQuMCIsIm1pbl92ZXJzaW9uIjpudWxsLCJub3RlcyI6WyJGYXN0IGFuZCBUaW55IG1vZGVscyBmb3IgNCBHQiBhbmQgOCBHQiBjb21wdXRlcnMuIiwiQ3RybCtBbHQrRyBvcGVucyBJcmlzIG9uIFdpbmRvd3MgYW5kIEN0cmwrQWx0K1NoaWZ0K0cgcnVucyBRdWljayBGaXguIl0sIndoeSI6bnVsbH0sIndpbmRvd3MteDY0Ijp7ImJsb2NrZWQiOltdLCJsYXRlc3QiOiIwLjcuMCIsImxldmVsIjoic29mdCIsIm1pbl9vcyI6IjEwLjAuMTkwNDEiLCJtaW5fdmVyc2lvbiI6bnVsbCwibm90ZXMiOlsiRmFzdCBhbmQgVGlueSBtb2RlbHMgZm9yIDQgR0IgYW5kIDggR0IgY29tcHV0ZXJzLiIsIkN0cmwrQWx0K0cgb3BlbnMgSXJpcyBvbiBXaW5kb3dzIGFuZCBDdHJsK0FsdCtTaGlmdCtHIHJ1bnMgUXVpY2sgRml4LiJdLCJ3aHkiOm51bGx9fSwic2VxIjoxLCJ2IjoxfQ==",
+  "sigs": [
+    {
+      "key": "policy-2026-a",
+      "sig": "eULIJRDFd6Z2nuf3kxvBf2RArKj8PiFDmsu+Bby1xZxLT1IoZ9EdmWMAxltNkZgoK8pVj8oA8byI/GsObi+CCw=="
+    }
+  ]
+}
