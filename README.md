@@ -33,7 +33,7 @@ Press <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>G</kbd> in a text box, or select some t
 
 <img src="docs/images/quick-fix.png" width="380" alt="A small paper note by the text box: fixed 4 words, undo with Command Z.">
 
-<kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>⇧</kbd> <kbd>G</kbd> fixes the text box you're in and replaces it straight away. Iris only does that when it's safe: a big rewrite, a translation or text that can't be edited opens the panel so you can look first, and if you've moved on before the fix is ready, Iris leaves your text alone.
+Tap <kbd>⌃</kbd> twice (<kbd>Ctrl</kbd> twice on Windows) to fix the text box you're in and replace it straight away. Iris only does that when it's safe: a big rewrite, a translation or text that can't be edited opens the panel so you can look first, and if you've moved on before the fix is ready, Iris leaves your text alone.
 
 ### Words Iris never changes
 
@@ -82,7 +82,7 @@ Allow Iris to read the text box you're typing in, download the model once, and t
 
 **Why does macOS ask?** Iris is free and open source, and Apple charges a yearly fee to vouch for apps, which this project doesn't pay. Every release is signed with the same certificate instead, so you confirm Iris once and allow it once, and both stick through updates. The source is all here if you'd rather check it, or build it yourself.
 
-**Updating:** choose **Check for Updates…** in Iris's menu. When a new version is out, **Update & reopen** downloads it, makes sure it's Iris and signed like your copy, puts it in place and opens it. Your settings, words, model and permission stay.
+**Updating:** release copies of Iris check a small signed version file on GitHub quietly in the background (with no version or personal data sent) and highlight when a new Iris is out — or ask you to update right away if a serious fix is needed. Choose **Get Iris…** or **Check for Updates…** in Iris's menu, then **Update & reopen** to download, verify the signature, install and reopen Iris (with progress and a Cancel button). Your settings, words, model and permission stay. You can turn automatic checks off anytime in **Settings › Updates**.
 
 <details>
 <summary>Build it from source instead</summary>
@@ -123,7 +123,7 @@ The signing step gives your builds a stable identity, so the Accessibility permi
 ## Privacy
 
 - **Your text stays on your Mac.** Iris reads the text box you're typing in only when you press its keys, and the model runs locally.
-- **The only downloads** are the model itself, from huggingface.co, the first time you set up Iris, and, when you choose **Check for Updates…**, the latest version number from GitHub, then the new version itself if you choose **Update & reopen**.
+- **The only network requests** are the model download from huggingface.co when you set up Iris, a quiet check of a signed version file on GitHub (sending no user data, identifier or version number; you can turn automatic checks off in Settings › Updates), and the new version itself if you choose **Update & reopen**.
 - **Accessibility** is how Iris reads the box you're in and pastes the fix back. It's only used when you ask.
 - **Your clipboard** is borrowed for a moment to paste the fix, marked as temporary so clipboard managers skip it, and put back afterwards.
 - No analytics, no crash reporting, no account.

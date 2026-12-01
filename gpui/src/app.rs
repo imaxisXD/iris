@@ -60,18 +60,22 @@ pub fn change(f: impl FnOnce(&mut Settings)) {
 /// change, so the slip, setup and Settings never show different keys.
 pub fn tell_keys() {
     let s = settings();
-    crate::slip::set_keys(shortcut_caps(s.open_shortcut), s.quick_fix_shortcut.map(shortcut_caps));
+    crate::slip::set_triggers(s.open_shortcut, s.quick_fix_shortcut);
 }
 
-/// A shortcut's keys as caps, the way this system prints them (`keys::caps`).
-pub fn shortcut_caps(k: store::KeyCombo) -> Vec<String> {
-    crate::keys::caps(k)
+/// A shortcut's keys as caps, the way this system prints them (`keys::trigger_caps`).
+pub fn shortcut_caps(t: store::Trigger) -> Vec<String> {
+    crate::keys::trigger_caps(t)
 }
 
 /// The Carbon key code of a key as GPUI names it (`a`, `5`, `space`, `f3`…), for a recorded
 /// shortcut; none for keys a shortcut can't use (arrows, punctuation).
 pub fn key_code(key: &str) -> Option<u32> {
-    let named = [("space", 49), ("enter", 36), ("tab", 48), ("escape", 53), ("backspace", 51), ("f1", 122), ("f2", 120), ("f3", 99), ("f4", 118), ("f5", 96)];
+    let named = [
+        ("space", 49), ("enter", 36), ("tab", 48), ("escape", 53), ("backspace", 51),
+        ("f1", 122), ("f2", 120), ("f3", 99), ("f4", 118), ("f5", 96), ("f6", 97),
+        ("f7", 98), ("f8", 100), ("f9", 101), ("f10", 109), ("f11", 103), ("f12", 111),
+    ];
     if let Some((_, c)) = named.iter().find(|(n, _)| *n == key) {
         return Some(*c);
     }
@@ -84,7 +88,11 @@ pub fn key_name(code: u32) -> String {
     const LETTERS: [(u32, &str); 36] = [(0, "A"), (11, "B"), (8, "C"), (2, "D"), (14, "E"), (3, "F"), (5, "G"), (4, "H"), (34, "I"), (38, "J"),
         (40, "K"), (37, "L"), (46, "M"), (45, "N"), (31, "O"), (35, "P"), (12, "Q"), (15, "R"), (1, "S"), (17, "T"), (32, "U"), (9, "V"),
         (13, "W"), (7, "X"), (16, "Y"), (6, "Z"), (29, "0"), (18, "1"), (19, "2"), (20, "3"), (21, "4"), (23, "5"), (22, "6"), (26, "7"), (28, "8"), (25, "9")];
-    let named = [(49, "Space"), (36, "↩"), (48, "⇥"), (53, "esc"), (51, "⌫"), (96, "F5"), (122, "F1"), (120, "F2"), (99, "F3"), (118, "F4")];
+    let named = [
+        (49, "Space"), (36, "↩"), (48, "⇥"), (53, "esc"), (51, "⌫"),
+        (122, "F1"), (120, "F2"), (99, "F3"), (118, "F4"), (96, "F5"), (97, "F6"),
+        (98, "F7"), (100, "F8"), (101, "F9"), (109, "F10"), (103, "F11"), (111, "F12"),
+    ];
     LETTERS.iter().chain(named.iter()).find(|(c, _)| *c == code).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("key {code}"))
 }
 
@@ -100,15 +108,50 @@ pub fn run() {
     if crate::textbridge::under_test() && std::env::var("IRIS_TAKE_KEYS").is_err() {
         crate::refuse_keys();
     }
-    gpui_platform::application().run(move |cx: &mut App| {
+    let app = gpui_platform::application();
+    // macOS: reopening Iris from Spotlight or Applications brings Settings (or unfinished Setup)
+    // to the front — especially important when the user hid the menu bar icon. When an update is
+    // waiting, land straight on Updates.
+    #[cfg(target_os = "macos")]
+    app.on_reopen(|cx: &mut App| {
+        if crate::textbridge::under_test() {
+            return;
+        }
+        if !crate::live_setup::progress(cx).is_complete() {
+            crate::live_setup::show(cx);
+        } else if crate::update_watch::has_pending_update(cx) {
+            crate::open_settings(crate::settings::Page::Updates, cx);
+        } else {
+            crate::open_settings(crate::settings::Page::General, cx);
+        }
+    });
+    app.run(move |cx: &mut App| {
         SETTINGS.with(|s| *s.borrow_mut() = Settings::load());
-    tell_keys();
+        tell_keys();
         // The first start writes the defaults down, so the brain reads the same settings.
         if !store::file().exists() {
             change(|_| {});
         }
         crate::start(cx);
-        crate::brain::start(cx);
+        let update_report = crate::update_watch::init(cx);
+        if update_report.crash_loop {
+            // Two consecutive early crashes before 15 s boot confirmation: hold brain/model
+            // startup briefly so the immediate policy check can offer an urgent fix before a
+            // crashing model loop takes Iris down again.
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = cx.update(|cx| {
+                    if !crate::update_watch::verdict(cx).is_unsafe() {
+                        crate::brain::start(cx);
+                    } else {
+                        crate::open_settings(crate::settings::Page::Updates, cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            crate::brain::start(cx);
+        }
         // Once the brain has said which models are on disk: setup at its step if it isn't
         // complete, else the model loads in the background so the first check is fast (never a
         // download: the model is on disk, or setup would be open). Event-driven via observe.
@@ -156,7 +199,7 @@ pub fn run() {
         // Another app holds the shortcut: said under the menu bar flower, where Iris lives, a
         // moment after launch once the flower has its place (and kept in the slip after).
         if shortcut_taken() {
-            let keys = crate::keys::inline(settings().open_shortcut);
+            let keys = crate::keys::trigger_inline(settings().open_shortcut);
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let _ = cx.update(|cx| crate::live_hint::show(vec![], Some("shortcut taken".into()),
@@ -181,7 +224,7 @@ pub fn run() {
             })
             .detach();
         }
-        // Windows: the flower in the tray, opening Settings (no slip there).
+        // Windows: the flower in the tray, opening Iris's paper slip (and native menu on right click).
         #[cfg(windows)]
         crate::tray::install(cx);
         let acx = cx.to_async();
@@ -194,6 +237,8 @@ pub fn run() {
                 }
             }).detach();
         }));
+        #[cfg(target_os = "macos")]
+        crate::update_watch::sync_flower_visibility(cx);
         if std::env::var("IRIS_CONTROL").is_ok() {
             listen(cx);
         }
@@ -349,6 +394,42 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
         Some("key") => {
             let name = words.next().unwrap_or("");
             if crate::live::key(name, cx) { "ok".into() } else { "error: no panel to take it".into() }
+        }
+        Some("bench") => {
+            let arg = words.next().unwrap_or("");
+            if crate::live_settings::bench_command(arg, cx) { "ok".into() } else { format!("error: bench {arg}") }
+        }
+        // `update-policy soft|required|unsafe|recalled|up-to-date|clear` (test display only).
+        Some("update-policy") => {
+            let arg = words.next().unwrap_or("");
+            if crate::update_watch::set_test_policy(arg, cx) {
+                cx.refresh_windows();
+                "ok".into()
+            } else {
+                "error: update-policy soft|required|unsafe|recalled|up-to-date|clear".into()
+            }
+        }
+        Some("update-offline") => {
+            let on = words.next() != Some("off");
+            if crate::update_watch::set_test_offline(on, cx) {
+                cx.refresh_windows();
+                "ok".into()
+            } else {
+                "error: update-offline on|off".into()
+            }
+        }
+        Some("update-gate") => {
+            crate::update_gate::show(None, cx);
+            "ok".into()
+        }
+        Some("update-state") => {
+            let v = crate::update_watch::verdict(cx);
+            let p = crate::update_watch::posture(cx);
+            let ip = crate::update_install::phase(cx);
+            format!(
+                "verdict={v:?} gate={:?} ambient={:?} slip={:?} header={:?} install={ip:?} gate_open={}",
+                p.gate, p.ambient, p.slip_command, p.slip_header_line, crate::update_gate::is_open()
+            )
         }
         Some("state") => serde_json::to_string(&settings()).unwrap_or_default(),
         // What the brain last said: the model's state, the models, the panel's tones.

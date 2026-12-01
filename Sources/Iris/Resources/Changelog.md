@@ -12,6 +12,42 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.0 · First look
+date: 2026-12-02
+
+## A first-time setup that comes alive before asking for anything
+First-time setup now opens with Iris's flower and a live Fix, Friendly, and Shorter preview, then walks you through allowing Iris, picking a model while seeing how each one fixes the same sentence, and trying your shortcut beside Iris's watching bud.
+
+## Make Iris yours while the model downloads
+While your model downloads under the raining garden, you can cross out apps where Iris should stay quiet, add words you never want changed, and preview opening the panel above or below your text, all saved straight to Settings.
+
+- The setup window resizes cleanly from compact laptop screens up to wide monitors, keeping its primary action in view at every size.
+
+# 0.8.0 · Press it, see it
+date: 2026-12-01
+
+## Try your shortcuts right where you set them
+Settings › Shortcuts now gives you a live practice box where you can press your shortcuts and watch Iris open or fix your sentence on the spot, then click either shortcut below it to record a new one.
+
+## Tap a key twice or hold it to call Iris
+Shortcuts no longer have to be multi-key chords: you can now double-tap or hold a single modifier key such as left Control or right Option, with separate left and right keys and clear warnings if a shortcut clashes with your system.
+
+## Tap Control twice for Quick Fix
+New installs now use tapping left Control twice for Quick Fix on both Mac and Windows, so you can fix a sentence with one hand. Anyone who already set up Iris keeps their existing shortcut unchanged.
+
+## Iris's menu by the clock on Windows
+Clicking the Iris flower by the clock on Windows now opens the full Iris menu — live garden, Check text, Quick Fix, model controls, Settings, and update checks — right above the taskbar, while right-clicking keeps a quick Open Iris and Quit Iris menu.
+
+## Quiet update notices and safer installs
+Iris now checks quietly for new releases on GitHub and lets you install them when you have a minute, with real download progress and a Cancel button. If a version has a serious bug, Iris asks you to update before checking text and walks you straight to the fix; you can turn automatic checks off anytime in Settings › Updates.
+
+- Once setup is complete, Setup no longer takes up a row in Iris's menu; you can still open it anytime from Settings › General.
+- On Mac, a new Hide menu bar icon switch in Settings › General keeps Iris out of your menu bar — open Iris from Spotlight or Applications whenever you want Settings back.
+- Widening or maximizing Settings keeps the page and its footer centered on the sheet on both Mac and Windows.
+- First-time setup's practice box is taller so the full practice sentence fits comfortably with no scrollbar strip.
+- Dropdown menus in Settings now open in Iris's own textured pink menus with app icons and full keyboard navigation on both Mac and Windows, and buttons, pickers, and checkboxes share the same pink look as the switches.
+- The status words across the blue banner in Settings › Model & memory and Iris's menu now scroll gently from left to right whenever the window is open, and stay still when Reduce Motion or light mode is on.
+
 # 0.7.0 · Light on its feet
 date: 2026-11-30
 

@@ -25,6 +25,36 @@ const BAND_H: f32 = 76.0;
 const GARDEN_SCALE: f32 = 0.56;
 const PAPER_OPACITY: f32 = 0.9;
 
+/// Which edge the slip's hand-cut tail sits on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TailEdge {
+    /// Pointing up toward the menu bar (macOS) or a top taskbar.
+    #[default]
+    Top,
+    /// Pointing down toward a bottom taskbar (Windows).
+    Bottom,
+    /// No tail (e.g., a left or right taskbar).
+    None,
+}
+
+/// Tail edge and horizontal offset from the slip's centre (points; positive shifts right).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Tail {
+    pub edge: TailEdge,
+    pub offset: f32,
+}
+
+impl Tail {
+    fn key(self) -> (u8, i32) {
+        let e = match self.edge {
+            TailEdge::Top => 0,
+            TailEdge::Bottom => 1,
+            TailEdge::None => 2,
+        };
+        (e, self.offset.round() as i32)
+    }
+}
+
 thread_local! {
     /// The live slip's paper is solid. Swift's live slip lays its 90% paper over the system's
     /// frosted glass (a blur of the desktop, clipped to the cut shape), which GPUI can't do: it
@@ -68,8 +98,9 @@ impl Engine {
 #[derive(Clone, Debug)]
 pub struct Command {
     pub id: &'static str,
-    pub title: &'static str,
+    pub title: std::borrow::Cow<'static, str>,
     pub keys: Vec<String>,
+    pub key_prefix: Option<&'static str>,
     pub icon: Option<Icon>,
 }
 
@@ -83,65 +114,100 @@ pub struct Slip {
     pub setup_line: Option<String>,
     /// While setting up, the garden tells setup's story (`setupGarden`), never ahead of it.
     pub setup_garden: Option<Stage>,
+    /// Hard-update / recalled detail shown in the header's one detail line (never in a row).
+    pub update_line: Option<String>,
     pub problem_line: Option<String>,
     pub updating: Option<f64>,
     /// A page the slip has turned to (Updates).
     pub page: Option<crate::page::Page>,
 }
 
-/// The default shortcuts' caps (⌃⌥G and ⌃⌥⇧G on the Mac), for a slip no settings told.
-fn default_open_keys() -> Vec<String> {
-    crate::keys::caps(crate::keys::open_default())
+/// The default shortcuts as triggers (⌃⌥G and tap left Control twice on the Mac), for a slip no settings told.
+fn default_open_trigger() -> crate::store::Trigger {
+    crate::store::Trigger::Keys(crate::keys::open_default())
 }
 
-fn default_quick_keys() -> Vec<String> {
-    crate::keys::caps(crate::keys::quick_fix_default())
+fn default_quick_trigger() -> crate::store::Trigger {
+    crate::keys::quick_fix_default_trigger()
 }
 
 thread_local! {
     /// The shortcuts as Settings has them, once the app has said (the snapshots keep ⌃⌥G).
-    static KEYS: std::cell::RefCell<Option<(Vec<String>, Option<Vec<String>>)>> = const { std::cell::RefCell::new(None) };
+    static TRIGGERS: std::cell::RefCell<Option<(crate::store::Trigger, Option<crate::store::Trigger>)>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Tells the slip which keys the shortcuts are.
-pub fn set_keys(open: Vec<String>, quick: Option<Vec<String>>) {
-    KEYS.with(|k| *k.borrow_mut() = Some((open, quick)));
+/// Tells the slip which shortcuts are saved now.
+pub fn set_triggers(open: crate::store::Trigger, quick: Option<crate::store::Trigger>) {
+    TRIGGERS.with(|k| *k.borrow_mut() = Some((open, quick)));
 }
 
-/// The keys the app has told (none: never told, as in a snapshot).
-pub fn told_keys() -> Option<(Vec<String>, Option<Vec<String>>)> {
-    KEYS.with(|k| k.borrow().clone())
+/// The triggers the app has told (none: never told, as in a snapshot).
+pub fn told_triggers() -> Option<(crate::store::Trigger, Option<crate::store::Trigger>)> {
+    TRIGGERS.with(|k| *k.borrow())
 }
 
-fn open_keys() -> Vec<String> {
-    KEYS.with(|k| k.borrow().as_ref().map(|k| k.0.clone())).unwrap_or_else(default_open_keys)
+fn open_trigger() -> crate::store::Trigger {
+    TRIGGERS.with(|k| k.borrow().map(|t| t.0)).unwrap_or_else(default_open_trigger)
 }
 
-fn quick_keys() -> Option<Vec<String>> {
-    KEYS.with(|k| k.borrow().as_ref().map(|k| k.1.clone())).unwrap_or_else(|| Some(default_quick_keys()))
+fn quick_trigger() -> Option<crate::store::Trigger> {
+    TRIGGERS.with(|k| k.borrow().map(|t| t.1)).unwrap_or_else(|| Some(default_quick_trigger()))
+}
+
+fn trigger_prefix(t: crate::store::Trigger) -> Option<&'static str> {
+    match t {
+        crate::store::Trigger::Hold(_) => Some("hold"),
+        _ => None,
+    }
 }
 
 /// `SlipRows.build`: the rows for where Iris stands.
 pub fn rows(shortcut_taken: bool, setup_complete: bool, model_ready: bool) -> Vec<Vec<Command>> {
-    let c = |id, title, keys: Vec<String>, icon| Command { id, title, keys, icon };
-    let settings = c("settings", "Settings…", crate::keys::command(","), Some(Icon::General));
-    let update = c("update", "Check for Updates…", vec![], Some(Icon::Updates));
-    let quit = vec![c("quit", "Quit Iris", crate::keys::command("Q"), None)];
+    rows_with_update(shortcut_taken, setup_complete, model_ready, None)
+}
+
+/// `SlipRows.build` with an optional morphed Updates command title (e.g. `"Get Iris 0.9.0…"`).
+/// Respects DESIGN.md Rule 2: rows are commands, never status notes.
+pub fn rows_with_update(shortcut_taken: bool, setup_complete: bool, model_ready: bool, update_label: Option<&str>) -> Vec<Vec<Command>> {
+    use std::borrow::Cow;
+    let c = |id, title: &'static str, keys: Vec<String>, key_prefix, icon| Command {
+        id,
+        title: Cow::Borrowed(title),
+        keys,
+        key_prefix,
+        icon,
+    };
+    let settings = c("settings", "Settings…", crate::keys::command(","), None, Some(Icon::General));
+    let update = Command {
+        id: "update",
+        title: match update_label {
+            Some(label) => Cow::Owned(label.to_string()),
+            None => Cow::Borrowed("Check for Updates…"),
+        },
+        keys: vec![],
+        key_prefix: None,
+        icon: Some(Icon::Updates),
+    };
+    let quit = vec![c("quit", "Quit Iris", crate::keys::command("Q"), None, None)];
     if !setup_complete {
-        return vec![vec![c("setup", "Finish setup…", vec![], Some(Icon::Tray))], vec![settings, update], quit];
+        return vec![vec![c("setup", "Finish setup…", vec![], None, Some(Icon::Tray))], vec![settings, update], quit];
     }
-    let mut check = vec![c("check", "Check text", open_keys(), Some(Icon::Tones))];
+    let open = open_trigger();
+    let mut check = vec![c("check", "Check text", crate::keys::trigger_caps(open), trigger_prefix(open), Some(Icon::Tones))];
     if shortcut_taken {
-        check.insert(0, c("shortcut", "Change shortcut…", vec![], Some(Icon::Shortcuts)));
+        check.insert(0, c("shortcut", "Change shortcut…", vec![], None, Some(Icon::Shortcuts)));
     }
-    check.push(c("quick", "Quick Fix", quick_keys().unwrap_or_default(), Some(Icon::Wand)));
-    let model = c("model", if model_ready { "Free model memory" } else { "Load model now" }, vec![], Some(Icon::Model));
-    vec![check, vec![model], vec![c("setup", "Setup…", vec![], Some(Icon::Tray)), settings, update], quit]
+    let (qk, qp) = match quick_trigger() {
+        Some(q) => (crate::keys::trigger_caps(q), trigger_prefix(q)),
+        None => (vec![], None),
+    };
+    check.push(c("quick", "Quick Fix", qk, qp, Some(Icon::Wand)));
+    let model = c("model", if model_ready { "Free model memory" } else { "Load model now" }, vec![], None, Some(Icon::Model));
+    vec![check, vec![model], vec![settings, update], quit]
 }
 
 pub fn shortcut_taken_line() -> String {
-    let sep = if crate::keys::is_mac() { "" } else { "+" };
-    format!("Another app uses {}, so it does nothing in Iris. Change it here.", open_keys().join(sep))
+    format!("Another app uses {}, so it does nothing in Iris. Change it here.", crate::keys::trigger_inline(open_trigger()))
 }
 
 impl Slip {
@@ -150,6 +216,8 @@ impl Slip {
             "Updating"
         } else if self.setup_line.is_some() {
             "Setting up"
+        } else if self.update_line.is_some() {
+            "Update needed"
         } else if self.problem_line.is_some() {
             "Something's off"
         } else {
@@ -160,7 +228,7 @@ impl Slip {
         if self.updating.is_some() {
             return None;
         }
-        self.setup_line.as_deref().or(self.problem_line.as_deref())
+        self.setup_line.as_deref().or(self.update_line.as_deref()).or(self.problem_line.as_deref())
     }
 }
 
@@ -170,35 +238,68 @@ pub struct Acts<'a> {
     pub press: &'a dyn Fn(&'static str) -> Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>,
 }
 
+/// Width needed by `s` so rows with longer Windows keycap chords (e.g. Ctrl+Alt+Shift+G)
+/// never clip or collide, while keeping macOS and default Windows slips at `WIDTH` (286 pt).
+pub fn width_for(s: &Slip) -> f32 {
+    let icon_room = if s.groups.iter().flatten().any(|c| c.icon.is_some()) { 30.0 } else { 0.0 };
+    let mut need = WIDTH;
+    for c in s.groups.iter().flatten() {
+        if c.keys.is_empty() {
+            continue;
+        }
+        let title_w = mono_w(&c.title, body().size, 0.0);
+        let prefix_w = c.key_prefix.map_or(0.0, |p| mono_w(p, caption().size, 0.0) + 3.0);
+        let caps_w: f32 = c.keys.iter().map(|k| (10.0 + k.chars().count() as f32 * 7.0).max(20.0)).sum();
+        let caps_gaps = 3.0 * c.keys.len().saturating_sub(1) as f32;
+        let row_w = 12.0 + 20.0 + icon_room + title_w + 24.0 + prefix_w + caps_w + caps_gaps;
+        if row_w > need {
+            need = row_w.ceil();
+        }
+    }
+    need
+}
+
 /// The slip at moment `t` (the Swift snapshots draw t = 1000).
 pub fn slip(s: &Slip, t: f64, scale: f32) -> Div {
     slip_live(s, t, None, scale)
 }
 
-/// The slip, its rows answering the pointer and clicks with `acts`.
+/// The slip, its rows answering the pointer and clicks with `acts` (top tail, centred).
 pub fn slip_live(s: &Slip, t: f64, acts: Option<&Acts>, scale: f32) -> Div {
-    let rule = || div().pl(z(10.0)).child(pen_rule(5, WIDTH - 20.0, over(hue::I12, 0.85, ink::PAPER), 1.2));
-    let mut body = div().flex().flex_col().w(z(WIDTH)).pt(z(12.0 + TAIL)).pb(z(8.0));
+    slip_live_with(s, t, acts, Tail::default(), scale)
+}
+
+/// The slip with an explicit tail edge and offset (top on macOS / top taskbar, bottom above a
+/// Windows taskbar, none beside a side taskbar).
+pub fn slip_live_with(s: &Slip, t: f64, acts: Option<&Acts>, tail: Tail, scale: f32) -> Div {
+    let w = width_for(s);
+    let rule = || div().pl(z(10.0)).child(pen_rule(5, w - 20.0, over(hue::I12, 0.85, ink::PAPER), 1.2));
+    let (pt, pb) = match tail.edge {
+        TailEdge::Top => (12.0 + TAIL, 8.0),
+        TailEdge::Bottom => (12.0, 8.0 + TAIL),
+        TailEdge::None => (12.0, 8.0),
+    };
+    let mut body = div().flex().flex_col().w(z(w)).pt(z(pt)).pb(z(pb));
     if let Some(page) = &s.page {
         let head = crate::page::header(scale);
         let head = match acts {
             Some(a) => div().id("back").role(Role::Button).aria_label("Back").on_click((a.press)("back")).child(head).into_any_element(),
             None => head.into_any_element(),
         };
-        body = body.child(head).child(rule()).child(crate::page::view_live(page, acts.map(|a| a.press), scale));
-        return paper(body, scale);
+        body = body.child(head).child(rule()).child(crate::page::view_live_w(page, acts.map(|a| a.press), w, scale));
+        return paper(body, w, tail, scale);
     }
-    body = body.child(header(s, t, scale)).child(rule());
+    body = body.child(header(s, w, t, scale)).child(rule());
     let icon_room = s.groups.iter().flatten().any(|c| c.icon.is_some());
     for (index, group) in s.groups.iter().enumerate() {
         if index > 0 {
-            body = body.child(div().pl(z(14.0)).py(z(3.0)).child(pen_rule(40 + index as i64, WIDTH - 28.0, over(hue::I12, 0.3, ink::PAPER), 1.0)));
+            body = body.child(div().pl(z(14.0)).py(z(3.0)).child(pen_rule(40 + index as i64, w - 28.0, over(hue::I12, 0.3, ink::PAPER), 1.0)));
         }
         let mut g = div().flex().flex_col().px(z(6.0));
         for command in group {
-            let r = slip_row(s, command, icon_room, scale);
+            let r = slip_row(s, command, w, icon_room, scale);
             let busy = s.busy.contains(&command.id);
-            let r = div().id(command.id).role(Role::MenuItem).aria_label(command.title).child(r);
+            let r = div().id(command.id).role(Role::MenuItem).aria_label(command.title.to_string()).child(r);
             g = g.child(match acts {
                 Some(a) if !busy => r.on_hover((a.hover)(command.id)).on_click((a.press)(command.id)).into_any_element(),
                 _ => r.into_any_element(),
@@ -206,34 +307,35 @@ pub fn slip_live(s: &Slip, t: f64, acts: Option<&Acts>, scale: f32) -> Div {
         }
         body = body.child(g);
     }
-    paper(body, scale)
+    paper(body, w, tail, scale)
 }
 
 /// The paper, its cut edge and shadow behind; its tooth over everything, printed at paint time
 /// for the size the slip came out.
-fn paper(body: Div, scale: f32) -> Div {
+fn paper(body: Div, slip_w: f32, tail: Tail, scale: f32) -> Div {
     // Reuse recent plates during opening spring zoom (`k != 1.0`) when height jitters by ±1–3 pt
     // due to child pixel rounding so spring frames don't multiply cached ~4 MB plates. Updated on
     // miss too so the very first opening spring (and state height changes) seed the reference.
     // Only the size is kept, and the plate is asked for again at it: through the print cache,
     // which records this window as using it, so its drops still reach this window's atlas.
     thread_local! {
-        static LAST_PAPER: std::cell::Cell<Option<(f32, f32, f32, bool)>> = const { std::cell::Cell::new(None) };
-        static LAST_GRAIN: std::cell::Cell<Option<(f32, f32, f32)>> = const { std::cell::Cell::new(None) };
+        static LAST_PAPER: std::cell::Cell<Option<(f32, f32, f32, bool, (u8, i32))>> = const { std::cell::Cell::new(None) };
+        static LAST_GRAIN: std::cell::Cell<Option<(f32, f32, f32, (u8, i32))>> = const { std::cell::Cell::new(None) };
     }
     let k = zoom();
     let solid = SOLID.with(|s| s.get());
+    let tk = tail.key();
     let back = canvas(|_, _, _| (), move |b, _, window, _| {
         let (w, h) = ((f32::from(b.size.width) / k).round(), (f32::from(b.size.height) / k).round());
         let (img, pad) = LAST_PAPER.with(|l| {
             if (k - 1.0).abs() > 1e-4
-                && let Some((lw, lh, ls, lsolid)) = l.get()
-                && (w - lw).abs() <= 3.0 && (h - lh).abs() <= 3.0 && ls == scale && lsolid == solid
+                && let Some((lw, lh, ls, lsolid, ltk)) = l.get()
+                && (w - lw).abs() <= 3.0 && (h - lh).abs() <= 3.0 && ls == scale && lsolid == solid && ltk == tk
             {
-                return note_paper(lw, lh, scale);
+                return note_paper(lw, lh, tail, scale);
             }
-            l.set(Some((w, h, scale, solid)));
-            note_paper(w, h, scale)
+            l.set(Some((w, h, scale, solid, tk)));
+            note_paper(w, h, tail, scale)
         });
         let p = gpui::px(pad * k);
         let at = gpui::Bounds { origin: gpui::point(b.origin.x - p, b.origin.y - p), size: gpui::size(b.size.width + p * 2.0, b.size.height + p * 2.0) };
@@ -243,32 +345,39 @@ fn paper(body: Div, scale: f32) -> Div {
         let (w, h) = ((f32::from(b.size.width) / k).round(), (f32::from(b.size.height) / k).round());
         let img = LAST_GRAIN.with(|l| {
             if (k - 1.0).abs() > 1e-4
-                && let Some((lw, lh, ls)) = l.get()
-                && (w - lw).abs() <= 3.0 && (h - lh).abs() <= 3.0 && ls == scale
+                && let Some((lw, lh, ls, ltk)) = l.get()
+                && (w - lw).abs() <= 3.0 && (h - lh).abs() <= 3.0 && ls == scale && ltk == tk
             {
-                return note_grain(lw, lh, scale);
+                return note_grain(lw, lh, tail, scale);
             }
-            l.set(Some((w, h, scale)));
-            note_grain(w, h, scale)
+            l.set(Some((w, h, scale, tk)));
+            note_grain(w, h, tail, scale)
         });
         let _ = window.paint_image(b, b, Default::default(), img, 0, false);
     }).absolute().top_0().left_0().size_full();
-    div().relative().w(z(WIDTH)).child(back).child(body).child(tooth)
+    div().relative().w(z(slip_w)).child(back).child(body).child(tooth)
 }
 
-fn slip_row(s: &Slip, c: &Command, icon_room: bool, scale: f32) -> AnyElement {
+fn slip_row(s: &Slip, c: &Command, slip_w: f32, icon_room: bool, scale: f32) -> AnyElement {
     let busy = s.busy.contains(&c.id);
     let lit = s.highlighted == Some(c.id) && !busy;
-    let w = WIDTH - 12.0;
+    let w = slip_w - 12.0;
     let mut r = div().flex().flex_row().w(z(w)).h(z(32.0)).px(z(10.0)).gap(z(8.0)).items_center();
     if let Some(icon) = c.icon {
         r = r.child(printed(22.0, 22.0, &icon.image_at(22.0, scale)));
     } else if icon_room {
         r = r.child(sized(22.0, 22.0));
     }
-    r = r.child(t(c.title, body(), if lit { hue::I12 } else { hue::I11 })).child(div().flex_grow_1().min_w(z(8.0)));
+    r = r.child(t(c.title.to_string(), body(), if lit { hue::I12 } else { hue::I11 })).child(div().flex_grow_1().min_w(z(8.0)));
     if !c.keys.is_empty() {
-        r = r.child(c.keys.iter().fold(div().flex().flex_row().gap(z(3.0)), |k, key| k.child(keycap(key, scale))));
+        let mut ks = div().flex().flex_row().gap(z(3.0)).items_center();
+        if let Some(prefix) = c.key_prefix {
+            ks = ks.child(t(prefix, caption(), hue::I10));
+        }
+        for key in &c.keys {
+            ks = ks.child(keycap(key, scale));
+        }
+        r = r.child(ks);
     }
     let mut e = sized(w, 32.0);
     if lit {
@@ -280,8 +389,8 @@ fn slip_row(s: &Slip, c: &Command, icon_room: bool, scale: f32) -> AnyElement {
 
 // MARK: - Header
 
-fn header(s: &Slip, t: f64, scale: f32) -> Div {
-    let band_w = WIDTH - 20.0;
+fn header(s: &Slip, slip_w: f32, t: f64, scale: f32) -> Div {
+    let band_w = slip_w - 20.0;
     let (logo, _, logo_h) = letters::iris_logo(22.0, scale);
     let stage = if s.updating.is_some() { Stage::Watering } else { s.setup_garden.unwrap_or(s.engine.stage()) };
     let progress = s.updating.unwrap_or(match s.engine { Engine::Downloading(f) => f, _ => 0.0 });
@@ -290,7 +399,7 @@ fn header(s: &Slip, t: f64, scale: f32) -> Div {
     let side = side / zoom();
     let pad = garden::PAD * GARDEN_SCALE;
     let band = sized(band_w, BAND_H + 12.0)
-        .child(at(div().id("status").role(Role::Label).aria_label(s.status_title()).child(printed(band_w, BAND_H, &status_band(s.status_title(), band_w, t, scale))), 0.0, 0.0))
+        .child(at(div().id("status").role(Role::Label).aria_label(s.status_title()).child(status_band_view(s.status_title(), band_w, t, scale)), 0.0, 0.0))
         .child(at(logo, 12.0, BAND_H - 12.0 - logo_h))
         .child(at(printed(side, side, &g), band_w - garden::SIZE * GARDEN_SCALE - pad, BAND_H + 16.0 - garden::SIZE * GARDEN_SCALE - pad));
     let mut h = div().flex().flex_col().pl(z(10.0)).pr(z(10.0)).pb(z(12.0)).gap(z(8.0)).child(band);
@@ -317,26 +426,80 @@ pub fn progress_track(f: f64, width: f32, scale: f32) -> Div {
         .child(at(t(format!("{}%", (f * 100.0) as i32), brush(17.0), ink::PINK_TEXT), w + 6.0, mid - line_box(17.0, BRUSH_LINE) / 2.0))
 }
 
-/// `StatusBand`: the sky plate, the status as a ghost word in paper along its bottom edge (a
-/// ticker when it's too long, caught at moment `t`), cut by hand.
-fn status_band(word: &str, w: f32, t: f64, scale: f32) -> Pixels {
+/// `StatusBand`: the sky plate, the status as a ghost word in paper along its bottom edge, cut by
+/// hand. When live (`t != 1000.0`), every status word scrolls smoothly left-to-right by translating
+/// a cached single-cycle tile on the GPU (zero per-frame CPU rasterization or texture upload); when
+/// frozen (snapshots, Reduce Motion, light mode at rest), it draws a single cached composite.
+pub(crate) fn status_band_view(word: &str, w: f32, t: f64, scale: f32) -> Div {
     let word = word.to_uppercase();
+    let live = (t - 1000.0).abs() > 1e-6;
+    if !live {
+        return sized(w, BAND_H).child(at(printed(w, BAND_H, &status_band_static(&word, w, t, scale)), 0.0, 0.0));
+    }
     let plate = Plate { w, h: BAND_H, scale };
-    // Only a ticker moves with the clock; a word that fits is printed once.
-    let ticker = advance(&FontRef::new(LONDRINA).unwrap(), &word, 72.0) > w - 8.0;
-    let key = if ticker { format!("band-{word}-{w}-{t:.3}") } else { format!("band-{word}-{w}") };
-    let make = || {
+    let sky = riso::cached(format!("slip-sky-{w}"), &plate, || {
+        let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, BAND_H).skia().unwrap());
+        riso::print_with(&plate, (120, 162, 220), 13, 1.0, 1.0, &clip, 1.0, |c| c)
+    });
+    let size = 72.0;
+    let font = FontRef::new(LONDRINA).unwrap();
+    let word_w = advance(&font, &word, size);
+    let (cycle, travelled, copies) = crate::parts::ticker_layout(w, word_w, size, t - 1000.0);
+    let pad = 2.0;
+    let tile_w = cycle + pad * 2.0;
+    let tile_plate = Plate { w: tile_w, h: BAND_H, scale };
+    let tile = riso::cached(format!("slip-ticker-{word}"), &tile_plate, || {
+        let m = font.metrics(Size::new(size), LocationRef::default());
+        let baseline = BAND_H + 20.0 + m.descent + 9.0;
+        let mut glyphs = Mask::new(tile_plate.px().0, tile_plate.px().1).unwrap();
+        let mut pen = Outline { b: PathBuilder::new(), x: pad, y: baseline };
+        draw_text(&font, &word, size, &mut pen);
+        let mut star_x = pad + word_w + size * 0.55 / 2.0;
+        if let Some(p) = pen.b.finish() {
+            let b = p.bounds();
+            star_x = (b.right() + b.left() + cycle) / 2.0;
+            glyphs.fill_path(&p, FillRule::Winding, true, tile_plate.transform());
+        }
+        star(&mut glyphs, &tile_plate, star_x, baseline - size * 0.33, size * 0.42 * 0.42);
+        let paper = ink::PAPER;
+        let mut rgba = Vec::with_capacity(glyphs.data().len() * 4);
+        for &g in glyphs.data() {
+            let a = (g as f32 * 0.32).round().clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[paper.0, paper.1, paper.2, a]);
+        }
+        rgba
+    });
+    let mut strip = div()
+        .absolute()
+        .left(z(1.0))
+        .top(z(1.0))
+        .w(z((w - 2.0).max(0.0)))
+        .h(z((BAND_H - 2.0).max(0.0)))
+        .overflow_hidden();
+    for k in 0..copies {
+        let x = travelled - cycle + k as f32 * cycle - pad - 1.0;
+        strip = strip.child(at(printed(tile_w, BAND_H, &tile), x, -1.0));
+    }
+    sized(w, BAND_H)
+        .child(at(printed(w, BAND_H, &sky), 0.0, 0.0))
+        .child(strip)
+}
+
+fn status_band_static(word: &str, w: f32, t: f64, scale: f32) -> Pixels {
+    let plate = Plate { w, h: BAND_H, scale };
+    let size = 72.0;
+    let font = FontRef::new(LONDRINA).unwrap();
+    let word_w = advance(&font, word, size);
+    let key = if word_w > w - 8.0 { format!("band-{word}-{w}-{t:.3}") } else { format!("band-{word}-{w}") };
+    riso::cached(key, &plate, || {
         let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, BAND_H).skia().unwrap());
         // `ScreenPlate`: the full screen (grid 1, specks 1), not printed ink's lighter touch.
         let mut out = riso::print_with(&plate, (120, 162, 220), 13, 1.0, 1.0, &clip, 1.0, |c| c);
         // The ghost word: paper at 32%, its box's bottom 20 points below the band's.
-        let size = 72.0;
-        let font = FontRef::new(LONDRINA).unwrap();
         let m = font.metrics(Size::new(size), LocationRef::default());
         // The box's bottom 20 points under the band's, its baseline a descent above it; SwiftUI sets
         // this face 9 points lower than its metrics say (measured against the Swift drawing).
         let baseline = BAND_H + 20.0 + m.descent + 9.0; // descent is negative
-        let word_w = advance(&font, &word, size);
         let mut glyphs = Mask::new(plate.px().0, plate.px().1).unwrap();
         let put = |glyphs: &mut Mask, s: &str, x: f32| {
             let mut pen = Outline { b: PathBuilder::new(), x, y: baseline };
@@ -346,14 +509,14 @@ fn status_band(word: &str, w: f32, t: f64, scale: f32) -> Pixels {
             }
         };
         if word_w <= w - 8.0 {
-            put(&mut glyphs, &word, -4.0);
+            put(&mut glyphs, word, -4.0);
         } else {
             let gap = size * 0.55;
             let cycle = word_w + gap;
             let travelled = (t as f32 % (cycle / 26.0)) * 26.0;
             let mut x = travelled - cycle;
             for _ in 0..3 {
-                put(&mut glyphs, &word, x);
+                put(&mut glyphs, word, x);
                 x += word_w;
                 star(&mut glyphs, &plate, x + gap / 2.0, baseline - size * 0.33, size * 0.42 * 0.42);
                 x += gap;
@@ -367,13 +530,7 @@ fn status_band(word: &str, w: f32, t: f64, scale: f32) -> Pixels {
             }
         }
         out
-    };
-    if ticker {
-        let (pw, ph) = plate.px();
-        riso::frame_image(pw, ph, make())
-    } else {
-        riso::cached(key, &plate, make)
-    }
+    })
 }
 
 /// "✻", the heavy teardrop-spoked star between ticker repeats.
@@ -456,19 +613,24 @@ fn draw_text(font: &FontRef, s: &str, size: f32, pen: &mut Outline) {
 
 // MARK: - The paper
 
-/// `NoteShape`: a hand-cut slip with a tail at the top pointing at the flower.
-fn note_shape(w: f32, h: f32, tail_offset: f32) -> Pen {
+/// `NoteShape`: a hand-cut slip with a tail at the top (macOS / top taskbar) or bottom
+/// (Windows taskbar) pointing at the flower, or plain on a side taskbar.
+fn note_shape(w: f32, h: f32, tail: Tail) -> Pen {
     let mut rng = Rng::new(17);
     let p1 = rng.f() * 6.3;
     let p2 = rng.f() * 6.3;
-    let (bx, by, bw, bh) = (0.0, TAIL, w, h - TAIL);
-    let cx = (bx + bw / 2.0 + tail_offset).clamp(bx + 22.0, bx + bw - 22.0);
+    let (bx, by, bw, bh) = match tail.edge {
+        TailEdge::Top => (0.0, TAIL, w, h - TAIL),
+        TailEdge::Bottom => (0.0, 0.0, w, h - TAIL),
+        TailEdge::None => (0.0, 0.0, w, h),
+    };
+    let cx = (bx + bw / 2.0 + tail.offset).clamp(bx + 22.0, bx + bw - 22.0);
     let wob = |d: f32| 0.9 * ((d * 0.045 + p1).sin() * 0.6 + (d * 0.13 + p2).sin() * 0.4);
     let mut pts = Vec::new();
     let mut d = 0.0f32;
     let mut x = bx + 3.0;
     while x < bx + bw - 3.0 {
-        if x > cx - 12.0 && x < cx + 12.0 {
+        if tail.edge == TailEdge::Top && x > cx - 12.0 && x < cx + 12.0 {
             pts.push([cx - 11.0, by]);
             pts.push([cx - 2.0, 1.5]);
             pts.push([cx + 1.5, 0.5]);
@@ -488,6 +650,14 @@ fn note_shape(w: f32, h: f32, tail_offset: f32) -> Pen {
     }
     x = bx + bw - 3.0;
     while x > bx + 3.0 {
+        if tail.edge == TailEdge::Bottom && x > cx - 12.0 && x < cx + 12.0 {
+            pts.push([cx + 11.0, by + bh]);
+            pts.push([cx + 1.5, h - 0.5]);
+            pts.push([cx - 2.0, h - 1.5]);
+            pts.push([cx - 11.0, by + bh]);
+            x = cx - 14.0;
+            continue;
+        }
         pts.push([x, by + bh + wob(d)]);
         x -= 7.0;
         d += 7.0;
@@ -550,14 +720,15 @@ fn box_pass(src: &[f32], out: &mut [f32], w: usize, h: usize, r: i32, rows: bool
 
 /// The slip's paper, `pad` points of room round it for the shadow: the shadow cut away under
 /// the note, the paper at 90% (the desktop shows through a little), the cut edge in a soft pen.
-fn note_paper(w: f32, h: f32, scale: f32) -> (Pixels, f32) {
+fn note_paper(w: f32, h: f32, tail: Tail, scale: f32) -> (Pixels, f32) {
     let pad = 40.0;
     let plate = Plate { w: w + 2.0 * pad, h: h + 2.0 * pad, scale };
     let opacity = if SOLID.with(|s| s.get()) { 1.0 } else { PAPER_OPACITY };
-    let px = riso::cached(format!("note-{w}-{h}-{opacity}"), &plate, || {
+    let (te, toff) = tail.key();
+    let px = riso::cached(format!("note-{w}-{h}-{opacity}-{te}-{toff}"), &plate, || {
         let (pw, ph) = plate.px();
         let (pwu, phu) = (pw as usize, ph as usize);
-        let shape = note_shape(w, h, 0.0);
+        let shape = note_shape(w, h, tail);
         let mask_at = |dx: f32, dy: f32, path: &Pen| {
             let mut m = Mask::new(pw, ph).unwrap();
             m.fill_path(&path.translated(pad + dx, pad + dy).skia().unwrap(), FillRule::Winding, true, plate.transform());
@@ -565,7 +736,7 @@ fn note_paper(w: f32, h: f32, scale: f32) -> (Pixels, f32) {
         };
         let note = mask_at(0.0, 0.0, &shape);
         // The drop shadow: the note pulled in 10 at the sides, dropped 9, blurred; and a contact line.
-        let narrow = note_shape(w - 20.0, h, 0.0);
+        let narrow = note_shape(w - 20.0, h, tail);
         let far = blur(&mask_at(10.0, 9.0, &narrow), pwu, phu, 9.0 * scale);
         let near = blur(&mask_at(0.0, 1.0, &shape), pwu, phu, 0.8 * scale);
         let mut edge = Mask::new(pw, ph).unwrap();
@@ -578,7 +749,17 @@ fn note_paper(w: f32, h: f32, scale: f32) -> (Pixels, f32) {
         line.stroke_path(&path, &paint, &tiny_skia::Stroke { width: 1.0, ..Default::default() }, plate.transform(), None);
         let mut out = vec![0u8; pwu * phu * 4];
         for i in 0..pwu * phu {
-            let shadow = (1.0 - (1.0 - far[i] * 0.2) * (1.0 - near[i] * 0.12)) * (1.0 - note[i]);
+            let mut shadow = (1.0 - (1.0 - far[i] * 0.2) * (1.0 - near[i] * 0.12)) * (1.0 - note[i]);
+            // Bottom-tailed slips sit right above the taskbar with zero bottom window padding
+            // so the window never steals clicks from tray icons; feather the drop shadow cleanly
+            // over the last 5 pt before the tail tip so there is never a hard clip line.
+            if tail.edge == TailEdge::Bottom {
+                let y_pt = (i / pwu) as f32 / scale - pad;
+                if y_pt > h - 5.0 {
+                    let f = ((h - y_pt) / 5.0).clamp(0.0, 1.0);
+                    shadow *= f * f * (3.0 - 2.0 * f);
+                }
+            }
             // Shadow (black), then paper at 90%, then the edge in ink at 18%, source-over.
             let mut c = [0.0f32; 3];
             let mut a = shadow;
@@ -601,17 +782,35 @@ fn note_paper(w: f32, h: f32, scale: f32) -> (Pixels, f32) {
 }
 
 /// The paper's tooth over the note, clipped to it.
-fn note_grain(w: f32, h: f32, scale: f32) -> Pixels {
+fn note_grain(w: f32, h: f32, tail: Tail, scale: f32) -> Pixels {
     let plate = Plate { w, h, scale };
-    riso::cached(format!("note-grain-{w}-{h}"), &plate, || {
+    let (te, toff) = tail.key();
+    riso::cached(format!("note-grain-{w}-{h}-{te}-{toff}"), &plate, || {
         let grain = riso::grain_rgba(w, h, scale, 0.22);
-        let clip = plate.fill(&note_shape(w, h, 0.0).skia().unwrap());
+        let clip = plate.fill(&note_shape(w, h, tail).skia().unwrap());
         let mut out = grain;
         for (c, m) in out.chunks_exact_mut(4).zip(clip.data()) {
             c[3] = ((c[3] as u32 * *m as u32 + 127) / 255) as u8;
         }
         out
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_row_only_shows_while_setup_is_incomplete() {
+        let incomplete: Vec<&str> = rows(false, false, false).into_iter().flatten().map(|c| c.id).collect();
+        assert!(incomplete.contains(&"setup"), "unfinished setup must surface Finish setup…");
+
+        let complete: Vec<&str> = rows(false, true, true).into_iter().flatten().map(|c| c.id).collect();
+        assert!(!complete.contains(&"setup"), "completed slip should not show Setup…");
+        assert!(complete.contains(&"settings"));
+        assert!(complete.contains(&"update"));
+        assert!(complete.contains(&"quit"));
+    }
 }
 
 

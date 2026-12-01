@@ -541,7 +541,7 @@ pub fn setup_preview(id: String) {
             quit_now(2, &format!("no setup state {id}"));
         };
         let (dx, dy) = crate::test_display().unwrap_or((0.0, 0.0));
-        let (w, h) = (crate::setup::WIDTH, 680.0);
+        let (w, h) = (crate::setup::WIDTH, crate::settings::TITLE_BAR + crate::setup::HEIGHT);
         let origin = point(px((dx + 960.0) as f32 - w / 2.0), px((dy + 540.0) as f32 - h / 2.0));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size: size(px(w), px(h)) })),

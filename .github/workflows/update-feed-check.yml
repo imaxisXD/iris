@@ -1,0 +1,97 @@
+# Daily health check for Iris's signed update feed (`policy.json` on the `updates` branch).
+# Verifies the Ed25519 signature against the compiled-in public policy keys, checks every
+# advertised platform target asset is reachable (and Windows manifests verify), and flags
+# invalid policy invariants (min_version > latest, blocked latest, URLs in copy).
+name: update-feed-check
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --disable-pip-version-check cryptography
+      - name: Verify live signed policy.json and release assets
+        run: |
+          python3 - <<'PY'
+          import base64, json, re, sys, urllib.error, urllib.request
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+          FEED_URL = "https://raw.githubusercontent.com/imaxisXD/iris/updates/policy.json"
+          DOWNLOADS = "https://github.com/imaxisXD/iris/releases/download/"
+          POLICY_DOMAIN = b"iris-update-policy-v1\n"
+          POLICY_KEYS = {
+              "policy-2026-a": "ee4de6e38606335f5ea6e50cc6a61a4cdad195691a110aeebf79ec29135eb756",
+              "policy-2026-b": "06578c2e39887224de8b0277bfaf48f0f367dee70760d9f4f72c431740be42bb",
+          }
+          WIN_KEYS = [
+              "ae33a43cf482523d05b7ea1a0098cf651c944a75f317aaf6b61a54501f9ce26e",
+              "89fe729fc6e8bf9edb745aae5bd5709eba2bc1495238c07c541562a61939df4a",
+          ]
+
+          try:
+              req = urllib.request.Request(FEED_URL, headers={"User-Agent": "iris-feed-check/1"})
+              raw = urllib.request.urlopen(req, timeout=15).read()
+          except urllib.error.HTTPError as e:
+              if e.code == 404:
+                  print("policy.json not published yet on updates branch (404) — skipping until first publish.")
+                  sys.exit(0)
+              raise
+
+          assert len(raw) <= 65536, f"policy.json too large: {len(raw)} bytes"
+          env = json.loads(raw)
+          sigs = env.get("sigs") or []
+          assert sigs, "policy envelope has no signatures"
+          verified_key = None
+          for s in sigs:
+              kid = s.get("key", "")
+              if kid in POLICY_KEYS:
+                  pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(POLICY_KEYS[kid]))
+                  try:
+                      pub.verify(base64.b64decode(s["sig"]), POLICY_DOMAIN + env["payload"].encode("ascii"))
+                      verified_key = kid
+                      break
+                  except Exception:
+                      continue
+          assert verified_key, "no valid policy signature matched compiled-in keys"
+          payload = json.loads(base64.b64decode(env["payload"]))
+          assert payload["v"] == 1 and payload["seq"] >= 1
+          print(f"✓ verified signed policy seq={payload['seq']} key={verified_key}")
+
+          for plat, entry in payload["platforms"].items():
+              latest = entry["latest"]
+              assert latest not in entry.get("blocked", []), f"{plat}: latest {latest} is blocked"
+              for text in [entry.get("why") or "", *entry.get("notes", [])]:
+                  assert not re.search(r"(https?://|www\.|://)", text, re.I), f"URL in policy copy: {text!r}"
+              if plat == "macos-arm64":
+                  url = f"{DOWNLOADS}v{latest}/Iris.zip"
+                  r = urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=20)
+                  assert r.status == 200 and int(r.headers.get("Content-Length", "0")) > 1_000_000
+                  print(f"  ✓ macOS asset reachable: {url}")
+              elif plat == "windows-x64":
+                  exe = f"{DOWNLOADS}v{latest}/Iris-Setup-x64.exe"
+                  r = urllib.request.urlopen(urllib.request.Request(exe, method="HEAD"), timeout=20)
+                  assert r.status == 200 and int(r.headers.get("Content-Length", "0")) > 1_000_000
+                  man = urllib.request.urlopen(f"{DOWNLOADS}v{latest}/Iris-Setup-x64.manifest", timeout=20).read()
+                  sig = urllib.request.urlopen(f"{DOWNLOADS}v{latest}/Iris-Setup-x64.manifest.sig", timeout=20).read()
+                  ok = False
+                  for k in WIN_KEYS:
+                      try:
+                          Ed25519PublicKey.from_public_bytes(bytes.fromhex(k)).verify(sig, man)
+                          ok = True
+                          break
+                      except Exception:
+                          pass
+                  assert ok, "Windows manifest signature invalid"
+                  print(f"  ✓ Windows installer + manifest verified: {exe}")
+          PY

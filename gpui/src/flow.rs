@@ -19,10 +19,19 @@ thread_local! {
     static QUICK_FIXING: Cell<bool> = const { Cell::new(false) };
 }
 
+/// True while a text capture or Quick Fix (including its clipboard paste lease) is in flight.
+pub fn is_busy() -> bool {
+    CAPTURING.with(|c| c.get()) || QUICK_FIXING.with(|q| q.get())
+}
+
 /// The open shortcut: the panel for the text box you're in (`target`, under test: the app a
 /// test named). Pressed again while the panel is open, it puts the panel away.
 pub fn open_panel(target: Option<i32>, cx: &mut App) {
     crate::live::pressed();
+    if crate::update_gate::is_open() {
+        crate::update_gate::close(cx);
+        return;
+    }
     if let Some(h) = live::open_panel()
         && h.update(cx, |v, window, cx| v.key("escape", window, cx)).unwrap_or(false)
     {
@@ -33,6 +42,23 @@ pub fn open_panel(target: Option<i32>, cx: &mut App) {
     if !crate::live_setup::can_check(cx) {
         return crate::live_setup::show(cx);
     }
+    // Hard update active: re-check briefly (1.5 s) so a retracted flip clears immediately, then
+    // show the non-activating paper-slip gate (with "Use anyway" when offline/unreplaceable).
+    if matches!(crate::update_watch::gate_policy(cx), crate::update_policy::GatePolicy::Block { .. }) {
+        crate::update_watch::pre_gate_recheck(cx, move |_verdict, posture, cx| {
+            if matches!(posture.gate, crate::update_policy::GatePolicy::Block { .. }) {
+                let bypass = std::rc::Rc::new(move |cx: &mut App| open_panel_unchecked(target, cx));
+                crate::update_gate::open(Some(bypass), cx);
+            } else {
+                open_panel_unchecked(target, cx);
+            }
+        });
+        return;
+    }
+    open_panel_unchecked(target, cx);
+}
+
+fn open_panel_unchecked(target: Option<i32>, cx: &mut App) {
     prewarm(target, false, cx);
     capture(target, cx, |captured, cx| show(captured, None, cx));
 }
@@ -44,6 +70,22 @@ pub fn quick_fix(target: Option<i32>, cx: &mut App) {
     if !crate::live_setup::can_check(cx) {
         return crate::live_setup::show(cx);
     }
+    // Quick Fix's default trigger (tap Control twice) can fire accidentally: show a concise paper
+    // note by the text rather than popping a larger gate sheet.
+    if matches!(crate::update_watch::gate_policy(cx), crate::update_policy::GatePolicy::Block { .. }) {
+        crate::update_watch::pre_gate_recheck(cx, move |_verdict, posture, cx| {
+            if matches!(posture.gate, crate::update_policy::GatePolicy::Block { .. }) {
+                crate::update_gate::show_quick_fix_notice(cx);
+            } else {
+                quick_fix_unchecked(target, cx);
+            }
+        });
+        return;
+    }
+    quick_fix_unchecked(target, cx);
+}
+
+fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
     prewarm(target, true, cx);
     if QUICK_FIXING.with(|q| q.replace(true)) {
         return;
@@ -144,6 +186,7 @@ pub fn replace_and_say(captured: Captured, text: String, keep: Vec<(String, Stri
                 Said::Fixed(n) => Message::fixed(n, undo),
             };
             notes_live::show(m, Some("undo"), frame, cx);
+            crate::update_watch::on_replace_finished(cx);
         } else {
             notes_live::show(Message::copied(), None, None, cx);
         }
@@ -270,9 +313,7 @@ fn explain(e: CaptureError, cx: &mut App) {
         }
         CaptureError::SecureField => notes_live::show(Message::password(), None, None, cx),
         CaptureError::NothingToCheck => {
-            let keys = crate::app::shortcut_caps(crate::app::settings().open_shortcut);
-            let caps: Vec<&str> = keys.iter().map(String::as_str).collect();
-            notes_live::show(Message::nothing_to_read(&caps), None, None, cx)
+            notes_live::show(Message::nothing_to_read_trigger(crate::app::settings().open_shortcut), None, None, cx)
         }
     }
 }

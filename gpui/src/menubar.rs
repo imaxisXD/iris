@@ -60,6 +60,50 @@ pub fn png(dark: bool, scale: f32) -> Vec<u8> {
     pm.encode_png().unwrap()
 }
 
+/// The same 18pt crayon flower mark as a cached GPUI `Img` for setup's mini menu bar.
+/// When `hollow` is true (during the Try act), petals draw as crisp ink outlines waiting for the first fix.
+pub fn mark_img(hollow: bool, scale: f32) -> crate::riso::Img {
+    let side = 18.0;
+    let plate = crate::riso::Plate { w: side, h: side, scale };
+    crate::riso::cached(format!("menubar-mark-{}", if hollow { "hollow" } else { "solid" }), &plate, || {
+        let (pw, ph) = plate.px();
+        let mut pm = Pixmap::new(pw, ph).unwrap();
+        let t = plate.transform();
+        let mut ink = Paint::default();
+        ink.set_color_rgba8(42, 26, 22, 235);
+        ink.anti_alias = true;
+        let pen = |w: f32| Stroke { width: w, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+        if hollow {
+            for p in PLATES {
+                pm.stroke_path(&smooth(p, true), &ink, &pen(0.95), t, None);
+            }
+        } else {
+            let mut pink = Paint::default();
+            pink.set_color_rgba8(240, 134, 176, 255);
+            pink.anti_alias = true;
+            for p in PLATES {
+                pm.fill_path(&smooth(p, true), &pink, FillRule::Winding, t.pre_translate(-0.8, -0.6), None);
+            }
+            for h in HATCHES {
+                pm.stroke_path(&smooth(h, false), &ink, &pen(0.75), t, None);
+            }
+        }
+        pm.stroke_path(&smooth(STEM, false), &ink, &pen(1.25), t, None);
+        pm.stroke_path(&smooth(LEAF, false), &ink, &pen(1.05), t, None);
+        // tiny-skia pixmap is premultiplied RGBA; convert to straight RGBA for riso::cached.
+        let mut out = pm.take();
+        for px in out.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            if a > 0 && a < 255 {
+                px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+                px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+                px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+        out
+    })
+}
+
 /// Where the flower was when it was clicked: its frame in screen points, top-left origin.
 pub type Clicked = Box<dyn Fn([f64; 4]) + 'static>;
 
@@ -107,14 +151,34 @@ mod mac {
         ITEM.with(|i| {
             let item = i.borrow();
             let (item, _) = item.as_ref()?;
+            if !item.isVisible() {
+                return None;
+            }
             let mtm = MainThreadMarker::new()?;
             let button = item.button(mtm)?;
             let window = button.window()?;
             let f = window.frame();
+            if f.size.width <= 0.0 || f.size.height <= 0.0 {
+                return None;
+            }
             // Screen points have their origin bottom-left of the first screen; flip.
             let top = NSScreen::screens(mtm).firstObject().map_or(0.0, |s| s.frame().size.height);
             Some([f.origin.x, top - f.origin.y - f.size.height, f.size.width, f.size.height])
         })
+    }
+
+    /// Shows or hides the flower in the menu bar without losing its user-dragged position.
+    pub fn set_visible(visible: bool) {
+        ITEM.with(|i| {
+            if let Some((item, _)) = i.borrow().as_ref() {
+                item.setVisible(visible);
+            }
+        });
+    }
+
+    /// Whether the flower is currently visible in the menu bar.
+    pub fn is_visible() -> bool {
+        ITEM.with(|i| i.borrow().as_ref().is_some_and(|(item, _)| item.isVisible()))
     }
 
     /// Puts the flower in the menu bar; `on_click` hears where it is each time it's clicked.
@@ -163,7 +227,7 @@ mod mac {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::install;
+pub use mac::{install, is_visible, set_visible};
 
 /// The frame to hang the slip from when it's opened without a click on the flower: the test
 /// display's (`IRIS_SLIP_ANCHOR=x,y,w,h`), or the flower's own.
@@ -213,3 +277,12 @@ pub fn pointer() -> (f64, f64) {
 /// Elsewhere the tray is Rune's (`rune::Tray`); not wired in this trial yet.
 #[cfg(not(target_os = "macos"))]
 pub fn install(_on_click: Clicked) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_visible(_visible: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn is_visible() -> bool {
+    false
+}

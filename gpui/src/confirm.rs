@@ -139,7 +139,7 @@ pub fn layer<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> AnyElement
     };
     let rise = if leaving.is_none() && !reduce { 16.0 * (1.0 - k) } else { 0.0 };
     let settled = leaving.is_none() && now.duration_since(since).as_secs_f32() >= ENTER * slow;
-    let l = Live { anim: anim.clone(), view: Some(cx.entity().downgrade().into()), now, reduce_motion: reduce, mouse: Some(window.mouse_position()) };
+    let l = Live { anim: anim.clone(), view: Some(cx.entity().downgrade().into()), now, reduce_motion: reduce, mouse: Some(window.mouse_position()), scale: window.scale_factor() };
     anim.borrow_mut().moving = false;
     let card = live::with(l.clone(), || card(&req, window.scale_factor()));
     if !settled || anim.borrow().moving {
@@ -175,7 +175,7 @@ fn card(req: &Request, scale: f32) -> Div {
     let band = column().w(z(WIDTH)).pt(z(20.0)).px(z(20.0)).pb(z(16.0)).gap(z(6.0))
         .child(words(&req.title, brush(25.0), title_ink, inner).id("confirm-title").role(Role::Heading).aria_label(req.title.clone()))
         .child(words(&req.message, body(), hue::I11, inner));
-    let cancel = controls::secondary("Cancel", false, 32.0, true, live::act(|window, _| dismiss(window)))
+    let cancel = controls::secondary("Cancel", false, 32.0, true, scale, live::act(|window, _| dismiss(window)))
         .map(|b| b.0).unwrap_or_else(|| div().into_any_element());
     let confirm = if req.destructive {
         destructive(&req.confirm_title, scale)

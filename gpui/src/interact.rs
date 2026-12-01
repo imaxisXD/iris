@@ -329,6 +329,8 @@ pub struct Live {
     pub reduce_motion: bool,
     /// Where the pointer is in the window, as this frame is built (none: not known).
     pub mouse: Option<Point<Pixels>>,
+    /// The window's display scale factor (2.0 on Retina, 1.0 on standard displays).
+    pub scale: f32,
 }
 
 thread_local! {
@@ -356,7 +358,12 @@ pub fn with<R>(live: Live, f: impl FnOnce() -> R) -> R {
 impl Live {
     /// A dispatcher for a picture drawn once (the component sheet): nothing moves.
     pub fn still() -> Live {
-        Live { anim: Rc::new(RefCell::new(Anim::default())), view: None, now: Instant::now(), reduce_motion: false, mouse: None }
+        Self::still_at(2.0)
+    }
+
+    /// A dispatcher for a picture drawn once at a specific display scale factor.
+    pub fn still_at(scale: f32) -> Live {
+        Live { anim: Rc::new(RefCell::new(Anim::default())), view: None, now: Instant::now(), reduce_motion: false, mouse: None, scale }
     }
 
     /// The state `id` draws in: forced, else as the pointer and keyboard have it. `presses`:
@@ -704,7 +711,7 @@ mod tests {
         use std::rc::Rc;
         let t0 = Instant::now();
         let anim = Rc::new(RefCell::new(Anim::default()));
-        let make = |now| super::Live { anim: anim.clone(), view: None, now, reduce_motion: false, mouse: None };
+        let make = |now| super::Live { anim: anim.clone(), view: None, now, reduce_motion: false, mouse: None, scale: 2.0 };
 
         // First sight starts at rest.
         assert_eq!(make(t0).flight_elapsed("tabs", 1, 0.21), (1, 1, 0.21));
@@ -757,7 +764,7 @@ pub fn build<V: 'static, R>(anim: &Rc<RefCell<Anim>>, reduce_motion: bool, windo
         a.frame_id = a.frame_id.wrapping_add(1);
         a.moving = false;
     }
-    let live = Live { anim: anim.clone(), view: Some(view), now: Instant::now(), reduce_motion, mouse: Some(window.mouse_position()) };
+    let live = Live { anim: anim.clone(), view: Some(view), now: Instant::now(), reduce_motion, mouse: Some(window.mouse_position()), scale: window.scale_factor() };
     let out = with(live, f);
     if anim.borrow().moving {
         window.request_animation_frame();

@@ -24,16 +24,17 @@ pub struct SettingsView {
     rail_scroll: ScrollHandle,
     last_max_scroll: Rc<Cell<f32>>,
     focus: FocusHandle,
-    fields: [Entity<TextField>; 4],
+    fields: [Entity<TextField>; 5],
     /// The recorders' keyboard: where keys go while one listens.
     keys: [FocusHandle; 2],
 }
 
-/// What the window keeps between frames that isn't saved: the recorder listening, the Delete
-/// under the pointer, the update check's answer.
+/// What the window keeps between frames that isn't saved: the recorder listening, Try Bench's
+/// live practice state, the Delete under the pointer, the update check's answer.
 #[derive(Default)]
 pub struct Moment {
     pub recording: Option<crate::pages::shortcuts::Recording>,
+    pub bench: crate::pages::shortcuts::BenchState,
     pub crossing: Option<String>,
     pub update_check: Option<crate::pages::updates::Check>,
     /// The version whose notes Updates shows (none: the newest).
@@ -49,7 +50,9 @@ thread_local! {
 impl SettingsView {
     pub fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> SettingsView {
         crate::text_field::init(cx);
-        let fields: [Entity<TextField>; 4] = std::array::from_fn(|_| TextField::new(cx));
+        let fields: [Entity<TextField>; 5] = std::array::from_fn(|_| TextField::new(cx));
+        // Try Bench's practice box starts with the short practice typo.
+        fields[4].update(cx, |f, cx| f.set(crate::pages::shortcuts::BENCH_DRAFT, cx));
         // What's typed decides what the page shows (Add lights up): draw again as it changes.
         for f in &fields {
             cx.observe(f, |_, _, cx| cx.notify()).detach();
@@ -63,6 +66,24 @@ impl SettingsView {
                 cx.notify();
             }).detach();
         }
+        // Route real shortcuts into Try Bench while Settings is frontmost on Shortcuts and not recording.
+        let bench_field = fields[4].clone();
+        let me = cx.entity().downgrade();
+        crate::hotkey::set_stage_router(Some(Box::new(move |action, cx| {
+            let active_win = WINDOW.with(|w| *w.borrow());
+            let Some(h) = active_win else { return false };
+            let is_front = h.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false);
+            if !is_front {
+                return false;
+            }
+            let on_shortcuts = me.read_with(cx, |v, _| v.page == Page::Shortcuts).unwrap_or(false);
+            if !on_shortcuts || crate::pages::shortcuts::is_recording() {
+                return false;
+            }
+            crate::pages::shortcuts::trigger_bench(action, Some(&bench_field), cx);
+            let _ = me.update(cx, |_, cx| cx.notify());
+            true
+        })));
         // About starts playing again, its phrases at their first catch.
         crate::pages::about::reset();
         let reduce_motion = crate::live_slip::reduce_motion();
@@ -120,9 +141,10 @@ impl SettingsView {
 
 impl Drop for SettingsView {
     fn drop(&mut self) {
-        // Ensure global shortcuts are restored if Settings closes while a recorder is active,
+        // Ensure global shortcuts are restored and stage router cleared if Settings closes,
         // and stop the About meadow painter thread / release its buffers.
         crate::pages::shortcuts::stop(None);
+        crate::hotkey::set_stage_router(None);
         crate::pages::about::shutdown();
     }
 }
@@ -153,11 +175,18 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
     // About and Updates draw every frame while they move.
     v.open_at_login = page == Page::General && crate::login_item::enabled();
     v.login_problem = crate::login_item::problem();
+    v.hide_menu_bar_icon = s.hide_menu_bar_icon;
     let landed = |i: usize| notes::landed(NOTES[i]);
     let quiet = reduce_motion || s.light_mode_active();
     let (i, t) = anim.demo.playing(Instant::now(), notes::LENGTH, NOTES.len(), if quiet { Some(&landed) } else { None });
     v.demo = Some((NOTES[i], t));
-    v.demo_keys = crate::tones::caps(s.quick_fix_shortcut.unwrap_or(s.open_shortcut));
+    let demo_trig = s.quick_fix_shortcut.unwrap_or(s.open_shortcut);
+    v.demo_keys = crate::tones::trigger_caps(demo_trig);
+    v.demo_gesture = match demo_trig {
+        crate::store::Trigger::Keys(_) => notes::DemoGesture::Keys,
+        crate::store::Trigger::TapTwice(_) => notes::DemoGesture::TapTwice,
+        crate::store::Trigger::Hold(_) => notes::DemoGesture::Hold,
+    };
     v.open_shortcut = s.open_shortcut;
     v.quick_fix = s.quick_fix_shortcut;
     v.tones = settings::tone_rows(&s);
@@ -168,11 +197,25 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
     v.idle_minutes = s.idle_minutes;
     v.load_at_launch = s.load_at_launch;
     v.light_mode = s.light_mode_active();
+    v.auto_check_updates = s.auto_check_updates;
+    v.install_phase = Some(crate::update_install::phase(cx));
+    v.last_install_error = crate::update_watch::last_install_error(cx);
     MOMENT.with(|m| {
         let m = m.borrow();
         v.recording = m.recording.clone();
-        // Check for Updates, as the app's one check has it (the slip shows the same).
-        v.update_check = m.update_check.or_else(|| Some(crate::pages::updates::from_phase(&crate::updater::phase(cx))));
+        v.bench = m.bench.clone();
+        // Check for Updates, as the app's one check has it (or a known background verdict when idle).
+        v.update_check = m.update_check.or_else(|| {
+            let phase = crate::updater::phase(cx);
+            if matches!(phase, crate::updater::Phase::Idle)
+                && let Some(st) = crate::updater::Status::from_verdict(&crate::update_watch::verdict(cx))
+                && !matches!(st, crate::updater::Status::UpToDate)
+            {
+                Some(crate::pages::updates::from_watch_status(st))
+            } else {
+                Some(crate::pages::updates::from_phase(&phase))
+            }
+        });
         let dynamic_rec = crate::model_compare::recommended(crate::model_compare::mac_memory_gb());
         v.model = brain.map(|b| crate::pages::model::Live {
             engine: b.engine.clone(),
@@ -193,8 +236,10 @@ impl Render for SettingsView {
         crate::pages::about::let_go(window);
         // A page turned to starts at rest: nothing on it replays.
         if self.shown != self.page {
-            // A recorder on the page left stops listening (Swift's `onDisappear`).
+            // A recorder on the page left stops listening (Swift's `onDisappear`), and any open
+            // dropdown closes so it never lingers on the next page.
             crate::pages::shortcuts::stop(None);
+            crate::menu_panel::close_now(window, cx);
             self.anim.borrow_mut().reset();
             crate::pages::about::reset();
             self.scroll.set_offset(point(px(0.0), px(0.0)));
@@ -212,13 +257,13 @@ impl Render for SettingsView {
         let garden_t = if self.reduce_motion || crate::driven::on() || (light && !model_working) {
             1000.0
         } else {
-            1000.0 + self.start.elapsed().as_secs_f64()
+            1000.001 + self.start.elapsed().as_secs_f64()
         };
         self.values = values(&self.anim.borrow(), self.reduce_motion, self.page, garden_t, cx);
         let t_values = began.elapsed().as_secs_f64() * 1000.0;
-        let [word, tone_name, tone_how, rule] = &self.fields;
+        let [word, tone_name, tone_how, rule, bench] = &self.fields;
         let field = |e: &Entity<TextField>| Field::of(e, window, cx);
-        self.values.fields = Some(Fields { keys: self.keys.clone(), word: field(word), tone_name: field(tone_name), tone_how: field(tone_how), rule: field(rule) });
+        self.values.fields = Some(Fields { keys: self.keys.clone(), bench: field(bench), word: field(word), tone_name: field(tone_name), tone_how: field(tone_how), rule: field(rule) });
         let entity = cx.entity();
         let press = move |p: Page| -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App)> {
             let e = entity.clone();
@@ -235,8 +280,10 @@ impl Render for SettingsView {
             settings::window_live(page_, values, &turn, viewport, Some(scroll), Some(rail_scroll), &Ctx { scale })
         });
         let t_build = began.elapsed().as_secs_f64() * 1000.0;
-        // The note demo plays: draw the next frame too (held still under Reduce Motion or light mode).
-        if self.page == Page::General && !self.reduce_motion && !light {
+        // The note demo plays; Try Bench's flower animates while blooming/stamping (held still under Reduce Motion or light mode).
+        if (self.page == Page::General && !self.reduce_motion && !light)
+            || (self.page == Page::Shortcuts && !self.reduce_motion && !light && self.values.bench.flower_active())
+        {
             window.request_animation_frame();
         }
         // After layout, refresh once if the scroll travel changed (first frame, page turn, or
@@ -257,16 +304,38 @@ impl Render for SettingsView {
         let scroll_step = (viewport.1 - settings::TITLE_BAR).max(160.0);
         div().size_full().track_focus(&self.focus)
             .on_key_down(cx.listener(move |v, e: &KeyDownEvent, window, cx| {
+                let k = &e.keystroke;
+                let cmd = if cfg!(target_os = "macos") { k.modifiers.platform } else { k.modifiers.control };
+                if cmd && !k.modifiers.alt && !crate::pages::shortcuts::is_recording() {
+                    match k.key.as_str() {
+                        "q" => {
+                            cx.quit();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "w" => {
+                            window.remove_window();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let typing = v.fields.iter().any(|f| f.read(cx).focus_handle().is_focused(window))
                     || v.keys.iter().any(|k| k.is_focused(window));
-                if typing || e.keystroke.modifiers.platform || e.keystroke.modifiers.control || e.keystroke.modifiers.alt {
+                if typing || crate::menu_panel::is_up(window) || k.modifiers.platform || k.modifiers.control || k.modifiers.alt {
                     return;
                 }
-                if crate::settings_kit::scroll_key(e.keystroke.key.as_str(), &v.scroll, scroll_step) {
+                if crate::settings_kit::scroll_key(k.key.as_str(), &v.scroll, scroll_step) {
                     cx.notify();
                 }
             }))
-            .child(page).children(crate::windows_chrome(scale, window.is_maximized())).child(crate::confirm::layer(window, cx)).child(sync_scroll).children(trace)
+            .child(page)
+            .children(crate::windows_chrome(scale, window.is_maximized()))
+            .child(crate::menu_panel::layer(window, cx))
+            .child(crate::confirm::layer(window, cx))
+            .child(sync_scroll)
+            .children(trace)
     }
 }
 
@@ -295,10 +364,13 @@ pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) -> Option<W
         crate::color_managed(window);
         cx.new(|cx| {
             // Back to Settings: Open at login may have changed in System Settings meanwhile.
+            // Leaving Settings closes any open dropdown slip.
             cx.observe_window_activation(window, |_, window, cx| {
                 if window.is_window_active() {
                     crate::login_item::forget();
                     cx.notify();
+                } else {
+                    crate::menu_panel::close_now(window, cx);
                 }
             }).detach();
             // The model's state, as the brain tells it, redraws the page; so does the update check.
@@ -307,6 +379,10 @@ pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) -> Option<W
             }
             let st = crate::updater::state(cx);
             cx.observe(&st, |_, _, cx| cx.notify()).detach();
+            let watch = crate::update_watch::state(cx);
+            cx.observe(&watch, |_, _, cx| cx.notify()).detach();
+            let inst = crate::update_install::state(cx);
+            cx.observe(&inst, |_, _, cx| cx.notify()).detach();
             SettingsView::new(page, window, cx)
         })
     }).ok();
@@ -334,6 +410,50 @@ pub fn type_text(text: &str, cx: &mut App) -> bool {
             took &= window.dispatch_keystroke(k, cx);
         }
         took
+    }).unwrap_or(false)
+}
+
+/// Refreshes the open Settings window (called by Try Bench's local modifier/gesture monitor).
+pub fn notify(cx: &mut App) {
+    let Some(h) = WINDOW.with(|w| *w.borrow()) else { return };
+    let _ = h.update(cx, |_, _, cx| cx.notify());
+}
+
+/// Drives Try Bench from the control socket / verify harness (`bench open|quick|replace|reset|tap-twice|hold|listen-open|listen-quick|error`).
+pub fn bench_command(arg: &str, cx: &mut App) -> bool {
+    let Some(h) = WINDOW.with(|w| *w.borrow()) else { return false };
+    h.update(cx, |v, window, cx| {
+        let bench_field = v.fields[4].clone();
+        match arg {
+            "open" => crate::pages::shortcuts::trigger_bench(crate::hotkey::Action::Open, Some(&bench_field), cx),
+            "quick" => crate::pages::shortcuts::trigger_bench(crate::hotkey::Action::QuickFix, Some(&bench_field), cx),
+            "replace" => crate::pages::shortcuts::replace_bench(Some(&bench_field), cx),
+            "reset" => crate::pages::shortcuts::reset_bench(Some(&bench_field), cx),
+            "listen-open" => crate::pages::shortcuts::start_for_test(1, &v.keys[0], window, cx),
+            "listen-quick" => crate::pages::shortcuts::start_for_test(2, &v.keys[1], window, cx),
+            "stop-listen" => crate::pages::shortcuts::stop(None),
+            "tap-twice" => {
+                crate::pages::shortcuts::save_trigger(1, Some(crate::store::Trigger::TapTwice(crate::keys::easy_tap_twice())));
+                crate::pages::shortcuts::stop(None);
+            }
+            "hold" => {
+                crate::pages::shortcuts::save_trigger(1, Some(crate::store::Trigger::Hold(crate::keys::easy_tap_twice())));
+                crate::pages::shortcuts::stop(None);
+            }
+            "restore" => {
+                let d = crate::store::Settings::default();
+                crate::app::change(|s| {
+                    s.open_shortcut = d.open_shortcut;
+                    s.quick_fix_shortcut = d.quick_fix_shortcut;
+                });
+                crate::pages::shortcuts::stop(None);
+                crate::pages::shortcuts::reset_bench(Some(&bench_field), cx);
+                crate::hotkey::refresh();
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
     }).unwrap_or(false)
 }
 

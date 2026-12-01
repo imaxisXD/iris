@@ -10,7 +10,7 @@ use gpui::{Div, InteractiveElement, ParentElement, Role, StatefulInteractiveElem
 
 use crate::controls::{self as c, Button};
 use crate::interact::act;
-use crate::native_menu::{Item, Picture};
+use crate::menu_panel::{Item, Picture};
 use crate::riso::hue;
 use crate::store::AppRef;
 
@@ -43,24 +43,24 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         }
         table
     };
-    let (off, off_w) = c::menu_button(&Button::secondary("Turn off in an app").icon("plus"), s, app_items, |i, _| {
-        if let Some((bundle, name)) = picked_app(i) {
+    let (off, off_w) = c::menu_button(&Button::secondary("Turn off in an app").icon("plus"), s, app_items, |i, cx| {
+        pick_app(i, cx, |bundle, name| {
             crate::app::change(|s| {
                 if !s.excluded_apps.iter().any(|a| a.bundle_id == bundle) {
                     s.excluded_apps.push(AppRef { bundle_id: bundle.clone(), name: name.clone() });
                 }
             });
-        }
+        });
     });
-    let (pick, pick_w) = c::menu_button(&Button::secondary("Pick an app").icon("plus"), s, app_items, |i, _| {
-        if let Some((bundle, _)) = picked_app(i) {
+    let (pick, pick_w) = c::menu_button(&Button::secondary("Pick an app").icon("plus"), s, app_items, |i, cx| {
+        pick_app(i, cx, |bundle, _| {
             crate::tones::change(|l| {
                 if !l.per_app.iter().any(|(b, _)| *b == bundle) {
                     l.per_app.push((bundle.clone(), "fix".into()));
                     l.per_app.sort();
                 }
             });
-        }
+        });
     });
     vec![
         section_wrapped(1, "Turned off in", Some("Iris won't read text in these apps. Password managers are on the list from the start."),
@@ -74,7 +74,7 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
 /// Choose another app… (`AppsPage.appItems`).
 fn app_items() -> Vec<Item> {
     let mut items: Vec<Item> = installed_apps().iter().map(|(_, name, path)| Item { title: name.clone(), picture: Picture::App(path.clone()) }).collect();
-    items.push(Item { title: "Choose another app…".into(), picture: Picture::Png(apps_icon_png()) });
+    items.push(Item { title: "Choose another app…".into(), picture: Picture::AppsIcon });
     items
 }
 
@@ -92,22 +92,21 @@ fn installed_apps() -> std::rc::Rc<Vec<(String, String, String)>> {
     })
 }
 
-/// What the menu's `i`th item names: (bundle ID, name); the last opens the Mac's file panel.
-fn picked_app(i: usize) -> Option<(String, String)> {
+/// Applies the `i`th item in the app menu; the last row opens the OS file dialog outside any
+/// GPUI event handler borrow so modal panels never re-enter `App`.
+fn pick_app(i: usize, cx: &mut gpui::App, apply: impl Fn(String, String) + 'static) {
     let apps = installed_apps();
-    match apps.get(i) {
-        Some((id, name, _)) => Some((id.clone(), name.clone())),
-        None => crate::native_menu::choose_app(),
+    if let Some((id, name, _)) = apps.get(i) {
+        apply(id.clone(), name.clone());
+        return;
     }
-}
-
-/// `RisoIcon.apps` as a PNG, for the menu's last item.
-fn apps_icon_png() -> Vec<u8> {
-    let rgba = faded_apps_icon(44);
-    let mut out = Vec::new();
-    let img = image::RgbaImage::from_raw(44, 44, rgba).unwrap();
-    let _ = img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png);
-    out
+    cx.spawn(async move |cx| {
+        if let Some((id, name)) = crate::native_menu::choose_app() {
+            apply(id, name);
+            let _ = cx.update(|cx| crate::live_settings::notify(cx));
+        }
+    })
+    .detach();
 }
 
 /// A row of Start in a tone: the app's icon and name, the tone it opens in, Remove.
@@ -189,8 +188,8 @@ fn turned_off(i: usize, bundle: &str, name: &str, w: f32, scale: f32) -> gpui::S
 }
 
 /// `RisoIcon.apps` (44 pixels) blown up to `side` pixels without smoothing
-/// (`.interpolation(.none)`), for an app that isn't on this Mac.
-fn faded_apps_icon(side: u32) -> Vec<u8> {
+/// (`.interpolation(.none)`), for an app that isn't on this Mac or "Choose another app…".
+pub(crate) fn faded_apps_icon(side: u32) -> Vec<u8> {
     const TILES: [(f32, f32); 4] = [(12.0, 12.0), (44.0, 12.0), (12.0, 44.0), (44.0, 44.0)];
     let art: [fn(&mut Draw); 3] = [
         |d| for (x, y) in TILES { d.fill(&rounded(x + 1.0, y + 1.0, 24.0, 24.0, 6.0), 150) },

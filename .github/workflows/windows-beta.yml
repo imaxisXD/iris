@@ -246,6 +246,7 @@ jobs:
         working-directory: gpui
         env:
           RUSTFLAGS: -C target-feature=+crt-static
+          IRIS_RELEASE: "1"
           # The update signature's public keys (update_win.rs): the release key, then its backup,
           # so releases can move to the backup if the first is lost. Their private halves are
           # the maintainer's, never in the repository or in CI (sign-release.py signs on a Mac).

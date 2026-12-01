@@ -31,6 +31,7 @@ mod live_setup;
 mod live_slip;
 mod login_item;
 mod menubar;
+mod menu_panel;
 mod mock;
 mod model;
 mod model_compare;
@@ -55,6 +56,7 @@ mod settings_kit;
 mod text_field;
 mod interact;
 mod setup;
+mod setup_storyboard;
 mod slip;
 mod store;
 mod textbridge;
@@ -68,6 +70,11 @@ mod apps_win;
 mod update_win;
 mod tones;
 mod toast;
+mod update_feed;
+mod update_gate;
+mod update_install;
+mod update_policy;
+mod update_watch;
 mod updater;
 
 use std::cell::{Cell, RefCell};
@@ -329,7 +336,7 @@ impl Render for SceneView {
 }
 
 #[cfg(feature = "tooling")]
-fn snap_scene(out: &str, scene: &str, w: f32, h: f32, at: f64) -> anyhow::Result<()> {
+fn snap_scene(out: &str, scene: &str, w: f32, h: f32, at: f64, scale: f32) -> anyhow::Result<()> {
     let text = gpui_platform::current_platform(true).text_system();
     let mut cx = HeadlessAppContext::with_platform(text, std::sync::Arc::new(()), gpui_platform::current_headless_renderer);
     cx.update(|cx| cx.text_system().add_fonts(fonts()))?;
@@ -338,6 +345,9 @@ fn snap_scene(out: &str, scene: &str, w: f32, h: f32, at: f64) -> anyhow::Result
     let win = cx.open_window(size(px(w), px(h)), move |_, cx| {
         cx.new(|_| SceneView { scene, at, paper_h: std::rc::Rc::new(Cell::new(173.0)) })
     })?;
+    if (scale - 2.0).abs() > 0.01 {
+        cx.simulate_window_scale_factor_change(win.into(), scale);
+    }
     cx.run_until_parked();
     // The first frame measures the paper; the second places it.
     let _ = cx.capture_screenshot(win.into())?;
@@ -426,6 +436,7 @@ pub fn start(cx: &mut App) {
     cx.on_window_closed(|_, id| {
         riso::forget_window(id);
         confirm::forget_window(id);
+        menu_panel::forget_window(id);
     })
     .detach();
 }
@@ -547,18 +558,44 @@ pub fn fit_window_bounds(work: [f64; 4], pref_w: f32, pref_h: f32, min_w: f32, m
     (x.round(), y.round(), w.round(), h.round())
 }
 
+/// Closes the open slip if there is one; returns whether one was open.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn close_slip(cx: &mut App) -> bool {
+    let closed = SLIP
+        .with(|s| s.borrow_mut().take())
+        .is_some_and(|h| h.update(cx, |_, window, _| window.remove_window()).is_ok());
+    #[cfg(windows)]
+    if !closed {
+        tray::note_slip_closed();
+    }
+    closed
+}
+
 /// A click on the flower (its frame in screen points): hangs the slip from it, centred under
 /// it with its tail pointing up, 2 points below the bar; another click puts it away.
 pub fn toggle_slip(frame: [f64; 4], cx: &mut App) {
-    if let Some(h) = SLIP.with(|s| s.borrow_mut().take())
-        && h.update(cx, |_, window, _| window.remove_window()).is_ok()
-    {
+    if close_slip(cx) {
         return;
     }
     let [x, y, w, hh] = frame;
     let width = slip::WIDTH as f64 + 36.0;
     let at = point(px((x + w / 2.0 - width / 2.0) as f32), px((y + hh + 2.0) as f32));
     let h = live_slip::open(at, Some(std::rc::Rc::new(|_: &mut Window, cx: &mut App| open_settings(settings::Page::General, cx))), cx);
+    SLIP.with(|s| *s.borrow_mut() = h);
+}
+
+/// Windows: toggles the slip from a computed tray placement (anchored above/beside the taskbar).
+#[cfg(windows)]
+pub fn toggle_slip_placed(placement: live_slip::Placement, return_target: Option<isize>, cx: &mut App) {
+    if close_slip(cx) {
+        return;
+    }
+    let h = live_slip::open_placed(
+        placement,
+        Some(std::rc::Rc::new(|_: &mut Window, cx: &mut App| open_settings(settings::Page::General, cx))),
+        return_target,
+        cx,
+    );
     SLIP.with(|s| *s.borrow_mut() = h);
 }
 
@@ -694,7 +731,7 @@ pub fn no_system_shadow(window: &Window) {
 }
 
 #[cfg(windows)]
-fn win32_handle(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+pub(crate) fn win32_handle(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(windows::Win32::Foundation::HWND(h.hwnd.get() as _)),
@@ -964,6 +1001,52 @@ fn main() {
         std::fs::write(&args[i + 2], serde_json::to_string(&out).unwrap()).unwrap();
         return;
     }
+    if let Some(i) = arg("--verify-policy") {
+        let Some(path) = args.get(i + 1) else {
+            eprintln!("usage: iris --verify-policy <policy.json> [--test-keys] [--eval <platform> <installed> <os>]");
+            std::process::exit(2);
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("verify-policy: cannot read {path}: {e}");
+                std::process::exit(1);
+            }
+        };
+        #[allow(unused_mut)]
+        let mut keys: Vec<(&str, &str)> = update_policy::POLICY_KEYS.to_vec();
+        #[cfg(any(test, feature = "tooling"))]
+        if arg("--test-keys").is_some() {
+            keys.push((update_feed::TEST_POLICY_KEY_ID, update_feed::TEST_POLICY_PUB_HEX));
+        }
+        let policy = match update_policy::verify_envelope(&bytes, &keys, update_policy::MIN_POLICY_SEQ) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("verify-policy: INVALID: {e}");
+                std::process::exit(1);
+            }
+        };
+        if let Some(ei) = arg("--eval") {
+            let (Some(plat), Some(inst), Some(os_raw)) = (args.get(ei + 1), args.get(ei + 2), args.get(ei + 3)) else {
+                eprintln!("usage: --eval <platform> <installed> <os>");
+                std::process::exit(2);
+            };
+            let verdict = update_policy::evaluate(&policy, plat, inst, os_raw);
+            match verdict {
+                update_policy::Verdict::Unknown => println!("unknown\t-\t-"),
+                update_policy::Verdict::UpToDate => println!("up-to-date\t-\t-"),
+                update_policy::Verdict::Available { target, .. } => println!("available\t{target}\t-"),
+                update_policy::Verdict::Required { target, why, .. } => println!("required\t{target}\t{why}"),
+                update_policy::Verdict::Unsafe { target, why, .. } => println!("unsafe\t{target}\t{why}"),
+                update_policy::Verdict::Recalled { is_unsafe, why } => {
+                    println!("{}\t-\t{why}", if is_unsafe { "recalled-unsafe" } else { "recalled" });
+                }
+            }
+        } else {
+            println!("ok\tv={}\tseq={}\tplatforms={}", policy.v, policy.seq, policy.platforms.len());
+        }
+        return;
+    }
     if arg("--list-states").is_some() {
         for (i, st) in model::states().iter().enumerate() {
             println!("s{:02}\t{}", i + 1, st.caption);
@@ -976,7 +1059,8 @@ fn main() {
             let val = |name: &str| arg(name).and_then(|i| args.get(i + 1)).cloned();
             let (w, h) = val("--size").and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((900.0, 460.0));
             let t = val("--at").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-            snap_scene(&args[at + 1], &val("--scene").unwrap_or("opening-full".into()), w, h, t).unwrap();
+            let scale = val("--scale").and_then(|v| v.parse().ok()).unwrap_or(2.0);
+            snap_scene(&args[at + 1], &val("--scene").unwrap_or("opening-full".into()), w, h, t, scale).unwrap();
             return;
         }
         #[cfg(feature = "tooling")]
@@ -1035,7 +1119,7 @@ fn main() {
             start(cx);
             let Some(state) = setup::states().into_iter().find(|s| s.id == id) else { cx.quit(); return };
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(origin.0), px(origin.1)), size: size(px(setup::WIDTH), px(680.0)) })),
+                window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(origin.0), px(origin.1)), size: size(px(setup::WIDTH), px(settings::TITLE_BAR + setup::HEIGHT)) })),
                 titlebar: Some(TitlebarOptions { title: Some("Set up Iris".into()), appears_transparent: true, traffic_light_position: None }),
                 focus: std::env::var("IRIS_TAKE_KEYS").is_ok(),
                 show: true,

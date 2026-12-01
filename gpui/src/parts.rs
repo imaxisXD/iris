@@ -102,7 +102,9 @@ pub fn key_font() -> Ts { martian(10.5, 560) }
 /// A key's face: Martian Mono has no ⌘ ⇥ ↵ ⌥ ⌃ ⇧, and Core Text sets them in Menlo in the Swift
 /// app, so they're set in Menlo here (Windows has them in Segoe UI Symbol).
 pub fn key_face(key: &str) -> Ts {
-    if key.chars().all(|c| "⌘⇥↵⌥⌃⇧⌫⎋".contains(c)) {
+    if key == "⌫" && !cfg!(target_os = "windows") {
+        Ts { family: ".SystemUIFont", size: 12.5, line: 15.0, ..key_font() }
+    } else if key.chars().all(|c| "⌘⇥↵⌥⌃⇧⌫⎋".contains(c)) {
         let family = if cfg!(target_os = "windows") { "Segoe UI Symbol" } else { "Menlo" };
         Ts { family, ..key_font() }
     } else {
@@ -247,6 +249,20 @@ pub fn hand_printed(seed: i64, wobble: f32, w: f32, h: f32, rgb: Rgb8, ink_seed:
     printed(w, h, &px_)
 }
 
+/// `hand_printed` with explicit screen grid, dry-speck density, and paper lift base (used by
+/// Oat Press keycap plates and printed `I3`/`I4` menu slips so they stay organic without plaid).
+#[allow(clippy::too_many_arguments)]
+pub fn hand_printed_screen(seed: i64, wobble: f32, w: f32, h: f32, rgb: Rgb8, ink_seed: i64,
+                           grid: f64, specks: f64, paper_base: Rgb8, scale: f32) -> AnyElement {
+    let plate = Plate { w, h, scale };
+    let key = format!("handrect-s-{seed}-{wobble:.2}-{rgb:?}-{ink_seed}-{grid:.2}-{specks:.2}-{paper_base:?}");
+    let px_ = riso::cached(key, &plate, || {
+        let mask = plate.fill(&pen::hand_rect(seed, wobble, 0.0, true, 0.0, 0.0, w, h).skia().unwrap());
+        riso::print_on(&plate, rgb, ink_seed, grid, specks, paper_base, &mask, 1.0, |c| c)
+    });
+    printed(w, h, &px_)
+}
+
 /// Same as `hand_printed`, for widths that change continuously (progress bars) so intermediate
 /// frames are released on the next frame instead of populating `riso::PRINTS`.
 pub fn hand_printed_frame(seed: i64, wobble: f32, w: f32, h: f32, rgb: Rgb8, ink_seed: i64, scale: f32) -> AnyElement {
@@ -384,15 +400,24 @@ pub fn key_hint_w(key: &str, label: &str) -> f32 {
 // MARK: - Buttons
 
 /// `TactileButton`'s keys in its own ink: small pen-edged caps, one per key.
-pub fn button_chips(combo: &str, seed: i64, ink_c: Rgb8, under: Rgb8) -> (Div, f32) {
+pub fn button_chips(combo: &str, seed: i64, ink_c: Rgb8, under: Rgb8, scale: f32) -> (Div, f32) {
     let mut r = div().flex().flex_row().gap(z(3.0));
     let mut w = 0.0;
+    let on_blush = under == hue::BLUSH;
     for (i, k) in split_keys(combo).iter().enumerate() {
         let cw = (mono_w(k, 10.5, 0.0) + 8.0).max(18.0);
         let ch = 18.0;
-        r = r.child(sized(cw, ch).flex().items_center().justify_center()
-            .child(at(hand_outline(seed + 5 + i as i64, 0.35, 1.5, cw, ch, over(ink_c, 0.55, under), 1.0), 0.0, 0.0))
-            .child(t(k.clone(), key_face(k), ink_c)));
+        let mut chip = sized(cw, ch).flex().items_center().justify_center();
+        if on_blush {
+            chip = chip
+                .child(at(hand_fill(seed + 9 + i as i64, 0.3, cw, ch, drop(0.20)), 0.0, 1.0))
+                .child(at(hand_fill(seed + 3 + i as i64, 0.45, cw, ch, col(hue::I1)), -0.6, -0.4))
+                .child(at(hand_printed(seed + 3 + i as i64, 0.45, cw, ch, ink::CREMA, seed + 3 + i as i64, scale), -0.6, -0.4))
+                .child(at(hand_outline(seed + 5 + i as i64, 0.45, 1.8, cw, ch, col(hue::I12), 1.15), 0.0, 0.0));
+        } else {
+            chip = chip.child(at(hand_outline(seed + 5 + i as i64, 0.35, 1.5, cw, ch, over(ink_c, 0.55, under), 1.0), 0.0, 0.0));
+        }
+        r = r.child(chip.child(t(k.clone(), key_face(k), ink_c)));
         w += cw + if i > 0 { 3.0 } else { 0.0 };
     }
     (r, w)
@@ -480,7 +505,7 @@ fn primary_button_full(title: &str, key_chip: Option<&str>, loading: bool, reser
     }
     content = content.child(div().flex_none().w(z(title_w)).child(t(title, body().tracked(-0.12), ink_c)));
     if let Some(k) = key_chip {
-        let (chips, cw) = button_chips(k, seed, ink_c, ink::INK);
+        let (chips, cw) = button_chips(k, seed, ink_c, ink::INK, scale);
         content = content.child(chips);
         w += 6.0 + cw;
     }
@@ -503,22 +528,28 @@ fn primary_button_full(title: &str, key_chip: Option<&str>, loading: bool, reser
     (if enabled { b } else { b.opacity(0.6) }, w)
 }
 
-/// `TactileButton(role: .secondary)`: paper face, pen outline, a small drop.
-pub fn secondary_button(title: &str, key_chip: Option<&str>) -> (Div, f32) {
+/// `TactileButton(role: .secondary)`: Same-Drum Pink printed through the toggle's riso screen,
+/// full pen outline, crisp drop.
+pub fn secondary_button(title: &str, key_chip: Option<&str>, scale: f32) -> (Div, f32) {
     let seed = riso::str_seed(title, 17);
     let title_w = mono_w(title, 12.5, -0.12);
     let mut content = div().flex().flex_row().gap(z(6.0)).items_center().child(t(title, body().tracked(-0.12), hue::I12));
     let mut w = 24.0 + title_w;
     if let Some(k) = key_chip {
-        let (chips, cw) = button_chips(k, seed, hue::I12, ink::PAPER);
+        let (chips, cw) = button_chips(k, seed, hue::I12, hue::BLUSH, scale);
         content = content.child(chips);
         w += 6.0 + cw;
     }
     let h = 32.0;
     let b = sized(w, h)
-        .child(at(hand_fill(seed + 9, 0.3, w, h, drop(0.18)), 0.0, 1.2))
-        .child(at(hand_fill(seed + 3, 0.4, w, h, col(ink::PAPER)), 0.0, 0.0))
-        .child(at(hand_outline(seed, 0.45, 2.0, w, h, over(hue::I12, 0.75, ink::PAPER), 1.1), 0.0, 0.0))
+        .child(at(hand_fill(seed + 9, 0.3, w, h, drop(0.20)), 0.0, 1.2))
+        .child(at(hand_fill(seed + 3, 0.45, w, h, col(ink::PAPER)), -0.8, -0.5))
+        .child(at(
+            div().opacity(0.26).child(hand_printed_screen(seed + 3, 0.45, w, h, ink::PINK, seed + 3, 0.85, 0.85, ink::PAPER, scale)),
+            -0.8,
+            -0.5,
+        ))
+        .child(at(hand_outline(seed, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0))
         .child(at(content.h(z(h)).pl(z(12.0)).pr(z(12.0)), 0.0, 0.0));
     (b, w)
 }
@@ -832,6 +863,19 @@ pub fn tape_w(text_w: f32, icon: bool) -> f32 {
     text_w + 2.0 * (10.5 * 0.62 + 4.0) + if icon { 16.0 } else { 0.0 }
 }
 
+/// Layout for a left-to-right `GhostTicker`: `(cycle, travelled, copies)`.
+/// Returns a seamless tile cycle (`word_w + size * 0.55`), left-to-right travel in `[0, cycle)`
+/// at 26 pt/s, and enough copies so tiles placed at `travelled - cycle + k * cycle` span `0..w`
+/// with no gap for any word length or band width.
+pub fn ticker_layout(w: f32, word_w: f32, size: f32, elapsed_secs: f64) -> (f32, f32, usize) {
+    let gap = size * 0.55;
+    let cycle = (word_w + gap).max(1.0);
+    let period = (cycle / 26.0) as f64;
+    let travelled = (elapsed_secs.rem_euclid(period) * 26.0) as f32;
+    let copies = ((w + 4.0) / cycle).ceil().max(1.0) as usize + 1;
+    (cycle, travelled, copies)
+}
+
 #[cfg(test)]
 mod tests {
     use super::marker_rgba;
@@ -880,5 +924,23 @@ mod tests {
         // Empty label slice also never panics.
         let (_, _, w_empty, _, _) = super::tone_marker(&[], 0, 2.0);
         assert!(w_empty > 0.0);
+    }
+
+    #[test]
+    fn ghost_ticker_covers_wide_and_narrow_bands_without_gaps() {
+        for (w, word_w, size) in [(604.0, 190.0, 84.0), (604.0, 520.0, 84.0), (260.0, 150.0, 72.0), (260.0, 440.0, 72.0)] {
+            for step in 0..10 {
+                let elapsed = step as f64 * 1.37;
+                let (cycle, travelled, copies) = super::ticker_layout(w, word_w, size, elapsed);
+                assert!(travelled >= 0.0 && travelled < cycle);
+                let first_x = travelled - cycle;
+                let last_end = first_x + copies as f32 * cycle;
+                assert!(first_x <= 0.0, "left gap at w={w} word_w={word_w} first_x={first_x}");
+                assert!(last_end >= w, "right gap at w={w} word_w={word_w} last_end={last_end}");
+            }
+            let (_, t0, _) = super::ticker_layout(w, word_w, size, 0.0);
+            let (_, t1, _) = super::ticker_layout(w, word_w, size, 1.0);
+            assert!((t1 - t0 - 26.0).abs() < 0.05, "ticker should advance 26 pt/s left-to-right");
+        }
     }
 }

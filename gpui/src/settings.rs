@@ -17,7 +17,7 @@ use crate::letters::{self, Ghost};
 use crate::parts::*;
 use crate::pen;
 use crate::raster::Sheet;
-use crate::riso::{self, Plate, Rgb8, col, hue, ink, over};
+use crate::riso::{self, Plate, col, hue, ink, over};
 use crate::settings_kit::*;
 
 pub const WIDTH: f32 = 940.0;
@@ -28,7 +28,6 @@ const PAGE_MAX: f32 = 700.0;
 const LETTERING_INSET: f32 = 87.0;
 const GHOST_SIZE: f32 = 124.0;
 const FOOT_H: f32 = 114.0;
-const I4: Rgb8 = (0xE1, 0xD9, 0xD2);
 /// The live window's height under its title band.
 pub const LIVE_H: f32 = 740.0;
 /// The paper band the live window drags by.
@@ -66,7 +65,8 @@ impl Page {
     /// The Swift picture's height in points (a snapshot draws the page whole), for a snapshot
     /// that doesn't give its size. These move with the pages (Updates with every changelog entry).
     pub fn snapshot_height(self) -> f32 {
-        [1715.0, 936.0, 1111.0, 729.0, 829.0, 1252.0, 627.0, 1180.0, 1118.0][self.index()]
+        let general = if crate::keys::is_mac() { 1798.0 } else { 1715.0 };
+        [general, 1304.0, 1111.0, 729.0, 829.0, 1252.0, 627.0, 1630.0, 1118.0][self.index()]
     }
     fn icon(self) -> Icon {
         [Icon::General, Icon::Shortcuts, Icon::Tones, Icon::Words, Icon::Apps, Icon::Model, Icon::Privacy, Icon::Updates, Icon::About][self.index()]
@@ -80,7 +80,7 @@ impl Page {
         let [a, b] = [["When and where Iris shows up", "Changes save right away"], ["The keys that call Iris", "They work in any app"],
                       ["How each rewrite sounds", "Names and links stay as written"], ["Names and terms to keep", "Iris never changes them"],
                       ["Where Iris reads text", "Turn it off in any app"], [crate::words::w("What runs on this Mac"), "Downloaded once"],
-                      ["What Iris can see", "Your text stays here"], ["New versions and what changed", "Iris looks only when you ask"],
+                      ["What Iris can see", "Your text stays here"], ["New versions and what changed", "Checked quietly on GitHub"],
                       ["Who made Iris and why", "Free and open source"]][self.index()];
         [n, a.into(), b.into()]
     }
@@ -108,15 +108,20 @@ pub struct Values {
     pub open_at_login: bool,
     /// What macOS still needs before Iris opens at login.
     pub login_problem: Option<String>,
+    /// macOS: hide the flower from the menu bar (open Iris from Spotlight or Applications to reach Settings).
+    pub hide_menu_bar_icon: bool,
     /// The note demo live: the clip on the stage and how far into it (none: held as the
     /// snapshot holds it).
     pub demo: Option<(crate::pages::notes::Note, f64)>,
     /// The keys the demo shows (Quick Fix's, or Open Iris's when Quick Fix is off).
     pub demo_keys: Vec<crate::pages::notes::Cap>,
-    /// Shortcuts: Open Iris, Quick Fix (none: off), and the recorder that's listening.
-    pub open_shortcut: crate::store::KeyCombo,
-    pub quick_fix: Option<crate::store::KeyCombo>,
+    /// Gesture kind shown in NoteDemo's "you press" scrap.
+    pub demo_gesture: crate::pages::notes::DemoGesture,
+    /// Shortcuts: Open Iris, Quick Fix (none: off), the active scrap recorder, and Try Bench stage.
+    pub open_shortcut: crate::store::Trigger,
+    pub quick_fix: Option<crate::store::Trigger>,
     pub recording: Option<crate::pages::shortcuts::Recording>,
+    pub bench: crate::pages::shortcuts::BenchState,
     /// Every tone in order, hidden ones included, with the key that picks it in the panel.
     pub tones: Vec<ToneRow>,
     pub style_rules: Vec<String>,
@@ -134,6 +139,12 @@ pub struct Values {
     pub fields: Option<Fields>,
     /// What Check for Updates came back with, live.
     pub update_check: Option<crate::pages::updates::Check>,
+    /// Automatic background update check toggle (default on; opt-out in Settings › Updates).
+    pub auto_check_updates: bool,
+    /// Single-flight release installer progress (downloads, verifying, safe-to-quit, failed).
+    pub install_phase: Option<crate::update_install::InstallPhase>,
+    /// Last install failure recovered after relaunch (shown with manual Download fallback).
+    pub last_install_error: Option<String>,
 }
 
 /// A tone's row on Tones.
@@ -152,6 +163,8 @@ pub struct ToneRow {
 pub struct Fields {
     /// The two recorders' keyboard (Open Iris, Quick Fix).
     pub keys: [gpui::FocusHandle; 2],
+    /// Try Bench's interactive practice box on Settings › Shortcuts.
+    pub bench: crate::text_field::Field,
     pub word: crate::text_field::Field,
     pub tone_name: crate::text_field::Field,
     pub tone_how: crate::text_field::Field,
@@ -172,14 +185,21 @@ pub fn tone_rows(s: &crate::store::Settings) -> Vec<ToneRow> {
 impl Default for Values {
     fn default() -> Self {
         let s = crate::store::Settings::default();
+        let qf = crate::keys::quick_fix_default_trigger();
         Values {
             placement: 0, modes: vec![("fix".into(), "Fix".into())], starts_in: 0, show_changes: true, panel_when_clean: true, answer_cache: 2,
-            notes: [true; 5], open_at_login: false, login_problem: None, demo: None, demo_keys: crate::pages::notes::quick_fix_caps(),
+            notes: [true; 5], open_at_login: false, login_problem: None, hide_menu_bar_icon: false, demo: None,
+            demo_keys: crate::tones::trigger_caps(qf),
+            demo_gesture: crate::pages::notes::DemoGesture::TapTwice,
             // The snapshots draw the installed Iris's shortcuts.
-            open_shortcut: crate::keys::open_default(), quick_fix: Some(crate::keys::quick_fix_default()), recording: None,
+            open_shortcut: crate::store::Trigger::Keys(crate::keys::open_default()),
+            quick_fix: Some(qf),
+            recording: None,
+            bench: crate::pages::shortcuts::BenchState::default(),
             tones: tone_rows(&s), style_rules: vec![], glossary: vec![],
             excluded: s.excluded_apps.iter().map(|a| (a.bundle_id.clone(), a.name.clone())).collect(), per_app: vec![],
             model: None, idle_minutes: 30, load_at_launch: true, light_mode: false, fields: None, update_check: None,
+            auto_check_updates: true, install_phase: None, last_install_error: None,
         }
     }
 }
@@ -210,20 +230,53 @@ pub struct Turn<'a> {
     pub press: &'a dyn Fn(Page) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
 }
 
+/// Horizontal geometry for the Settings page pane at a given window width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageLayout {
+    /// Full width of the scrollable right pane beside the rail and vertical rule.
+    pub content_w: f32,
+    /// Width of the printed zine sheet, capped at `PAGE_MAX` and centered inside `content_w`.
+    pub page_w: f32,
+    /// Symmetric warm-paper margin on each side of the centered sheet.
+    pub inset_x: f32,
+    /// Horizontal inner margin of the page sheet.
+    pub pad_x: f32,
+    /// Content width passed to each page's sections.
+    pub inner_w: f32,
+}
+
+/// Computes the responsive Settings page layout for window width `win_w`: shrinks gracefully on
+/// narrow viewports and centers the `PAGE_MAX` zine sheet with balanced margins on wide/maximized
+/// displays.
+pub fn page_layout(win_w: f32) -> PageLayout {
+    let win_w = win_w.max(320.0);
+    let content_w = (win_w - RAIL - 3.0).max(240.0);
+    let page_w = content_w.min(PAGE_MAX);
+    let inset_x = ((content_w - page_w) / 2.0).max(0.0);
+    let pad_x = if page_w >= 640.0 { 44.0 } else { (page_w - 552.0).clamp(20.0, 44.0) };
+    let inner_w = (page_w - 2.0 * pad_x).max(200.0);
+    PageLayout { content_w, page_w, inset_x, pad_x, inner_w }
+}
+
 /// The whole window as the snapshots draw it: rail, rule, page, `height` tall (the page whole).
 pub fn window(page: Page, v: &Values, height: f32, cx: &Ctx) -> Div {
-    let content_w = WIDTH - RAIL - 3.0;
-    let body = page_body(page, v, content_w, cx);
-    let grain = printed(WIDTH, height, &riso::grain(WIDTH, height, cx.scale, 0.22));
-    let page_col = column().w(z(content_w)).h(z(height)).child(body).child(grow()).child(page_foot(page, content_w, cx.scale));
-    let body = row().w(z(WIDTH)).h(z(height)).items_start()
-        .child(rail(page, height, None, None, cx))
-        .child(divider(height, cx))
-        .child(page_col);
-    sized(WIDTH, height).bg(col(ink::PAPER))
-        // The paper's tooth, under everything: wells and washes print over it, flat.
-        .child(at(grain, 0.0, 0.0))
-        .child(at(body, 0.0, 0.0))
+    let l = crate::interact::get().unwrap_or_else(|| crate::interact::Live::still_at(cx.scale));
+    crate::interact::with(l, || {
+        let layout = page_layout(WIDTH);
+        let content_w = layout.content_w;
+        let body = page_body(page, v, layout, cx);
+        let grain = printed(WIDTH, height, &riso::grain(WIDTH, height, cx.scale, 0.22));
+        let page_col = column().w(z(content_w)).h(z(height)).items_center()
+            .child(body).child(grow()).child(page_foot(page, content_w, layout.page_w, cx.scale));
+        let body = row().w(z(WIDTH)).h(z(height)).items_start()
+            .child(rail(page, height, None, None, cx))
+            .child(divider(height, cx))
+            .child(page_col);
+        sized(WIDTH, height).bg(col(ink::PAPER))
+            // The paper's tooth, under everything: wells and washes print over it, flat.
+            .child(at(grain, 0.0, 0.0))
+            .child(at(body, 0.0, 0.0))
+    })
 }
 
 /// The Settings window live: a paper title band the window drags by, then the rail and the
@@ -241,9 +294,11 @@ pub fn window_live(
     let win_w = viewport.0.max(320.0);
     let win_h = viewport.1.max(200.0);
     let height = (win_h - TITLE_BAR).max(160.0);
-    let content_w = (win_w - RAIL - 3.0).max(200.0);
-    let body = page_body(page, v, content_w, cx);
-    let page_col = column().w(z(content_w)).min_h(z(height)).child(body).child(grow()).child(page_foot(page, content_w, cx.scale));
+    let layout = page_layout(win_w);
+    let content_w = layout.content_w;
+    let body = page_body(page, v, layout, cx);
+    let page_col = column().w(z(content_w)).min_h(z(height)).items_center()
+        .child(body).child(grow()).child(page_foot(page, content_w, layout.page_w, cx.scale));
     // A scroll view per page, keyed by the page, so a page you turn to opens at its top.
     let mut scroller = div().id(gpui::SharedString::from(format!("settings-page-{}", page.index())))
         .flex_none().w(z(content_w)).h(z(height)).overflow_y_scroll().child(page_col);
@@ -411,10 +466,10 @@ fn edge_strip(s: &str, scale: f32) -> (f32, f32, riso::Img) {
 
 // MARK: - The page
 
-fn page_body(page: Page, v: &Values, content_w: f32, cx: &Ctx) -> Div {
-    let page_w = content_w.min(PAGE_MAX).max(240.0);
-    let pad_x = if page_w >= 640.0 { 44.0 } else { (page_w - 552.0).clamp(20.0, 44.0) };
-    let inner = (page_w - 2.0 * pad_x).max(200.0);
+fn page_body(page: Page, v: &Values, layout: PageLayout, cx: &Ctx) -> Div {
+    let page_w = layout.page_w;
+    let pad_x = layout.pad_x;
+    let inner = layout.inner_w;
     let head = running_head(&page.running_head(), (inner - 150.0).max(160.0));
     let title = page_title(&page.heading(), cx.scale);
     let mut stack = column().w(z(page_w)).px(z(pad_x)).pt(z(44.0)).pb(z(52.0)).gap(z(30.0))
@@ -468,10 +523,12 @@ fn page_title(lines_: &[&str; 2], scale: f32) -> gpui::Stateful<Div> {
     c.id("settings-page-title").role(Role::Heading).aria_label(lines_.join(" "))
 }
 
-/// `PageFoot`: printed solid pink, a stepped sign-off, the folio big.
-fn page_foot(page: Page, w: f32, scale: f32) -> Div {
+/// `PageFoot`: printed solid pink full-bleed across `band_w`, with the stepped sign-off and big
+/// folio aligned to the centered `inner_w` sheet so wide/maximized viewports keep footer and body
+/// lined up cleanly.
+fn page_foot(page: Page, band_w: f32, inner_w: f32, scale: f32) -> Div {
     let folio = format!("/{:02}", page.index() + 1);
-    let w_q = w.round().max(120.0);
+    let w_q = band_w.round().max(120.0);
     let plate = Plate { w: w_q, h: FOOT_H, scale };
     let pink = riso::cached(format!("settings-foot-{folio}-{}", w_q as i32), &plate, || {
         let mut m = plate.mask();
@@ -485,10 +542,16 @@ fn page_foot(page: Page, w: f32, scale: f32) -> Div {
         sign = sign.child(div().flex_none().pl(z(i as f32 * 18.0)).mt(z(if i > 0 { 1.0 } else { 0.0 })).child(l));
     }
     let (big, _) = martian_line(&folio, 58.0, 400.0, 75.0, -1.5, (58.0f32 * MONO_LINE).ceil(), light, scale);
-    sized(w, FOOT_H)
-        .child(at(printed(w, FOOT_H, &pink), 0.0, 0.0))
-        .child(at(row().w(z(w)).h(z(FOOT_H)).px(z(32.0)).pt(z(26.0)).pb(z(18.0)).items_end()
-            .child(sign).child(grow()).child(big), 0.0, 0.0))
+    let inner_w = inner_w.min(band_w).max(120.0);
+    let inset_x = ((band_w - inner_w) / 2.0).max(0.0);
+    sized(band_w, FOOT_H)
+        .child(at(printed(band_w, FOOT_H, &pink), 0.0, 0.0))
+        .child(at(
+            row().w(z(inner_w)).h(z(FOOT_H)).px(z(32.0)).pt(z(26.0)).pb(z(18.0)).items_end()
+                .child(sign).child(grow()).child(big),
+            inset_x,
+            0.0,
+        ))
 }
 
 // MARK: - Pages
@@ -600,10 +663,10 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let demo = column().w(z(w)).pb(z(8.0)).child(crate::pages::notes::content(v, w, &Ctx { scale: s }));
     let speaks = column().gap(z(12.0)).w(z(w)).child(demo).child(rows);
 
-    let setup = match c::secondary("Open setup", false, 32.0, true, act(|_, cx| crate::live_settings::open_setup(cx))) {
+    let setup = match c::secondary("Open setup", false, 32.0, true, s, act(|_, cx| crate::live_settings::open_setup(cx))) {
         Some((b, bw)) => (b, bw),
         None => {
-            let (b, bw) = secondary_button("Open setup", None);
+            let (b, bw) = secondary_button("Open setup", None, s);
             (b.id("settings-open-setup").role(Role::Button).aria_label("Open setup").into_any_element(), bw)
         }
     };
@@ -612,6 +675,28 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         .child(setting_row("Open at login", Some(crate::words::w("Start Iris in the menu bar when you log in.")), login, 50.0, w));
     if let Some(p) = &v.login_problem {
         mac = mac.child(t(p.clone(), caption(), hue::WARN_TEXT));
+    }
+    if crate::keys::is_mac() {
+        let hide_icon = c::toggle(v.hide_menu_bar_icon, "Hide menu bar icon", s, act(|_, cx| {
+            let mut next = false;
+            crate::app::change(|s| {
+                s.hide_menu_bar_icon = !s.hide_menu_bar_icon;
+                next = s.hide_menu_bar_icon;
+            });
+            crate::update_watch::sync_flower_visibility(cx);
+            if next && !crate::update_watch::posture(cx).restore_hidden_flower {
+                crate::close_slip(cx);
+            }
+        }));
+        mac = mac
+            .child(hairline(583, w))
+            .child(setting_row(
+                "Hide menu bar icon",
+                Some("Keep Iris out of the menu bar. Open Iris from Spotlight or Applications to reach Settings again."),
+                hide_icon,
+                50.0,
+                w,
+            ));
     }
     let mac = mac
         .child(hairline(584, w))
@@ -631,4 +716,36 @@ fn undo_line() -> &'static str {
         let keys = crate::keys::command("Z").join(if crate::keys::is_mac() { " " } else { "+" });
         format!("Adds “Undo with {keys}” to that message.")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MIN_WIDTH, PAGE_MAX, RAIL, WIDTH, page_layout};
+
+    #[test]
+    fn page_layout_shrinks_narrow_and_centers_wide_symmetrically() {
+        // Narrow floor: fills pane with compact 20pt padding and zero side inset.
+        let narrow = page_layout(MIN_WIDTH);
+        assert_eq!(narrow.content_w, MIN_WIDTH - RAIL - 3.0);
+        assert_eq!(narrow.page_w, narrow.content_w);
+        assert_eq!(narrow.inset_x, 0.0);
+        assert_eq!(narrow.pad_x, 20.0);
+
+        // Default 940pt: 700pt zine sheet centered inside 723pt pane (11.5pt each side).
+        let def = page_layout(WIDTH);
+        assert_eq!(def.content_w, 723.0);
+        assert_eq!(def.page_w, PAGE_MAX);
+        assert!((def.inset_x - 11.5).abs() < 0.01);
+        assert_eq!(def.pad_x, 44.0);
+        assert_eq!(def.inner_w, 612.0);
+
+        // Wide & maximized: 700pt zine sheet stays symmetrically centered (left inset == right inset).
+        for w in [1200.0, 1440.0, 1600.0, 2560.0] {
+            let wide = page_layout(w);
+            assert_eq!(wide.page_w, PAGE_MAX);
+            assert_eq!(wide.inner_w, 612.0);
+            let right_margin = wide.content_w - (wide.inset_x + wide.page_w);
+            assert!((wide.inset_x - right_margin).abs() < 0.01, "w={w} left={} right={right_margin}", wide.inset_x);
+        }
+    }
 }

@@ -4,18 +4,13 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, App, Div, Rgba, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Role, StatefulInteractiveElement, Styled, Toggled, Window, div, point, px};
+use gpui::{AnyElement, App, Div, Rgba, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, Toggled, Window, div};
 
 use crate::parts::*;
 use crate::pen::Pen;
 use crate::riso::{self, Img, Rgb8, col, hue, ink, over};
 use crate::settings_kit::{self as kit, faded, grow, row};
 use crate::interact::{self as live, Act, Curve, Interaction, Live, alpha, mix, pressable};
-
-/// `DS.Surface.controlHover`.
-pub const CONTROL_HOVER: Rgb8 = (0xF7, 0xF3, 0xF0);
-/// `DS.Ink.i4`: the current rail row, a held row.
-pub const I4: Rgb8 = (0xE1, 0xD9, 0xD2);
 
 fn name(el: gpui::Stateful<Div>, role: Role, label: &str) -> gpui::Stateful<Div> {
     el.role(role).aria_label(label.to_string())
@@ -102,9 +97,9 @@ fn chevron(turn: f32) -> Pen {
     p
 }
 
-/// `Dropdown`: the snapshot's `kit::dropdown`, or live: a click pops a menu of `options` under
-/// it with the current one ticked; picking one calls `pick` with its index. Hover (or the menu
-/// open) lightens the face to `controlHover`; squeezed to 0.97 while held.
+/// `Dropdown`: Oat Press printed keycap trigger; a click opens Iris's own printed `MenuList`
+/// (`menu_panel`) under it with the current choice in Caveat Brush over a pink marker. Hover or
+/// open deepens the oat plate and reveals a pink off-register lip; pressed snaps back in register.
 pub fn menu(options: Vec<String>, selected: usize, icon: Option<&Img>, w: f32, pick: impl Fn(usize, &mut App) + 'static) -> AnyElement {
     let id = format!("dropdown-{}", options.join("|"));
     menu_id(&id, options, selected, icon, w, pick)
@@ -114,9 +109,11 @@ pub fn menu(options: Vec<String>, selected: usize, icon: Option<&Img>, w: f32, p
 pub fn menu_id(id: &str, options: Vec<String>, selected: usize, icon: Option<&Img>, w: f32, pick: impl Fn(usize, &mut App) + 'static) -> AnyElement {
     let label = options.get(selected).cloned().unwrap_or_default();
     let l = live::get().unwrap_or_else(Live::still);
+    let scale = l.scale;
     let id = id.to_string();
     let open = l.is_open(&id);
     let turn = l.track(&format!("{id}-chev"), open as u8 as f32, Curve::FAST);
+    let press = l.press(&id);
     let h = 32.0;
     let icon = icon.cloned();
     let lb = label.clone();
@@ -125,51 +122,57 @@ pub fn menu_id(id: &str, options: Vec<String>, selected: usize, icon: Option<&Im
         let (l, id, options) = (l.clone(), id.clone(), options.clone());
         live::act(move |window, cx| {
             let pick = pick.clone();
-            let items = options.iter().map(crate::native_menu::Item::plain).collect();
-            pop(&l, &id, items, Some(selected), window, cx, move |i, cx| pick(i, cx));
+            let items = options.iter().map(crate::menu_panel::Item::plain).collect();
+            crate::menu_panel::open(&l, &id, items, Some(selected), w + 4.0, window, cx, move |i, cx| pick(i, cx));
         })
     };
     let el = pressable(&l, &id, w, h, 0.97, Some(act), move |hover| {
-        let face = mix(ink::PAPER, CONTROL_HOVER, if open { 1.0 } else { hover });
-        let mut inner = row().w(z(w)).h(z(h)).px(z(10.0)).gap(z(8.0)).items_center();
-        if let Some(i) = &icon {
-            inner = inner.child(div().flex_none().ml(z(-2.0)).child(printed(20.0, 20.0, i)));
-        }
-        inner = inner.child(t(lb.clone(), body().tracked(-0.12), hue::I12)).child(grow())
-            .child(drawn(9.0, 5.0, chevron(turn), Some(1.4), col(hue::I12)));
-        sized(w, h)
-            .child(at(hand_fill(71, 0.3, w, h, drop(0.18)), 0.0, 1.0))
-            .child(at(hand_fill(72, 0.4, w, h, col(face)), 0.0, 0.0))
-            .child(at(hand_outline(73, 0.45, 2.0, w, h, over(hue::I12, 0.75, ink::PAPER), 1.2), 0.0, 0.0))
-            .child(at(inner, 0.0, 0.0))
-            .into_any_element()
+        oat_dropdown_face(&lb, icon.as_ref(), w, h, hover, press, open, turn, l.reduce_motion, scale).into_any_element()
     });
     let el = el.child(live::bounds_marker(&l, &id));
     name(el, Role::ComboBox, &label).into_any_element()
 }
 
-/// Pops a native menu of `items` under the control `id` (where it was last drawn), `selected`
-/// ticked, and hands the pick to `then`. The menu runs its own loop, so it's popped from a task
-/// of its own, after the click that asked for it has let go of the app.
-pub fn pop(l: &Live, id: &str, items: Vec<crate::native_menu::Item>, selected: Option<usize>, window: &mut Window, cx: &mut App, then: impl FnOnce(usize, &mut App) + 'static) {
-    let Some(view) = crate::native_menu::view_of(window) else { return };
-    let at_: Point<Pixels> = match l.bounds(id) {
-        Some(b) => point(b.origin.x, b.origin.y + b.size.height + px(6.0)),
-        None => window.mouse_position(),
-    };
-    l.set_open(id, true);
-    let (l, id) = (l.clone(), id.to_string());
-    cx.spawn(async move |cx| {
-        let picked = crate::native_menu::pop_in(view, &items, selected, at_);
-        cx.update(|cx| {
-            l.set_open(&id, false);
-            if let Some(i) = picked {
-                then(i, cx);
-            }
-            l.notify(cx);
-        });
-    })
-    .detach();
+/// Draws the Same-Drum Pink dropdown trigger face (used by live `menu_id` and static `--scene dropdowns`).
+#[allow(clippy::too_many_arguments)]
+pub fn oat_dropdown_face(
+    label: &str,
+    icon: Option<&Img>,
+    w: f32,
+    h: f32,
+    hover: f32,
+    pressed: f32,
+    open: bool,
+    turn: f32,
+    reduce_motion: bool,
+    scale: f32,
+) -> Div {
+    let active = if open || (reduce_motion && pressed > 0.5) { 1.0 } else { hover };
+    let drop_y = if pressed > 0.01 { 1.2 - 0.9 * pressed } else if open { 0.6 } else { 1.2 + 0.5 * hover };
+    let drop_a = if pressed > 0.01 { 0.20 * (1.0 - 0.4 * pressed) } else if open { 0.15 } else { 0.20 + 0.06 * hover };
+    let px_ = if open { -0.4 * (1.0 - pressed) } else { (-0.8 - 0.4 * hover) * (1.0 - pressed) };
+    let py_ = if open { -0.2 * (1.0 - pressed) } else { (-0.5 - 0.3 * hover) * (1.0 - pressed) };
+
+    let mut inner = row().w(z(w)).h(z(h)).px(z(10.0)).gap(z(8.0)).items_center();
+    if let Some(i) = icon {
+        inner = inner.child(div().flex_none().ml(z(-2.0)).child(printed(20.0, 20.0, i)));
+    }
+    inner = inner
+        .child(t(label.to_string(), body().tracked(-0.12), hue::I12))
+        .child(grow())
+        .child(drawn(9.0, 5.0, chevron(turn), Some(1.6), col(hue::I12)));
+
+    let tint = 0.26 + 0.16 * active;
+    sized(w, h)
+        .child(at(hand_fill(71, 0.3, w, h, drop(drop_a)), 0.0, drop_y))
+        .child(at(hand_fill(72, 0.45, w, h, col(ink::PAPER)), px_, py_))
+        .child(at(
+            faded(hand_printed_screen(72, 0.45, w, h, ink::PINK, 72, 0.85, 0.85, ink::PAPER, scale), tint),
+            px_,
+            py_,
+        ))
+        .child(at(hand_outline(73, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0))
+        .child(at(inner, 0.0, 0.0))
 }
 
 // MARK: - Washes
@@ -177,7 +180,7 @@ pub fn pop(l: &Live, id: &str, items: Vec<crate::native_menu::Item>, selected: O
 /// `penWash`: the rail's hover wash (i3), fading in place; `current` holds it two steps up (i4).
 pub fn wash(seed: i64, w: f32, h: f32, hover: f32, current: bool) -> AnyElement {
     if current {
-        hand_fill(seed, 0.5, w, h, col(I4))
+        hand_fill(seed, 0.5, w, h, col(hue::I4))
     } else {
         hand_fill(seed, 0.5, w, h, alpha(col(hue::I3), hover))
     }
@@ -217,7 +220,7 @@ fn seed_of(title: &str) -> i64 {
 }
 
 /// `TactileButton(role: .secondary)`, as Settings uses it (`plus`: led by a pen plus).
-pub fn secondary(title: &str, plus: bool, h: f32, enabled: bool, act: Act) -> Option<(AnyElement, f32)> {
+pub fn secondary(title: &str, plus: bool, h: f32, enabled: bool, scale: f32, act: Act) -> Option<(AnyElement, f32)> {
     let mut b = Button::secondary(title).enabled(enabled);
     if plus {
         b = b.icon("plus");
@@ -225,7 +228,7 @@ pub fn secondary(title: &str, plus: bool, h: f32, enabled: bool, act: Act) -> Op
     if h < 30.0 {
         b = b.compact();
     }
-    Some(button(&b, 2.0, act))
+    Some(button(&b, scale, act))
 }
 
 /// `TactileButton(role: .primary)`, as Settings uses it.
@@ -246,20 +249,23 @@ pub fn ghost(title: &str, h: f32, label: &str, act: Act) -> Option<(AnyElement, 
     Some(button(&b, 2.0, act))
 }
 
-/// `ActionMenuButton`: a button that pops a menu of `items()` under it (asked for when it's
-/// pressed, so the list is fresh) and hands the pick to `pick`. Returns it with its width.
-pub fn menu_button(b: &Button, scale: f32, items: impl Fn() -> Vec<crate::native_menu::Item> + 'static, pick: impl Fn(usize, &mut App) + 'static) -> (AnyElement, f32) {
+/// `ActionMenuButton`: a button that opens Iris's printed `MenuList` of `items()` under it
+/// (asked for when pressed, so the list is fresh) and hands the pick to `pick`. Returns it with
+/// its width.
+pub fn menu_button(b: &Button, scale: f32, items: impl Fn() -> Vec<crate::menu_panel::Item> + 'static, pick: impl Fn(usize, &mut App) + 'static) -> (AnyElement, f32) {
     let l = live::get().unwrap_or_else(Live::still);
     let id = format!("menu-{}", b.key());
     let (items, pick) = (Rc::new(items), Rc::new(pick));
+    let mut b = b.clone();
+    b.open = l.is_open(&id);
     let act = {
         let (l, id) = (l.clone(), id.clone());
         live::act(move |window, cx| {
             let pick = pick.clone();
-            pop(&l, &id, items(), None, window, cx, move |i, cx| pick(i, cx));
+            crate::menu_panel::open(&l, &id, items(), None, 240.0, window, cx, move |i, cx| pick(i, cx));
         })
     };
-    let (el, w) = button(b, scale, act);
+    let (el, w) = button(&b, scale, act);
     let el = div().flex_none().relative().child(el).child(live::bounds_marker(&l, &id)).into_any_element();
     (el, w)
 }
@@ -317,7 +323,7 @@ pub fn checkbox(on: bool, a: f32, label: &str, scale: f32, act: Option<Act>) -> 
     let still = l.reduce_motion;
     let s = 18.0;
     let el = pressable(&l, &id, s, s, 0.92, act, move |_| {
-        let face = if on { hand_printed(23, 0.35, s, s, ink::PINK, 23, scale) } else { hand_fill(23, 0.35, s, s, col(ink::PAPER)) };
+        let face = if on { hand_printed(23, 0.35, s, s, ink::PINK, 23, scale) } else { hand_fill(23, 0.35, s, s, col(hue::I3)) };
         let mut b = sized(s, s)
             .child(at(faded(face, a), -0.8, -0.5))
             .child(at(faded(hand_outline(24, 0.4, 2.0, s, s, col(hue::I12), 1.2), a), 0.0, 0.0));
@@ -410,11 +416,28 @@ pub struct Button {
     pub label: Option<String>,
     /// Tells two buttons with the same words apart (their hover and press are their own).
     pub id: Option<String>,
+    /// Placed over a sky-blue `ScreenPlate` (Settings › Model & memory): deepens the drop shadow.
+    pub on_sky: bool,
+    /// Action menu attached to this button is currently open (holds hover oat + pink lip).
+    pub open: bool,
 }
 
 impl Button {
     pub fn new(title: impl Into<String>, kind: Kind) -> Button {
-        Button { title: title.into(), kind, icon: None, key_chip: None, compact: false, enabled: true, loading: false, reserve: None, label: None, id: None }
+        Button {
+            title: title.into(),
+            kind,
+            icon: None,
+            key_chip: None,
+            compact: false,
+            enabled: true,
+            loading: false,
+            reserve: None,
+            label: None,
+            id: None,
+            on_sky: false,
+            open: false,
+        }
     }
     pub fn primary(title: impl Into<String>) -> Button {
         Button::new(title, Kind::Primary)
@@ -424,6 +447,10 @@ impl Button {
     }
     pub fn ghost(title: impl Into<String>) -> Button {
         Button::new(title, Kind::Ghost)
+    }
+    pub fn on_sky(mut self) -> Self {
+        self.on_sky = true;
+        self
     }
     pub fn icon(mut self, name: &'static str) -> Button {
         self.icon = Some(name);
@@ -476,7 +503,7 @@ impl Button {
         (w * 2.0 - 0.01).ceil() / 2.0
     }
     fn chips_w(&self) -> f32 {
-        self.key_chip.as_deref().map_or(0.0, |k| 6.0 + button_chips(k, 0, hue::I12, ink::PAPER).1)
+        self.key_chip.as_deref().map_or(0.0, |k| 6.0 + button_chips(k, 0, hue::I12, ink::PAPER, 1.0).1)
     }
     /// Its width, in points.
     pub fn width(&self) -> f32 {
@@ -487,7 +514,7 @@ impl Button {
     fn text(&self, hover: f32) -> Rgb8 {
         match self.kind {
             Kind::Primary => hue::I1,
-            Kind::Secondary => hue::I12,
+            Kind::Secondary => if self.enabled { hue::I12 } else { hue::I10 },
             Kind::Ghost => mix(hue::I10, hue::I12, hover),
             Kind::DestructiveConfirm => (255, 255, 255),
         }
@@ -545,12 +572,32 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
                 .child(at(faded(printed(w, h, &drier), hover), 0.0, 0.0));
         }
         Kind::Secondary => {
-            // The keycap: paper face warming to the pen wash on hover, pen outline deepening,
-            // and a small drop that flattens on press.
-            face = face
-                .child(at(hand_fill(seed + 9, 0.3, w, h, drop(0.18)), 0.0, 1.2 - 0.7 * pressed))
-                .child(at(hand_fill(seed + 3, 0.4, w, h, col(mix(ink::PAPER, hue::I3, hover))), 0.0, 0.0))
-                .child(at(hand_outline(seed, 0.45, 2.0, w, h, over(hue::I12, 0.75 + 0.25 * hover, ink::PAPER), 1.1), 0.0, 0.0));
+            // Same-Drum Pink keycap: `ink::PINK` printed through the toggle's riso screen weave
+            // off register over opaque paper under a full espresso pen line and crisp drop; hover
+            // deepens the pink impression and lifts slightly; open seats cleanly above its slip.
+            if !b.enabled {
+                face = face
+                    .child(at(hand_fill(seed + 3, 0.4, w, h, col(hue::I3)), 0.0, 0.0))
+                    .child(at(hand_outline(seed, 0.45, 2.0, w, h, over(hue::I12, 0.48, hue::I1), 1.2), 0.0, 0.0));
+            } else {
+                let active = if b.open || (reduce_motion && pressed > 0.5) { 1.0 } else { hover };
+                let drop_y = if pressed > 0.01 { 1.2 - 0.9 * pressed } else if b.open { 0.6 } else { 1.2 + 0.5 * hover };
+                let base_drop = if b.on_sky { 0.30 } else if b.open { 0.15 } else { 0.20 };
+                let drop_a = (base_drop + if b.open { 0.0 } else { 0.06 * hover }) * (1.0 - 0.4 * pressed);
+                let px_ = if b.open { -0.4 * (1.0 - pressed) } else { (-0.8 - 0.4 * hover) * (1.0 - pressed) };
+                let py_ = if b.open { -0.2 * (1.0 - pressed) } else { (-0.5 - 0.3 * hover) * (1.0 - pressed) };
+                let tint = 0.26 + 0.16 * active;
+                // Opaque paper backing keeps sky plates from peeking through riso specks.
+                face = face
+                    .child(at(hand_fill(seed + 9, 0.3, w, h, drop(drop_a)), 0.0, drop_y))
+                    .child(at(hand_fill(seed + 3, 0.45, w, h, col(ink::PAPER)), px_, py_))
+                    .child(at(
+                        faded(hand_printed_screen(seed + 3, 0.45, w, h, ink::PINK, seed + 3, 0.85, 0.85, ink::PAPER, scale), tint),
+                        px_,
+                        py_,
+                    ))
+                    .child(at(hand_outline(seed, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0));
+            }
         }
         Kind::Ghost => {
             // The one hover in Iris: a pen-drawn grey ink wash.
@@ -566,7 +613,7 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
     if b.loading {
         words = words.child(ink_dots(text, 4.0));
     } else if let Some(icon) = b.icon {
-        let ink_c = if b.kind == Kind::Secondary { hue::I9 } else { text };
+        let ink_c = if b.kind == Kind::Secondary { if b.enabled { hue::I11 } else { hue::I10 } } else { text };
         words = words.child(drawn(10.0, 10.0, button_glyph(icon, 10.0), Some(1.5), col(ink_c)));
     }
     // Tracked mono is set a letter a cell, and GPUI rounds each cell to whole pixels, so a 3%
@@ -575,8 +622,8 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
     let ts = if crate::parts::zoom() < 0.999 { body() } else { body().tracked(-0.12) };
     words = words.child(div().flex_none().w(z(b.title_w())).child(t(b.title.clone(), ts, text)));
     if let Some(k) = &b.key_chip {
-        let under = if b.kind == Kind::Primary { ink::INK } else { ink::PAPER };
-        words = words.child(button_chips(k, seed, text, under).0);
+        let under = if b.kind == Kind::Primary { ink::INK } else if b.kind == Kind::Secondary { hue::BLUSH } else { ink::PAPER };
+        words = words.child(button_chips(k, seed, text, under, scale).0);
     }
     face = face.child(at(words, 0.0, 0.0));
     if st.focused {
@@ -635,7 +682,7 @@ pub fn button(b: &Button, scale: f32, act: Act) -> (AnyElement, f32) {
 /// (`pending`: they only drew a warning, and Use anyway would save them).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recorder {
-    pub keys: Option<crate::store::KeyCombo>,
+    pub keys: Option<crate::store::Trigger>,
     pub action: i64,
     pub listening: bool,
     pub allows_clear: bool,
@@ -661,7 +708,7 @@ pub fn recorder(r: &Recorder, scale: f32, acts: Option<RecorderActs>) -> (AnyEle
     // The caps: (symbol, word, seed, printed).
     let mut caps: Vec<(Option<&'static str>, &'static str, i64, bool)> = vec![];
     if r.listening {
-        let mut waiting: Vec<_> = r.keys.map(crate::tones::caps).unwrap_or_default();
+        let mut waiting: Vec<_> = r.keys.map(crate::tones::trigger_caps).unwrap_or_default();
         waiting.pop();
         if r.keys.is_none() {
             // The default's modifiers (⌃ ⌥ on the Mac, Ctrl Alt on Windows).
@@ -673,7 +720,7 @@ pub fn recorder(r: &Recorder, scale: f32, acts: Option<RecorderActs>) -> (AnyEle
         }
         caps.push((None, "…", 97, false));
     } else if let Some(k) = r.keys {
-        for (i, (sym, word)) in crate::tones::caps(k).into_iter().enumerate() {
+        for (i, (sym, word)) in crate::tones::trigger_caps(k).into_iter().enumerate() {
             caps.push((sym, word, 11 + i as i64 * 13 + r.action * 5, true));
         }
     }
@@ -693,7 +740,7 @@ pub fn recorder(r: &Recorder, scale: f32, acts: Option<RecorderActs>) -> (AnyEle
     let press = acts.as_ref().map(|a| a.press.clone());
     let face = std::cell::Cell::new(Some(face));
     let mut el = pressable(&l, &id, face_w, face_h, 0.98, press, move |_| face.take().unwrap_or_else(row).into_any_element());
-    let spoken = r.keys.map(|k| format!("Shortcut {}. Click to change.", crate::tones::spoken(k).replace(" + ", " "))).unwrap_or_else(|| "No shortcut. Click to set.".into());
+    let spoken = r.keys.map(|k| format!("Shortcut {}. Click to change.", crate::tones::spoken_trigger(k).replace(" + ", " "))).unwrap_or_else(|| "No shortcut. Click to set.".into());
     el = el.role(Role::Button).aria_label(spoken);
     if let Some(a) = &acts {
         if let Some(f) = &a.focus {

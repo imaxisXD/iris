@@ -26,6 +26,12 @@ ROOT="$PWD"
 
 fail() { print -u2 "release: $1"; exit 1; }
 
+ALLOW_ADHOC=0
+if [[ "${1:-}" == "--allow-adhoc" ]]; then
+  ALLOW_ADHOC=1
+  shift
+fi
+
 COMMIT=$(git rev-parse "${IRIS_COMMIT:-HEAD}")
 # A release is the changelog's newest issue at that commit, and releasing it freezes it.
 NEWEST=$(git show "$COMMIT:Sources/Iris/Resources/Changelog.md" | sed -nE 's/^# v?([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n 1)
@@ -35,6 +41,9 @@ VERSION="${1:-$NEWEST}"
 git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null && fail "v$VERSION is already released. Changes since then go in a new issue."
 SHORT=$(git rev-parse --short "$COMMIT")
 export SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+if [[ "$SIGN_IDENTITY" == "-" && "$ALLOW_ADHOC" != "1" ]]; then
+  fail "refusing ad-hoc signing (SIGN_IDENTITY=-): an ad-hoc release cannot self-update later. Set SIGN_IDENTITY=\"Iris Local Signing\" or \"Developer ID Application: …\" (or pass --allow-adhoc for a throwaway local build)."
+fi
 
 TREE="$ROOT/.build/release-tree"
 iris_worktree_at "$TREE" "$COMMIT"
@@ -63,6 +72,20 @@ codesign --verify --deep --strict "$APP" || fail "the signature doesn't verify."
 # No developer paths baked into Info.plist (a release has no checkout to update from).
 ! /usr/libexec/PlistBuddy -c "Print :IrisSourcePath" "$APP/Contents/Info.plist" >/dev/null 2>&1 \
   || fail "Info.plist still points at a checkout."
+# Verify the shipped binary's policy verifier rejects forged envelopes (and accepts valid ones when the key is present).
+BAD_POLICY=$(mktemp -t iris-bad-policy)
+print -r -- '{"payload":"e30=","sigs":[{"key":"policy-2026-a","sig":"AAAA"}]}' > "$BAD_POLICY"
+if "$APP/Contents/MacOS/Iris" --verify-policy "$BAD_POLICY" >/dev/null 2>&1; then
+  rm -f "$BAD_POLICY"
+  fail "shipped binary accepted an invalid policy signature!"
+fi
+rm -f "$BAD_POLICY"
+if [[ -f "$HOME/.config/iris/update-keys/iris-policy-primary.pem" ]] && command -v uv >/dev/null 2>&1; then
+  uv run --with cryptography python3 "$ROOT/scripts/publish-update-feed.py" \
+    --platform macos-arm64 --latest "$VERSION" --level soft \
+    --skip-asset-check --iris-bin "$APP/Contents/MacOS/Iris" >/dev/null \
+    || fail "shipped binary failed --verify-policy self-check!"
+fi
 
 DIST="$ROOT/dist"
 ZIP="$DIST/Iris-$VERSION.zip"
@@ -95,3 +118,5 @@ echo "  sha256 $SHA"
 echo "  Nothing is published. To publish it as a GitHub release:"
 echo "    git tag v$VERSION $SHORT && git push origin v$VERSION"
 echo "    gh release create v$VERSION \"$ZIP\" \"$DIST/Iris.zip\" --draft --title \"Iris $VERSION\" --notes \"…\""
+echo "  Then publish the signed update feed (after making the release live):"
+echo "    uv run --with cryptography python3 scripts/publish-update-feed.py --platform macos-arm64 --latest $VERSION --level soft --push"

@@ -41,21 +41,36 @@ thread_local! {
 
 /// Where the live check stands, as this page draws it.
 pub fn from_phase(phase: &crate::updater::Phase) -> Check {
-    use crate::updater::{Phase, Status};
+    use crate::updater::Phase;
     let (check, facts) = match phase {
         Phase::Idle => (Check::Idle, None),
         Phase::Looking(_) | Phase::Updating(_) => (Check::Looking, None),
-        Phase::Answered(st, _) => (match st {
-            Status::UpToDate => Check::UpToDate,
-            Status::Behind(..) => Check::New,
-            Status::NewRelease(..) => Check::Release,
-            Status::Failed(_) | Status::InstallFailed(_) => Check::Failed,
-            Status::NoCheckout | Status::NoRemote => Check::Cant,
-        }, Some(st.clone())),
+        Phase::Answered(st, _) => (check_of_status(st), Some(st.clone())),
     };
     FACTS.with(|f| *f.borrow_mut() = facts);
     PHASE.with(|p| *p.borrow_mut() = Some(phase.clone()));
     check
+}
+
+/// Seeds this page from a background signed-feed verdict without playing the manual butterfly flight.
+pub fn from_watch_status(st: crate::updater::Status) -> Check {
+    let check = check_of_status(&st);
+    FACTS.with(|f| *f.borrow_mut() = Some(st));
+    PHASE.with(|p| *p.borrow_mut() = None);
+    check
+}
+
+fn check_of_status(st: &crate::updater::Status) -> Check {
+    use crate::updater::Status;
+    match st {
+        Status::UpToDate => Check::UpToDate,
+        Status::Behind(..) => Check::New,
+        Status::NewRelease(..) => Check::Release,
+        Status::RequiredRelease(..) => Check::Required,
+        Status::Recalled(..) => Check::Recalled,
+        Status::Failed(_) | Status::InstallFailed(_) => Check::Failed,
+        Status::NoCheckout | Status::NoRemote => Check::Cant,
+    }
 }
 
 fn facts() -> Option<crate::updater::Status> {
@@ -76,7 +91,7 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let start = crate::live_settings::MOMENT.with(|m| m.borrow().picked_version.clone()).or_else(|| std::env::var("IRIS_UPDATES_START").ok());
     // Both sections in one stack: the page puts 30 between what it's given, Updates has 34.
     vec![column().w(z(w)).gap(z(34.0))
-        .child(section(Some(1), "Your copy", None, None, Some(your_copy(&check, w, s)), w, s))
+        .child(section(Some(1), "Your copy", None, None, Some(your_copy(v, &check, w, s)), w, s))
         .child(section(Some(2), "What's new", None, None, Some(version_notes(changelog, &installed, start.as_deref(), w, s)), w, s))]
 }
 
@@ -463,6 +478,8 @@ pub enum Check {
     UpToDate,
     New,
     Release,
+    Required,
+    Recalled,
     Failed,
     Cant,
 }
@@ -473,6 +490,8 @@ impl Check {
             Ok("up-to-date") => Check::UpToDate,
             Ok("new") => Check::New,
             Ok("release") => Check::Release,
+            Ok("required") => Check::Required,
+            Ok("recalled") => Check::Recalled,
             Ok("failed") => Check::Failed,
             Ok("cant") => Check::Cant,
             _ => Check::Idle,
@@ -481,7 +500,7 @@ impl Check {
 
     /// (title, lead, warning): `UpdateCheck.Words`.
     fn words(self) -> (String, String, bool) {
-        if let (Some(st), Check::UpToDate | Check::New | Check::Release | Check::Failed | Check::Cant) = (facts(), self) {
+        if let (Some(st), Check::UpToDate | Check::New | Check::Release | Check::Required | Check::Recalled | Check::Failed | Check::Cant) = (facts(), self) {
             return crate::updater::words(&st);
         }
         match self {
@@ -490,6 +509,8 @@ impl Check {
             Check::UpToDate => ("Up to date".into(), "You have the latest Iris.".into(), false),
             Check::New => ("2 new changes".into(), "Ready to install.".into(), false),
             Check::Release => ("Iris 0.2.0 is out".into(), "Download it, then replace Iris in Applications. Your settings stay.".into(), false),
+            Check::Required => ("Iris 0.9.0 is needed".into(), "This version can paste the wrong text in some chat apps. Updating takes about a minute.".into(), true),
+            Check::Recalled => ("Update needed".into(), "This copy of Iris has a known issue. A fix is on the way.".into(), true),
             Check::Failed => ("Couldn't check".into(), "Couldn't reach GitHub. Check your connection and try again.".into(), true),
             Check::Cant => ("Can't update".into(), "This copy of Iris wasn't installed from its project folder, so it can't update itself.".into(), true),
         }
@@ -501,99 +522,196 @@ impl Check {
         let (count, tag) = match facts() {
             Some(crate::updater::Status::Behind(n, _)) => (n, "0.2.0".to_string()),
             Some(crate::updater::Status::NewRelease(t, _, _)) => (2, t.trim_start_matches('v').to_string()),
-            _ => (2, "0.2.0".to_string()),
+            Some(crate::updater::Status::RequiredRelease(t, _, _, _)) => (2, t.trim_start_matches('v').to_string()),
+            _ => (2, if self == Check::Required { "0.9.0" } else { "0.2.0" }.to_string()),
         };
         match self {
             Check::UpToDate => Some(("nothing newer yet", vec![("newest", installed()), yours], true)),
             Check::New => Some(("something new for you", vec![yours, ("new", if count == 1 { "1 change".into() } else { format!("{count} changes") })], false)),
             Check::Release => Some(("fresh off the press", vec![("newest", tag), yours], false)),
+            Check::Required => Some(("time to update", vec![("newest", tag), yours], false)),
             _ => None,
         }
     }
 }
 
-fn your_copy(check: &Check, w: f32, s: f32) -> Div {
+fn your_copy(v: &Values, check: &Check, w: f32, s: f32) -> Div {
+    use crate::controls::{self as c, Button};
     let live = crate::interact::get().filter(|l| l.view.is_some());
     let moment = live.as_ref().and_then(|l| PHASE.with(|p| p.borrow().as_ref().and_then(|p| crate::page::Moment::of(p, l.reduce_motion))));
-    // Live, the answer waits for the letter (`UpdateCheckScene.Beat`): the title is written in
-    // 0.9 s after it, the line under it 1.15 s, the button 1.25 s.
-    let before = |beat: f64| moment.and_then(|m| m.a).is_some_and(|a| a < beat);
-    let (title, lead, warning) = check.words();
-    let (looking_title, looking_lead, _) = Check::Looking.words();
-    let (title, warning) = if before(0.9) { (looking_title, false) } else { (title, warning) };
-    let lead = if before(1.15) { looking_lead } else { lead };
-    let button_check = if before(1.25) { Check::Looking } else { *check };
-    // The answer's button once the letter has opened; none when there's nothing to press.
-    use crate::controls::{self as c, Button};
-    let ask = crate::interact::act(|window, cx| {
-        crate::updater::start(cx);
-        window.refresh();
-    });
-    let button: Option<(gpui::AnyElement, f32)> = match &button_check {
-        Check::Idle => Some(c::button(&Button::primary("Check for updates").id("update-check"), s, ask)),
-        // While it looks, the button waits in place (`TactileButton(loading:)`).
-        Check::Looking => Some(c::button(&Button::primary("Looking…").loading(true).enabled(false).reserve("Check for updates").id("update-check"), s, ask)),
-        // A downloaded copy installs the release itself when it can; else its page.
-        Check::Release => match facts() {
-            Some(crate::updater::Status::NewRelease(tag, _, Some(zip))) => Some(c::button(&Button::primary("Update & reopen").id("update-install"), s,
-                crate::interact::act(move |_, cx| crate::updater::install_release(tag.clone(), zip.clone(), cx)))),
-            other => {
-                let page = match other {
-                    Some(crate::updater::Status::NewRelease(_, page, None)) => page,
-                    _ => RELEASES.to_string(),
-                };
-                Some(c::button(&Button::primary("Download").id("update-download"), s, crate::interact::act(move |_, _| c::open_url(&page))))
+    let install_active = v.install_phase.as_ref().filter(|p| p.is_user_visible_progress());
+
+    let mut c_col = if let Some(ip) = install_active {
+        let can_cancel = matches!(
+            ip,
+            crate::update_install::InstallPhase::Downloading { .. } | crate::update_install::InstallPhase::Verifying { .. }
+        );
+        let cancel_btn = can_cancel.then(|| {
+            c::button(
+                &Button::secondary("Cancel").id("update-cancel"),
+                s,
+                crate::interact::act(|_, cx| crate::update_install::cancel(cx)),
+            )
+        });
+        let btn_w = cancel_btn.as_ref().map_or(0.0, |(_, bw)| *bw + 16.0);
+        let words_w = (w - btn_w).max(120.0);
+        let title = match ip {
+            crate::update_install::InstallPhase::Launching { target } => format!("Installing Iris {target}"),
+            crate::update_install::InstallPhase::WaitingSafeToQuit { target, .. } => format!("Ready for Iris {target}"),
+            crate::update_install::InstallPhase::Downloading { target, .. }
+            | crate::update_install::InstallPhase::Verifying { target, .. } => format!("Getting Iris {target}"),
+            _ => "Updating Iris".into(),
+        };
+        let caption_text = ip.progress_caption().unwrap_or_else(|| "Downloading Iris…".into());
+        let words = column()
+            .gap(z(3.0))
+            .w(z(words_w))
+            .child(t(title.clone(), body(), hue::I12))
+            .child(para_floor(&caption_text, caption(), hue::I10, words_w))
+            .id("update-answer")
+            .role(Role::Label)
+            .aria_label(format!("{title}. {caption_text}"));
+        let mut top = row().w(z(w)).gap(z(16.0)).items_center().child(words);
+        if let Some((b, _)) = cancel_btn {
+            top = top.child(b);
+        }
+        let mut col = column().w(z(w)).gap(z(10.0)).child(top);
+        if let Some(frac) = ip.progress_fraction() {
+            col = col.child(crate::slip::progress_track(frac, w, s));
+        }
+        col
+    } else {
+        // Live, the answer waits for the letter (`UpdateCheckScene.Beat`): the title is written in
+        // 0.9 s after it, the line under it 1.15 s, the button 1.25 s.
+        let before = |beat: f64| moment.and_then(|m| m.a).is_some_and(|a| a < beat);
+        let (title, lead, warning) = check.words();
+        let (looking_title, looking_lead, _) = Check::Looking.words();
+        let (title, warning) = if before(0.9) { (looking_title, false) } else { (title, warning) };
+        let lead = if before(1.15) { looking_lead } else { lead };
+        let button_check = if before(1.25) { Check::Looking } else { *check };
+        let ask = crate::interact::act(|window, cx| {
+            crate::updater::start(cx);
+            window.refresh();
+        });
+        let button: Option<(gpui::AnyElement, f32)> = match &button_check {
+            Check::Idle => Some(c::button(&Button::primary("Check for updates").id("update-check"), s, ask)),
+            // While it looks, the button waits in place (`TactileButton(loading:)`).
+            Check::Looking => Some(c::button(&Button::primary("Looking…").loading(true).enabled(false).reserve("Check for updates").id("update-check"), s, ask)),
+            // A downloaded copy installs the release itself when it can; else its page.
+            Check::Release | Check::Required => match facts() {
+                Some(crate::updater::Status::NewRelease(tag, _, Some(zip)))
+                | Some(crate::updater::Status::RequiredRelease(tag, _, Some(zip), _)) => Some(c::button(
+                    &Button::primary("Update & reopen").id("update-install"),
+                    s,
+                    crate::interact::act(move |_, cx| crate::updater::install_release(tag.clone(), zip.clone(), cx)),
+                )),
+                other => {
+                    let page = match other {
+                        Some(crate::updater::Status::NewRelease(_, page, None))
+                        | Some(crate::updater::Status::RequiredRelease(_, page, None, _)) => page,
+                        _ => RELEASES.to_string(),
+                    };
+                    Some(c::button(
+                        &Button::primary("Download").id("update-download"),
+                        s,
+                        crate::interact::act(move |_, _| c::open_url(&page)),
+                    ))
+                }
+            },
+            Check::UpToDate | Check::Recalled => Some(c::button(&Button::secondary("Check again").id("update-again"), s, ask)),
+            Check::Failed => Some(c::button(&Button::secondary("Try again").id("update-retry"), s, ask)),
+            Check::New | Check::Cant => None,
+        };
+        let mut actions = row().gap(z(12.0)).items_center();
+        let mut actions_w = 0.0;
+        // Live, the scene plays from the check's clocks (the bud grows on the click, the
+        // butterfly flies off and comes back with the letter); else its settled moment.
+        match (&live, moment) {
+            (Some(l), Some(m)) if *check != Check::Idle => {
+                actions = actions.child(wide_scene(*check, l, &m, s));
+                actions_w += SCENE.0;
             }
-        },
-        Check::UpToDate => Some(c::button(&Button::secondary("Check again").id("update-again"), s, ask)),
-        Check::Failed => Some(c::button(&Button::secondary("Try again").id("update-retry"), s, ask)),
-        Check::New | Check::Cant => None,
+            _ if !matches!(check, Check::Idle | Check::Looking) => {
+                actions = actions.child(sized(SCENE.0, SCENE.1).child(at(scene(check, s), 0.0, 0.0)));
+                actions_w += SCENE.0;
+            }
+            _ => {}
+        }
+        match button {
+            Some((b, bw)) => {
+                actions = actions.child(b);
+                actions_w += bw + if actions_w > 0.0 { 12.0 } else { 0.0 };
+            }
+            // No button once the letter has opened: its empty slot still takes the stack's spacing.
+            None => {
+                actions = actions.child(div().flex_none().w(z(0.0)));
+                actions_w += 12.0;
+            }
+        }
+        let title_ink = if warning { hue::RED_TEXT } else { hue::I12 };
+        let spoken = format!("{title}. {lead}");
+        let words_w = (w - actions_w - 16.0).max(100.0);
+        let words = column().gap(z(3.0)).w(z(words_w))
+            .child(t(title, body(), title_ink))
+            .child(para_floor(&lead, caption(), hue::I10, words_w));
+        // Heard as Swift's Text is: the answer's title and lead.
+        let words = words.id("update-answer").role(Role::Label).aria_label(spoken);
+        let the_row = row().w(z(w)).gap(z(16.0)).items_center().child(words).child(actions);
+        let mut col = column().w(z(w)).gap(z(12.0)).child(the_row);
+        if *check == Check::New && !before(1.15) {
+            // The section's content is padded 2 on top, each of its views (the row and this).
+            col = col.child(column().w(z(w)).gap(z(12.0)).pt(z(2.0)).child(hairline(311, w))
+                .child(update_changes(&match facts() {
+                    Some(crate::updater::Status::Behind(_, subjects)) => subjects,
+                    _ => vec!["The menu bar flower in pen".into(), "Names each fix in the margin".into()],
+                }, w, s)));
+        }
+        if let Some(crate::update_install::InstallPhase::Failed { message, manual_url, .. }) = &v.install_phase {
+            let url = manual_url.clone();
+            let (dl, dl_w) = c::button(
+                &Button::secondary("Download").compact().id("update-manual-download"),
+                s,
+                crate::interact::act(move |_, _| c::open_url(&url)),
+            );
+            col = col.child(
+                row()
+                    .w(z(w))
+                    .gap(z(12.0))
+                    .items_center()
+                    .child(para_floor(message, caption(), hue::RED_TEXT, (w - dl_w - 12.0).max(120.0)))
+                    .child(dl),
+            );
+        } else if let Some(err) = &v.last_install_error
+            && !matches!(check, Check::Failed)
+        {
+            col = col.child(para_floor(err, caption(), hue::RED_TEXT, w));
+        }
+        col
     };
-    let mut actions = row().gap(z(12.0)).items_center();
-    let mut actions_w = 0.0;
-    // Live, the scene plays from the check's clocks (the bud grows on the click, the
-    // butterfly flies off and comes back with the letter); else its settled moment.
-    match (&live, moment) {
-        (Some(l), Some(m)) if *check != Check::Idle => {
-            actions = actions.child(wide_scene(*check, l, &m, s));
-            actions_w += SCENE.0;
-        }
-        _ if !matches!(check, Check::Idle | Check::Looking) => {
-            actions = actions.child(sized(SCENE.0, SCENE.1).child(at(scene(check, s), 0.0, 0.0)));
-            actions_w += SCENE.0;
-        }
-        _ => {}
-    }
-    match button {
-        Some((b, bw)) => {
-            actions = actions.child(b);
-            actions_w += bw + if actions_w > 0.0 { 12.0 } else { 0.0 };
-        }
-        // No button once the letter has opened: its empty slot still takes the stack's spacing.
-        None => {
-            actions = actions.child(div().flex_none().w(z(0.0)));
-            actions_w += 12.0;
-        }
-    }
-    let title_ink = if warning { hue::RED_TEXT } else { hue::I12 };
-    let spoken = format!("{title}. {lead}");
-    let words_w = (w - actions_w - 16.0).max(100.0);
-    let words = column().gap(z(3.0)).w(z(words_w))
-        .child(t(title, body(), title_ink))
-        .child(para_floor(&lead, caption(), hue::I10, words_w));
-    // Heard as Swift's Text is: the answer's title and lead.
-    let words = words.id("update-answer").role(Role::Label).aria_label(spoken);
-    let the_row = row().w(z(w)).gap(z(16.0)).items_center().child(words).child(actions);
-    let mut c = column().w(z(w)).gap(z(12.0)).child(the_row);
-    if *check == Check::New && !before(1.15) {
-        // The section's content is padded 2 on top, each of its views (the row and this).
-        c = c.child(column().w(z(w)).gap(z(12.0)).pt(z(2.0)).child(hairline(311, w))
-            .child(update_changes(&match facts() {
-                Some(crate::updater::Status::Behind(_, subjects)) => subjects,
-                _ => vec!["The menu bar flower in pen".into(), "Names each fix in the margin".into()],
-            }, w, s)));
-    }
-    c
+
+    let auto_toggle = c::toggle(
+        v.auto_check_updates,
+        "Check for updates automatically",
+        s,
+        crate::interact::act(|_, cx| {
+            let mut next = true;
+            crate::app::change(|st| {
+                st.auto_check_updates = !st.auto_check_updates;
+                next = st.auto_check_updates;
+            });
+            crate::update_watch::on_auto_check_toggled(next, cx);
+        }),
+    );
+    c_col = c_col
+        .child(hairline(319, w))
+        .child(setting_row(
+            "Check for updates automatically",
+            Some("Checks GitHub quietly and lets you know when a new Iris is out. Turn this off to check only when you ask, including urgent fixes."),
+            auto_toggle,
+            50.0,
+            w,
+        ));
+    c_col
 }
 
 /// `UpdateChanges`: each change ticked off in pink, what happens next, and the button.
@@ -663,7 +781,7 @@ fn scene(check: &Check, scale: f32) -> Div {
 }
 
 fn scene_into(sh: &mut Sheet, check: Check, scale: f32) {
-    let failed = matches!(check, Check::Failed | Check::Cant);
+    let failed = matches!(check, Check::Failed | Check::Cant | Check::Recalled);
     let open = if failed { 0.0 } else { ease_out(seg(A, 1.15, 0.45)) };
     let clears = if failed { 0.0 } else { ease_in_out(seg(A, 1.15 - 0.35, 0.9)) };
     let sun_up = if failed { 0.0 } else { ease_out(seg(A, 1.15, 0.8)) };

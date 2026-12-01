@@ -34,6 +34,7 @@ pub mod hue {
     use super::Rgb8;
     pub const I1: Rgb8 = (0xF7, 0xF3, 0xF0);
     pub const I3: Rgb8 = (0xE9, 0xE2, 0xDC);
+    pub const I4: Rgb8 = (0xE1, 0xD9, 0xD2);
     pub const I9: Rgb8 = (0x84, 0x76, 0x6D);
     pub const I10: Rgb8 = (0x6B, 0x5F, 0x58);
     pub const I11: Rgb8 = (0x4A, 0x40, 0x3B);
@@ -44,6 +45,10 @@ pub mod hue {
     pub const RED_TEXT: Rgb8 = (0xA5, 0x2A, 0x18);
     pub const GREEN: Rgb8 = (0x1E, 0x8C, 0x55);
     pub const TAPE: Rgb8 = (0xE0, 0xD1, 0xBB);
+    /// Same-drum rose-pink reference tones derived from `ink::PINK` (`#F086B0`) over paper.
+    pub const BLUSH: Rgb8 = (0xFB, 0xDC, 0xE7);
+    /// Light same-drum pink paper reference tone for the open `MenuList` slip.
+    pub const BLUSH_MENU: Rgb8 = (0xFC, 0xEB, 0xF1);
 }
 
 /// A printed picture, as GPUI draws it: BGRA, straight alpha, at the window's device scale.
@@ -158,6 +163,12 @@ pub fn str_seed(s: &str, start: i64) -> i64 {
 /// `RisoArt.screen`: a plate `w`×`h` points big, a point to a dot: nearly solid ink, a faint
 /// printing grid, and sparse paper specks gathering where the drum ran dry. RGB bytes.
 pub fn screen(w: usize, h: usize, rgb: Rgb8, seed: i64, grid: f64, specks: f64) -> Vec<Rgb8> {
+    screen_on(w, h, rgb, seed, grid, specks, ink::PAPER)
+}
+
+/// Same as `screen`, lifting grid dots and dry specks toward `paper_base` (e.g. `hue::I1` for
+/// warm-stock Oat Press plates so specks never flash stark white).
+pub fn screen_on(w: usize, h: usize, rgb: Rgb8, seed: i64, grid: f64, specks: f64, paper_base: Rgb8) -> Vec<Rgb8> {
     let (w, h) = (w.max(1), h.max(1));
     let mut rng = Rng::new(seed);
     struct Noise {
@@ -186,7 +197,7 @@ pub fn screen(w: usize, h: usize, rgb: Rgb8, seed: i64, grid: f64, specks: f64) 
     }
     let dry = Noise::new(70, w, h, &mut rng);
     let tone = Noise::new(46, w, h, &mut rng);
-    let paper = (ink::PAPER.0 as f64, ink::PAPER.1 as f64, ink::PAPER.2 as f64);
+    let paper = (paper_base.0 as f64, paper_base.1 as f64, paper_base.2 as f64);
     let mut out = vec![(0u8, 0u8, 0u8); w * h];
     let mut speck = vec![false; w * h];
     let toward = |c: u8, p: f64, k: f64| (c as f64 + (p - c as f64) * k) as u8;
@@ -256,8 +267,14 @@ pub fn print(plate: &Plate, rgb: Rgb8, seed: i64, coverage: &Mask, alpha: f32) -
 #[allow(clippy::too_many_arguments)]
 pub fn print_with(plate: &Plate, rgb: Rgb8, seed: i64, grid: f64, specks: f64, coverage: &Mask, alpha: f32,
                   tint: impl Fn(Rgb8) -> Rgb8) -> Vec<u8> {
+    print_on(plate, rgb, seed, grid, specks, ink::PAPER, coverage, alpha, tint)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn print_on(plate: &Plate, rgb: Rgb8, seed: i64, grid: f64, specks: f64, paper_base: Rgb8,
+                coverage: &Mask, alpha: f32, tint: impl Fn(Rgb8) -> Rgb8) -> Vec<u8> {
     let (sw, sh) = ((plate.w as usize).max(1), (plate.h as usize).max(1));
-    let dots = screen(sw, sh, rgb, seed, grid, specks);
+    let dots = screen_on(sw, sh, rgb, seed, grid, specks, paper_base);
     let (pw, ph) = plate.px();
     let cov = coverage.data();
     let mut out = vec![0u8; (pw * ph * 4) as usize];

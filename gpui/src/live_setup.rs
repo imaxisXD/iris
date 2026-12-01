@@ -1,11 +1,15 @@
-//! Setup, live (`OnboardingModel` and the window `showOnboarding` opens): the facts read from
-//! the Mac (the permission, polled every 0.8 s while the window is open; the model, as the
-//! brain reports it), turned into `Progress`, drawn by `setup::live_window`. One step at a
-//! time, each ticked by the real thing happening.
+//! Setup, live (`OnboardingModel` and the window `showOnboarding` opens): reads facts from the Mac
+//! (permission polled every 0.8s while open; model as the brain reports it), turns them into
+//! `Progress`, and drives the Living Plate choreography (`setup::live_window`):
+//! - smooth spring transitions of the Living Plate height per act,
+//! - pointer-reactive flower gaze & click petal burst on Welcome,
+//! - live interactive `Fix · Friendly · Shorter` marker-swipe tone demo,
+//! - real `rig` bloom celebration when macOS grants Accessibility,
+//! - spring-stamped `BrushCross` quiet apps & `above / below` mini-panel spring during download,
+//! - staggered 3-scrap bento rise + orange butterfly dotted-path flight on Done.
 //!
-//! Under test (`IRIS_CONTROL`) nothing leaves the test display: Open System Settings, Open
-//! Storage Settings and Quit and reopen only say what they would do, and `pretend` can make the
-//! permission or the model look missing, so every step can be walked without touching either.
+//! Under test (`IRIS_CONTROL`) nothing leaves the test display, and rest pose holds cleanly
+//! whenever Reduce Motion or `--setup-preview` / `driven::on()` is active.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -14,36 +18,53 @@ use std::time::{Duration, Instant};
 use gpui::*;
 
 use crate::brain;
-use crate::setup::{self, Act, Activity, Facts, Failure, Live, Progress, SetupState, Step};
+use crate::rig::curve;
+use crate::setup::{self, Act, Activity, Facts, Failure, Live, Progress, SetupState, Station, Step};
+use crate::store::{AppRef, Placement};
 use crate::textbridge::{self, under_test};
 
 thread_local! {
     static OPEN: RefCell<Option<(WindowHandle<SetupLive>, WeakEntity<SetupLive>)>> = const { RefCell::new(None) };
-    /// Under test: the permission looks missing.
     static PRETEND_UNTRUSTED: Cell<bool> = const { Cell::new(false) };
-    /// Under test: the model looks as if it's downloading, this far in.
+    static PRETEND_HELLO: Cell<bool> = const { Cell::new(false) };
+    static PRETEND_HELLO_EPOCH: Cell<u64> = const { Cell::new(0) };
     static PRETEND_DOWNLOAD: Cell<Option<f64>> = const { Cell::new(None) };
-    /// Under test: what the shortcut reads can't be replaced (as a selection in a page).
     static PRETEND_READ_ONLY: Cell<bool> = const { Cell::new(false) };
-    /// Under test: Open at login as the switch last set it.
     static PRETEND_LOGIN: Cell<Option<bool>> = const { Cell::new(None) };
-    /// Under test: the model looks missing, until a download is asked for.
     static PRETEND_NO_MODEL: Cell<bool> = const { Cell::new(false) };
 }
 
-/// `pretend untrusted|trusted|no-model|downloading|off` (control socket, under test only).
+/// `pretend untrusted|trusted|no-model|downloading|hello|off` (control socket, under test only).
 pub fn pretend(what: &str) -> bool {
     match what {
-        "untrusted" => PRETEND_UNTRUSTED.set(true),
-        "trusted" => PRETEND_UNTRUSTED.set(false),
-        "no-model" => PRETEND_NO_MODEL.set(true),
-        // Downloading (the model not on disk yet), 37% in: the page Stop download is on.
+        "hello" => {
+            PRETEND_HELLO.set(true);
+            PRETEND_HELLO_EPOCH.set(PRETEND_HELLO_EPOCH.get().wrapping_add(1));
+            PRETEND_UNTRUSTED.set(true);
+            PRETEND_NO_MODEL.set(false);
+            PRETEND_DOWNLOAD.set(None);
+        }
+        "untrusted" => {
+            PRETEND_HELLO.set(false);
+            PRETEND_UNTRUSTED.set(true);
+        }
+        "trusted" => {
+            PRETEND_HELLO.set(false);
+            PRETEND_UNTRUSTED.set(false);
+        }
+        "no-model" => {
+            PRETEND_HELLO.set(false);
+            PRETEND_NO_MODEL.set(true);
+            PRETEND_DOWNLOAD.set(None);
+        }
         "downloading" => {
+            PRETEND_HELLO.set(false);
             PRETEND_NO_MODEL.set(true);
             PRETEND_DOWNLOAD.set(Some(0.37));
         }
         "read-only" => PRETEND_READ_ONLY.set(true),
         "off" => {
+            PRETEND_HELLO.set(false);
             PRETEND_READ_ONLY.set(false);
             PRETEND_UNTRUSTED.set(false);
             PRETEND_NO_MODEL.set(false);
@@ -70,7 +91,6 @@ fn chosen_id(cx: &App) -> Option<String> {
         .or_else(|| brain::get(cx).and_then(|b| b.read(cx).chosen.clone()))
 }
 
-/// A failure's figures live as long as the app (they're few, and `Failure` is `Copy`).
 fn interned(s: &str) -> &'static str {
     thread_local! { static KEPT: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) }; }
     KEPT.with(|k| {
@@ -131,8 +151,7 @@ pub fn progress(cx: &App) -> Progress {
     Progress(facts_now(false, false, cx))
 }
 
-/// The shortcut and Quick Fix may check (`canCheck`): allowed, and the model on disk. A brain
-/// that isn't running can't say, so it doesn't stop them (the panel says what's wrong).
+/// The shortcut and Quick Fix may check (`canCheck`): allowed, and the model on disk.
 pub fn can_check(cx: &App) -> bool {
     if brain::get(cx).is_none_or(|b| !b.read(cx).alive) {
         return trusted();
@@ -161,11 +180,6 @@ pub fn slip_line(cx: &App) -> Option<String> {
     })
 }
 
-/// The shortcut's keys as setup shows them: (symbol, word).
-fn keys_of(k: crate::store::KeyCombo) -> Vec<(Option<String>, String)> {
-    crate::app::shortcut_caps(k).into_iter().map(crate::keys::labelled).collect()
-}
-
 /// Opens setup at its current step, or brings the open one forward.
 pub fn show(cx: &mut App) {
     let open = OPEN.with(|o| o.borrow().clone());
@@ -178,9 +192,8 @@ pub fn show(cx: &mut App) {
         return;
     }
     let (x, y, w, h) = crate::test_display()
-        .map(|(dx, dy)| (dx as f32 + 60.0, dy as f32 + 30.0, setup::WIDTH, crate::settings::TITLE_BAR + setup::HEIGHT))
+        .map(|(dx, dy)| (dx as f32 + 60.0, dy as f32 + 24.0, setup::WIDTH, crate::settings::TITLE_BAR + setup::HEIGHT))
         .unwrap_or_else(|| {
-            // Fitted inside the main screen's usable work area, centred a little above the middle.
             crate::fit_window_bounds(
                 crate::primary_work_area(cx),
                 setup::WIDTH,
@@ -221,16 +234,14 @@ pub fn show(cx: &mut App) {
     }
 }
 
-/// As if Iris came to the front again (back from System Settings), for a test, which never
-/// brings Iris forward.
+/// As if Iris came to the front again (back from System Settings), for a test.
 pub fn came_back(cx: &mut App) -> bool {
     let Some(view) = OPEN.with(|o| o.borrow().as_ref().and_then(|(_, w)| w.upgrade())) else { return false };
     view.update(cx, |v, cx| v.came_back(cx));
     true
 }
 
-/// The practice box as the shortcut reads it (`TextBridge.capture` of Iris's own window): when
-/// a test names Iris (`target` is this process), or the box has the keyboard. None otherwise.
+/// The practice box as the shortcut reads it (`TextBridge.capture` of Iris's own window).
 pub fn own_capture(target: Option<i32>, cx: &mut App) -> Option<crate::textbridge::Captured> {
     let (h, view) = OPEN.with(|o| o.borrow().clone())?;
     let view = view.upgrade()?;
@@ -266,8 +277,7 @@ pub fn own_capture(target: Option<i32>, cx: &mut App) -> Option<crate::textbridg
     })
 }
 
-/// Iris replaced the practice text (`irisPastedIntoIris`): the box holds `text`, setup counts it
-/// tried, and the box has the keyboard again. True if setup was there to take it.
+/// Iris replaced the practice text (`irisPastedIntoIris`): counts it tried and advances to Done!
 pub fn write_practice(text: &str, cx: &mut App) -> bool {
     let Some((h, _)) = OPEN.with(|o| o.borrow().clone()) else { return false };
     let text = text.to_string();
@@ -284,7 +294,6 @@ pub fn write_practice(text: &str, cx: &mut App) -> bool {
     }).is_ok()
 }
 
-/// For a test: types `text` into setup's window (the field with the keyboard). True if it took it.
 pub fn type_text(text: &str, cx: &mut App) -> bool {
     let Some((h, _)) = OPEN.with(|o| o.borrow().clone()) else { return false };
     cx.update_window(h.into(), |_, window, cx| {
@@ -298,24 +307,20 @@ pub fn type_text(text: &str, cx: &mut App) -> bool {
     }).unwrap_or(false)
 }
 
-/// For a test: a key pressed in setup's window (`cmd-a`, `enter`…).
 pub fn key(keystroke: &str, cx: &mut App) -> bool {
     let Some((h, _)) = OPEN.with(|o| o.borrow().clone()) else { return false };
     cx.update_window(h.into(), |_, window, cx| crate::text_field::key_into(window, keystroke, cx)).unwrap_or(false)
 }
 
-/// For a test: what the practice box holds.
 pub fn practice_text(cx: &App) -> Option<String> {
     let (_, v) = OPEN.with(|o| o.borrow().clone())?;
     Some(v.upgrade()?.read(cx).practice.read(cx).content.clone())
 }
 
-/// Setup's window is open.
 pub fn is_open() -> bool {
     OPEN.with(|o| o.borrow().as_ref().is_some_and(|(_, w)| w.upgrade().is_some()))
 }
 
-/// Says what setup did, for a test reading Iris's stderr.
 fn news(what: &str) {
     if under_test() {
         eprintln!("iris: {what}");
@@ -339,17 +344,45 @@ pub struct SetupLive {
     sent_to_settings: bool,
     trusted: bool,
     preloaded: bool,
-    /// The practice box: what's in it, typed or fixed.
     practice: Entity<crate::text_field::TextField>,
+    word_field: Entity<crate::text_field::TextField>,
+    intro_done: bool,
+    hello_epoch: u64,
+    allow_granted_at: Option<Instant>,
     shown_step: Option<Option<Step>>,
+    shown_station: Option<Station>,
+    // Living Plate height spring & act choreography:
+    plate_from: f32,
+    plate_current: f32,
+    act_changed_at: Instant,
+    // Pointer gaze & Welcome flower burst:
+    gaze: (f64, f64),
+    gaze_target: (f64, f64),
+    burst_at: Option<Instant>,
+    // Welcome interactive tone demo:
+    demo_tone: usize,
+    demo_at: Instant,
+    demo_manual: bool,
+    demo_hovered: bool,
+    // Model specimen rack hover/pick storyboard:
+    hovered_model: Option<usize>,
+    model_pick_at: Instant,
+    // Make-It-Yours interactive springs:
+    stamped_at: [Option<Instant>; 5],
+    place_from: f32,
+    place_target: f32,
+    place_at: Option<Instant>,
+    // Done finale:
+    finale_at: Option<Instant>,
     scroll: ScrollHandle,
     focus: FocusHandle,
     start: Instant,
-    /// Its controls' hover and press, as they move.
     anim: Rc<RefCell<crate::interact::Anim>>,
     reduce_motion: bool,
     _watch: Vec<Subscription>,
 }
+
+const GRANT_BLOOM_MS: u64 = 1600;
 
 impl SetupLive {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -360,14 +393,11 @@ impl SetupLive {
                 cx.notify();
             }));
         }
-        // Back from System Settings (or Storage): look again at once, and if Iris still isn't
-        // allowed after a moment, say what to try.
         watch.push(cx.observe_window_activation(window, |v, window, cx| {
             if window.is_window_active() {
                 v.came_back(cx);
             }
         }));
-        // The permission is granted in System Settings: look while the window is open.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(800)).await;
@@ -378,9 +408,6 @@ impl SetupLive {
         })
         .detach();
         let reduce_motion = crate::live_slip::reduce_motion();
-        // Animate the sky-plate garden (bud sway, rain, butterflies, rising sun) and loading dots
-        // smoothly at a steady cadence, paced gentler in light mode so older PCs still see the
-        // download garden alive without hammering CPU.
         if !reduce_motion && !crate::driven::on() {
             cx.spawn(async move |this, cx| {
                 loop {
@@ -393,11 +420,61 @@ impl SetupLive {
             })
             .detach();
         }
+        crate::text_field::init(cx);
+        let practice = crate::text_field::TextField::new_multiline(setup::PRACTICE_SAMPLE, cx);
+        let word_field = crate::text_field::TextField::new(cx);
+        watch.push(cx.observe(&word_field, |_, _, cx| cx.notify()));
+
+        let first_step = setup::steps()[0];
+        let start_facts = facts_now(false, false, cx);
+        let start_prog = Progress(start_facts);
+        let intro_done = if under_test() {
+            !PRETEND_HELLO.get()
+        } else {
+            crate::driven::on()
+                || start_facts.finished_before
+                || start_prog.current() != Some(first_step)
+                || start_facts.activity != Activity::None
+                || start_facts.back_from_settings_untrusted
+        };
+        let init_place = if crate::app::settings().placement == Placement::AboveField { 0.0 } else { 1.0 };
+        let now = Instant::now();
         let mut v = SetupLive {
-            tried: false, back_untrusted: false, sent_to_settings: false, trusted: trusted(), preloaded: false,
-            practice: { crate::text_field::init(cx); crate::text_field::TextField::new_multiline(setup::PRACTICE_SAMPLE, cx) },
-            shown_step: None, scroll: ScrollHandle::new(), focus: cx.focus_handle(), start: Instant::now(),
-            anim: Rc::new(RefCell::new(crate::interact::Anim::default())), reduce_motion, _watch: watch,
+            tried: false,
+            back_untrusted: false,
+            sent_to_settings: false,
+            trusted: trusted(),
+            preloaded: false,
+            practice,
+            word_field,
+            intro_done,
+            hello_epoch: PRETEND_HELLO_EPOCH.get(),
+            allow_granted_at: None,
+            shown_step: None,
+            shown_station: None,
+            plate_from: setup::target_plate_h(if intro_done { Station::Allow } else { Station::Hello }, setup::HEIGHT),
+            plate_current: setup::target_plate_h(if intro_done { Station::Allow } else { Station::Hello }, setup::HEIGHT),
+            act_changed_at: now,
+            gaze: (0.0, 0.0),
+            gaze_target: (0.0, 0.0),
+            burst_at: None,
+            demo_tone: 0,
+            demo_at: now,
+            demo_manual: false,
+            demo_hovered: false,
+            hovered_model: None,
+            model_pick_at: now,
+            stamped_at: [None; 5],
+            place_from: init_place,
+            place_target: init_place,
+            place_at: None,
+            finale_at: None,
+            scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
+            start: now,
+            anim: Rc::new(RefCell::new(crate::interact::Anim::default())),
+            reduce_motion,
+            _watch: watch,
         };
         v.preload_if_ready(cx);
         v
@@ -414,8 +491,20 @@ impl SetupLive {
     fn poll(&mut self, cx: &mut Context<Self>) {
         let now = trusted();
         if now != self.trusted {
+            let was = self.trusted;
             self.trusted = now;
             news(if now { "setup: allowed" } else { "setup: not allowed" });
+            if now && !was && !under_test() && !crate::driven::on() && !self.reduce_motion && crate::keys::is_mac() {
+                self.allow_granted_at = Some(Instant::now());
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(GRANT_BLOOM_MS + 40)).await;
+                    let _ = this.update(cx, |v, cx| {
+                        v.allow_granted_at = None;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             cx.notify();
         }
         if now && self.back_untrusted {
@@ -440,17 +529,14 @@ impl SetupLive {
             })
             .detach();
         }
-        // Space freed in Storage: try the download again by itself.
         if matches!(self.facts(cx).activity, Activity::Failed(Failure::NoRoom { .. })) {
             brain::load(true);
         }
     }
 
-    /// At Try it, wake the model on disk so the practice check is quick. Never a download.
     fn preload_if_ready(&mut self, cx: &mut Context<Self>) {
         let p = Progress(self.facts(cx));
         if p.current() == Some(Step::TryIt) && p.0.activity == Activity::None {
-            // Once until the model's state moves on (a load asked twice is still one load).
             if !self.preloaded {
                 self.preloaded = true;
                 brain::load(false);
@@ -460,9 +546,33 @@ impl SetupLive {
         }
     }
 
+    fn current_placement_pos(&self) -> f32 {
+        if self.reduce_motion || crate::driven::on() {
+            return self.place_target;
+        }
+        let Some(t0) = self.place_at else { return self.place_target };
+        let cfg = crate::setup_storyboard::PLACEMENT_SPRING;
+        let s = curve::spring(t0.elapsed().as_secs_f64(), cfg.visual_duration, cfg.bounce) as f32;
+        (self.place_from + (self.place_target - self.place_from) * s).clamp(-0.08, 1.08)
+    }
+
     fn act(&mut self, a: Act, window: &mut Window, cx: &mut Context<Self>) {
         news(&format!("setup: pressed {a:?}"));
         match a {
+            Act::FinishIntro => {
+                self.intro_done = true;
+            }
+            Act::PokeFlower => {
+                let can_burst = self.burst_at.is_none_or(|t0| t0.elapsed() >= Duration::from_millis(1200));
+                if can_burst && !self.reduce_motion {
+                    self.burst_at = Some(Instant::now());
+                }
+            }
+            Act::PickDemoTone(i) => {
+                self.demo_tone = i.min(2);
+                self.demo_at = Instant::now();
+                self.demo_manual = true;
+            }
             Act::OpenSystemSettings => {
                 self.sent_to_settings = true;
                 if !under_test() {
@@ -473,39 +583,81 @@ impl SetupLive {
             Act::Relaunch => relaunch(cx),
             Act::Download | Act::TryAgain => {
                 PRETEND_NO_MODEL.set(false);
-                brain::load(true);
+                crate::update_watch::check_before_setup_download(cx, |_| brain::load(true));
             }
-            // Asked first (`ModelDialogs.stop`): what's in stays, and picks up next time.
-            Act::StopDownload => crate::confirm::ask(window, "Stop downloading the model?",
+            Act::StopDownload => crate::confirm::ask(
+                window,
+                "Stop downloading the model?",
                 crate::words::w("What's downloaded so far stays on this Mac, and the download picks up where it stopped the next time."),
-                "Stop download", |_, _| {
+                "Stop download",
+                |_, _| {
                     news("setup: download stopped");
                     PRETEND_DOWNLOAD.set(None);
                     brain::unload();
-                }),
+                },
+            ),
             Act::OpenStorage => open_url("x-apple.systempreferences:com.apple.settings.Storage"),
             Act::Use(i) => {
                 crate::app::change(|s| s.model = Some(setup::model_id(i).to_string()));
+                self.model_pick_at = Instant::now();
                 brain::configure(cx);
             }
-            Act::DownloadModel(i) => {
-                PRETEND_NO_MODEL.set(false);
-                crate::app::change(|s| s.model = Some(setup::model_id(i).to_string()));
-                brain::configure(cx);
-                brain::load(true);
+            Act::HoverModel(hovered) => {
+                if self.hovered_model != hovered {
+                    self.hovered_model = hovered;
+                    self.model_pick_at = Instant::now();
+                }
+            }
+            Act::ReplayAct => {
+                self.act_changed_at = Instant::now();
+                self.demo_at = Instant::now();
+                self.model_pick_at = Instant::now();
+                if self.shown_station == Some(Station::Done) {
+                    self.finale_at = Some(Instant::now());
+                }
+            }
+            Act::ToggleQuietApp(bundle, name, idx) => {
+                let mut turned_off = false;
+                crate::app::change(|s| {
+                    if let Some(pos) = s.excluded_apps.iter().position(|a| a.bundle_id == bundle) {
+                        s.excluded_apps.remove(pos);
+                    } else {
+                        s.excluded_apps.push(AppRef { bundle_id: bundle.to_string(), name: name.to_string() });
+                        turned_off = true;
+                    }
+                });
+                if idx < 5 && turned_off && !self.reduce_motion {
+                    self.stamped_at[idx] = Some(Instant::now());
+                }
+            }
+            Act::AddKeptWord => {
+                let word = self.word_field.read(cx).trimmed().to_string();
+                if !word.is_empty() && !crate::app::settings().glossary.contains(&word) {
+                    crate::app::change(|s| s.glossary.push(word));
+                }
+                crate::text_field::clear(&self.word_field, cx);
+            }
+            Act::RemoveKeptWord(word) => {
+                crate::app::change(|s| s.glossary.retain(|w| w != &word));
+            }
+            Act::SetPlacement(pl) => {
+                let cur = self.current_placement_pos();
+                self.place_from = cur;
+                self.place_target = if pl == Placement::AboveField { 0.0 } else { 1.0 };
+                self.place_at = Some(Instant::now());
+                crate::app::change(|s| s.placement = pl);
             }
             Act::ChangeShortcut => crate::open_settings(crate::settings::Page::Shortcuts, cx),
+            Act::OpenSettings => crate::open_settings(crate::settings::Page::General, cx),
             Act::Done => {
                 if !crate::app::settings().onboarded {
                     crate::app::change(|s| s.onboarded = true);
                 }
+                crate::update_watch::recompute_now(cx);
                 window.remove_window();
-                // Iris has no Dock icon or window: say where it went (`showMenuBarHint`).
                 crate::live_hint::find_me(cx);
             }
             Act::Later => window.remove_window(),
-            // Open at login (`SMAppService`), the same switch as Settings › General's. Under test
-            // it's only remembered here: a test never adds a login item to this Mac.
             Act::LaunchAtLogin => {
                 let on = !self.launch_at_login();
                 if under_test() {
@@ -536,27 +688,61 @@ impl SetupLive {
             None => (fallback_rec, [false; 3]),
         };
         let chosen = chosen_id(cx).as_deref().and_then(setup::model_index).unwrap_or(recommended);
+        let rest_pose = self.reduce_motion || crate::driven::on();
+        let grant_elapsed = self.allow_granted_at.and_then(|t0| {
+            let dt = t0.elapsed().as_secs_f64();
+            (dt < GRANT_BLOOM_MS as f64 / 1000.0).then_some(dt)
+        });
+        let burst_elapsed = self.burst_at.and_then(|t0| {
+            let dt = t0.elapsed().as_secs_f64();
+            (dt < 1.15).then_some(dt)
+        });
+        let mut stamped_elapsed = [None; 5];
+        for i in 0..5 {
+            if let Some(t0) = self.stamped_at[i] {
+                let dt = t0.elapsed().as_secs_f64();
+                if dt < 0.5 {
+                    stamped_elapsed[i] = Some(dt);
+                }
+            }
+        }
         SetupState {
             id: "live",
             facts: self.facts(cx),
             shortcut_taken: crate::app::shortcut_taken(),
-            // The done page shows the box as Iris left it.
             practice: self.tried.then(|| self.practice.read(cx).content.clone()),
             live: Some(Live {
                 chosen,
                 recommended,
                 on_disk,
-                open_keys: keys_of(s.open_shortcut),
-                quick_keys: s.quick_fix_shortcut.map(keys_of),
+                open_trigger: s.open_shortcut,
+                quick_trigger: s.quick_fix_shortcut,
                 launch_at_login: self.launch_at_login(),
                 practice: Some(crate::text_field::Field::of(&self.practice, window, cx)),
+                intro_done: self.intro_done,
+                allow_just_granted: grant_elapsed.is_some(),
+                grant_elapsed,
+                gaze: self.gaze,
+                burst_elapsed,
+                plate_h: Some(self.plate_current),
+                act_elapsed: self.act_changed_at.elapsed().as_secs_f64(),
+                demo_tone: self.demo_tone,
+                demo_elapsed: self.demo_at.elapsed().as_secs_f64(),
+                hovered_model: self.hovered_model,
+                model_pick_elapsed: self.model_pick_at.elapsed().as_secs_f64(),
+                stamped_elapsed,
+                placement_pos: self.current_placement_pos(),
+                finale_elapsed: self.finale_at.map(|t0| t0.elapsed().as_secs_f64()),
+                excluded_apps: s.excluded_apps,
+                glossary: s.glossary,
+                placement: s.placement,
+                word_field: Some(crate::text_field::Field::of(&self.word_field, window, cx)),
+                rest_pose,
             }),
         }
     }
 }
 
-/// Quit and reopen Iris: open a new copy, and quit this one once it's running. If it doesn't
-/// open, this one stays, so Iris never just vanishes.
 fn relaunch(cx: &mut App) {
     let bundle = std::env::current_exe().ok().and_then(|exe| exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(|p| p.to_path_buf()));
     let Some(bundle) = bundle else { return news("setup: not in an app bundle, can't reopen") };
@@ -579,33 +765,145 @@ impl Drop for SetupLive {
 impl Render for SetupLive {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::riso::let_go_of_last_frame(window);
-        let state = self.state(window, cx);
-        // A new step starts at the top of the page.
+        // Support `pretend hello` sent after SetupLive is already open (for tests & recordings).
+        let ep = PRETEND_HELLO_EPOCH.get();
+        if under_test() && PRETEND_HELLO.get() && ep != self.hello_epoch {
+            self.hello_epoch = ep;
+            self.intro_done = false;
+            self.act_changed_at = Instant::now();
+            self.demo_tone = 0;
+            self.demo_at = Instant::now();
+            self.demo_manual = false;
+        }
+        if self.allow_granted_at.is_some_and(|t0| t0.elapsed() >= Duration::from_millis(GRANT_BLOOM_MS)) {
+            self.allow_granted_at = None;
+        }
+
+        let scale = window.scale_factor();
+        let vp = window.viewport_size();
+        let viewport = (f32::from(vp.width), f32::from(vp.height));
+        let desk_h = (viewport.1 - crate::settings::TITLE_BAR).max(200.0);
+
+        let mut state = self.state(window, cx);
         let step = Progress(state.facts).current();
         if self.shown_step.is_some_and(|s| s != step) {
             self.scroll.set_offset(point(px(0.0), px(0.0)));
-            // A new page starts at rest: nothing on it replays.
             self.anim.borrow_mut().reset();
             news(&format!("setup: step {}", step.map_or("done".into(), |s| format!("{}", s as i32))));
         }
         self.shown_step = Some(step);
+
+        // Living Plate spring height + Done finale timestamp on station transition!
+        let st = setup::station_of(&state);
+        let target_h = setup::target_plate_h(st, desk_h);
+        let rest_pose = self.reduce_motion || crate::driven::on();
+        if let Some(prev) = self.shown_station {
+            if prev != st {
+                self.plate_from = self.plate_current;
+                self.act_changed_at = Instant::now();
+                if st == Station::Done {
+                    self.finale_at = Some(Instant::now());
+                }
+            }
+        } else {
+            self.plate_from = target_h;
+            self.plate_current = target_h;
+            if st == Station::Done {
+                self.finale_at = Some(Instant::now());
+            }
+        }
+        self.shown_station = Some(st);
+
+        let plate_cfg = crate::setup_storyboard::PLATE_SPRING;
+        let plate_anim = !rest_pose && self.act_changed_at.elapsed() < Duration::from_millis(620);
+        if rest_pose {
+            self.plate_current = target_h;
+        } else if plate_anim {
+            let s = curve::spring(self.act_changed_at.elapsed().as_secs_f64(), plate_cfg.visual_duration, plate_cfg.bounce) as f32;
+            self.plate_current = (self.plate_from + (target_h - self.plate_from) * s).clamp(88.0, 420.0);
+        } else {
+            self.plate_current = target_h;
+        }
+
+        // Smooth critically damped pointer gaze step
+        let gaze_active = !rest_pose
+            && ((self.gaze.0 - self.gaze_target.0).abs() > 0.008 || (self.gaze.1 - self.gaze_target.1).abs() > 0.008);
+        if rest_pose {
+            self.gaze = (0.0, 0.0);
+        } else {
+            self.gaze.0 += (self.gaze_target.0 - self.gaze.0) * 0.18;
+            self.gaze.1 += (self.gaze_target.1 - self.gaze.1) * 0.18;
+        }
+
+        // Welcome tone demo auto-cycle every 3.2s when not hovered/manually pinned
+        if !rest_pose && st == Station::Hello && !self.demo_manual && !self.demo_hovered
+            && self.demo_at.elapsed() >= Duration::from_millis(3200)
+        {
+            self.demo_tone = (self.demo_tone + 1) % 3;
+            self.demo_at = Instant::now();
+        }
+
+        if let Some(live) = state.live.as_mut() {
+            live.plate_h = Some(self.plate_current);
+            live.gaze = self.gaze;
+            live.demo_tone = self.demo_tone;
+            live.demo_elapsed = self.demo_at.elapsed().as_secs_f64();
+            live.hovered_model = self.hovered_model;
+            live.model_pick_elapsed = self.model_pick_at.elapsed().as_secs_f64();
+            live.finale_elapsed = self.finale_at.map(|t0| t0.elapsed().as_secs_f64());
+        }
+
+        // Drive 60fps animation frames only during active storyboards / springs / bursts / swipes / finale!
+        let act_story_live = !rest_pose && self.act_changed_at.elapsed() < Duration::from_millis(1450);
+        let burst_live = !rest_pose && self.burst_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(1180));
+        let demo_swipe_live = !rest_pose && st == Station::Hello && self.demo_at.elapsed() < Duration::from_millis(750);
+        let model_pick_live = !rest_pose && st == Station::Model && self.model_pick_at.elapsed() < Duration::from_millis(750);
+        let spotlight_live = !rest_pose && st == Station::Allow && !self.trusted && !self.back_untrusted;
+        let grant_live = !rest_pose && self.allow_granted_at.is_some();
+        let stamp_live = !rest_pose && self.stamped_at.iter().any(|t| t.is_some_and(|t0| t0.elapsed() < Duration::from_millis(420)));
+        let place_live = !rest_pose && self.place_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(450));
+        let finale_live = !rest_pose && st == Station::Done && self.finale_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(1750));
+        if plate_anim
+            || act_story_live
+            || gaze_active
+            || burst_live
+            || demo_swipe_live
+            || model_pick_live
+            || spotlight_live
+            || grant_live
+            || stamp_live
+            || place_live
+            || finale_live
+        {
+            window.request_animation_frame();
+        }
+
         if step.is_none() && self.tried && !crate::app::settings().onboarded {
             crate::app::change(|s| s.onboarded = true);
         }
-        let scale = window.scale_factor();
-        let vp = window.viewport_size();
-        let viewport = (f32::from(vp.width), f32::from(vp.height));
-        let t = if self.reduce_motion || crate::driven::on() {
+        let t = if rest_pose {
             setup::GARDEN_T
         } else {
             setup::GARDEN_T + self.start.elapsed().as_secs_f64()
         };
         let anim = self.anim.clone();
-        let page = crate::interact::build(&anim, self.reduce_motion, window, cx, || setup::live_window(&state, viewport, t, scale, &self.scroll));
+        let page = crate::interact::build(&anim, self.reduce_motion, window, cx, || {
+            setup::live_window(&state, viewport, t, scale, &self.scroll)
+        });
         let scroll_step = (viewport.1 - crate::settings::TITLE_BAR - 190.0).max(160.0);
         div().size_full().track_focus(&self.focus)
+            .on_mouse_move(cx.listener(move |v, e: &MouseMoveEvent, _, cx| {
+                let (mx, my) = (f32::from(e.position.x), f32::from(e.position.y));
+                let gx = (((mx / viewport.0.max(1.0)) - 0.5) * 2.0).clamp(-1.0, 1.0) as f64;
+                let gy = (((my / viewport.1.max(1.0)) - 0.5) * 2.0).clamp(-1.0, 1.0) as f64;
+                v.gaze_target = (gx, gy);
+                // Pause Welcome tone demo auto-cycle while hovering the demo area
+                v.demo_hovered = my > crate::settings::TITLE_BAR + v.plate_current && mx < viewport.0 * 0.68;
+                cx.notify();
+            }))
             .on_key_down(cx.listener(move |v, e: &KeyDownEvent, window, cx| {
                 if v.practice.read(cx).focus_handle().is_focused(window)
+                    || v.word_field.read(cx).focus_handle().is_focused(window)
                     || e.keystroke.modifiers.platform || e.keystroke.modifiers.control || e.keystroke.modifiers.alt
                 {
                     return;
@@ -614,6 +912,8 @@ impl Render for SetupLive {
                     cx.notify();
                 }
             }))
-            .child(page).children(crate::windows_chrome(scale, window.is_maximized())).child(crate::confirm::layer(window, cx))
+            .child(page)
+            .children(crate::windows_chrome(scale, window.is_maximized()))
+            .child(crate::confirm::layer(window, cx))
     }
 }

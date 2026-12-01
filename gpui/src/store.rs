@@ -35,6 +35,202 @@ impl KeyCombo {
     pub const QUICK_FIX: KeyCombo = KeyCombo { key_code: carbon::KEY_G, modifiers: carbon::CONTROL | carbon::OPTION | carbon::SHIFT };
 }
 
+/// One physical modifier key (side-specific), used by Tap twice and Hold triggers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SingleKey {
+    LeftOption,
+    RightOption,
+    LeftControl,
+    RightControl,
+    LeftShift,
+    RightShift,
+    LeftCommand,
+    RightCommand,
+    Fn,
+}
+
+#[allow(dead_code)]
+impl SingleKey {
+    /// macOS hardware keycode (`kCGKeyboardEventKeycode` / `NSEvent.keyCode`).
+    pub const fn mac_keycode(self) -> u16 {
+        match self {
+            SingleKey::LeftOption => 0x3A,
+            SingleKey::RightOption => 0x3D,
+            SingleKey::LeftControl => 0x3B,
+            SingleKey::RightControl => 0x3E,
+            SingleKey::LeftShift => 0x38,
+            SingleKey::RightShift => 0x3C,
+            SingleKey::LeftCommand => 0x37,
+            SingleKey::RightCommand => 0x36,
+            SingleKey::Fn => 0x3F,
+        }
+    }
+
+    pub const fn from_mac_keycode(code: u16) -> Option<SingleKey> {
+        match code {
+            0x3A => Some(SingleKey::LeftOption),
+            0x3D => Some(SingleKey::RightOption),
+            0x3B => Some(SingleKey::LeftControl),
+            0x3E => Some(SingleKey::RightControl),
+            0x38 => Some(SingleKey::LeftShift),
+            0x3C => Some(SingleKey::RightShift),
+            0x37 => Some(SingleKey::LeftCommand),
+            0x36 => Some(SingleKey::RightCommand),
+            0x3F => Some(SingleKey::Fn),
+            _ => None,
+        }
+    }
+
+    /// Windows virtual-key code (`KBDLLHOOKSTRUCT.vkCode`).
+    pub const fn win_vk(self) -> Option<u32> {
+        match self {
+            SingleKey::LeftControl => Some(0xA2),  // VK_LCONTROL
+            SingleKey::RightControl => Some(0xA3), // VK_RCONTROL
+            SingleKey::LeftShift => Some(0xA0),    // VK_LSHIFT
+            SingleKey::RightShift => Some(0xA1),   // VK_RSHIFT
+            SingleKey::LeftOption => Some(0xA4),   // VK_LMENU
+            SingleKey::RightOption => Some(0xA5),  // VK_RMENU
+            SingleKey::LeftCommand => Some(0x5B),  // VK_LWIN
+            SingleKey::RightCommand => Some(0x5C), // VK_RWIN
+            SingleKey::Fn => None,
+        }
+    }
+
+    pub const fn from_win_vk(vk: u32) -> Option<SingleKey> {
+        match vk {
+            0xA2 => Some(SingleKey::LeftControl),
+            0xA3 => Some(SingleKey::RightControl),
+            0xA0 => Some(SingleKey::LeftShift),
+            0xA1 => Some(SingleKey::RightShift),
+            0xA4 => Some(SingleKey::LeftOption),
+            0xA5 => Some(SingleKey::RightOption),
+            0x5B => Some(SingleKey::LeftCommand),
+            0x5C => Some(SingleKey::RightCommand),
+            _ => None,
+        }
+    }
+
+    /// Carbon modifier bit corresponding to this key (0 for Fn).
+    pub const fn carbon_bit(self) -> u32 {
+        match self {
+            SingleKey::LeftOption | SingleKey::RightOption => carbon::OPTION,
+            SingleKey::LeftControl | SingleKey::RightControl => carbon::CONTROL,
+            SingleKey::LeftShift | SingleKey::RightShift => carbon::SHIFT,
+            SingleKey::LeftCommand | SingleKey::RightCommand => carbon::CMD,
+            SingleKey::Fn => 0,
+        }
+    }
+
+    /// macOS `CGEventFlags` / `NSEventModifierFlags` mask bit for this key's modifier family.
+    pub const fn mac_flag_mask(self) -> u64 {
+        match self {
+            SingleKey::LeftShift | SingleKey::RightShift => 1 << 17,     // kCGEventFlagMaskShift
+            SingleKey::LeftControl | SingleKey::RightControl => 1 << 18, // kCGEventFlagMaskControl
+            SingleKey::LeftOption | SingleKey::RightOption => 1 << 19,   // kCGEventFlagMaskAlternate
+            SingleKey::LeftCommand | SingleKey::RightCommand => 1 << 20, // kCGEventFlagMaskCommand
+            SingleKey::Fn => 1 << 23,                                    // kCGEventFlagMaskSecondaryFn
+        }
+    }
+
+    /// macOS device-dependent `NX_DEVICEL*KEYMASK` / `NX_DEVICER*KEYMASK` bit so we can tell
+    /// whether this exact physical side went down or up even if the opposite side is held.
+    pub const fn mac_device_mask(self) -> u64 {
+        match self {
+            SingleKey::LeftControl => 0x0001,
+            SingleKey::LeftShift => 0x0002,
+            SingleKey::RightShift => 0x0004,
+            SingleKey::LeftCommand => 0x0008,
+            SingleKey::RightCommand => 0x0010,
+            SingleKey::LeftOption => 0x0020,
+            SingleKey::RightOption => 0x0040,
+            SingleKey::RightControl => 0x2000,
+            SingleKey::Fn => 1 << 23,
+        }
+    }
+
+    /// Side word ("left", "right") or none for keys without a side (fn).
+    pub const fn side(self) -> Option<&'static str> {
+        match self {
+            SingleKey::LeftOption | SingleKey::LeftControl | SingleKey::LeftShift | SingleKey::LeftCommand => Some("left"),
+            SingleKey::RightOption | SingleKey::RightControl | SingleKey::RightShift | SingleKey::RightCommand => Some("right"),
+            SingleKey::Fn => None,
+        }
+    }
+}
+
+/// How a person triggers Iris: pressing keys together, tapping a modifier twice, or holding one.
+///
+/// Backward-compatible JSON: `Trigger::Keys(k)` serializes identically to `KeyCombo`
+/// (`{"keyCode":5,"modifiers":6144}`), so older builds and Swift preference imports keep working.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Keys(KeyCombo),
+    TapTwice(SingleKey),
+    Hold(SingleKey),
+}
+
+#[allow(dead_code)]
+impl Trigger {
+    pub const fn as_keys(self) -> Option<KeyCombo> {
+        match self {
+            Trigger::Keys(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    pub const fn single_key(self) -> Option<SingleKey> {
+        match self {
+            Trigger::TapTwice(k) | Trigger::Hold(k) => Some(k),
+            Trigger::Keys(_) => None,
+        }
+    }
+
+    pub const fn needs_tap_listener(self) -> bool {
+        !matches!(self, Trigger::Keys(_))
+    }
+}
+
+impl From<KeyCombo> for Trigger {
+    fn from(k: KeyCombo) -> Self {
+        Trigger::Keys(k)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum GestureWire {
+    TapTwice { key: SingleKey },
+    Hold { key: SingleKey },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TriggerWire {
+    Gesture(GestureWire),
+    Keys(KeyCombo),
+}
+
+impl Serialize for Trigger {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Trigger::Keys(k) => k.serialize(serializer),
+            Trigger::TapTwice(key) => GestureWire::TapTwice { key }.serialize(serializer),
+            Trigger::Hold(key) => GestureWire::Hold { key }.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Trigger {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match TriggerWire::deserialize(deserializer)? {
+            TriggerWire::Gesture(GestureWire::TapTwice { key }) => Ok(Trigger::TapTwice(key)),
+            TriggerWire::Gesture(GestureWire::Hold { key }) => Ok(Trigger::Hold(key)),
+            TriggerWire::Keys(k) => Ok(Trigger::Keys(k)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppRef {
@@ -71,8 +267,8 @@ pub struct Settings {
     pub answer_cache: AnswerCache,
     /// The notes turned off: "undo" (replaced), "undoKeys", "checking", "clean", "excluded".
     pub hidden_notes: Vec<String>,
-    pub open_shortcut: KeyCombo,
-    pub quick_fix_shortcut: Option<KeyCombo>,
+    pub open_shortcut: Trigger,
+    pub quick_fix_shortcut: Option<Trigger>,
     /// `ToneList`'s parts, in the Swift app's shapes (read by the brain): custom tones, their
     /// order, the hidden ones, the starting tone, and the starting tone per app.
     pub custom_tones: Option<Value>,
@@ -102,6 +298,18 @@ pub struct Settings {
     /// Marked `true` once checked so someone who intentionally chooses `Ctrl+Win+G` later keeps it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub migrated_win_ctrl_alt: bool,
+    /// macOS: keep Iris's flower out of the menu bar. Reopening Iris from Spotlight or
+    /// Applications opens Settings so you can still change settings or quit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_menu_bar_icon: bool,
+    /// Check GitHub quietly for new versions (and urgent fixes) in the background. On by default
+    /// for release installs; turning it off silences all background update checks and notices.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Whether this is the Iris people install (`local.iris.app`), not a development build. A
@@ -120,9 +328,9 @@ impl Default for Settings {
             show_changes: true,
             answer_cache: AnswerCache::Recent,
             hidden_notes: vec![],
-            // ⌃⌥G and ⌃⌥⇧G on the Mac; Windows has its own (`keys::open_default`).
-            open_shortcut: dev(crate::keys::open_default()),
-            quick_fix_shortcut: Some(dev(crate::keys::quick_fix_default())),
+            // ⌃⌥G on Mac / Ctrl+Alt+G on Windows for Open Iris; tap left Control twice for Quick Fix.
+            open_shortcut: Trigger::Keys(dev(crate::keys::open_default())),
+            quick_fix_shortcut: Some(crate::keys::quick_fix_default_trigger()),
             custom_tones: None,
             tone_order: None,
             hidden_tones: None,
@@ -154,6 +362,8 @@ impl Default for Settings {
             bud_arrivals: None,
             bud_last_day: None,
             migrated_win_ctrl_alt: false,
+            hide_menu_bar_icon: false,
+            auto_check_updates: true,
         }
     }
 }
@@ -184,10 +394,10 @@ impl Settings {
         }
         self.migrated_win_ctrl_alt = true;
         let key_code = if installed { carbon::KEY_G } else { carbon::KEY_I };
-        let old_open = KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::CMD };
-        let old_quick = KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::CMD | carbon::SHIFT };
-        let new_open = KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::OPTION };
-        let new_quick = KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::OPTION | carbon::SHIFT };
+        let old_open = Trigger::Keys(KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::CMD });
+        let old_quick = Trigger::Keys(KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::CMD | carbon::SHIFT });
+        let new_open = Trigger::Keys(KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::OPTION });
+        let new_quick = Trigger::Keys(KeyCombo { key_code, modifiers: carbon::CONTROL | carbon::OPTION | carbon::SHIFT });
         if self.open_shortcut == old_open {
             self.open_shortcut = new_open;
         }
@@ -297,10 +507,11 @@ pub fn swift_shapes(mut stored: serde_json::Map<String, Value>) -> Option<Settin
     if stored.get("budLastDay").is_some_and(|v| !v.is_number()) {
         stored.remove("budLastDay");
     }
-    // An explicit "no Quick Fix shortcut" is stored as JSON null; nothing stored is the default.
+    // An explicit "no Quick Fix shortcut" is stored as JSON null; nothing stored in an older
+    // Swift install meant Swift's default (⌃⌥⇧G), preserved so upgrading users aren't disturbed.
     let mut s: Settings = serde_json::from_value(Value::Object(stored.clone())).ok()?;
     if !stored.contains_key("quickFixShortcut") {
-        s.quick_fix_shortcut = Settings::default().quick_fix_shortcut;
+        s.quick_fix_shortcut = Some(Trigger::Keys(KeyCombo::QUICK_FIX));
     }
     Some(s)
 }
@@ -436,8 +647,21 @@ mod tests {
         // The Swift app's KeyCombo and AppRef encodings.
         let k: KeyCombo = serde_json::from_str(r#"{"keyCode":5,"modifiers":6144}"#).unwrap();
         assert_eq!(k, KeyCombo::OPEN);
+        // Legacy KeyCombo JSON reads as Trigger::Keys and writes back identically.
+        let t: Trigger = serde_json::from_str(r#"{"keyCode":5,"modifiers":6144}"#).unwrap();
+        assert_eq!(t, Trigger::Keys(KeyCombo::OPEN));
+        assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"keyCode":5,"modifiers":6144}"#);
+        // TapTwice and Hold round-trip cleanly.
+        let tt = Trigger::TapTwice(SingleKey::RightOption);
+        let tt_json = serde_json::to_string(&tt).unwrap();
+        assert_eq!(tt_json, r#"{"kind":"tapTwice","key":"rightOption"}"#);
+        assert_eq!(serde_json::from_str::<Trigger>(&tt_json).unwrap(), tt);
+        let h = Trigger::Hold(SingleKey::LeftControl);
+        let h_json = serde_json::to_string(&h).unwrap();
+        assert_eq!(h_json, r#"{"kind":"hold","key":"leftControl"}"#);
+        assert_eq!(serde_json::from_str::<Trigger>(&h_json).unwrap(), h);
         // A development build (not local.iris.app) starts on ⌃⌥I.
-        assert_eq!(Settings::default().open_shortcut.key_code, carbon::KEY_I);
+        assert_eq!(Settings::default().open_shortcut.as_keys().unwrap().key_code, carbon::KEY_I);
         let a: AppRef = serde_json::from_str(r#"{"bundleID":"x","name":"X"}"#).unwrap();
         assert_eq!(a.bundle_id, "x");
         // A file written by an older build, missing fields, takes the defaults for them.
@@ -489,7 +713,7 @@ mod tests {
         assert_eq!(s.placement, Placement::BelowField);
         assert!(s.onboarded);
         assert_eq!(s.glossary, vec!["Northwind".to_string()]);
-        assert_eq!(s.open_shortcut, KeyCombo { key_code: 5, modifiers: 4096 });
+        assert_eq!(s.open_shortcut, Trigger::Keys(KeyCombo { key_code: 5, modifiers: 4096 }));
         assert_eq!(s.quick_fix_shortcut, None);
         assert_eq!(s.idle_minutes, 60);
         assert_eq!(s.excluded_apps[0].bundle_id, "com.example");
@@ -500,7 +724,29 @@ mod tests {
         let s = swift_shapes(serde_json::from_str(r#"{"onboarded": true, "budArrivals": -3, "budLastDay": "x"}"#).unwrap()).unwrap();
         assert!(s.onboarded && s.bud_arrivals.is_none() && s.bud_last_day.is_none());
         let s = swift_shapes(serde_json::from_str(r#"{"onboarded": true}"#).unwrap()).unwrap();
-        assert_eq!(s.quick_fix_shortcut, Settings::default().quick_fix_shortcut);
+        assert_eq!(s.quick_fix_shortcut, Some(Trigger::Keys(KeyCombo::QUICK_FIX)));
+    }
+
+    #[test]
+    fn existing_user_quick_fix_config_is_never_disturbed() {
+        // Brand-new install defaults to Tap Left Control twice on Mac and Windows.
+        let fresh = Settings::default();
+        assert_eq!(fresh.quick_fix_shortcut, Some(Trigger::TapTwice(SingleKey::LeftControl)));
+
+        // Existing user with custom shortcut keeps it untouched.
+        let custom_json = br#"{"openShortcut":{"keyCode":34,"modifiers":6144},"quickFixShortcut":{"keyCode":34,"modifiers":6656}}"#;
+        let custom = Settings::parse(custom_json).unwrap();
+        assert_eq!(custom.quick_fix_shortcut, Some(Trigger::Keys(KeyCombo { key_code: 34, modifiers: 6656 })));
+
+        // Existing user on the earlier 4-key default keeps it untouched.
+        let old_default_json = br#"{"openShortcut":{"keyCode":5,"modifiers":6144},"quickFixShortcut":{"keyCode":5,"modifiers":6656}}"#;
+        let old_default = Settings::parse(old_default_json).unwrap();
+        assert_eq!(old_default.quick_fix_shortcut, Some(Trigger::Keys(KeyCombo::QUICK_FIX)));
+
+        // Existing user who turned Quick Fix off stays off.
+        let off_json = br#"{"openShortcut":{"keyCode":5,"modifiers":6144},"quickFixShortcut":null}"#;
+        let off = Settings::parse(off_json).unwrap();
+        assert_eq!(off.quick_fix_shortcut, None);
     }
 
     #[test]
@@ -511,12 +757,12 @@ mod tests {
         assert!(!s.migrated_win_ctrl_alt);
         assert!(s.migrate_windows_shortcuts(true));
         assert!(s.migrated_win_ctrl_alt);
-        assert_eq!(s.open_shortcut, KeyCombo::OPEN);
-        assert_eq!(s.quick_fix_shortcut, Some(KeyCombo::QUICK_FIX));
+        assert_eq!(s.open_shortcut, Trigger::Keys(KeyCombo::OPEN));
+        assert_eq!(s.quick_fix_shortcut, Some(Trigger::Keys(KeyCombo::QUICK_FIX)));
         // Once migrated and saved, an explicit choice of Ctrl+Win+G is preserved on future loads.
         let saved = serde_json::to_vec(&s).unwrap();
         let mut reloaded = Settings::parse(&saved).unwrap();
-        let ctrl_win_g = KeyCombo { key_code: carbon::KEY_G, modifiers: carbon::CONTROL | carbon::CMD };
+        let ctrl_win_g = Trigger::Keys(KeyCombo { key_code: carbon::KEY_G, modifiers: carbon::CONTROL | carbon::CMD });
         reloaded.open_shortcut = ctrl_win_g;
         assert!(!reloaded.migrate_windows_shortcuts(true));
         assert_eq!(reloaded.open_shortcut, ctrl_win_g);
@@ -524,7 +770,36 @@ mod tests {
         let custom_json = br#"{"openShortcut":{"keyCode":40,"modifiers":4608},"quickFixShortcut":null}"#;
         let mut custom = Settings::parse(custom_json).unwrap();
         assert!(custom.migrate_windows_shortcuts(true));
-        assert_eq!(custom.open_shortcut, KeyCombo { key_code: 40, modifiers: 4608 });
+        assert_eq!(custom.open_shortcut, Trigger::Keys(KeyCombo { key_code: 40, modifiers: 4608 }));
         assert_eq!(custom.quick_fix_shortcut, None);
+    }
+
+    #[test]
+    fn hide_menu_bar_icon_defaults_false_and_round_trips() {
+        let fresh = Settings::default();
+        assert!(!fresh.hide_menu_bar_icon);
+        let old = Settings::parse(br#"{"showChanges":true}"#).unwrap();
+        assert!(!old.hide_menu_bar_icon);
+
+        let mut hidden = fresh.clone();
+        hidden.hide_menu_bar_icon = true;
+        let bytes = serde_json::to_vec(&hidden).unwrap();
+        let back = Settings::parse(&bytes).unwrap();
+        assert!(back.hide_menu_bar_icon);
+    }
+
+    #[test]
+    fn auto_check_updates_defaults_true_and_round_trips() {
+        let fresh = Settings::default();
+        assert!(fresh.auto_check_updates);
+        // Existing settings.json written before this feature must default to true.
+        let old = Settings::parse(br#"{"showChanges":true}"#).unwrap();
+        assert!(old.auto_check_updates);
+
+        let mut off = fresh.clone();
+        off.auto_check_updates = false;
+        let bytes = serde_json::to_vec(&off).unwrap();
+        let back = Settings::parse(&bytes).unwrap();
+        assert!(!back.auto_check_updates);
     }
 }

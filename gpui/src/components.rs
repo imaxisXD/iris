@@ -39,7 +39,7 @@ fn state_row(title: &str, make: &dyn Fn(bool) -> AnyElement) -> Div {
 
 /// The sheet, 700 points wide on the panel's paper (`DS.Surface.panel`, 24 of padding).
 pub fn sheet(scale: f32) -> Div {
-    let l = live::get().unwrap_or_else(Live::still);
+    let l = live::get().unwrap_or_else(|| Live::still_at(scale));
     live::with(l, || build(scale))
 }
 
@@ -78,9 +78,9 @@ fn build(scale: f32) -> Div {
     let field = div().flex().flex_row().gap(z(14.0))
         .child(cell(crate::settings_kit::well_field("Add a word or phrase", 260.0), "Field · rest"))
         .child(cell(crate::text_field::sheet_face("Northwind", 260.0), "Field · typing"));
-    use crate::store::KeyCombo;
+    use crate::store::{KeyCombo, Trigger};
     let rec = |listening: bool, problem: Option<crate::tones::Problem>| {
-        let r = controls::Recorder { keys: Some(KeyCombo::QUICK_FIX), action: 2, listening, allows_clear: true, pending: problem.is_some(), problem };
+        let r = controls::Recorder { keys: Some(Trigger::Keys(KeyCombo::QUICK_FIX)), action: 2, listening, allows_clear: true, pending: problem.is_some(), problem };
         rest(&|| controls::recorder(&r, scale, None).0)
     };
     let recorders = div().flex().flex_row().gap(z(26.0)).items_start()
@@ -143,7 +143,7 @@ impl Render for Workbench {
         let (on, checked, choice, picked, pressed) = (self.on, self.checked, self.choice, self.picked, self.pressed);
         let me2 = cx.entity().downgrade();
         let me3 = cx.entity().downgrade();
-        crate::interact::build(&anim, false, window, cx, || {
+        let body = crate::interact::build(&anim, false, window, cx, || {
             let live_row = div().flex().flex_row().gap(z(14.0)).items_center()
                 .child(controls::button(&Button::primary("Replace").key_chip("↵").id("bench-primary"), scale, set(|v| v.pressed += 1)).0)
                 .child(controls::button(&Button::secondary("Open setup").id("bench-secondary"), scale, set(|v| v.pressed += 1)).0)
@@ -164,7 +164,8 @@ impl Render for Workbench {
                     .child(label("Live: for the pointer and keyboard"))
                     .child(live_row)
                     .child(div().id("bench-said").child(t(said.clone(), martian(11.0, 450), hue::I11)).role(Role::Label).aria_label(said)))
-        })
+        });
+        div().relative().size_full().child(body).child(crate::menu_panel::layer(window, cx))
     }
 }
 
@@ -180,6 +181,13 @@ pub fn open(origin: Point<Pixels>, cx: &mut App) {
     };
     let _ = cx.open_window(options, |window, cx| {
         crate::color_managed(window);
-        cx.new(|_| Workbench { anim: Default::default(), on: true, checked: false, choice: 0, picked: 0, pressed: 0 })
+        cx.new(|cx| {
+            cx.observe_window_activation(window, |_, window, cx| {
+                if !window.is_window_active() {
+                    crate::menu_panel::close_now(window, cx);
+                }
+            }).detach();
+            Workbench { anim: Default::default(), on: true, checked: false, choice: 0, picked: 0, pressed: 0 }
+        })
     });
 }

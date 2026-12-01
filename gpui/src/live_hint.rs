@@ -65,8 +65,22 @@ pub fn close(cx: &mut App) {
 
 /// "find me up here", with the keys that open Iris.
 pub fn find_me(cx: &mut App) {
-    let keys = crate::app::shortcut_caps(crate::app::settings().open_shortcut);
-    show(keys, None, None, cx);
+    let t = crate::app::settings().open_shortcut;
+    match t {
+        crate::store::Trigger::Keys(_) => show(crate::app::shortcut_caps(t), None, None, cx),
+        crate::store::Trigger::TapTwice(k) => show(
+            vec![crate::keys::single_key_cap(k).to_string()],
+            None,
+            Some(format!("In any text box, tap {} twice", crate::keys::single_key_side(k))),
+            cx,
+        ),
+        crate::store::Trigger::Hold(k) => show(
+            vec![crate::keys::single_key_cap(k).to_string()],
+            None,
+            Some(format!("In any text box, hold {}", crate::keys::single_key_side(k))),
+            cx,
+        ),
+    }
 }
 
 /// Hangs the note from the flower: `lead` and `detail` in place of "find me up here" and "In
@@ -89,6 +103,17 @@ pub fn show(keys: Vec<String>, lead: Option<String>, detail: Option<String>, cx:
 
 #[cfg(not(windows))]
 fn show_under_flower(keys: Vec<String>, lead: Option<String>, detail: Option<String>, cx: &mut App) {
+    // If the user hid the menu bar flower (and no test anchor is set), there's no flower to
+    // hang a note from: skip "find me up here", and show other alerts as a clean top-right note.
+    #[cfg(target_os = "macos")]
+    if std::env::var("IRIS_SLIP_ANCHOR").is_err() && !crate::menubar::is_visible() {
+        let Some(lead) = lead else { return };
+        let detail = detail.unwrap_or_default();
+        let [vx, vy, vw, _] = crate::visible_frame_at(1.0, 1.0);
+        let corner = [vx + vw - 13.0, vy + 20.0, 1.0, 1.0];
+        crate::notes_live::show(crate::toast::Message::news(&lead, &detail, keys, 8.0), None, Some(corner), cx);
+        return;
+    }
     close(cx);
     let [x, y, w, h] = crate::menubar::anchor();
     let refs: Vec<&str> = keys.iter().map(String::as_str).collect();

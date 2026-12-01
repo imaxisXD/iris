@@ -317,10 +317,10 @@ fn band(look: &Look, w: f32, scale: f32) -> Div {
     // centres it: everything in it rides up by half the difference, on a whole point.
     let lift = ((side - BAND_H) / 2.0).floor();
     let mut b = sized(w, BAND_H + 12.0)
-        .child(at(printed(w, BAND_H, &status_band(look.title(), w, look.garden_t, scale)), 0.0, -lift));
+        .child(at(status_band_view(look.title(), w, look.garden_t, scale), 0.0, -lift));
     if let Some(title) = look.action() {
         let act = band_action(look);
-        let (action, _) = crate::controls::button(&crate::controls::Button::secondary(title).compact().id("model-band-action"), scale, act);
+        let (action, _) = crate::controls::button(&crate::controls::Button::secondary(title).compact().on_sky().id("model-band-action"), scale, act);
         b = b.child(at(action, 14.0, 14.0 - lift));
     }
     let b = b
@@ -343,13 +343,68 @@ fn band_action(look: &Look) -> crate::interact::Act {
 }
 
 /// `StatusBand(height: 112, size: 84, drop: 22)`: the sky plate, the state in paper at 32%
-/// along its bottom edge (a ticker when too long, scrolling smoothly when live), cut by hand.
-fn status_band(word: &str, w: f32, t: f64, scale: f32) -> Img {
+/// along its bottom edge, cut by hand. When live (`t != 1000.0`), every state scrolls smoothly
+/// left-to-right by translating a cached single-cycle tile on the GPU (zero per-frame CPU
+/// rasterization or texture upload); when frozen (snapshots, Reduce Motion, light mode at rest),
+/// it draws a single cached composite.
+fn status_band_view(word: &str, w: f32, t: f64, scale: f32) -> Div {
     let word = word.to_uppercase();
+    let live = (t - 1000.0).abs() > 1e-6;
+    if !live {
+        return sized(w, BAND_H).child(at(printed(w, BAND_H, &status_band_static(&word, w, scale)), 0.0, 0.0));
+    }
     let plate = Plate { w, h: BAND_H, scale };
+    let sky = riso::cached(format!("settings-model-sky-{w}"), &plate, || {
+        let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, BAND_H).skia().unwrap());
+        riso::print_with(&plate, SKY, 13, 1.0, 1.0, &clip, 1.0, |c| c)
+    });
     let word_w = shape(&word, GHOST_SIZE).1;
-    let ticker = word_w > w - 8.0 && (t - 1000.0).abs() > 1e-6;
-    let make = || {
+    let (cycle, travelled, copies) = crate::parts::ticker_layout(w, word_w, GHOST_SIZE, t - 1000.0);
+    let pad = 2.0;
+    let tile_w = cycle + pad * 2.0;
+    let tile_plate = Plate { w: tile_w, h: BAND_H, scale };
+    let tile = riso::cached(format!("settings-model-ticker-{word}"), &tile_plate, || {
+        let font = FontRef::new(LONDRINA).unwrap();
+        let m = font.metrics(Size::new(GHOST_SIZE), LocationRef::default());
+        let baseline = BAND_H + GHOST_DROP + m.descent + GHOST_LOWER;
+        let mut glyphs = Mask::new(tile_plate.px().0, tile_plate.px().1).unwrap();
+        let mut pen = Outline { b: PathBuilder::new(), x: pad, y: baseline };
+        draw_text(&font, &word, GHOST_SIZE, &mut pen);
+        let mut star_x = pad + word_w + GHOST_SIZE * 0.55 / 2.0;
+        if let Some(p) = pen.b.finish() {
+            let b = p.bounds();
+            star_x = (b.right() + b.left() + cycle) / 2.0;
+            glyphs.fill_path(&p, FillRule::Winding, true, tile_plate.transform());
+        }
+        letters::star_into(&mut glyphs, &tile_plate, star_x, baseline - GHOST_SIZE * 0.33, GHOST_SIZE * 0.42 * 0.42);
+        let paper = ink::PAPER;
+        let mut rgba = Vec::with_capacity(glyphs.data().len() * 4);
+        for &g in glyphs.data() {
+            let a = (g as f32 * 0.32).round().clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[paper.0, paper.1, paper.2, a]);
+        }
+        rgba
+    });
+    let mut strip = div()
+        .absolute()
+        .left(z(1.0))
+        .top(z(1.0))
+        .w(z((w - 2.0).max(0.0)))
+        .h(z((BAND_H - 2.0).max(0.0)))
+        .overflow_hidden();
+    for k in 0..copies {
+        let x = travelled - cycle + k as f32 * cycle - pad - 1.0;
+        strip = strip.child(at(printed(tile_w, BAND_H, &tile), x, -1.0));
+    }
+    sized(w, BAND_H)
+        .child(at(printed(w, BAND_H, &sky), 0.0, 0.0))
+        .child(strip)
+}
+
+fn status_band_static(word: &str, w: f32, scale: f32) -> Img {
+    let plate = Plate { w, h: BAND_H, scale };
+    let word_w = shape(word, GHOST_SIZE).1;
+    riso::cached(format!("settings-model-band-{word}-{w}"), &plate, || {
         let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, BAND_H).skia().unwrap());
         // `ScreenPlate`: the screen at full grid and specks (not `PrintedInk`'s lighter touch).
         let mut out = riso::print_with(&plate, SKY, 13, 1.0, 1.0, &clip, 1.0, |c| c);
@@ -366,14 +421,13 @@ fn status_band(word: &str, w: f32, t: f64, scale: f32) -> Img {
             }
         };
         if word_w <= w - 8.0 {
-            put(&mut glyphs, &word, -4.0);
+            put(&mut glyphs, word, -4.0);
         } else {
             let gap = GHOST_SIZE * 0.55;
             let cycle = word_w + gap;
-            let travelled = if ticker { ((t - 1000.0) as f32 % (cycle / 26.0)) * 26.0 } else { 0.0 };
-            let mut x = travelled - cycle;
+            let mut x = -cycle;
             for _ in 0..3 {
-                put(&mut glyphs, &word, x);
+                put(&mut glyphs, word, x);
                 x += word_w;
                 letters::star_into(&mut glyphs, &plate, x + gap / 2.0, baseline - GHOST_SIZE * 0.33, GHOST_SIZE * 0.42 * 0.42);
                 x += gap;
@@ -387,13 +441,7 @@ fn status_band(word: &str, w: f32, t: f64, scale: f32) -> Img {
             }
         }
         out
-    };
-    if ticker {
-        let (pw, ph) = plate.px();
-        riso::frame_image(pw, ph, make())
-    } else {
-        riso::cached(format!("settings-model-band-{word}-{w}"), &plate, make)
-    }
+    })
 }
 
 /// How much lower SwiftUI sets Londrina than its metrics put it, at 84 points (measured).
@@ -806,8 +854,10 @@ fn riso_plate_button(
     let k = if l.reduce_motion { 1.0 } else { 1.0 - 0.03 * st.pressed };
     let title_s = title.to_string();
     let draw_face = move |hover: f32, pressed: f32| {
-        let crema = hand_printed(seed + 1, 0.45, w, h, ink::CREMA, seed + 1, scale);
-        let rose = hand_printed(seed + 2, 0.45, w, h, ink::PINK, seed + 2, scale);
+        let drop_y = if pressed > 0.01 { 1.2 - 0.9 * pressed } else { 1.2 + 0.5 * hover };
+        let drop_a = (0.20 + 0.06 * hover) * (1.0 - 0.4 * pressed);
+        let px_ = (-0.8 - 0.4 * hover) * (1.0 - pressed);
+        let py_ = (-0.5 - 0.3 * hover) * (1.0 - pressed);
         let words = match icon {
             PlateIcon::ArrowRight => {
                 let arrow = crate::page::pen_arrow_right(icon_w, 9.0, 1.8, seed + 5, scale);
@@ -816,17 +866,22 @@ fn riso_plate_button(
                     .child(div().flex_none().mt(z(0.5)).child(arrow))
             }
             PlateIcon::ArrowDown => {
-                let arrow = drawn(10.0, 10.0, pen_glyph("arrow.down", 10.0), Some(1.6), riso::col(hue::I12));
+                let arrow = drawn(10.0, 10.0, pen_glyph("arrow.down", 10.0), Some(1.6), riso::col(hue::I11));
                 row().h(z(h)).pl(z(pad_l)).gap(z(gap)).items_center()
                     .child(div().flex_none().child(arrow))
                     .child(t(title_s.clone(), martian(12.0, 450).tracked(-0.12), hue::I12))
             }
         };
+        let tint = 0.26 + 0.16 * hover;
         sized(w, h)
-            .child(at(faded(crema, 0.55 * (1.0 - hover)), -2.0 + 0.8 * pressed, 2.0 - 0.8 * pressed))
-            .child(at(faded(rose, 0.35 * hover), -2.0 + 0.8 * pressed, 2.0 - 0.8 * pressed))
-            .child(at(hand_fill(seed + 3, 0.4, w, h, riso::col(ink::PAPER)), 0.0, 0.0))
-            .child(at(hand_outline(seed, 0.55, 2.0, w, h, over(hue::I12, 0.85 + 0.15 * hover, ink::PAPER), 1.3), 0.0, 0.0))
+            .child(at(hand_fill(seed + 9, 0.3, w, h, drop(drop_a)), 0.0, drop_y))
+            .child(at(hand_fill(seed + 3, 0.45, w, h, riso::col(ink::PAPER)), px_, py_))
+            .child(at(
+                faded(hand_printed_screen(seed + 3, 0.45, w, h, ink::PINK, seed + 3, 0.85, 0.85, ink::PAPER, scale), tint),
+                px_,
+                py_,
+            ))
+            .child(at(hand_outline(seed, 0.45, 2.0, w, h, riso::col(hue::I12), 1.2), 0.0, 0.0))
             .child(at(words, 0.0, 0.0))
     };
     let face = if (1.0 - k).abs() > 1e-4 {

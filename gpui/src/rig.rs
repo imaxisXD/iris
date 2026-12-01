@@ -1345,6 +1345,27 @@ impl Pose {
         }
         p
     }
+
+    /// Applies gentle pointer gaze (`gx, gy` in `-1..1`) and optional click squash/pop bounce on top
+    /// of the standard rig pose, keeping all existing panel/about poses bit-for-bit unchanged.
+    fn new_gazed(c: &RigClock, gaze: (f64, f64), burst_elapsed: Option<f64>) -> Pose {
+        let mut p = Pose::new(c);
+        let (gx, gy) = (gaze.0.clamp(-1.0, 1.0), gaze.1.clamp(-1.0, 1.0));
+        p.lean += gx * 9.0;
+        p.head_turn += gx * 6.0;
+        p.head_y = (p.head_y - gy * 0.04).clamp(0.85, 1.15);
+        if let Some(bt) = burst_elapsed
+            && (0.0..0.7).contains(&bt)
+        {
+            let sq = bump(bt, 0.22);
+            let pop = bump(bt - 0.14, 0.34);
+            p.squash_y *= 1.0 - 0.14 * sq + 0.11 * pop;
+            p.squash_x *= 1.0 + 0.12 * sq - 0.07 * pop;
+            p.head_x *= 1.0 + 0.10 * pop;
+            p.head_y *= 1.0 + 0.10 * pop;
+        }
+        p
+    }
 }
 
 // MARK: - Drawing
@@ -1641,6 +1662,23 @@ pub fn draw_rig(clock: &RigClock, size: f32, scale: f32) -> (u32, u32, Vec<u8>) 
     let w = (CANVAS.0 * k * scale as f64).round() as u32;
     let h = (CANVAS.1 * k * scale as f64).round() as u32;
     (w, h, draw_rig_at(clock, size, scale, w, h, 0.0, 0.0))
+}
+
+/// Same as `draw_rig_gazed`, into an exact `w`×`h` pixel canvas (safe for `riso::cached` plates).
+pub fn draw_rig_gazed_at(clock: &RigClock, gaze: (f64, f64), burst_elapsed: Option<f64>, size: f32, scale: f32, w: u32, h: u32) -> Vec<u8> {
+    let k = size as f64 / 92.0;
+    let mut cv = Canvas::new(w, h);
+    let ctx = Ctx { ts: Affine::IDENTITY.scale(scale as f64, scale as f64), clip: None };
+    draw(&mut cv, &ctx, &Pose::new_gazed(clock, gaze, burst_elapsed), k);
+    straight(&cv.pm)
+}
+
+/// Same as `draw_rig`, adding live pointer gaze (`gx, gy` in `-1..1`) and optional click burst bounce.
+pub fn draw_rig_gazed(clock: &RigClock, gaze: (f64, f64), burst_elapsed: Option<f64>, size: f32, scale: f32) -> (u32, u32, Vec<u8>) {
+    let k = size as f64 / 92.0;
+    let w = (CANVAS.0 * k * scale as f64).round() as u32;
+    let h = (CANVAS.1 * k * scale as f64).round() as u32;
+    (w, h, draw_rig_gazed_at(clock, gaze, burst_elapsed, size, scale, w, h))
 }
 
 /// `RisoArt.flower`: the still flower (the quick show at rest, open or a closed bud), cropped

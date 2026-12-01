@@ -120,6 +120,16 @@ fn pip(fill: f32, seed: i64, scale: f32) -> Div {
     e.child(at(drawn(s, s, pen::hand_ellipse(seed, 0.0, s - 1.2, s - 1.2).translated(0.6, 0.6), Some(1.2), over(hue::I12, 0.75, ink::PAPER)), 0.0, 0.0))
 }
 
+/// Five printed dots in one horizontal row, for setup's compact single-line model footer.
+pub(crate) fn pip_row(score: f32, seed: i64, scale: f32) -> Div {
+    let mut dots = div().flex().flex_row().gap(z(3.0)).items_center();
+    for k in 0..5i64 {
+        let fill = (score - k as f32).clamp(0.0, 1.0);
+        dots = dots.child(with_zoom(zoom() * 0.84, || pip(fill, seed * 7 + k, scale)));
+    }
+    dots
+}
+
 /// `ModelPips`: English, Hindi and speed as dots out of five, then the memory as a figure.
 pub fn pips(st: &Strengths, seed: i64, scale: f32) -> gpui::Stateful<Div> {
     let row = |label: &str, score: f32, seed: i64| {

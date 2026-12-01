@@ -75,7 +75,7 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> El {
     // The undo keys' clip shows the replace message: it plays without it when that's turned off.
     let shows = |n: Note| v.notes[NOTES.iter().position(|x| *x == n).unwrap_or(0)];
     let shows_note = if v.demo.is_none() { v.notes[0] } else { shows(if note == Note::UndoKeys { Note::Replaced } else { note }) };
-    let d = Demo { note, t, keys: &v.demo_keys, shows_note, shows_undo_keys: v.notes[1] };
+    let d = Demo { note, t, keys: &v.demo_keys, gesture: v.demo_gesture, shows_note, shows_undo_keys: v.notes[1] };
     if w < WINDOW_W + 24.0 {
         let k = (w / 612.0).clamp(0.5, 1.0);
         with_zoom(zoom() * k, || demo(&d, 612.0, cx.scale))
@@ -84,12 +84,23 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> El {
     }
 }
 
+/// Gesture kind shown on NoteDemo's "you press" card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DemoGesture {
+    #[default]
+    Keys,
+    TapTwice,
+    Hold,
+}
+
 /// One clip at one moment.
 pub struct Demo<'a> {
     pub note: Note,
     pub t: f64,
     /// The keys the person presses to fix, shown under the window.
     pub keys: &'a [Cap],
+    /// How those keys are pressed (chord, double-tap, or hold).
+    pub gesture: DemoGesture,
     /// Off when the person turned this message off: the clip plays without it.
     pub shows_note: bool,
     /// Off when the undo keys are turned off: the replace message comes without them.
@@ -180,9 +191,9 @@ fn generic_app_icon() -> Option<Img> {
 pub fn demos_sheet(scale: f32) -> El {
     let mut c = div().flex().flex_col().gap(z(18.0));
     for note in NOTES {
-        c = c.child(demo(&Demo { note, t: landed(note), keys: &quick_fix_caps(), shows_note: true, shows_undo_keys: true }, SHEET_W, scale));
+        c = c.child(demo(&Demo { note, t: landed(note), keys: &quick_fix_caps(), gesture: DemoGesture::Keys, shows_note: true, shows_undo_keys: true }, SHEET_W, scale));
     }
-    let d = Demo { note: Note::Replaced, t: landed(Note::Replaced), keys: &quick_fix_caps(), shows_note: true, shows_undo_keys: false };
+    let d = Demo { note: Note::Replaced, t: landed(Note::Replaced), keys: &quick_fix_caps(), gesture: DemoGesture::Keys, shows_note: true, shows_undo_keys: false };
     sheet(c.child(demo(&d, SHEET_W, scale)))
 }
 
@@ -192,7 +203,7 @@ pub fn demos_sheet(scale: f32) -> El {
 pub fn keys_sheet(scale: f32) -> El {
     let mut c = div().flex().flex_col().gap(z(18.0));
     for (i, keys) in SAMPLE_KEYS.iter().enumerate() {
-        c = c.child(demo(&Demo { note: Note::Replaced, t: [1.1, 1.0, 0.95, 1.2][i], keys, shows_note: true, shows_undo_keys: true }, SHEET_W, scale));
+        c = c.child(demo(&Demo { note: Note::Replaced, t: [1.1, 1.0, 0.95, 1.2][i], keys, gesture: DemoGesture::Keys, shows_note: true, shows_undo_keys: true }, SHEET_W, scale));
     }
     sheet(c)
 }
@@ -210,11 +221,29 @@ fn bubble_h() -> f32 {
     // The caption's line on the pixel grid, as SwiftUI lays it.
     (11.0 * MONO_LINE * 2.0).floor() / 2.0 + 12.0
 }
+fn card_size_for(keys: &[Cap], gesture: DemoGesture) -> (f32, f32) {
+    match gesture {
+        DemoGesture::Keys => {
+            let plus = toast::shaped_brush_w("+", 16.0);
+            let caps: f32 = keys.iter().map(|k| key_size(*k).0).sum();
+            let n = keys.len().max(1) as f32;
+            (2.0 * CARD_PAD.0 + caps + (n - 1.0) * (plus + 6.0), CARD_PAD.1 + KEY_H + CARD_PAD.2)
+        }
+        DemoGesture::TapTwice => {
+            let kw = keys.first().map_or(46.0, |k| key_size(*k).0);
+            let tw = toast::shaped_brush_w("×2", 18.0);
+            (2.0 * CARD_PAD.0 + kw + 8.0 + tw, CARD_PAD.1 + KEY_H + CARD_PAD.2)
+        }
+        DemoGesture::Hold => {
+            let kw = keys.first().map_or(46.0, |k| key_size(*k).0);
+            let hw = toast::shaped_brush_w("hold", 16.0);
+            (2.0 * CARD_PAD.0 + kw + 14.0 + hw, CARD_PAD.1 + KEY_H + CARD_PAD.2)
+        }
+    }
+}
+
 fn card_size(keys: &[Cap]) -> (f32, f32) {
-    let plus = toast::shaped_brush_w("+", 16.0);
-    let caps: f32 = keys.iter().map(|k| key_size(*k).0).sum();
-    let n = keys.len() as f32;
-    (2.0 * CARD_PAD.0 + caps + (n - 1.0) * (plus + 6.0), CARD_PAD.1 + KEY_H + CARD_PAD.2)
+    card_size_for(keys, DemoGesture::Keys)
 }
 
 /// The stage's height: the window and the keys, the room above, and the Dock's below.
@@ -226,7 +255,7 @@ pub fn height() -> f32 {
 pub fn demo(d: &Demo, w: f32, scale: f32) -> El {
     let h = height();
     let window_x = (w - WINDOW_W) / 2.0;
-    let (cw, ch) = card_size(d.keys);
+    let (cw, ch) = card_size_for(d.keys, d.gesture);
     let keys_in = d.keys_in() as f32;
     let mut stage = sized(w, h)
         .child(at(printed(w, h, &desk(w, h, scale)), 0.0, 0.0))
@@ -260,8 +289,18 @@ pub fn demo(d: &Demo, w: f32, scale: f32) -> El {
 /// The desk printed once: Iris's sky through the coarse screen (`ScreenPlate(.sky, seed: 19)`),
 /// cut by hand, with the files and the Dock drawn on it in pale paper and pale pen.
 fn desk(w: f32, h: f32, scale: f32) -> Img {
+    desk_plate(w, h, true, true, false, scale)
+}
+
+/// Shared sky desktop plate (`NoteDemo` and Try Bench).
+pub(crate) fn desk_plate(w: f32, h: f32, icons: bool, dock: bool, windows_taskbar: bool, scale: f32) -> Img {
     let plate = Plate { w, h, scale };
-    riso::cached(format!("note-desk-{w}-{h}"), &plate, || {
+    let cache_key = if icons && dock && !windows_taskbar {
+        format!("note-desk-{w}-{h}")
+    } else {
+        format!("bench-desk-{w}-{h}-{icons}-{dock}-{windows_taskbar}")
+    };
+    riso::cached(cache_key, &plate, || {
         let clip = plate.fill(&pen::hand_rect(63, 0.4, 0.0, true, 0.0, 0.0, w, h).skia().unwrap());
         let mut out = riso::print_with(&plate, SKY, 19, 1.0, 1.0, &clip, 1.0, |c| c);
         let mut layer = |fill: bool, path: &Pen, width: f32, rgb: Rgb8, alpha: f32| {
@@ -283,7 +322,7 @@ fn desk(w: f32, h: f32, scale: f32) -> Img {
             let top = riso::flat(&plate, rgb, &m, alpha);
             riso::lay(&mut out, &top);
         };
-        for item in backdrop(w, h) {
+        for item in backdrop_for(w, h, icons, dock, windows_taskbar) {
             match item {
                 Mark::Fill(p, rgb, a) => layer(true, &p, 0.0, rgb, a),
                 Mark::Line(p, width, rgb, a) => layer(false, &p, width, rgb, a),
@@ -377,34 +416,75 @@ fn dock_origin(w: f32, h: f32) -> (f32, f32) {
     ((w - DOCK.0) / 2.0, h - 8.0 - DOCK.1)
 }
 
-/// Everything drawn on the desk under the window, in order: the files and the Dock.
-fn backdrop(w: f32, h: f32) -> Vec<Mark> {
+/// Everything drawn on the desk under the window, in order: the files and the Dock (or Windows taskbar).
+fn backdrop_for(w: f32, h: f32, icons: bool, dock: bool, windows_taskbar: bool) -> Vec<Mark> {
     let paper = |p: Pen, a: f32| Mark::Fill(p, ink::PAPER, a);
     let line = |p: Pen| Mark::Line(p, 1.0, hue::I12, LINE_A);
     let thin = |p: Pen, width: f32| Mark::Line(p, width, hue::I12, LINE_A);
     let mut m = vec![];
-    for (kind, _, seed, x, y) in file_origins(w, h) {
-        let gx = x + (ICON_W - 34.0) / 2.0;
-        match kind {
-            File::Folder => {
-                m.push(paper(pen::hand_rect(seed, 0.4, 0.0, true, gx, y + 6.0, 34.0, 24.0), PAPER_A));
-                m.push(paper(pen::hand_rect(seed + 1, 0.4, 0.0, true, gx, y + 12.0, 34.0, 18.0), PAPER_A));
-                m.push(line(pen::hand_rect(seed + 3, 0.5, 1.5, false, gx, y + 6.0, 34.0, 24.0)));
-                m.push(line(pen::hand_rect(seed + 4, 0.5, 1.5, false, gx, y + 12.0, 34.0, 18.0)));
-                m.push(line(pen::hand_rect(seed + 5, 0.4, 1.0, false, gx + 1.0, y + 2.0, 13.0, 5.0)));
-            }
-            File::Page | File::Picture => {
-                let px = gx + 5.0;
-                m.push(paper(dog_ear(px, y, 24.0, 30.0), PAPER_A));
-                if matches!(kind, File::Picture) {
-                    m.push(line(mountain(px + 4.0, y + 14.0, 16.0, 11.0)));
-                    m.push(line(ellipse_pen(px + 9.0, y + 10.0, 5.0, 5.0)));
-                } else {
-                    m.push(line(lines(px + 5.0, &[(y + 11.0, px + 19.0), (y + 16.0, px + 19.0), (y + 21.0, px + 13.0)])));
+    if icons {
+        for (kind, _, seed, x, y) in file_origins(w, h) {
+            let gx = x + (ICON_W - 34.0) / 2.0;
+            match kind {
+                File::Folder => {
+                    m.push(paper(pen::hand_rect(seed, 0.4, 0.0, true, gx, y + 6.0, 34.0, 24.0), PAPER_A));
+                    m.push(paper(pen::hand_rect(seed + 1, 0.4, 0.0, true, gx, y + 12.0, 34.0, 18.0), PAPER_A));
+                    m.push(line(pen::hand_rect(seed + 3, 0.5, 1.5, false, gx, y + 6.0, 34.0, 24.0)));
+                    m.push(line(pen::hand_rect(seed + 4, 0.5, 1.5, false, gx, y + 12.0, 34.0, 18.0)));
+                    m.push(line(pen::hand_rect(seed + 5, 0.4, 1.0, false, gx + 1.0, y + 2.0, 13.0, 5.0)));
                 }
-                m.push(line(dog_ear(px, y, 24.0, 30.0)));
+                File::Page | File::Picture => {
+                    let px = gx + 5.0;
+                    m.push(paper(dog_ear(px, y, 24.0, 30.0), PAPER_A));
+                    if matches!(kind, File::Picture) {
+                        m.push(line(mountain(px + 4.0, y + 14.0, 16.0, 11.0)));
+                        m.push(line(ellipse_pen(px + 9.0, y + 10.0, 5.0, 5.0)));
+                    } else {
+                        m.push(line(lines(px + 5.0, &[(y + 11.0, px + 19.0), (y + 16.0, px + 19.0), (y + 21.0, px + 13.0)])));
+                    }
+                    m.push(line(dog_ear(px, y, 24.0, 30.0)));
+                }
             }
         }
+    }
+    if !dock {
+        return m;
+    }
+    if windows_taskbar {
+        // Full-width pale Windows taskbar along the plate's bottom edge: Start panes + 4 app tiles.
+        // Sized 50pt tall with icons in the upper band so Try Bench's 16pt scrap overlap rests cleanly
+        // below the tiles and active-app bar without clipping them.
+        let th = 50.0;
+        let ty = h - th;
+        m.push(paper(rect_pen(0.0, ty, w, th), 0.36));
+        m.push(line(pen::hand_line(118, 0.3, 0.0, ty, w)));
+        let tile = 22.0;
+        let step = 34.0;
+        let total_w = 5.0 * tile + 4.0 * (step - tile);
+        let sx = (w - total_w) / 2.0;
+        let iy = ty + 6.0;
+        // Start four-pane square.
+        m.push(paper(pen::hand_rect(121, 0.3, 0.0, true, sx, iy, tile, tile), PAPER_A));
+        m.push(line(rect_pen(sx + 4.0, iy + 4.0, 6.0, 6.0)));
+        m.push(line(rect_pen(sx + 12.0, iy + 4.0, 6.0, 6.0)));
+        m.push(line(rect_pen(sx + 4.0, iy + 12.0, 6.0, 6.0)));
+        m.push(line(rect_pen(sx + 12.0, iy + 12.0, 6.0, 6.0)));
+        for i in 1..5 {
+            let tx = sx + i as f32 * step;
+            let seed = 131 + 2 * i as i64;
+            m.push(paper(pen::hand_rect(seed, 0.3, 0.0, true, tx, iy, tile, tile), PAPER_A));
+            match i {
+                1 => m.push(line(ellipse_pen(tx + 11.0, iy + 11.0, 13.0, 9.0))),
+                2 => m.push(line(lines(tx + 5.5, &[(iy + 7.5, tx + 16.5), (iy + 11.0, tx + 16.5), (iy + 14.5, tx + 12.5)]))),
+                3 => m.push(line(rect_pen(tx + 4.5, iy + 6.5, 13.0, 9.0))),
+                _ => m.push(line(mountain(tx + 4.0, iy + 8.0, 14.0, 9.0))),
+            }
+            m.push(line(pen::hand_rect(seed + 20, 0.4, 1.0, false, tx, iy, tile, tile)));
+            if i == 1 {
+                m.push(Mark::Fill(rect_pen(tx + 5.0, iy + tile + 2.0, 12.0, 2.0), hue::I12, TEXT_A));
+            }
+        }
+        return m;
     }
     // The Dock: a faint strip, six app tiles, a rule, the bin.
     let (dx, dy) = dock_origin(w, h);
@@ -448,15 +528,28 @@ fn backdrop(w: f32, h: f32) -> Vec<Mark> {
 
 /// The files' names and the calendar's date, faint on the desk.
 fn backdrop_words(w: f32, h: f32) -> El {
+    backdrop_words_at(w, h, true, true, false)
+}
+
+pub(crate) fn backdrop_words_at(w: f32, h: f32, icons: bool, dock: bool, windows_taskbar: bool) -> El {
     let word = |s: &str, size: f32| div().opacity(TEXT_A).child(t(s, martian(size, 450), hue::I12));
     let mut e = sized(w, h);
-    for (_, name, _, x, y) in file_origins(w, h) {
-        let tw = mono_w(name, 8.0, 0.0);
-        e = e.child(at(word(name, 8.0), x + (ICON_W - tw) / 2.0, y + 34.0));
+    if icons {
+        for (_, name, _, x, y) in file_origins(w, h) {
+            let tw = mono_w(name, 8.0, 0.0);
+            e = e.child(at(word(name, 8.0), x + (ICON_W - tw) / 2.0, y + 34.0));
+        }
     }
-    let (dx, dy) = dock_origin(w, h);
-    let (tx, ty) = (dx + 12.0 + 3.0 * 39.0, dy + 7.0);
-    e.child(at(word("7", 11.0), tx + (30.0 - mono_w("7", 11.0, 0.0)) / 2.0, ty + 9.0 + (21.0 - 11.0 * MONO_LINE) / 2.0))
+    if dock && !windows_taskbar {
+        let (dx, dy) = dock_origin(w, h);
+        let (tx, ty) = (dx + 12.0 + 3.0 * 39.0, dy + 7.0);
+        e = e.child(at(word("7", 11.0), tx + (30.0 - mono_w("7", 11.0, 0.0)) / 2.0, ty + 9.0 + (21.0 - 11.0 * MONO_LINE) / 2.0));
+    } else if dock && windows_taskbar {
+        let clock = "9:41";
+        let cw = mono_w(clock, 9.0, 0.0);
+        e = e.child(at(word(clock, 9.0), w - cw - 12.0, h - 38.0));
+    }
+    e
 }
 
 // MARK: - The app
@@ -515,26 +608,59 @@ fn card_y(keys_in: f32) -> f32 {
 
 /// `desk` is the stage's size and `at` where the card lies on it, for the tape to print onto.
 fn key_card(d: &Demo, desk: (f32, f32), card_at: (f32, f32), scale: f32) -> El {
-    let (w, h) = card_size(d.keys);
+    let (w, h) = card_size_for(d.keys, d.gesture);
     let plus_w = toast::shaped_brush_w("+", 16.0);
     let plus_h = line_box(16.0, BRUSH_LINE);
     let mut keys = div().flex().flex_row().gap(z(3.0)).items_center();
     let mut flicks = vec![];
-    let mut x = CARD_PAD.0;
-    for (i, key) in d.keys.iter().enumerate() {
-        if i > 0 {
-            let lit = d.t >= d.key_down(i) && d.t < Demo::KEYS_UP;
-            keys = keys.child(sized(plus_w, plus_h).child(at(t("+", toast::brush_line(16.0, plus_h), if lit { ink::PINK_TEXT } else { TAN }), 0.0, 0.0)));
-            x += plus_w + 6.0;
+    match d.gesture {
+        DemoGesture::Keys => {
+            let mut x = CARD_PAD.0;
+            for (i, key) in d.keys.iter().enumerate() {
+                if i > 0 {
+                    let lit = d.t >= d.key_down(i) && d.t < Demo::KEYS_UP;
+                    keys = keys.child(sized(plus_w, plus_h).child(at(t("+", toast::brush_line(16.0, plus_h), if lit { ink::PINK_TEXT } else { TAN }), 0.0, 0.0)));
+                    x += plus_w + 6.0;
+                }
+                keys = keys.child(drawn_keycap(*key, d.pressed(i) as f32, 70 + i as i64 * 9, scale));
+                let (kw, _) = key_size(*key);
+                let f = d.flick(i) as f32;
+                if f > 0.0 {
+                    let (e, fx, fy) = key_flicks(kw, f);
+                    flicks.push(at(e, x + fx, CARD_PAD.1 + fy));
+                }
+                x += kw;
+            }
         }
-        keys = keys.child(drawn_keycap(*key, d.pressed(i) as f32, 70 + i as i64 * 9, scale));
-        let (kw, _) = key_size(*key);
-        let f = d.flick(i) as f32;
-        if f > 0.0 {
-            let (e, fx, fy) = key_flicks(kw, f);
-            flicks.push(at(e, x + fx, CARD_PAD.1 + fy));
+        DemoGesture::TapTwice => {
+            if let Some(&key) = d.keys.first() {
+                let p1 = ((d.t - 0.78) / 0.06).clamp(0.0, 1.0) * (1.0 - ((d.t - 0.90) / 0.06).clamp(0.0, 1.0));
+                let p2 = ((d.t - 1.04) / 0.06).clamp(0.0, 1.0) * (1.0 - ((d.t - 1.18) / 0.08).clamp(0.0, 1.0));
+                let down = p1.max(p2) as f32;
+                let lit = d.t >= 1.04 && d.t < 1.32;
+                let tw = toast::shaped_brush_w("×2", 18.0);
+                let th = line_box(18.0, BRUSH_LINE);
+                keys = keys.gap(z(8.0))
+                    .child(drawn_keycap(key, down, 70, scale))
+                    .child(sized(tw, th).child(at(t("×2", toast::brush_line(18.0, th), if lit { ink::PINK_TEXT } else { TAN }), 0.0, 0.0)));
+            }
         }
-        x += kw;
+        DemoGesture::Hold => {
+            if let Some(&key) = d.keys.first() {
+                let down = (((d.t - 0.76) / 0.07).clamp(0.0, 1.0) * (1.0 - ((d.t - 1.30) / 0.10).clamp(0.0, 1.0))) as f32;
+                let ring_p = ((d.t - 0.78) / 0.45).clamp(0.0, 1.0) as f32;
+                let (kw, kh) = key_size(key);
+                let mut cap = sized(kw + 8.0, kh + 6.0).child(at(drawn_keycap(key, down, 70, scale), 4.0, 3.0));
+                if ring_p > 0.05 {
+                    cap = cap.child(at(toast::brush_ring(ink::PINK_TEXT, 31, kw + 8.0, kh + 6.0, ring_p, scale), 0.0, 0.0));
+                }
+                let hw = toast::shaped_brush_w("hold", 16.0);
+                let hh = line_box(16.0, BRUSH_LINE);
+                keys = keys.gap(z(6.0))
+                    .child(cap)
+                    .child(sized(hw, hh).child(at(t("hold", toast::brush_line(16.0, hh), if ring_p > 0.9 { ink::PINK_TEXT } else { TAN }), 0.0, 0.0)));
+            }
+        }
     }
     let k = d.tape_on() as f32;
     let under = Under { desk, card_at, card: (w, h), tape_at: (-13.0, -11.0) };
@@ -652,8 +778,34 @@ fn tape_size() -> (f32, f32) {
 
 
 
+/// A reusable tilted strip of masking tape (`TapeLabel.Tape`) with brush lettering, multiplied
+/// over `under` (paper or sky) so the colour settles into what it's stuck to.
+pub(crate) fn tape_strip(label: &str, lean: f32, under: Rgb8, scale: f32) -> (El, f32, f32) {
+    let size = 14.5;
+    let tw = toast::shaped_brush_w(label, size) + 22.0;
+    let th = size * BRUSH_LINE + 4.0;
+    let plate = Plate { w: tw, h: th, scale };
+    let label_owned = label.to_string();
+    let (lead, _) = brush_box(label, size);
+    let el = turned(format!("tape-strip-{label}-{lean:.1}-{under:?}"), tw, th, 8.0, lean, scale, move |s| {
+        let mask = plate.fill(&pen::tape(tw, th).skia().unwrap());
+        let (pw, ph) = plate.px();
+        let mut rgba = vec![0u8; (pw * ph * 4) as usize];
+        let c = riso::multiply(hue::TAPE, under);
+        for i in 0..(pw * ph) as usize {
+            let a = mask.data()[i];
+            if a != 0 {
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&[c.0, c.1, c.2, a]);
+            }
+        }
+        s.picture(&rgba, tw, th, 0.0, 0.0);
+        word_into(s, brush(size), &label_owned, 11.0 + lead, 1.5 + size * BRUSH_ASCENT + (size * BRUSH_LINE - size * 1.26) / 2.0, hue::I12);
+    });
+    (el, tw, th)
+}
+
 /// A key's size: a modifier's cap, a lone letter's square, or a named key's wider cap.
-fn key_size(key: Cap) -> (f32, f32) {
+pub(crate) fn key_size(key: Cap) -> (f32, f32) {
     let (symbol, word) = key;
     if symbol.is_some() {
         return (46.0, KEY_H);
@@ -683,7 +835,7 @@ fn system_semibold(s: &str, size: f32, c: Rgb8) -> El {
 /// `DrawnKeycap`: one key drawn from above in a heavy pen line, a crema face with the pink plate
 /// a few dots off it. `down` 0 up … 1 all the way down: the face sinks, the plate snaps under it
 /// and the face prints pink (its ink flicks are `key_flicks`).
-fn drawn_keycap(key: Cap, down: f32, seed: i64, scale: f32) -> El {
+pub(crate) fn drawn_keycap(key: Cap, down: f32, seed: i64, scale: f32) -> El {
     let (w, h) = key_size(key);
     let (symbol, word) = key;
     // The face sinks 7% as it goes down: laid out smaller about its middle.

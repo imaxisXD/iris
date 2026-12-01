@@ -632,6 +632,43 @@ pub fn clear(entity: &Entity<TextField>, cx: &mut App) {
     entity.update(cx, |f, cx| f.set("", cx));
 }
 
+/// Replaces the contents of `entity`.
+pub fn set_text(entity: &Entity<TextField>, text: &str, cx: &mut App) {
+    entity.update(cx, |f, cx| f.set(text, cx));
+}
+
+/// Borderless single-line text input used inside Try Bench's pen-drawn practice box.
+pub fn bench_input(
+    field: &Field,
+    label: &str,
+    w: f32,
+    h: f32,
+    submit: Act,
+    cancel: Act,
+    on_key: std::rc::Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>,
+) -> AnyElement {
+    let entity = field.entity.clone();
+    let text = TextElement { field: entity.clone(), placeholder: SharedString::from("Type something here") };
+    let inner = row().w(z(w)).h(z(h)).px(z(10.0)).items_center()
+        .child(styled(subtitle(), hue::I11).flex_1().overflow_hidden().child(text));
+    let el = sized(w, h)
+        .child(at(inner, 0.0, 0.0))
+        .id("try-bench-input")
+        .key_context(CONTEXT)
+        .track_focus(&field.focus)
+        .on_click({
+            let f = field.focus.clone();
+            move |_, window, cx| window.focus(&f, cx)
+        })
+        .on_key_down(move |e, window, cx| on_key(e, window, cx))
+        .cursor(CursorStyle::IBeam)
+        .role(Role::TextInput)
+        .aria_label(label.to_string());
+    let el = with_actions(el, &entity, submit);
+    el.on_action(move |_: &Cancel, window: &mut Window, cx: &mut App| cancel(window, cx))
+        .into_any_element()
+}
+
 /// `WellField`: the sunk well (i3, i4 while it has the keyboard, fading on `DS.easeOut`), the pen
 /// ring 2 points outside it then, the text or its placeholder 10 points in. Return calls
 /// `submit`; Escape lets go of the keyboard.
@@ -712,7 +749,7 @@ fn with_actions(el: Stateful<Div>, e: &Entity<TextField>, submit: Act) -> Statef
 
 /// The well, `k` of the way to having the keyboard: i3 to i4, the pen ring fading in.
 fn well(w: f32, h: f32, k: f32) -> Div {
-    let fill_ = crate::interact::mix(hue::I3, crate::controls::I4, k);
+    let fill_ = crate::interact::mix(hue::I3, hue::I4, k);
     sized(w, h)
         .child(at(hand_fill(81, 0.4, w, h, col(fill_)), 0.0, 0.0))
         .child(at(hand_outline(83, 0.45, 2.0, w + 4.0, h + 4.0, alpha(col(hue::I10), k), 2.0), -2.0, -2.0))

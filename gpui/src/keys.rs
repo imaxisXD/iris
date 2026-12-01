@@ -13,7 +13,7 @@
 //!
 //! `IRIS_PLATFORM=windows` makes a Mac build write Windows' keys, to see them in snapshots.
 
-use crate::store::{carbon, KeyCombo};
+use crate::store::{carbon, KeyCombo, SingleKey, Trigger};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +94,120 @@ pub fn inline(k: KeyCombo) -> String {
     caps(k).join(if is_mac() { "" } else { "+" })
 }
 
+/// The symbol/cap text for a physical modifier key on `os`.
+pub fn single_key_cap_for(os: Os, key: SingleKey) -> &'static str {
+    match (os, key) {
+        (Os::Mac, SingleKey::LeftOption | SingleKey::RightOption) => "⌥",
+        (Os::Mac, SingleKey::LeftControl | SingleKey::RightControl) => "⌃",
+        (Os::Mac, SingleKey::LeftShift | SingleKey::RightShift) => "⇧",
+        (Os::Mac, SingleKey::LeftCommand | SingleKey::RightCommand) => "⌘",
+        (Os::Mac, SingleKey::Fn) => "fn",
+        (Os::Windows, SingleKey::LeftControl | SingleKey::RightControl) => "Ctrl",
+        (Os::Windows, SingleKey::LeftShift | SingleKey::RightShift) => "Shift",
+        (Os::Windows, SingleKey::LeftOption | SingleKey::RightOption) => "Alt",
+        (Os::Windows, SingleKey::LeftCommand | SingleKey::RightCommand) => "Win",
+        (Os::Windows, SingleKey::Fn) => "Fn",
+    }
+}
+
+pub fn single_key_cap(key: SingleKey) -> &'static str {
+    single_key_cap_for(os(), key)
+}
+
+/// Plain words for a physical modifier key ("option", "control", "shift", "command", "fn" on Mac;
+/// "Ctrl", "Shift", "Alt", "Win" on Windows) — avoids tiny fallback symbols inside Caveat Brush
+/// and Martian Mono captions.
+pub fn single_key_word_for(os: Os, key: SingleKey) -> &'static str {
+    match (os, key) {
+        (Os::Mac, SingleKey::LeftOption | SingleKey::RightOption) => "option",
+        (Os::Mac, SingleKey::LeftControl | SingleKey::RightControl) => "control",
+        (Os::Mac, SingleKey::LeftShift | SingleKey::RightShift) => "shift",
+        (Os::Mac, SingleKey::LeftCommand | SingleKey::RightCommand) => "command",
+        (Os::Mac, SingleKey::Fn) => "fn",
+        (Os::Windows, SingleKey::LeftControl | SingleKey::RightControl) => "Ctrl",
+        (Os::Windows, SingleKey::LeftShift | SingleKey::RightShift) => "Shift",
+        (Os::Windows, SingleKey::LeftOption | SingleKey::RightOption) => "Alt",
+        (Os::Windows, SingleKey::LeftCommand | SingleKey::RightCommand) => "Win",
+        (Os::Windows, SingleKey::Fn) => "Fn",
+    }
+}
+
+/// The side + plain word ("right option", "left control", "fn" on Mac; "right Ctrl" on Windows).
+pub fn single_key_side_word_for(os: Os, key: SingleKey) -> String {
+    let word = single_key_word_for(os, key);
+    match key.side() {
+        Some(side) => format!("{side} {word}"),
+        None => word.to_string(),
+    }
+}
+
+pub fn single_key_side_word(key: SingleKey) -> String {
+    single_key_side_word_for(os(), key)
+}
+
+/// The side + key label ("right ⌥", "left ⌃", "fn" on Mac; "right Ctrl", "left Shift" on Windows).
+pub fn single_key_side_for(os: Os, key: SingleKey) -> String {
+    let cap = single_key_cap_for(os, key);
+    match key.side() {
+        Some(side) => format!("{side} {cap}"),
+        None => cap.to_string(),
+    }
+}
+
+pub fn single_key_side(key: SingleKey) -> String {
+    single_key_side_for(os(), key)
+}
+
+/// The keycaps for any `Trigger`, one per cap, for menu rows and notes.
+pub fn trigger_caps_for(os: Os, t: Trigger) -> Vec<String> {
+    match t {
+        Trigger::Keys(k) => caps_for(os, k),
+        Trigger::TapTwice(k) => {
+            let cap = single_key_cap_for(os, k).to_string();
+            vec![cap.clone(), cap]
+        }
+        Trigger::Hold(k) => vec![single_key_cap_for(os, k).to_string()],
+    }
+}
+
+pub fn trigger_caps(t: Trigger) -> Vec<String> {
+    trigger_caps_for(os(), t)
+}
+
+/// A trigger written in a sentence ("⌃⌥G", "right ⌥ twice", "hold right ⌥").
+pub fn trigger_inline_for(os: Os, t: Trigger) -> String {
+    match t {
+        Trigger::Keys(k) => caps_for(os, k).join(if os == Os::Mac { "" } else { "+" }),
+        Trigger::TapTwice(k) => format!("{} twice", single_key_side_for(os, k)),
+        Trigger::Hold(k) => format!("hold {}", single_key_side_for(os, k)),
+    }
+}
+
+pub fn trigger_inline(t: Trigger) -> String {
+    trigger_inline_for(os(), t)
+}
+
+/// Short gesture caption for a trigger ("right ⌥ twice", "hold right ⌥"), none for Keys together.
+pub fn trigger_gesture_caption(t: Trigger) -> Option<String> {
+    match t {
+        Trigger::Keys(_) => None,
+        Trigger::TapTwice(k) => Some(format!("{} twice", single_key_side(k))),
+        Trigger::Hold(k) => Some(format!("hold {}", single_key_side(k))),
+    }
+}
+
+/// The default friendly TapTwice suggestion for this OS (`RightOption` on Mac, `RightControl` on Windows).
+pub fn easy_tap_twice_for(os: Os) -> SingleKey {
+    match os {
+        Os::Mac => SingleKey::RightOption,
+        Os::Windows => SingleKey::RightControl,
+    }
+}
+
+pub fn easy_tap_twice() -> SingleKey {
+    easy_tap_twice_for(os())
+}
+
 /// The word printed under a modifier's cap where setup and Settings label them ("control"),
 /// none for a cap that already is a word (all of Windows', and every key).
 pub fn word(cap: &str) -> Option<&'static str> {
@@ -151,7 +265,8 @@ pub fn open_default() -> KeyCombo {
     open_default_for(os())
 }
 
-/// Quick Fix's: ⌃⌥⇧G on the Mac, Ctrl+Alt+Shift+G on Windows.
+/// Quick Fix's legacy chord default (⌃⌥⇧G on Mac, Ctrl+Alt+Shift+G on Windows), kept for
+/// existing-user migrations and NoteDemo reference sheets.
 pub fn quick_fix_default_for(os: Os) -> KeyCombo {
     match os {
         Os::Mac => KeyCombo::QUICK_FIX,
@@ -159,9 +274,15 @@ pub fn quick_fix_default_for(os: Os) -> KeyCombo {
     }
 }
 
-/// Quick Fix's: ⌃⌥⇧G on the Mac, Ctrl+Alt+Shift+G on Windows.
+/// Quick Fix's legacy chord default on this OS.
 pub fn quick_fix_default() -> KeyCombo {
     quick_fix_default_for(os())
+}
+
+/// Quick Fix's default trigger for fresh installs & Restore defaults: tap left Control twice
+/// (`⌃ ×2` on Mac, `Ctrl ×2` on Windows) — one key, same bottom-left corner on both OSes.
+pub const fn quick_fix_default_trigger() -> Trigger {
+    Trigger::TapTwice(SingleKey::LeftControl)
 }
 
 #[cfg(test)]
@@ -193,5 +314,15 @@ mod tests {
         assert_eq!(caps_for(Os::Windows, quick).join("+"), "Ctrl+Alt+Shift+G");
         let win_g = KeyCombo { key_code: carbon::KEY_G, modifiers: carbon::CONTROL | carbon::CMD };
         assert_eq!(caps_for(Os::Windows, win_g), ["Ctrl", "Win", "G"]);
+        assert_eq!(trigger_inline_for(Os::Mac, Trigger::TapTwice(SingleKey::RightOption)), "right ⌥ twice");
+        assert_eq!(trigger_inline_for(Os::Mac, Trigger::Hold(SingleKey::LeftControl)), "hold left ⌃");
+        assert_eq!(trigger_inline_for(Os::Windows, Trigger::TapTwice(SingleKey::RightControl)), "right Ctrl twice");
+        assert_eq!(trigger_caps_for(Os::Mac, Trigger::TapTwice(SingleKey::RightOption)), ["⌥", "⌥"]);
+        assert_eq!(trigger_caps_for(Os::Windows, Trigger::Hold(SingleKey::LeftShift)), ["Shift"]);
+        assert_eq!(quick_fix_default_trigger(), Trigger::TapTwice(SingleKey::LeftControl));
+        assert_eq!(trigger_caps_for(Os::Mac, quick_fix_default_trigger()), ["⌃", "⌃"]);
+        assert_eq!(trigger_caps_for(Os::Windows, quick_fix_default_trigger()), ["Ctrl", "Ctrl"]);
+        assert_eq!(trigger_inline_for(Os::Mac, quick_fix_default_trigger()), "left ⌃ twice");
+        assert_eq!(trigger_inline_for(Os::Windows, quick_fix_default_trigger()), "left Ctrl twice");
     }
 }

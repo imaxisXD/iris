@@ -127,6 +127,20 @@ impl Message {
             ..Self::new("nothing to read", Some("Click in a text box or select text, then press"), Kind::Warning) }
     }
 
+    /// The shortcut where there's no text box to read, for any trigger kind.
+    pub fn nothing_to_read_trigger(t: crate::store::Trigger) -> Message {
+        let detail = match t {
+            crate::store::Trigger::Keys(_) => "Click in a text box or select text, then press",
+            crate::store::Trigger::TapTwice(_) => "Click in a text box or select text, then tap twice",
+            crate::store::Trigger::Hold(_) => "Click in a text box or select text, then hold",
+        };
+        let keys = match t {
+            crate::store::Trigger::Keys(k) => crate::keys::caps(k),
+            crate::store::Trigger::TapTwice(k) | crate::store::Trigger::Hold(k) => vec![crate::keys::single_key_cap(k).to_string()],
+        };
+        Message { keys, ..Self::new("nothing to read", Some(detail), Kind::Warning) }
+    }
+
     /// The shortcut in a password field.
     pub fn password() -> Message {
         Self::new("password field", Some("Iris never reads those."), Kind::Neutral)

@@ -26,13 +26,46 @@ pub enum Status {
     /// How many commits this copy is missing, and their subjects (newest first, at most 5).
     Behind(usize, Vec<String>),
     NoCheckout,
-    /// A downloaded copy: a newer release (its tag), its page, and its Iris.zip when this copy
-    /// can install it itself (none: download it from the page).
+    /// A downloaded copy: a newer release (its tag), its page, and its downloadable package URL
+    /// when this copy can install it itself (none: download it from the page).
     NewRelease(String, String, Option<String>),
+    /// A required / unsafe release: tag, page, downloadable package URL, and plain-English reason.
+    RequiredRelease(String, String, Option<String>, String),
+    /// Current version has been recalled and no fix is ready yet for this OS/platform.
+    Recalled(String),
     NoRemote,
     Failed(String),
     /// A downloaded release that wasn't installed (why, in words); this copy is unchanged.
     InstallFailed(String),
+}
+
+impl Status {
+    /// Converts a signed policy `Verdict` into a `Status` for Settings › Updates and the slip.
+    pub fn from_verdict(verdict: &crate::update_policy::Verdict) -> Option<Status> {
+        use crate::update_policy::{self, Verdict};
+        let can_install = crate::update_install::can_self_update();
+        let local_base = crate::update_feed::local_asset_base();
+        let platform = update_policy::current_platform();
+        match verdict {
+            Verdict::UpToDate => Some(Status::UpToDate),
+            Verdict::Available { target, .. } => {
+                let page = update_policy::release_page_url(target);
+                let url = can_install
+                    .then(|| update_policy::download_url(target, platform, local_base.as_deref()))
+                    .flatten();
+                Some(Status::NewRelease(target.tag(), page, url))
+            }
+            Verdict::Required { target, why, .. } | Verdict::Unsafe { target, why, .. } => {
+                let page = update_policy::release_page_url(target);
+                let url = can_install
+                    .then(|| update_policy::download_url(target, platform, local_base.as_deref()))
+                    .flatten();
+                Some(Status::RequiredRelease(target.tag(), page, url, why.clone()))
+            }
+            Verdict::Recalled { why, .. } => Some(Status::Recalled(why.clone())),
+            Verdict::Unknown => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,29 +137,79 @@ pub fn source_path() -> Option<String> {
     std::path::Path::new(&path).join("scripts/update.sh").exists().then_some(path)
 }
 
+/// True on macOS builds produced by `scripts/release.sh` (`IrisChannel = release`).
+#[cfg(not(windows))]
+pub fn is_release_channel() -> bool {
+    info("IrisChannel").as_deref() == Some("release")
+}
+
+/// This copy's app bundle (…/Iris.app) on macOS or install directory on Windows.
+pub fn current_app_path() -> Option<std::path::PathBuf> {
+    app_path()
+}
+
+/// Whether this copy's install folder is writable so it can replace itself in place.
+pub fn can_replace_current() -> bool {
+    app_path().is_some_and(|a| can_replace(&a))
+}
+
 // MARK: - The check
 
 /// Looks for updates: fetches, then compares the commit this copy was built from with GitHub
-/// and the checkout. Blocks (git and the network): run it off the main thread.
+/// and the checkout (or checks the signed policy feed for release installs). Blocks: run off
+/// the main thread.
 pub fn check() -> Status {
-    // Under test, a stand-in for GitHub on this Mac (`IRIS_RELEASES_API`) is asked for real.
+    check_with_outcome().0
+}
+
+fn check_with_outcome() -> (Status, Option<crate::update_feed::CheckOutcome>) {
+    // Under test, a local stand-in for GitHub's release API (`IRIS_RELEASES_API`) or signed feed
+    // (`IRIS_UPDATE_FEED_URL`) is asked for real.
     if under_test() && local_releases().is_some() {
-        return check_releases();
+        return (check_releases_legacy_api(), None);
+    }
+    if under_test() && (crate::update_feed::local_feed_url().is_some() || std::env::var("IRIS_UPDATE_POLICY").is_ok()) {
+        return check_signed_feed();
     }
     if under_test() {
-        return match std::env::var("IRIS_UPDATE_ANSWER").as_deref() {
+        let st = match std::env::var("IRIS_UPDATE_ANSWER").as_deref() {
             Ok("behind") => Status::Behind(2, vec!["The menu bar flower in pen".into(), "Names each fix in the margin".into()]),
             Ok("release") => Status::NewRelease("v0.2.0".into(), RELEASES.into(), Some(format!("{DOWNLOADS}v0.2.0/Iris.zip"))),
+            Ok("required") => Status::RequiredRelease(
+                "v0.9.0".into(),
+                RELEASES.into(),
+                Some(format!("{DOWNLOADS}v0.9.0/Iris.zip")),
+                "This version can paste the wrong text in some chat apps.".into(),
+            ),
+            Ok("recalled") => Status::Recalled("This copy of Iris has a known issue. A fix is on the way.".into()),
             Ok("failed") => Status::Failed(OFFLINE.into()),
             Ok("no-checkout") => Status::NoCheckout,
             Ok("no-remote") => Status::NoRemote,
             _ => Status::UpToDate,
         };
+        return (st, None);
     }
     match source_path() {
-        Some(path) => status_of(&path, commit().as_deref()),
-        None => check_releases(),
+        Some(path) => (status_of(&path, commit().as_deref()), None),
+        None => check_signed_feed(),
     }
+}
+
+fn check_signed_feed() -> (Status, Option<crate::update_feed::CheckOutcome>) {
+    if !crate::update_feed::is_release_build() {
+        return (Status::NoCheckout, None);
+    }
+    let outcome = crate::update_feed::check_feed(15, true);
+    let status = if !outcome.online_reachable && !outcome.used_cache {
+        Status::Failed(outcome.error.clone().unwrap_or_else(|| OFFLINE.into()))
+    } else if let Some(st) = Status::from_verdict(&outcome.verdict) {
+        st
+    } else if let Some(err) = &outcome.error {
+        Status::Failed(err.clone())
+    } else {
+        Status::UpToDate
+    };
+    (status, Some(outcome))
 }
 
 /// Where releases live, and the latest one as GitHub's API gives it.
@@ -142,10 +225,8 @@ fn local_releases() -> Option<String> {
 }
 const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
 
-/// A downloaded copy: its version against GitHub's latest release. Nothing about you or your
-/// text is sent; only when you choose Check for Updates.
-fn check_releases() -> Status {
-    // Windows: the installed copy is a release (`store::is_installed_iris`).
+/// Legacy release-API check kept strictly for `IRIS_RELEASES_API` local VM test harnesses.
+fn check_releases_legacy_api() -> Status {
     #[cfg(windows)]
     let release = crate::store::is_installed_iris();
     #[cfg(not(windows))]
@@ -153,15 +234,20 @@ fn check_releases() -> Status {
     if !release && local_releases().is_none() {
         return Status::NoCheckout;
     }
-    let out = Command::new(if cfg!(windows) { "curl.exe" } else { "/usr/bin/curl" })
-        .args(["--silent", "--max-time", "15", "--header", "Accept: application/vnd.github+json", "--write-out", "\n%{http_code}"])
-        .arg(local_releases().unwrap_or_else(|| LATEST_API.into()))
-        .output();
+    let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "/usr/bin/curl" });
+    cmd.args(["--silent", "--max-time", "15", "--header", "Accept: application/vnd.github+json", "--write-out", "\n%{http_code}"])
+        .arg(local_releases().unwrap_or_else(|| LATEST_API.into()));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output();
     let Ok(out) = out else { return Status::Failed(OFFLINE.into()) };
     let body = String::from_utf8_lossy(&out.stdout);
     let (json, code) = body.rsplit_once('\n').unwrap_or((&body, ""));
     if code == "404" {
-        return Status::UpToDate; // no release yet
+        return Status::UpToDate;
     }
     if !out.status.success() || code != "200" {
         return Status::Failed(OFFLINE.into());
@@ -176,8 +262,6 @@ fn check_releases() -> Status {
     if !is_newer(tag, &version()) {
         return Status::UpToDate;
     }
-    // Its Iris.zip (release.sh attaches it under that name), from GitHub's release files only.
-    // Windows: its installer, and only when this copy can check one's signature.
     #[cfg(windows)]
     let package = crate::update_win::SETUP;
     #[cfg(not(windows))]
@@ -195,17 +279,9 @@ fn check_releases() -> Status {
     Status::NewRelease(tag.into(), page, zip)
 }
 
-/// `ReleaseVersion.isNewer`: "v0.2.0" against "0.1.3", number by number.
+/// Strict SemVer comparison (`ReleaseVersion.isNewer`): unreadable versions like `"dev"` return false.
 pub fn is_newer(tag: &str, installed: &str) -> bool {
-    let parts = |s: &str| -> Vec<u64> { s.trim_start_matches('v').split('.').map(|p| p.parse().unwrap_or(0)).collect() };
-    let (a, b) = (parts(tag), parts(installed));
-    for i in 0..a.len().max(b.len()) {
-        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
-        if x != y {
-            return x > y;
-        }
-    }
-    false
+    crate::update_policy::is_newer_strict(tag, installed)
 }
 
 /// The branch updates follow (`iris_followed_branch` in scripts/lib.sh): GitHub's default, or
@@ -303,13 +379,16 @@ pub fn start(cx: &mut App) {
     });
     crate::live::news("updates: looking");
     cx.spawn(async move |cx| {
-        let status = cx.background_executor().spawn(async { check() }).await;
+        let (status, outcome) = cx.background_executor().spawn(async { check_with_outcome() }).await;
         // The scene's loop comes round before the answer shows (`UpdateCheckScene.wait`).
         let elapsed = began.elapsed().as_secs_f64();
         let wait = (elapsed / LOOP).ceil().max(1.0) * LOOP - elapsed;
         cx.background_executor().timer(Duration::from_secs_f64(wait * crate::parts::slow() as f64)).await;
         let _ = cx.update(|cx| {
             crate::live::news(&format!("updates: {status:?}"));
+            if let Some(out) = outcome {
+                crate::update_watch::apply_outcome(out, false, cx);
+            }
             st.update(cx, |s, cx| {
                 s.phase = Phase::Answered(status, Instant::now());
                 cx.notify();
@@ -327,10 +406,12 @@ pub fn words(status: &Status) -> (String, String, bool) {
         Status::Behind(n, _) => (if *n == 1 { "1 new change".into() } else { format!("{n} new changes") }, "Ready to install.".into(), false),
         Status::NewRelease(tag, _, Some(_)) => (format!("Iris {} is out", tag.trim_start_matches('v')), "Ready to install. Your settings stay.".into(), false),
         Status::NewRelease(tag, _, None) => (format!("Iris {} is out", tag.trim_start_matches('v')), crate::words::w("Download it, then replace Iris in Applications. Your settings stay.").into(), false),
+        Status::RequiredRelease(tag, _, _, why) => (format!("Update to Iris {}", tag.trim_start_matches('v')), why.clone(), true),
+        Status::Recalled(why) => ("Update needed".into(), why.clone(), true),
         Status::NoCheckout => ("Can't update".into(), "This copy of Iris wasn't installed from its project folder, so it can't update itself.".into(), true),
         Status::NoRemote => ("Can't update".into(), "Iris doesn't know where to get updates yet: its project folder isn't linked to GitHub.".into(), true),
-        Status::Failed(m) => ("Couldn't check".into(), m.chars().take(80).collect(), true),
-        Status::InstallFailed(m) => ("Couldn't update".into(), m.chars().take(80).collect(), true),
+        Status::Failed(m) => ("Couldn't check".into(), m.chars().take(120).collect(), true),
+        Status::InstallFailed(m) => ("Couldn't update".into(), m.chars().take(120).collect(), true),
     }
 }
 
@@ -461,156 +542,17 @@ fn update_log(line: &str) {
     }
 }
 
-fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(cmd).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
-    } else {
-        Err(format!("{cmd} {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim()))
-    }
-}
-
-fn plist_value(app: &std::path::Path, key: &str) -> Option<String> {
-    let plist = app.join("Contents/Info.plist");
-    run("/usr/libexec/PlistBuddy", &["-c", &format!("Print :{key}"), plist.to_str()?]).ok().map(|s| s.trim().to_string())
-}
-
-/// Downloads release `tag`'s zip from `url` into `dir` and makes sure it's what it says: one
-/// app, this Iris (the same bundle ID), the version the release names, signed whole and by the
-/// same signer as `current` (its designated requirement: the same certificate). The new app's
-/// path, or what went wrong in words for the person. Blocks: run it off the main thread.
-pub fn fetch_release(url: &str, tag: &str, dir: &std::path::Path, current: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    const BROKEN: &str = "The download wasn't a whole Iris, so nothing changed.";
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir).map_err(|_| "Iris couldn't make room for the download.".to_string())?;
-    let zip = dir.join("Iris.zip");
-    let zip_s = zip.to_str().unwrap_or_default();
-    run("/usr/bin/curl", &["--location", "--fail", "--silent", "--show-error", "--max-time", "900", "--output", zip_s, url])
-        .map_err(|e| { update_log(&e); OFFLINE.to_string() })?;
-    let unpacked = dir.join("unpacked");
-    run("/usr/bin/ditto", &["-x", "-k", zip_s, unpacked.to_str().unwrap_or_default()]).map_err(|e| { update_log(&e); BROKEN.to_string() })?;
-    let apps: Vec<_> = std::fs::read_dir(&unpacked).map_err(|_| BROKEN.to_string())?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "app"))
-        .collect();
-    let [new] = apps.as_slice() else { return Err(BROKEN.into()) };
-    let same_app = plist_value(new, "CFBundleIdentifier") == plist_value(current, "CFBundleIdentifier");
-    let version = plist_value(new, "CFBundleShortVersionString").unwrap_or_default();
-    if !same_app || version != tag.trim_start_matches('v') {
-        update_log(&format!("release {tag}: the download is {version}, not this Iris at that version"));
-        return Err(BROKEN.into());
-    }
-    let new_s = new.to_str().unwrap_or_default();
-    run("/usr/bin/codesign", &["--verify", "--deep", "--strict", new_s]).map_err(|e| { update_log(&e); BROKEN.to_string() })?;
-    // Signed by the same hand as this copy: its designated requirement holds for the new one.
-    const SIGNER: &str = "The download isn't signed like this Iris, so nothing changed.";
-    let shown = run("/usr/bin/codesign", &["--display", "--requirements", "-", current.to_str().unwrap_or_default()]).map_err(|_| SIGNER.to_string())?;
-    let requirement = shown.lines().find_map(|l| l.strip_prefix("designated => ")).ok_or_else(|| SIGNER.to_string())?;
-    // An ad hoc signature's requirement is its own code: no other build can meet it.
-    if requirement.starts_with("cdhash") {
-        return Err(SIGNER.into());
-    }
-    run("/usr/bin/codesign", &["--verify", &format!("-R={requirement}"), new_s]).map_err(|e| { update_log(&e); SIGNER.to_string() })?;
-    let _ = run("/usr/bin/xattr", &["-dr", "com.apple.quarantine", new_s]);
-    Ok(new.clone())
-}
-
-/// The script that swaps `new` in for `old` once Iris (`pid`) has quit, and opens it: the old
-/// copy waits beside it until the new one is in place, and comes back if the move fails.
-pub fn swap_script() -> &'static str {
-    r#"pid=$1; old=$2; new=$3; previous=$4
-for i in {1..200}; do kill -0 $pid 2>/dev/null || break; sleep 0.1; done
-echo "── $(date '+%Y-%m-%d %H:%M:%S') installing ${new:t} in place of $old"
-rm -rf "$previous"
-if mv "$old" "$previous"; then
-  if mv "$new" "$old"; then
-    rm -rf "$previous"
-    echo "Installed. Opening it."
-  else
-    echo "Update failed: couldn't move the new Iris in. The old one is back."
-    mv "$previous" "$old"
-  fi
-else
-  echo "Update failed: couldn't move the old Iris aside. Nothing changed."
-fi
-open "$old""#
-}
-
-/// Update & reopen for a downloaded copy: downloads release `tag` from `url`, checks it
-/// (`fetch_release`), then quits while `swap_script` puts it in this copy's place and opens it.
-/// Under test, only from a stand-in for GitHub on this Mac (`IRIS_RELEASES_API`): the test
-/// made both copies.
+/// Update & reopen for a downloaded copy: delegates to the hardened, idempotent, cancellable
+/// `update_install` state machine (real byte progress, atomic swap / PowerShell handshake).
 pub fn install_release(tag: String, url: String, cx: &mut App) {
-    if under_test() && !(local_releases().is_some() && url.starts_with("http://127.0.0.1:")) {
+    if under_test() && !((local_releases().is_some() || crate::update_feed::local_feed_url().is_some()) && url.starts_with("http://127.0.0.1:")) {
         return crate::live::news("updates: a release would have been installed");
     }
-    #[cfg(windows)]
-    return install_windows(tag, url, cx);
-    #[cfg(not(windows))]
-    install_mac(tag, url, cx)
-}
-
-/// Windows: the installer, checked against Iris's own signature (`update_win`), run once Iris
-/// has quit; Iris opens again whatever the installer did.
-#[cfg(windows)]
-fn install_windows(tag: String, url: String, cx: &mut App) {
-    let st = state(cx);
-    st.update(cx, |s, cx| {
-        s.phase = Phase::Updating(Instant::now());
-        cx.notify();
-    });
-    let installed = version();
-    cx.spawn(async move |cx| {
-        let fetched = cx.background_executor().spawn(async move { crate::update_win::fetch(&url, &installed) }).await;
-        let _ = cx.update(|cx| match fetched {
-            Ok((setup, v)) => match crate::update_win::launch(&setup, std::process::id()) {
-                Ok(()) => {
-                    update_log(&format!("── installing Iris {v} ({tag})"));
-                    cx.quit()
-                }
-                Err(e) => answered(Status::InstallFailed("Iris couldn't start installing. Try again.".into()), &format!("launch: {e}"), cx),
-            },
-            Err(words) => answered(Status::InstallFailed(words), "release: not installed", cx),
-        });
-    })
-    .detach();
-}
-
-#[cfg(not(windows))]
-fn install_mac(tag: String, url: String, cx: &mut App) {
-    let Some(current) = app_path() else { return };
-    let st = state(cx);
-    st.update(cx, |s, cx| {
-        s.phase = Phase::Updating(Instant::now());
-        cx.notify();
-    });
-    let dir = std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_default()
-        .join("Library/Caches").join(info("CFBundleIdentifier").unwrap_or_else(|| "local.iris.app".into())).join("update");
-    update_log(&format!("── downloading Iris {tag} from {url}"));
-    cx.spawn(async move |cx| {
-        let (d, c, t) = (dir.clone(), current.clone(), tag.clone());
-        let fetched = cx.background_executor().spawn(async move { fetch_release(&url, &t, &d, &c) }).await;
-        let _ = cx.update(|cx| match fetched {
-            Ok(new) => {
-                let log = std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Library/Logs/Iris-update.log");
-                let started = Command::new("/bin/zsh").arg("-c")
-                    .arg(format!("nohup /bin/zsh -c {} iris-update \"$@\" >> \"$0\" 2>&1 &", shell_quote(swap_script())))
-                    .arg(&log).arg(std::process::id().to_string()).arg(&current).arg(&new).arg(dir.join("previous.app"))
-                    .spawn();
-                match started {
-                    Ok(mut child) => {
-                        std::thread::spawn(move || {
-                            let _ = child.wait();
-                        });
-                        cx.quit();
-                    }
-                    Err(e) => answered(Status::InstallFailed("Iris couldn't start installing. Try again.".into()), &format!("swap: {e}"), cx),
-                }
-            }
-            Err(words) => answered(Status::InstallFailed(words), "release: not installed", cx),
-        });
-    })
-    .detach();
+    let Some(ver) = crate::update_policy::SemVer::parse(&tag) else {
+        return answered(Status::InstallFailed("The release version couldn't be read, so nothing changed.".into()), "bad tag", cx);
+    };
+    let manual = crate::update_policy::release_page_url(&ver);
+    crate::update_install::install(ver, url, manual, cx);
 }
 
 fn answered(status: Status, log: &str, cx: &mut App) {
@@ -620,8 +562,4 @@ fn answered(status: Status, log: &str, cx: &mut App) {
         s.phase = Phase::Answered(status, Instant::now());
         cx.notify();
     });
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }

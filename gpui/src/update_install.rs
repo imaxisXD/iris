@@ -1,0 +1,1050 @@
+//! Single-flight, idempotent, cancellable release downloader, stager, and atomic installer for
+//! both macOS and Windows.
+//!
+//! Solves the Phase 0 stranding bugs before any hard update can ever send users through this path:
+//! - Idempotent state machine: rapid double-clicks attach to the active download instead of
+//!   wiping the download folder (`remove_dir_all`).
+//! - Version-scoped staging (`<cache>/v-<ver>/`) with `.verified` marker and pre-launch re-verify.
+//! - Real byte progress + working Cancel (kills `curl` cleanly).
+//! - Free disk space pre-check before downloading; distinct messages for space vs network errors.
+//! - macOS: detects App Translocation & read-only folders, checks `LSMinimumSystemVersion`, stages
+//!   beside `Iris.app` on the same filesystem, aborts cleanly if Iris didn't quit in 25 s, retains
+//!   `previous.app` until the new version confirms boot health, writes `last-update-result.json`,
+//!   and reopens quietly with `open -g` (retried against LaunchServices `-600`).
+//! - Windows: delegates to hardened `update_win` (PowerShell `started.flag` handshake before quit,
+//!   Inno Setup exit-code retry & `last-update-result.json`, elevation check, manifest version match).
+//! - Safe-to-quit gate: never quits mid-capture, mid-paste (clipboard lease), mid-panel, during
+//!   shortcut recording, or while a model download is in flight.
+//! - Post-relaunch reconciliation: detects failed silent installs, tracks 2-strike loop breaker,
+//!   and detects crash loops (2 consecutive early deaths before 15 s boot confirmation).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+#[cfg(not(windows))]
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use gpui::*;
+
+use crate::textbridge::under_test;
+use crate::update_feed::{self, LastUpdateResult, LocalUpdateState, PendingUpdate};
+use crate::update_policy::{self, SemVer};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InstallPhase {
+    Idle,
+    Downloading {
+        target: String,
+        downloaded: u64,
+        total: Option<u64>,
+        staged_only: bool,
+    },
+    Verifying {
+        target: String,
+        staged_only: bool,
+    },
+    Staged {
+        target: String,
+        artifact: PathBuf,
+    },
+    WaitingSafeToQuit {
+        target: String,
+        reason: String,
+    },
+    Launching {
+        target: String,
+    },
+    Failed {
+        target: String,
+        message: String,
+        manual_url: String,
+    },
+}
+
+impl InstallPhase {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Downloading { .. } | Self::Verifying { .. } | Self::WaitingSafeToQuit { .. } | Self::Launching { .. }
+        )
+    }
+
+    pub fn is_user_visible_progress(&self) -> bool {
+        match self {
+            Self::Downloading { staged_only, .. } | Self::Verifying { staged_only, .. } => !staged_only,
+            Self::WaitingSafeToQuit { .. } | Self::Launching { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub fn progress_fraction(&self) -> Option<f64> {
+        match self {
+            Self::Downloading { downloaded, total: Some(t), .. } if *t > 0 => {
+                Some((*downloaded as f64 / *t as f64).clamp(0.02, 0.96))
+            }
+            Self::Downloading { .. } => Some(0.08),
+            Self::Verifying { .. } => Some(0.97),
+            Self::WaitingSafeToQuit { .. } | Self::Launching { .. } => Some(0.99),
+            _ => None,
+        }
+    }
+
+    pub fn progress_caption(&self) -> Option<String> {
+        match self {
+            Self::Downloading { downloaded, total: Some(t), .. } if *t > 0 => {
+                Some(format!("{:.1} of {:.1} MB", *downloaded as f64 / 1_000_000.0, *t as f64 / 1_000_000.0))
+            }
+            Self::Downloading { downloaded, .. } if *downloaded > 0 => {
+                Some(format!("{:.1} MB downloaded", *downloaded as f64 / 1_000_000.0))
+            }
+            Self::Downloading { .. } => Some("Starting download…".into()),
+            Self::Verifying { .. } => Some("Checking signature…".into()),
+            Self::WaitingSafeToQuit { reason, .. } => Some(reason.clone()),
+            Self::Launching { .. } => Some("Installing and reopening Iris…".into()),
+            _ => None,
+        }
+    }
+}
+
+struct ActiveJob {
+    target: String,
+    child_pid: Arc<AtomicU32>,
+    cancelled: Arc<AtomicBool>,
+    install_when_ready: Arc<AtomicBool>,
+}
+
+pub struct InstallState {
+    pub phase: InstallPhase,
+    job: Option<ActiveJob>,
+}
+
+struct Handle(Entity<InstallState>);
+impl Global for Handle {}
+
+pub fn state(cx: &mut App) -> Entity<InstallState> {
+    if let Some(h) = cx.try_global::<Handle>() {
+        return h.0.clone();
+    }
+    let e = cx.new(|_| InstallState { phase: InstallPhase::Idle, job: None });
+    cx.set_global(Handle(e.clone()));
+    e
+}
+
+pub fn phase(cx: &App) -> InstallPhase {
+    cx.try_global::<Handle>().map_or(InstallPhase::Idle, |h| h.0.read(cx).phase.clone())
+}
+
+/// Returns `true` when `target` already has a verified staged artifact on disk in memory or cache.
+pub fn is_staged_for(target: &SemVer, cx: &App) -> bool {
+    let want = target.to_string();
+    if matches!(phase(cx), InstallPhase::Staged { ref target, ref artifact } if target == &want && artifact.exists()) {
+        return true;
+    }
+    staged_artifact_on_disk(&want).is_some()
+}
+
+/// Checks disk for a previously verified staged artifact for `version`.
+pub fn staged_artifact_on_disk(version: &str) -> Option<PathBuf> {
+    let dir = update_feed::cache_root().join(format!("v-{version}"));
+    if !dir.join(".verified").exists() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let p = dir.join(crate::update_win::SETUP);
+        p.exists().then_some(p)
+    }
+    #[cfg(not(windows))]
+    {
+        let unpacked = dir.join("unpacked");
+        let app = std::fs::read_dir(&unpacked)
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().is_some_and(|x| x == "app"))?;
+        app.exists().then_some(app)
+    }
+}
+
+// MARK: - Platform environment diagnostics
+
+/// True when running from macOS App Translocation (e.g., opened straight from Downloads).
+pub fn is_app_translocated() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.contains("/AppTranslocation/")))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Whether this copy can replace itself where it stands.
+pub fn can_self_update() -> bool {
+    if is_app_translocated() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if !crate::update_win::can_verify() || crate::update_win::is_elevated() {
+            return false;
+        }
+    }
+    crate::updater::can_replace_current()
+}
+
+/// Detects whether another user on a multi-user Mac replaced `/Applications/Iris.app` beneath us.
+pub fn bundle_replaced_on_disk() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let running = crate::updater::version();
+        let Some(app) = crate::updater::current_app_path() else { return false };
+        let Some(disk) = plist_value(&app, "CFBundleShortVersionString") else { return false };
+        !running.is_empty() && running != "dev" && disk != running
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+// MARK: - Safe-to-quit gate
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitBlocker {
+    ModelDownloading,
+    ActiveInteraction,
+}
+
+impl QuitBlocker {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::ModelDownloading => "Waiting for the model download to pause…",
+            Self::ActiveInteraction => "Finishing your current check before reopening…",
+        }
+    }
+}
+
+/// Single safe-to-quit invariant: never quit while a capture/paste clipboard lease is held, an
+/// answer panel is open, a shortcut recorder is listening, or a model download is running.
+pub fn safe_to_quit(cx: &App) -> Result<(), QuitBlocker> {
+    if crate::flow::is_busy() || crate::live::open_panel().is_some() || crate::pages::shortcuts::is_recording() {
+        return Err(QuitBlocker::ActiveInteraction);
+    }
+    if crate::brain::get(cx).is_some_and(|b| matches!(b.read(cx).engine, crate::brain::Engine::Downloading(_))) {
+        return Err(QuitBlocker::ModelDownloading);
+    }
+    Ok(())
+}
+
+// MARK: - Startup reconciliation & crash-loop detection
+
+#[derive(Clone, Debug, Default)]
+pub struct StartupReport {
+    /// True if Iris died twice in a row before confirming boot health on this version.
+    pub crash_loop: bool,
+    /// True if this is the first launch after a successful update (triggers immediate 0 s check).
+    pub just_updated: bool,
+    /// Non-empty if the previous update attempt reopened the old version after failing.
+    pub failed_message: Option<String>,
+}
+
+/// Runs once at release startup: reconciles any `pending_update` + `last-update-result.json`,
+/// updates the crash-loop counter, and cleans stale version folders from the cache.
+pub fn reconcile_on_startup() -> StartupReport {
+    if !update_feed::is_release_build() || under_test() && update_feed::local_feed_url().is_none() {
+        return StartupReport::default();
+    }
+    let mut state = LocalUpdateState::load();
+    let current = crate::updater::version();
+    let mut report = StartupReport::default();
+
+    // Clean up stale staging dirs (keep any previous-backup until boot health confirms).
+    clean_stale_cache_dirs(&current);
+
+    if let Some(pending) = state.pending_update.take() {
+        let result: Option<LastUpdateResult> = std::fs::read(update_feed::result_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        let _ = std::fs::remove_file(update_feed::result_path());
+
+        let succeeded = match (SemVer::parse(&current), SemVer::parse(&pending.target_version)) {
+            (Some(cur), Some(tgt)) => cur >= tgt,
+            _ => current == pending.target_version,
+        };
+        if succeeded {
+            state.failed_install_version = None;
+            state.failed_install_attempts = 0;
+            state.last_install_error = None;
+            state.just_updated = true;
+            state.boot_strikes = 0;
+            state.boot_version = Some(current.clone());
+            report.just_updated = true;
+            // Re-store previous_backup path inside a marker file so boot confirmation cleans it up.
+            if let Some(prev) = pending.previous_backup {
+                let _ = std::fs::write(update_feed::cache_root().join("previous-backup.path"), prev);
+            }
+        } else {
+            // Reopened on the OLD version: increment failure counter to prevent infinite hard loops.
+            let target = pending.target_version.clone();
+            if state.failed_install_version.as_deref() == Some(target.as_str()) {
+                state.failed_install_attempts = state.failed_install_attempts.saturating_add(1);
+            } else {
+                state.failed_install_version = Some(target.clone());
+                state.failed_install_attempts = 1;
+            }
+            let detail = match result {
+                Some(r) if r.stage == "quit-timeout" => {
+                    "Iris took too long to close, so the update didn't finish. Try again or download it yourself.".into()
+                }
+                Some(r) if r.stage == "inno" => {
+                    let code = r.exit_code.map_or_else(|| "unknown".into(), |c| c.to_string());
+                    format!("The installer didn't finish (code {code}). Try again, or download Iris {target} yourself.")
+                }
+                Some(r) if r.error.is_some() => r.error.unwrap(),
+                _ => format!("Iris {target} didn't finish installing, so you're still on {current}. Try again or download it yourself."),
+            };
+            state.last_install_error = Some(detail.clone());
+            report.failed_message = Some(detail);
+        }
+    }
+
+    // Track early-boot crash strikes on the current version.
+    if state.boot_version.as_deref() == Some(current.as_str()) {
+        if state.boot_strikes >= 2 {
+            report.crash_loop = true;
+        }
+        state.boot_strikes = state.boot_strikes.saturating_add(1);
+    } else {
+        state.boot_version = Some(current);
+        state.boot_strikes = 1;
+    }
+
+    if state.just_updated {
+        report.just_updated = true;
+    }
+    let _ = state.save();
+    report
+}
+
+/// Called once Iris has stayed alive for ~15 s: clears crash-loop strikes and deletes any retained
+/// `previous-*.app` backup from the last successful macOS update.
+pub fn confirm_boot_health() {
+    if !update_feed::is_release_build() {
+        return;
+    }
+    let mut state = LocalUpdateState::load();
+    state.boot_strikes = 0;
+    state.just_updated = false;
+    let _ = state.save();
+
+    let marker = update_feed::cache_root().join("previous-backup.path");
+    if let Ok(prev) = std::fs::read_to_string(&marker) {
+        let p = PathBuf::from(prev.trim());
+        let safe_name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".Iris-previous-") || n.starts_with("previous-"));
+        let safe_parent = p.starts_with(update_feed::cache_root())
+            || crate::updater::current_app_path()
+                .and_then(|cur| cur.parent().map(|par| p.parent() == Some(par)))
+                .unwrap_or(false);
+        if p.exists() && safe_name && safe_parent {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+        let _ = std::fs::remove_file(&marker);
+    }
+}
+
+fn clean_stale_cache_dirs(current_version: &str) {
+    let root = update_feed::cache_root();
+    let Ok(entries) = std::fs::read_dir(&root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(ver) = name.strip_prefix("v-") {
+            // Drop staging dirs for this version or older (already installed!).
+            if !update_policy::is_newer_strict(ver, current_version) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        } else if name.starts_with("probe-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+// MARK: - Public actions: install, stage_quietly, cancel
+
+/// Cancels any active download/verification/wait and returns to `Idle`.
+pub fn cancel(cx: &mut App) {
+    let st = state(cx);
+    st.update(cx, |s, cx| {
+        if let Some(job) = s.job.take() {
+            job.cancelled.store(true, Ordering::SeqCst);
+            let pid = job.child_pid.load(Ordering::SeqCst);
+            if pid != 0 {
+                kill_pid(pid);
+            }
+        }
+        s.phase = InstallPhase::Idle;
+        cx.notify();
+    });
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000)
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("/bin/kill").args(["-TERM", &pid.to_string()]).output();
+    }
+}
+
+/// Quietly downloads and verifies `target` in the background (for `Required` / `Unsafe` updates),
+/// stopping at `InstallPhase::Staged` without quitting Iris or showing errors.
+pub fn stage_quietly(target: SemVer, url: String, manual_url: String, cx: &mut App) {
+    start_flow(target, url, manual_url, true, cx);
+}
+
+/// User clicked **Update & reopen**: downloads (or reuses staged artifact), verifies, waits for
+/// `safe_to_quit`, launches the swap/installer, and quits Iris.
+pub fn install(target: SemVer, url: String, manual_url: String, cx: &mut App) {
+    start_flow(target, url, manual_url, false, cx);
+}
+
+fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool, cx: &mut App) {
+    if under_test() && !(update_feed::local_feed_url().is_some() || std::env::var("IRIS_RELEASES_API").is_ok()) {
+        crate::live::news(&format!("updates: would {} Iris {target}", if staged_only { "stage" } else { "install" }));
+        return;
+    }
+    let target_s = target.to_string();
+    let st = state(cx);
+
+    // Idempotency & upgrade from background staging -> interactive install.
+    let existing = st.update(cx, |s, cx| {
+        if let Some(job) = &s.job
+            && job.target == target_s
+        {
+            if !staged_only {
+                job.install_when_ready.store(true, Ordering::SeqCst);
+                if let InstallPhase::Downloading { staged_only: so, .. } | InstallPhase::Verifying { staged_only: so, .. } = &mut s.phase {
+                    *so = false;
+                }
+                cx.notify();
+            }
+            return Some(None);
+        }
+        if let InstallPhase::Staged { target: ref t, ref artifact } = s.phase
+            && t == &target_s
+            && artifact.exists()
+        {
+            return Some(Some(artifact.clone()));
+        }
+        if s.phase.is_busy() {
+            return Some(None);
+        }
+        None
+    });
+
+    if let Some(maybe_staged) = existing {
+        if let Some(artifact) = maybe_staged
+            && !staged_only
+        {
+            proceed_to_launch(target_s, artifact, manual_url, cx);
+        }
+        return;
+    }
+
+    // Already verified on disk from an earlier session?
+    if let Some(artifact) = staged_artifact_on_disk(&target_s) {
+        st.update(cx, |s, cx| {
+            s.phase = InstallPhase::Staged { target: target_s.clone(), artifact: artifact.clone() };
+            cx.notify();
+        });
+        if !staged_only {
+            proceed_to_launch(target_s, artifact, manual_url, cx);
+        }
+        return;
+    }
+
+    // Fresh single-flight download + verify job.
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(AtomicU64::new(0));
+    let verifying = Arc::new(AtomicBool::new(false));
+    let child_pid = Arc::new(AtomicU32::new(0));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let install_when_ready = Arc::new(AtomicBool::new(!staged_only));
+
+    st.update(cx, |s, cx| {
+        s.job = Some(ActiveJob {
+            target: target_s.clone(),
+            child_pid: child_pid.clone(),
+            cancelled: cancelled.clone(),
+            install_when_ready: install_when_ready.clone(),
+        });
+        s.phase = InstallPhase::Downloading { target: target_s.clone(), downloaded: 0, total: None, staged_only };
+        cx.notify();
+    });
+
+    // Progress ticker: reflects real bytes and signature verification onto `InstallState` every 150 ms.
+    let st_tick = st.clone();
+    let (dl_t, tot_t, ver_t, can_t, iwr_t, tgt_t) = (
+        downloaded.clone(),
+        total.clone(),
+        verifying.clone(),
+        cancelled.clone(),
+        install_when_ready.clone(),
+        target_s.clone(),
+    );
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            let keep = cx.update(|cx| {
+                if can_t.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let mut alive = false;
+                st_tick.update(cx, |s, cx| {
+                    let is_ver = ver_t.load(Ordering::SeqCst);
+                    let so_now = !iwr_t.load(Ordering::SeqCst);
+                    match &mut s.phase {
+                        InstallPhase::Downloading { target, downloaded, total, staged_only } if target == &tgt_t => {
+                            if is_ver {
+                                s.phase = InstallPhase::Verifying { target: tgt_t.clone(), staged_only: so_now };
+                            } else {
+                                *downloaded = dl_t.load(Ordering::SeqCst);
+                                let tv = tot_t.load(Ordering::SeqCst);
+                                *total = (tv > 0).then_some(tv);
+                                *staged_only = so_now;
+                            }
+                            cx.notify();
+                            alive = true;
+                        }
+                        InstallPhase::Verifying { target, staged_only } if target == &tgt_t => {
+                            *staged_only = so_now;
+                            cx.notify();
+                            alive = true;
+                        }
+                        _ => {}
+                    }
+                });
+                alive
+            });
+            if !keep {
+                break;
+            }
+        }
+    })
+    .detach();
+
+    let installed = crate::updater::version();
+    let st_done = st.clone();
+    cx.spawn(async move |cx| {
+        let dl = downloaded.clone();
+        let tot = total.clone();
+        let ver = verifying.clone();
+        let pid = child_pid.clone();
+        let can = cancelled.clone();
+        let tgt_bg = target_s.clone();
+        let url_bg = url.clone();
+        let inst_bg = installed.clone();
+
+        let fetched = cx
+            .background_executor()
+            .spawn(async move {
+                fetch_and_verify_platform(&url_bg, &tgt_bg, &inst_bg, dl, tot, ver, pid, can)
+            })
+            .await;
+
+        let _ = cx.update(|cx| {
+            let was_cancelled = cancelled.load(Ordering::SeqCst);
+            let should_install = install_when_ready.load(Ordering::SeqCst);
+            st_done.update(cx, |s, cx| {
+                s.job = None;
+                if was_cancelled {
+                    s.phase = InstallPhase::Idle;
+                } else {
+                    match &fetched {
+                        Ok(artifact) => {
+                            s.phase = InstallPhase::Staged { target: target_s.clone(), artifact: artifact.clone() };
+                        }
+                        Err(msg) => {
+                            // Quiet background staging failures stay silent (never pop red UI).
+                            s.phase = if should_install {
+                                InstallPhase::Failed { target: target_s.clone(), message: msg.clone(), manual_url: manual_url.clone() }
+                            } else {
+                                InstallPhase::Idle
+                            };
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            if !was_cancelled && should_install
+                && let Ok(artifact) = fetched
+            {
+                proceed_to_launch(target_s, artifact, manual_url, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn proceed_to_launch(target: String, artifact: PathBuf, manual_url: String, cx: &mut App) {
+    let st = state(cx);
+    if let Err(blocker) = safe_to_quit(cx) {
+        st.update(cx, |s, cx| {
+            s.phase = InstallPhase::WaitingSafeToQuit { target: target.clone(), reason: blocker.reason().into() };
+            cx.notify();
+        });
+        cx.spawn(async move |cx| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let step = cx.update(|cx| {
+                    if !matches!(phase(cx), InstallPhase::WaitingSafeToQuit { target: ref t, .. } if t == &target) {
+                        return Some(false);
+                    }
+                    if safe_to_quit(cx).is_ok() {
+                        return Some(true);
+                    }
+                    if Instant::now() >= deadline {
+                        st.update(cx, |s, cx| {
+                            s.phase = InstallPhase::Failed {
+                                target: target.clone(),
+                                message: "Finish your current download or check first, then click Update & reopen again.".into(),
+                                manual_url: manual_url.clone(),
+                            };
+                            cx.notify();
+                        });
+                        return Some(false);
+                    }
+                    None
+                });
+                if let Some(go) = step {
+                    if go {
+                        let _ = cx.update(|cx| launch_now(target, artifact, manual_url, cx));
+                    }
+                    return;
+                }
+            }
+        })
+        .detach();
+        return;
+    }
+    launch_now(target, artifact, manual_url, cx);
+}
+
+fn launch_now(target: String, artifact: PathBuf, manual_url: String, cx: &mut App) {
+    let st = state(cx);
+    st.update(cx, |s, cx| {
+        s.phase = InstallPhase::Launching { target: target.clone() };
+        cx.notify();
+    });
+
+    let from_version = crate::updater::version();
+    let target_bg = target.clone();
+    let artifact_bg = artifact.clone();
+    let from_bg = from_version.clone();
+
+    cx.spawn(async move |cx| {
+        let launched = cx
+            .background_executor()
+            .spawn(async move { launch_platform(&target_bg, &from_bg, &artifact_bg) })
+            .await;
+
+        let _ = cx.update(|cx| match launched {
+            Ok(()) => {
+                crate::live::news(&format!("updates: quitting to install Iris {target}"));
+                cx.quit();
+            }
+            Err(msg) => {
+                // Clear pending marker if launcher never started.
+                let mut local = LocalUpdateState::load();
+                local.pending_update = None;
+                let _ = local.save();
+                st.update(cx, |s, cx| {
+                    s.phase = InstallPhase::Failed { target, message: msg, manual_url };
+                    cx.notify();
+                });
+            }
+        });
+    })
+    .detach();
+}
+
+// MARK: - Platform fetch, verify, and atomic handoff
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn fetch_and_verify_platform(
+    url: &str,
+    target: &str,
+    installed: &str,
+    downloaded: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    verifying: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<PathBuf, String> {
+    let ctrl = crate::update_win::DownloadControl { downloaded, total, verifying, child_pid, cancelled };
+    let (setup, _ver) = crate::update_win::fetch(url, installed, Some(target), Some(&ctrl))?;
+    Ok(setup)
+}
+
+#[cfg(windows)]
+fn launch_platform(target: &str, from_version: &str, setup: &Path) -> Result<(), String> {
+    crate::update_win::reverify_staged(setup, target, from_version)?;
+    let mut local = LocalUpdateState::load();
+    local.pending_update = Some(PendingUpdate {
+        from_version: from_version.into(),
+        target_version: target.into(),
+        started_epoch: update_feed::now_epoch(),
+        previous_backup: None,
+    });
+    let _ = local.save();
+    crate::update_win::launch(setup, std::process::id(), &update_feed::result_path())
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+fn fetch_and_verify_platform(
+    url: &str,
+    target: &str,
+    _installed: &str,
+    downloaded: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    verifying: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<PathBuf, String> {
+    const BROKEN: &str = "The download wasn't a whole Iris, so nothing changed.";
+    const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
+    const NO_SPACE: &str = "Not enough free space on this Mac to download the update.";
+
+    if is_app_translocated() {
+        return Err("Move Iris to Applications first so it can update itself, or download the new copy.".into());
+    }
+    let current = crate::updater::current_app_path().ok_or_else(|| "Iris couldn't find its own app folder.".to_string())?;
+    let ver_dir = update_feed::cache_root().join(format!("v-{target}"));
+    std::fs::create_dir_all(&ver_dir).map_err(|_| "Iris couldn't make room for the download.".to_string())?;
+    let zip = ver_dir.join("Iris.zip");
+    let unpacked = ver_dir.join("unpacked");
+    let verified_marker = ver_dir.join(".verified");
+
+    // Reuse already verified unpacked app if present.
+    if verified_marker.exists()
+        && let Ok(new_app) = find_verified_mac_app(&unpacked, target, &current)
+    {
+        return Ok(new_app);
+    }
+
+    let _ = std::fs::remove_file(&verified_marker);
+    let _ = std::fs::remove_dir_all(&unpacked);
+
+    // Query Content-Length and pre-check free disk space (>= 3x archive size or 250 MB).
+    let expected_total = mac_content_length(url);
+    if let Some(t) = expected_total {
+        total.store(t, Ordering::SeqCst);
+    }
+    if let Some(free) = mac_free_disk_bytes(&ver_dir) {
+        let need = expected_total.map_or(250 * 1024 * 1024, |t| t.saturating_mul(3).max(250 * 1024 * 1024));
+        if free < need {
+            return Err(NO_SPACE.into());
+        }
+    }
+
+    let mut child = Command::new("/usr/bin/curl")
+        .args([
+            "--location",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--continue-at",
+            "-",
+            "--speed-limit",
+            "1000",
+            "--speed-time",
+            "25",
+            "--retry",
+            "2",
+            "--max-time",
+            "900",
+            "--output",
+        ])
+        .arg(&zip)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| OFFLINE.to_string())?;
+
+    child_pid.store(child.id(), Ordering::SeqCst);
+    loop {
+        if let Ok(m) = std::fs::metadata(&zip) {
+            downloaded.store(m.len(), Ordering::SeqCst);
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            child_pid.store(0, Ordering::SeqCst);
+            return Err("Update cancelled.".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                child_pid.store(0, Ordering::SeqCst);
+                if let Ok(m) = std::fs::metadata(&zip) {
+                    downloaded.store(m.len(), Ordering::SeqCst);
+                }
+                if !status.success() {
+                    return Err(if status.code() == Some(23) { NO_SPACE.into() } else { OFFLINE.into() });
+                }
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
+            Err(_) => return Err(OFFLINE.into()),
+        }
+    }
+
+    verifying.store(true, Ordering::SeqCst);
+    run_cmd("/usr/bin/ditto", &["-x", "-k", zip.to_str().unwrap_or_default(), unpacked.to_str().unwrap_or_default()])
+        .map_err(|_| BROKEN.to_string())?;
+    let new_app = find_verified_mac_app(&unpacked, target, &current)?;
+    let _ = run_cmd("/usr/bin/xattr", &["-dr", "com.apple.quarantine", new_app.to_str().unwrap_or_default()]);
+    let _ = std::fs::write(&verified_marker, format!("{target}\n"));
+    let _ = std::fs::remove_file(&zip);
+    Ok(new_app)
+}
+
+#[cfg(not(windows))]
+fn find_verified_mac_app(unpacked: &Path, target: &str, current: &Path) -> Result<PathBuf, String> {
+    const BROKEN: &str = "The download wasn't a whole Iris, so nothing changed.";
+    const SIGNER: &str = "The download isn't signed like this Iris, so nothing changed.";
+
+    let apps: Vec<_> = std::fs::read_dir(unpacked)
+        .map_err(|_| BROKEN.to_string())?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "app"))
+        .collect();
+    let [new] = apps.as_slice() else {
+        return Err(BROKEN.into());
+    };
+    let same_app = plist_value(new, "CFBundleIdentifier") == plist_value(current, "CFBundleIdentifier");
+    let version = plist_value(new, "CFBundleShortVersionString").unwrap_or_default();
+    if !same_app || SemVer::parse(&version) != SemVer::parse(target) {
+        return Err(BROKEN.into());
+    }
+    // Never install a build requiring a newer macOS than this Mac runs.
+    if let Some(min_os) = plist_value(new, "LSMinimumSystemVersion")
+        && !update_policy::meets_min_os(update_feed::current_os_version(), Some(&min_os))
+    {
+        return Err(format!("Iris {target} needs macOS {min_os} or later, so nothing changed."));
+    }
+    let new_s = new.to_str().unwrap_or_default();
+    run_cmd("/usr/bin/codesign", &["--verify", "--deep", "--strict", new_s]).map_err(|_| BROKEN.to_string())?;
+    let shown = run_cmd("/usr/bin/codesign", &["--display", "--requirements", "-", current.to_str().unwrap_or_default()])
+        .map_err(|_| SIGNER.to_string())?;
+    let req = shown
+        .lines()
+        .find_map(|l| l.strip_prefix("designated => "))
+        .ok_or_else(|| SIGNER.to_string())?;
+    if req.starts_with("cdhash") {
+        return Err(SIGNER.into());
+    }
+    run_cmd("/usr/bin/codesign", &["--verify", &format!("-R={req}"), new_s]).map_err(|_| SIGNER.to_string())?;
+    Ok(new.clone())
+}
+
+#[cfg(not(windows))]
+fn launch_platform(target: &str, from_version: &str, new_app: &Path) -> Result<(), String> {
+    let current = crate::updater::current_app_path().ok_or_else(|| "Iris couldn't find its own app folder.".to_string())?;
+    let parent = current.parent().ok_or_else(|| "Iris couldn't find its Applications folder.".to_string())?;
+
+    // Re-verify right before handoff.
+    let _ = find_verified_mac_app(new_app.parent().unwrap_or(new_app), target, &current)?;
+
+    // Stage and back up beside `Iris.app` on the SAME filesystem so both directory swaps are atomic renames.
+    let staged_beside = parent.join(format!(".Iris-update-stage-{}.app", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staged_beside);
+    run_cmd("/usr/bin/ditto", &[new_app.to_str().unwrap_or_default(), staged_beside.to_str().unwrap_or_default()])
+        .map_err(|_| "Iris couldn't prepare the new copy in Applications.".to_string())?;
+
+    let backup = parent.join(format!(".Iris-previous-{from_version}.app"));
+    let result_file = update_feed::result_path();
+    let _ = std::fs::remove_file(&result_file);
+
+    let mut local = LocalUpdateState::load();
+    local.pending_update = Some(PendingUpdate {
+        from_version: from_version.into(),
+        target_version: target.into(),
+        started_epoch: update_feed::now_epoch(),
+        previous_backup: Some(backup.display().to_string()),
+    });
+    let _ = local.save();
+
+    let log = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Library/Logs/Iris-update.log");
+
+    let started = Command::new("/bin/zsh")
+        .arg("-c")
+        .arg(format!("nohup /bin/zsh -c {} iris-update \"$@\" >> \"$0\" 2>&1 &", shell_quote(swap_script_v2())))
+        .arg(&log)
+        .arg(std::process::id().to_string())
+        .arg(&current)
+        .arg(&staged_beside)
+        .arg(&backup)
+        .arg(&result_file)
+        .spawn();
+
+    match started {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(&staged_beside);
+            Err("Iris couldn't start installing. Try again.".into())
+        }
+    }
+}
+
+/// Hardened macOS swap script:
+/// 1. Waits up to 25 s for `pid` to exit; if still alive, writes `quit-timeout` result & aborts cleanly.
+/// 2. Keeps `$previous` backup on disk (the new Iris deletes it once boot health confirms after 15 s).
+/// 3. Restores `$previous` if moving `$staged` into `$old` fails.
+/// 4. Reopens `$old` quietly in the background (`open -g`), retried up to 4 times against LaunchServices `-600`.
+#[cfg(not(windows))]
+pub fn swap_script_v2() -> &'static str {
+    r#"pid=$1; old=$2; staged=$3; previous=$4; result=$5
+mkdir -p "$(dirname "$result")"
+exited=0
+for i in {1..250}; do
+  if ! kill -0 "$pid" 2>/dev/null; then exited=1; break; fi
+  sleep 0.1
+done
+if [[ "$exited" != "1" ]]; then
+  echo "── $(date '+%Y-%m-%d %H:%M:%S') update aborted: Iris pid $pid did not exit"
+  rm -rf "$staged"
+  printf '{"ok":false,"stage":"quit-timeout","error":"Iris did not finish closing in time."}\n' > "$result"
+  exit 1
+fi
+echo "── $(date '+%Y-%m-%d %H:%M:%S') swapping $staged into $old"
+rm -rf "$previous"
+if mv "$old" "$previous"; then
+  if mv "$staged" "$old"; then
+    echo "Installed. Keeping backup at $previous until new build confirms boot."
+    printf '{"ok":true,"stage":"swap"}\n' > "$result"
+  else
+    echo "Update failed: couldn't move new Iris in. Restoring previous copy."
+    mv "$previous" "$old"
+    rm -rf "$staged"
+    printf '{"ok":false,"stage":"swap","error":"Could not place the new Iris in Applications."}\n' > "$result"
+  fi
+else
+  echo "Update failed: couldn't move old Iris aside. Nothing changed."
+  rm -rf "$staged"
+  printf '{"ok":false,"stage":"swap","error":"Could not move the current Iris aside."}\n' > "$result"
+fi
+for try in 1 2 3 4; do
+  env -u IRIS_COMMIT -u IRIS_SOURCE_PATH -u SIGN_IDENTITY open -g "$old" 2>/dev/null && exit 0
+  sleep 1
+done
+env -u IRIS_COMMIT -u IRIS_SOURCE_PATH -u SIGN_IDENTITY open -g "$old""#
+}
+
+#[cfg(not(windows))]
+fn mac_content_length(url: &str) -> Option<u64> {
+    let out = Command::new("/usr/bin/curl")
+        .args(["--head", "--location", "--silent", "--max-time", "10", url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .rev()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok()).flatten()
+        })
+        .filter(|&n| n > 0)
+}
+
+#[cfg(not(windows))]
+fn mac_free_disk_bytes(dir: &Path) -> Option<u64> {
+    let out = Command::new("/bin/df").arg("-k").arg(dir).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).lines().nth(1)?.to_string();
+    let avail_kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(avail_kb.saturating_mul(1024))
+}
+
+#[cfg(not(windows))]
+fn run_cmd(cmd: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(cmd).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+    } else {
+        Err(format!("{cmd}: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+#[cfg(not(windows))]
+fn plist_value(app: &Path, key: &str) -> Option<String> {
+    let plist = app.join("Contents/Info.plist");
+    run_cmd("/usr/libexec/PlistBuddy", &["-c", &format!("Print :{key}"), plist.to_str()?])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(not(windows))]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InstallPhase;
+    #[cfg(not(windows))]
+    use super::swap_script_v2;
+
+    #[test]
+    fn install_phase_progress_and_visibility() {
+        let bg = InstallPhase::Downloading { target: "0.9.0".into(), downloaded: 10_000_000, total: Some(40_000_000), staged_only: true };
+        assert!(!bg.is_user_visible_progress());
+        assert!((bg.progress_fraction().unwrap() - 0.25).abs() < 0.01);
+
+        let fg = InstallPhase::Downloading { target: "0.9.0".into(), downloaded: 20_000_000, total: Some(40_000_000), staged_only: false };
+        assert!(fg.is_user_visible_progress());
+        assert_eq!(fg.progress_caption().as_deref(), Some("20.0 of 40.0 MB"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn mac_swap_script_aborts_on_quit_timeout_and_uses_open_g() {
+        let s = swap_script_v2();
+        assert!(s.contains("quit-timeout"));
+        assert!(s.contains("open -g"));
+        assert!(!s.contains("rm -rf \"$previous\"\n    echo \"Installed"));
+    }
+}

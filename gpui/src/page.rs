@@ -72,7 +72,8 @@ pub fn pen_arrow_right(w: f32, h: f32, weight: f32, seed: i64, scale: f32) -> Di
 fn back_button(scale: f32) -> Div {
     let back_h = line_box(24.0, BRUSH_LINE);
     // The esc key at 85%: laid out smaller, as GPUI can't scale a box.
-    let esc = with_zoom(0.85, || keycap("esc", scale));
+    let esc_label = crate::keys::key("esc");
+    let esc = with_zoom(0.85, || keycap(&esc_label, scale));
     div().flex().flex_row().gap(z(6.0)).items_center().pl(z(6.0)).pr(z(2.0)).py(z(2.0))
         .child(pen_arrow(30.0, 16.0, 2.6, 3, scale))
         .child(div().relative().top(z(-3.0)).h(z(back_h)).child(t("back", brush(24.0), hue::I12)))
@@ -100,8 +101,12 @@ pub fn view(p: &Page, scale: f32) -> Div {
 }
 
 pub fn view_live(p: &Page, press: Press, scale: f32) -> Div {
+    view_live_w(p, press, crate::slip::WIDTH, scale)
+}
+
+pub fn view_live_w(p: &Page, press: Press, slip_w: f32, scale: f32) -> Div {
     use gpui::{InteractiveElement, IntoElement, StatefulInteractiveElement};
-    let inner = crate::slip::WIDTH - 32.0;
+    let inner = slip_w - 32.0;
     let art_w = 116.0;
     let words = div().flex().flex_col().gap(z(6.0)).w(z(inner - art_w - 8.0))
         .child(t(p.title.clone(), brush(26.0), if p.warning { hue::RED_TEXT } else { hue::I12 }))
@@ -429,7 +434,7 @@ impl Moment {
             Phase::Answered(status, at) => {
                 let a = at.elapsed().as_secs_f64() / slow;
                 // The answer waits for at least one loop, so the click was more than a second ago.
-                Some(Moment { t: 10.0 + a, a: Some(a), failed: !matches!(status, Status::UpToDate | Status::Behind(..) | Status::NewRelease(..)), reduce })
+                Some(Moment { t: 10.0 + a, a: Some(a), failed: !matches!(status, Status::UpToDate | Status::Behind(..) | Status::NewRelease(..) | Status::RequiredRelease(..)), reduce })
             }
             _ => None,
         }

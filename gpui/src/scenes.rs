@@ -47,9 +47,75 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         }
         // Every control in every state (Swift's `after-buttons`).
         "components" => crate::components::sheet(scale).into_any_element(),
+        // Closed and open Oat Press dropdowns side by side (Swift's `after-dropdowns`).
+        "dropdowns" => dropdowns_sheet(scale).into_any_element(),
+        // App picker menu with real app icons + riso apps icon (Swift's `after-app-menu`).
+        "app-menu" => app_menu_sheet(scale).into_any_element(),
         "menubar-hint" => crate::toast::hint_sheet(scale).into_any_element(),
         "live-slip" => div().pl(px(18.0)).pr(px(18.0)).pb(px(26.0))
             .child(slip::slip(&live_slip_state(), 1000.0 + at, scale)).into_any_element(),
+        // Hard-update paper slip gate states (`update-gate-required`, `-unsafe`, `-offline`,
+        // `-downloading`, `-recalled`).
+        _ if name.starts_with("update-gate-") => {
+            let kind = &name["update-gate-".len()..];
+            let model = crate::update_gate::GateModel::sample(kind)?;
+            div()
+                .size_full()
+                .bg(crate::riso::col(crate::riso::hue::GROUND))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .child(crate::update_gate::gate_card(&model, None, scale))
+                .into_any_element()
+        }
+        // Menu bar slip showing a quiet Soft update (`Get Iris 0.9.0…`) or Hard update header.
+        "slip-update-soft" => {
+            let st = Slip {
+                engine: Engine::Ready,
+                groups: slip::rows_with_update(false, true, true, Some("Get Iris 0.9.0…")),
+                highlighted: Some("update"),
+                busy: vec![],
+                setup_line: None,
+                setup_garden: None,
+                update_line: None,
+                problem_line: None,
+                updating: None,
+                page: None,
+            };
+            div().size_full().bg(crate::riso::col(crate::riso::hue::GROUND))
+                .flex().items_center().justify_center().p(px(20.0))
+                .child(slip::slip(&st, 1000.0, scale)).into_any_element()
+        }
+        "slip-update-hard" => {
+            let st = Slip {
+                engine: Engine::Ready,
+                groups: slip::rows_with_update(false, true, true, Some("Update to 0.9.0…")),
+                highlighted: Some("update"),
+                busy: vec![],
+                setup_line: None,
+                setup_garden: None,
+                update_line: Some("Iris 0.9.0 fixes an issue with this copy.".into()),
+                problem_line: None,
+                updating: None,
+                page: None,
+            };
+            div().size_full().bg(crate::riso::col(crate::riso::hue::GROUND))
+                .flex().items_center().justify_center().p(px(20.0))
+                .child(slip::slip(&st, 1000.0, scale)).into_any_element()
+        }
+        "settings-updates-downloading" => {
+            let page = crate::settings::Page::Updates;
+            let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
+            let mut v = crate::settings::Values::default();
+            v.install_phase = Some(crate::update_install::InstallPhase::Downloading {
+                target: "0.9.0".into(),
+                downloaded: 26_400_000,
+                total: Some(48_200_000),
+                staged_only: false,
+            });
+            crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
+        }
         // The live window (`settings::window_live`) as it opens, its page scrolled to the top:
         // `--size 940x768` (or any resized viewport, optionally `settings-live-<page>`).
         "settings-live" => {
@@ -74,6 +140,15 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let scroll = gpui::ScrollHandle::new();
             crate::setup::live_window(&state, viewport, crate::setup::GARDEN_T + at, scale, &scroll).into_any_element()
         }
+        // Scrubbable Interface Craft Storyboard frame at any moment `--at <seconds>` (`--scene setup-story-0-hello --at 0.25`).
+        _ if name.starts_with("setup-story-") => {
+            let id = &name["setup-story-".len()..];
+            let mut state = crate::setup::states().into_iter().find(|s| s.id == id)?;
+            state.live = Some(crate::setup::storyboard_scrub_live(id, at));
+            let viewport = crate::settings::asked_size().unwrap_or((crate::setup::WIDTH, crate::settings::TITLE_BAR + crate::setup::HEIGHT));
+            let scroll = gpui::ScrollHandle::new();
+            crate::setup::live_window(&state, viewport, crate::setup::GARDEN_T + at.max(0.001), scale, &scroll).into_any_element()
+        }
         // The README's picture of Words (`ReadmeImages`): the page with sample words in it.
         "readme-words" => {
             let page = crate::settings::Page::Words;
@@ -82,12 +157,176 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             v.glossary = ["Northwind", "OKR", "Kubernetes", "ACME-2041"].map(String::from).to_vec();
             crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
         }
+        // Try Bench interactive states (`try-bench-open`, `try-bench-quick`, `try-bench-listening`,
+        // `try-bench-error`, `try-bench-warn`, `try-bench-tap`, `try-bench-hold`, `try-bench-off`).
+        _ if name.starts_with("try-bench-") => {
+            use crate::pages::shortcuts::{ACTION_OPEN, BenchState, Recording};
+            use crate::store::{KeyCombo, SingleKey, Trigger, carbon};
+            use crate::tones::Problem;
+            let state = &name["try-bench-".len()..];
+            let page = crate::settings::Page::Shortcuts;
+            let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
+            let mut v = crate::settings::Values::default();
+            match state {
+                "open" => {
+                    v.bench = BenchState { panel_open: true, flower_snap_t: Some(1.6), ..Default::default() };
+                }
+                "quick" => {
+                    v.bench = BenchState { fixed: true, toast: true, note_text: "fixed right in place".into(), flower_snap_t: Some(1.6), ..Default::default() };
+                }
+                "listening" => {
+                    v.recording = Some(Recording {
+                        action: ACTION_OPEN,
+                        listening: true,
+                        held_mods: carbon::CONTROL | carbon::OPTION,
+                        attempted: None,
+                        problem: None,
+                        pending: None,
+                    });
+                }
+                "listening-quick" => {
+                    v.recording = Some(Recording {
+                        action: crate::pages::shortcuts::ACTION_QUICK_FIX,
+                        listening: true,
+                        held_mods: 0,
+                        attempted: None,
+                        problem: None,
+                        pending: None,
+                    });
+                }
+                "error" => {
+                    let cmd_c = KeyCombo { key_code: 8, modifiers: if crate::keys::is_mac() { carbon::CMD } else { carbon::CONTROL } };
+                    v.recording = Some(Recording {
+                        action: ACTION_OPEN,
+                        listening: true,
+                        held_mods: 0,
+                        attempted: Some(Trigger::Keys(cmd_c)),
+                        problem: Some(Problem::ReservedBySystem("Copy")),
+                        pending: None,
+                    });
+                }
+                "warn" => {
+                    let warn_k = if crate::keys::is_mac() {
+                        (KeyCombo { key_code: 40, modifiers: carbon::CMD }, "Slack's quick switcher")
+                    } else {
+                        (KeyCombo { key_code: 11, modifiers: carbon::CONTROL }, "Bold in most editors")
+                    };
+                    v.recording = Some(Recording {
+                        action: ACTION_OPEN,
+                        listening: false,
+                        held_mods: 0,
+                        attempted: Some(Trigger::Keys(warn_k.0)),
+                        problem: Some(Problem::CommonConflict(warn_k.1)),
+                        pending: Some(Trigger::Keys(warn_k.0)),
+                    });
+                }
+                "tap" => {
+                    let easy = crate::keys::easy_tap_twice();
+                    let hold_key = if crate::keys::is_mac() { SingleKey::LeftOption } else { SingleKey::LeftControl };
+                    v.open_shortcut = Trigger::TapTwice(easy);
+                    v.quick_fix = Some(Trigger::Hold(hold_key));
+                    v.bench.note_text = "now try it".into();
+                }
+                "nudge" => {
+                    v.bench = BenchState {
+                        fumble_count: 2,
+                        fumble_nudge: true,
+                        ..Default::default()
+                    };
+                }
+                "off" => {
+                    v.quick_fix = None;
+                }
+                // Dev-only `/break-ui` worst-case fixtures (realistic edge data from CATALOG.md).
+                "worst-open" => {
+                    v.bench = BenchState {
+                        panel_open: true,
+                        custom_fixed: Some("Aleksandra Wiśniewska-Kowalczyk sent https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a.".into()),
+                        fixed_words: 1,
+                        flower_snap_t: Some(1.6),
+                        ..Default::default()
+                    };
+                }
+                "worst-fixed" => {
+                    v.bench = BenchState {
+                        fixed: true,
+                        toast: true,
+                        custom_fixed: Some("👩🏽‍💻 Đặng Thị Ngọc Hân can't join tomorrow at https://example.com/workspaces/acme/q3-launch.".into()),
+                        flower_snap_t: Some(1.6),
+                        ..Default::default()
+                    };
+                }
+                "worst-keys" => {
+                    let all_mods = carbon::CONTROL | carbon::OPTION | carbon::SHIFT | carbon::CMD;
+                    v.open_shortcut = Trigger::Keys(KeyCombo { key_code: 51, modifiers: all_mods }); // ⌃⌥⇧⌘⌫ / Ctrl+Alt+Shift+Win+Backspace
+                    v.quick_fix = Some(Trigger::Keys(KeyCombo { key_code: 111, modifiers: all_mods })); // ⌃⌥⇧⌘F12
+                    v.bench.note_text = format!("that's not it. yours is {}", crate::keys::trigger_inline(v.open_shortcut));
+                    v.bench.note_red = true;
+                }
+                "worst-error" => {
+                    let all_mods = carbon::CONTROL | carbon::OPTION | carbon::SHIFT | carbon::CMD;
+                    v.open_shortcut = Trigger::Keys(KeyCombo { key_code: 51, modifiers: all_mods });
+                    v.recording = Some(Recording {
+                        action: crate::pages::shortcuts::ACTION_QUICK_FIX,
+                        listening: true,
+                        held_mods: 0,
+                        attempted: Some(Trigger::TapTwice(SingleKey::RightShift)),
+                        problem: Some(Problem::ShiftTwiceQuickFix),
+                        pending: None,
+                    });
+                }
+                "worst-warn" => {
+                    let all_mods = carbon::CONTROL | carbon::OPTION | carbon::SHIFT | carbon::CMD;
+                    v.open_shortcut = Trigger::Keys(KeyCombo { key_code: 51, modifiers: all_mods });
+                    v.recording = Some(Recording {
+                        action: ACTION_OPEN,
+                        listening: false,
+                        held_mods: 0,
+                        attempted: Some(Trigger::Hold(SingleKey::RightOption)),
+                        problem: Some(Problem::NearClash),
+                        pending: Some(Trigger::Hold(SingleKey::RightOption)),
+                    });
+                }
+                "worst-held" => {
+                    let all_mods = carbon::CONTROL | carbon::OPTION | carbon::SHIFT | carbon::CMD;
+                    v.recording = Some(Recording {
+                        action: ACTION_OPEN,
+                        listening: true,
+                        held_mods: all_mods,
+                        attempted: None,
+                        problem: None,
+                        pending: None,
+                    });
+                }
+                _ => return None,
+            }
+            let viewport = crate::settings::asked_size().unwrap_or((crate::settings::WIDTH, height));
+            if (viewport.0 - crate::settings::WIDTH).abs() > 1.0 {
+                let press = |_: crate::settings::Page| -> Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)> { Box::new(|_, _, _| {}) };
+                let turn = crate::settings::Turn { press: &press };
+                let scroll = gpui::ScrollHandle::new();
+                crate::settings::window_live(page, &v, &turn, viewport, Some(&scroll), None, &crate::settings::Ctx { scale }).into_any_element()
+            } else {
+                crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
+            }
+        }
         // Each Settings page whole, as tall as `--size` asks (the Swift picture's height when it
         // doesn't say: `settings::Page::snapshot_height`).
         _ if name.strip_prefix("settings-").and_then(crate::settings::Page::from_slug).is_some() => {
             let page = crate::settings::Page::from_slug(&name["settings-".len()..])?;
             let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
-            crate::settings::window(page, &crate::settings::Values::default(), height, &crate::settings::Ctx { scale }).into_any_element()
+            let mut v = crate::settings::Values::default();
+            if page == crate::settings::Page::Model && at.abs() > 1e-6 {
+                v.model = Some(crate::pages::model::Live {
+                    engine: crate::brain::Engine::Idle,
+                    chosen: crate::model_compare::recommended(crate::model_compare::mac_memory_gb()).into(),
+                    models: vec![],
+                    recommended: crate::model_compare::recommended(crate::model_compare::mac_memory_gb()).into(),
+                    crossing: None,
+                    garden_t: 1000.0 + at,
+                });
+            }
+            crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
         }
         // Each first-time setup state whole (`setup-1-allow`, …), as tall as `--size` asks.
         _ if name.starts_with("setup-") => crate::setup::scene(&name["setup-".len()..], scale)?.into_any_element(),
@@ -97,7 +336,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
 
 /// The slip as the live slip opens on: resting, the model not loaded.
 pub fn live_slip_state() -> Slip {
-    Slip { engine: Engine::Idle, groups: rows(false, true, false), highlighted: None, busy: vec![], setup_line: None, setup_garden: None, problem_line: None, updating: None, page: None }
+    Slip { engine: Engine::Idle, groups: rows(false, true, false), highlighted: None, busy: vec![], setup_line: None, setup_garden: None, update_line: None, problem_line: None, updating: None, page: None }
 }
 
 /// A desktop's gradient behind the slips, as the Swift snapshot paints it: three stops from top
@@ -126,7 +365,7 @@ fn desktop(w: f32, h: f32, scale: f32) -> riso::Img {
 /// The menu bar slip in each state the Swift snapshot draws (`after-status-menu`), laid out as
 /// it lays them out: two rows over a desktop gradient, 1060 points wide, overflowing at the sides.
 fn slips_sheet(scale: f32) -> gpui::Div {
-    let base = |engine, groups, highlighted| Slip { engine, groups, highlighted, busy: vec![], setup_line: None, setup_garden: None, problem_line: None, updating: None, page: None };
+    let base = |engine, groups, highlighted| Slip { engine, groups, highlighted, busy: vec![], setup_line: None, setup_garden: None, update_line: None, problem_line: None, updating: None, page: None };
     let resting = base(Engine::Idle, rows(false, true, false), Some("check"));
     let downloading = Slip { busy: vec!["model"], ..base(Engine::Downloading(0.42), rows(false, true, false), None) };
     let taken = Slip { problem_line: Some(slip::shortcut_taken_line()), ..base(Engine::Ready, rows(true, true, true), Some("check")) };
@@ -150,4 +389,73 @@ fn slips_sheet(scale: f32) -> gpui::Div {
     div().relative().w(px(1060.0)).h_full().overflow_hidden()
         .child(div().absolute().top_0().left_0().child(printed(1060.0, 958.0, &desktop(1060.0, 958.0, scale))))
         .child(div().flex().flex_col().pt(px(28.0)).px(px(28.0)).gap(px(40.0)).child(first).child(second))
+}
+
+/// Closed and open Oat Press dropdowns side by side (`after-dropdowns`), drawn through the same
+/// trigger and `MenuList` code the live windows run.
+fn dropdowns_sheet(scale: f32) -> gpui::Div {
+    use crate::controls::oat_dropdown_face;
+    use crate::menu_panel::{Item, snapshot_list};
+    use crate::parts::{MONO_LINE, at, line_box, martian, sized, t, z};
+    use crate::riso::{col, hue};
+
+    let modes = ["Fix", "Professional", "Friendly", "Shorter", "Clearer"];
+    let items: Vec<Item> = modes.iter().map(|m| Item::plain(*m)).collect();
+    let caption = |s: &str| {
+        div()
+            .flex_none()
+            .h(z(line_box(9.5, MONO_LINE)))
+            .child(t(s.to_uppercase(), martian(9.5, 450).tracked(0.4), hue::I10))
+    };
+
+    let closed = div()
+        .flex()
+        .flex_col()
+        .gap(z(8.0))
+        .child(oat_dropdown_face("Fix", None, 170.0, 32.0, 0.0, 0.0, false, 0.0, false, scale))
+        .child(caption("Closed"));
+
+    let open = div()
+        .flex()
+        .flex_col()
+        .gap(z(8.0))
+        .child(
+            sized(170.0, 224.0)
+                .child(at(oat_dropdown_face("Fix", None, 170.0, 32.0, 0.0, 0.0, true, 1.0, false, scale), 0.0, 0.0))
+                .child(at(snapshot_list(&items, Some(0), Some(1), 170.0, scale), 0.0, 38.0)),
+        )
+        .child(caption("Open"));
+
+    div()
+        .size_full()
+        .p(z(24.0))
+        .bg(col(hue::I1))
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(z(28.0))
+        .child(closed)
+        .child(open)
+}
+
+/// App picker menu (`after-app-menu`): installed apps with their own 18pt icons + Choose another app….
+fn app_menu_sheet(scale: f32) -> gpui::Div {
+    use crate::menu_panel::{Item, Picture, snapshot_list};
+    use crate::parts::z;
+    use crate::riso::{col, hue};
+
+    let mut items: Vec<Item> = crate::appicon::installed()
+        .into_iter()
+        .take(9)
+        .map(|(_, name, path)| Item { title: name, picture: Picture::App(path) })
+        .collect();
+    items.push(Item { title: "Choose another app…".into(), picture: Picture::AppsIcon });
+
+    div()
+        .size_full()
+        .p(z(24.0))
+        .bg(col(hue::I1))
+        .flex()
+        .items_start()
+        .child(snapshot_list(&items, None, Some(2), 240.0, scale))
 }
