@@ -19,6 +19,7 @@ mod flow;
 mod garden;
 mod host_level;
 mod hotkey;
+mod keycap;
 mod keys;
 mod words;
 mod icons;
@@ -30,6 +31,7 @@ mod live_hint;
 mod live_setup;
 mod live_slip;
 mod login_item;
+mod meadow_kit;
 mod menubar;
 mod menu_panel;
 mod mock;
@@ -42,6 +44,8 @@ mod opening;
 mod page;
 mod pages;
 mod panel;
+#[cfg(feature = "tooling")]
+mod panel_break;
 mod paste;
 mod parts;
 mod pen;
@@ -56,8 +60,12 @@ mod settings_kit;
 mod text_field;
 mod interact;
 mod setup;
+mod setup_proof;
+mod setup_sky;
 mod setup_storyboard;
 mod slip;
+#[cfg(feature = "tooling")]
+mod slip_break;
 mod store;
 mod textbridge;
 #[cfg(windows)]
@@ -301,7 +309,11 @@ fn snap(dir: &str, scale: f32) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
     let text = gpui_platform::current_platform(true).text_system();
     let mut cx = HeadlessAppContext::with_platform(text, std::sync::Arc::new(()), gpui_platform::current_headless_renderer);
-    cx.update(|cx| cx.text_system().add_fonts(fonts()))?;
+    cx.update(|cx| {
+        cx.text_system().add_fonts(fonts())?;
+        parts::set_text_system(cx.text_system().clone());
+        Ok::<(), anyhow::Error>(())
+    })?;
     for (i, st) in model::states().into_iter().enumerate() {
         let win = cx.open_window(size(px(672.0), px(340.0)), |_, cx| {
             cx.new(|cx| PanelView { panel: st.panel, live: false, due: None, anim: Default::default(), focus: cx.focus_handle() })
@@ -339,7 +351,11 @@ impl Render for SceneView {
 fn snap_scene(out: &str, scene: &str, w: f32, h: f32, at: f64, scale: f32) -> anyhow::Result<()> {
     let text = gpui_platform::current_platform(true).text_system();
     let mut cx = HeadlessAppContext::with_platform(text, std::sync::Arc::new(()), gpui_platform::current_headless_renderer);
-    cx.update(|cx| cx.text_system().add_fonts(fonts()))?;
+    cx.update(|cx| {
+        cx.text_system().add_fonts(fonts())?;
+        parts::set_text_system(cx.text_system().clone());
+        Ok::<(), anyhow::Error>(())
+    })?;
     CLOCK.with(|c| c.set(None));
     let scene = scene.to_string();
     let win = cx.open_window(size(px(w), px(h)), move |_, cx| {
@@ -394,6 +410,7 @@ fn live(origin: Option<(f32, f32)>) {
         // Like the Swift app: no Dock icon, and the panel never activates Iris.
         cx.set_activation_policy(ActivationPolicy::Accessory);
         cx.text_system().add_fonts(fonts()).unwrap();
+        parts::set_text_system(cx.text_system().clone());
         let (x, y) = origin.unwrap_or((200.0, 200.0));
         let bounds = Bounds { origin: point(px(x), px(y)), size: size(px(672.0), px(340.0)) };
         let options = WindowOptions {
@@ -429,6 +446,7 @@ pub fn start(cx: &mut App) {
     cx.set_activation_policy(ActivationPolicy::Accessory);
     always_light();
     cx.text_system().add_fonts(fonts()).unwrap();
+    parts::set_text_system(cx.text_system().clone());
     prefetch_icon("com.tinyspeck.slackmacgap");
     for family in ["Iris Mono 430", "Iris Mono 450", "Iris Mono 560", "Caveat Brush", "Rubik Doodle Shadow", "Menlo", ".SystemUIFont"] {
         let _ = cx.text_system().resolve_font(&font(family));
@@ -572,15 +590,22 @@ pub fn close_slip(cx: &mut App) -> bool {
 }
 
 /// A click on the flower (its frame in screen points): hangs the slip from it, centred under
-/// it with its tail pointing up, 2 points below the bar; another click puts it away.
+/// it with its tail pointing up, 2 points below the bar, clamped inside the visible display
+/// with its tail shifted to stay under the flower; another click puts it away.
 pub fn toggle_slip(frame: [f64; 4], cx: &mut App) {
     if close_slip(cx) {
         return;
     }
-    let [x, y, w, hh] = frame;
-    let width = slip::WIDTH as f64 + 36.0;
-    let at = point(px((x + w / 2.0 - width / 2.0) as f32), px((y + hh + 2.0) as f32));
-    let h = live_slip::open(at, Some(std::rc::Rc::new(|_: &mut Window, cx: &mut App| open_settings(settings::Page::General, cx))), cx);
+    let visible = visible_frame_at(frame[0] + frame[2] / 2.0, frame[1] + frame[3] / 2.0);
+    slip::set_max_width(slip::max_width_for_screen(visible[2] as f32));
+    let slip_w = live_slip::current_slip_width(cx);
+    let placement = live_slip::place_under_menubar(frame, visible, slip_w);
+    let h = live_slip::open_placed(
+        placement,
+        Some(std::rc::Rc::new(|_: &mut Window, cx: &mut App| open_settings(settings::Page::General, cx))),
+        None,
+        cx,
+    );
     SLIP.with(|s| *s.borrow_mut() = h);
 }
 
@@ -1142,6 +1167,18 @@ fn main() {
     if let Some(i) = arg("--live-panel") {
         let origin = (|| Some((args.get(i + 1)?.parse().ok()?, args.get(i + 2)?.parse().ok()?)))();
         live_opening(origin);
+        return;
+    }
+    #[cfg(feature = "tooling")]
+    if arg("--panel-break").is_some() {
+        let initial = arg("--data").and_then(|i| args.get(i + 1)).and_then(|s| panel_break::Dataset::from_slug(s));
+        panel_break::run(initial);
+        return;
+    }
+    #[cfg(feature = "tooling")]
+    if arg("--slip-break").is_some() {
+        let initial = arg("--data").and_then(|i| args.get(i + 1)).and_then(|s| slip_break::Dataset::from_slug(s));
+        slip_break::run(initial);
         return;
     }
     if let Some(at) = arg("--live") {

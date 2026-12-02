@@ -55,6 +55,15 @@ pub fn shape(font: &[u8], s: &str, size: f32) -> Vec<(skrifa::GlyphId, f32)> {
     g.glyph_infos().iter().zip(g.glyph_positions()).map(|(i, p)| (skrifa::GlyphId::new(i.glyph_id), p.x_advance as f32 * k)).collect()
 }
 
+/// True when every character in `s` maps to a real glyph in `font` (no `.notdef` tofu boxes).
+pub fn has_all_glyphs(font: &[u8], s: &str) -> bool {
+    let Some(face) = rustybuzz::Face::from_slice(font, 0) else { return false };
+    let mut b = rustybuzz::UnicodeBuffer::new();
+    b.push_str(s);
+    let g = rustybuzz::shape(&face, &[], b);
+    g.glyph_infos().iter().all(|i| i.glyph_id != 0)
+}
+
 /// A line of text as one path in points, its baseline at (`x`, `base`).
 pub fn text_path(font: &[u8], size: f32, s: &str, x: f32, base: f32, tracking: f32) -> Option<tiny_skia::Path> {
     let f = FontRef::new(font).ok()?;

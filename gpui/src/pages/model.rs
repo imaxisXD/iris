@@ -807,16 +807,15 @@ pub fn system_fit_strip(fit: &str, seed: i64, scale: f32) -> Div {
         .child(at(content, 0.0, 0.0))
 }
 
-/// Riso-native "Use this one" button (only for models already downloaded on disk): off-register
-/// crema riso plate under a hand-drawn pen outline, warming toward rose on hover with a pen
-/// right-arrow and 97% tactile squeeze on press.
+/// "Use this one" (only for models already downloaded on disk): the secondary's pale pink brush
+/// stroke (`controls::secondary_stroke`), drier and deeper on hover, with a pen right-arrow and a
+/// 97% squeeze on press.
 pub fn use_model_button(id: &str, aria: &str, forced_hover: bool, scale: f32, act: crate::interact::Act) -> gpui::AnyElement {
     riso_plate_button(id, "Use this one", PlateIcon::ArrowRight, aria, forced_hover, scale, act)
 }
 
-/// Riso-native "Download" button (for undownloaded models): same off-register crema/rose riso
-/// plate system with a pen down-arrow so it stays clearly subordinate to the single espresso
-/// dry-brush primary button on the surface.
+/// "Download" (for undownloaded models): the same pale pink stroke with a pen down-arrow, a
+/// lighter pass of the single espresso primary on the surface.
 pub fn download_model_button(id: &str, title: &str, aria: &str, forced_hover: bool, scale: f32, act: crate::interact::Act) -> gpui::AnyElement {
     riso_plate_button(id, title, PlateIcon::ArrowDown, aria, forced_hover, scale, act)
 }
@@ -840,8 +839,8 @@ fn riso_plate_button(
     let l = live::get().unwrap_or_else(live::Live::still);
     let tw = mono_w(title, 12.0, -0.12);
     let (pad_l, pad_r, gap, icon_w) = match icon {
-        PlateIcon::ArrowRight => (11.0, 10.0, 6.0, 16.0),
-        PlateIcon::ArrowDown => (10.0, 11.0, 6.0, 10.0),
+        PlateIcon::ArrowRight => (17.0, 16.0, 6.0, 16.0),
+        PlateIcon::ArrowDown => (16.0, 17.0, 6.0, 10.0),
     };
     let w = (pad_l + tw + gap + icon_w + pad_r).ceil();
     let h = 26.0;
@@ -853,11 +852,7 @@ fn riso_plate_button(
     };
     let k = if l.reduce_motion { 1.0 } else { 1.0 - 0.03 * st.pressed };
     let title_s = title.to_string();
-    let draw_face = move |hover: f32, pressed: f32| {
-        let drop_y = if pressed > 0.01 { 1.2 - 0.9 * pressed } else { 1.2 + 0.5 * hover };
-        let drop_a = (0.20 + 0.06 * hover) * (1.0 - 0.4 * pressed);
-        let px_ = (-0.8 - 0.4 * hover) * (1.0 - pressed);
-        let py_ = (-0.5 - 0.3 * hover) * (1.0 - pressed);
+    let draw_face = move |hover: f32, _pressed: f32| {
         let words = match icon {
             PlateIcon::ArrowRight => {
                 let arrow = crate::page::pen_arrow_right(icon_w, 9.0, 1.8, seed + 5, scale);
@@ -872,16 +867,8 @@ fn riso_plate_button(
                     .child(t(title_s.clone(), martian(12.0, 450).tracked(-0.12), hue::I12))
             }
         };
-        let tint = 0.26 + 0.16 * hover;
         sized(w, h)
-            .child(at(hand_fill(seed + 9, 0.3, w, h, drop(drop_a)), 0.0, drop_y))
-            .child(at(hand_fill(seed + 3, 0.45, w, h, riso::col(ink::PAPER)), px_, py_))
-            .child(at(
-                faded(hand_printed_screen(seed + 3, 0.45, w, h, ink::PINK, seed + 3, 0.85, 0.85, ink::PAPER, scale), tint),
-                px_,
-                py_,
-            ))
-            .child(at(hand_outline(seed, 0.45, 2.0, w, h, riso::col(hue::I12), 1.2), 0.0, 0.0))
+            .child(at(crate::controls::secondary_stroke(w, h, hover, true, scale), 0.0, 0.0))
             .child(at(words, 0.0, 0.0))
     };
     let face = if (1.0 - k).abs() > 1e-4 {

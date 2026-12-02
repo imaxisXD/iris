@@ -2,17 +2,20 @@
 //! answer with Iris's words printed on a pink marker and removals struck through, and the
 //! bottom row: what you need to know, the app Replace types into, and the one button.
 
+use std::borrow::Cow;
+
 use gpui::{Role, AnyElement, BoxShadow, Div, HighlightStyle, InteractiveElement, IntoElement, ParentElement, ScrollHandle, StatefulInteractiveElement,
            StrikethroughStyle, Styled, StyledText, canvas, div, point};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::model::{Action, AppLabel, Note, Panel, Phase, Seg, TONES};
 use crate::parts::*;
 use crate::riso::{self, Img, Plate, Rgb8, col, hue, ink, over};
 
 pub const WIDTH: f32 = 620.0;
+pub const MIN_WIDTH: f32 = 280.0;
 /// Room around the paper for its shadow (`PanelView.margin`).
 pub const MARGIN: (f32, f32, f32) = (26.0, 12.0, 44.0);
-const TEXT_W: f32 = WIDTH - 32.0;
 const SUB: f32 = 13.5;
 const LINE: f32 = 17.0;
 const LINE_GAP: f32 = 5.0;
@@ -23,17 +26,50 @@ pub const CHROME: f32 = 137.0;
 const FADE: f32 = 26.0;
 /// The paper under the answer, above the rule over the bottom row.
 const BELOW_ANSWER: f32 = 12.0;
+/// Cap on rendered draft characters (`Rewriter.maxInputCharacters`) so an oversized capture
+/// waiting on `TOO_LONG` never builds hundreds of unvirtualized rows on the main thread.
+const MAX_DRAFT_GRAPHEMES: usize = 6_000;
+/// Clamped line count for the `"You wrote:"` caption on translated answers.
+const MAX_YOU_WROTE_LINES: usize = 3;
+
+thread_local! {
+    /// Current panel paper width: `WIDTH` (620 pt) on normal screens, shrunk smoothly on narrow
+    /// or 200%-scaled displays so the paper and `Replace` stay fully on screen.
+    static PANEL_W: std::cell::Cell<f32> = const { std::cell::Cell::new(WIDTH) };
+    /// The most of the answer the paper shows before it scrolls (`set_max_body`): unlimited
+    /// until a live panel says how much of the screen it may take.
+    static MAX_BODY: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::INFINITY) };
+}
+
+/// Active paper width in points (`WIDTH` by default).
+pub fn width() -> f32 {
+    PANEL_W.get()
+}
+
+/// Sets the paper width for subsequent panel layouts, clamped to `[MIN_WIDTH, WIDTH]`.
+pub fn set_width(w: f32) {
+    PANEL_W.set(w.clamp(MIN_WIDTH, WIDTH));
+}
+
+/// Paper width suited for a screen `visible_w` points wide: full `620 pt` when the flower and
+/// paper fit side by side (`>= 740 pt`), otherwise shrunk to fit the viewport cleanly.
+pub fn width_for_screen(visible_w: f32) -> f32 {
+    if visible_w < 740.0 {
+        (visible_w - 16.0).clamp(MIN_WIDTH, WIDTH)
+    } else {
+        WIDTH
+    }
+}
+
+/// Horizontal room for body text and footer content inside the paper's 16 pt side margins.
+fn text_w() -> f32 {
+    (width() - 32.0).max(120.0)
+}
 
 /// A scrolling answer's window onto its words: its room and the paper under it, so the words
 /// run on to the rule over the bottom row and fade into the paper there, with no blank strip.
 fn viewport() -> f32 {
     MAX_BODY.get() + BELOW_ANSWER
-}
-
-thread_local! {
-    /// The most of the answer the paper shows before it scrolls (`set_max_body`): unlimited
-    /// until a live panel says how much of the screen it may take.
-    static MAX_BODY: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::INFINITY) };
 }
 
 /// The answer's room on a screen `screen_h` points tall: the paper grows with the answer to
@@ -65,34 +101,108 @@ pub fn panel(p: &Panel, look: &Look) -> Div {
     panel_with_body_h(p, look, None)
 }
 
+/// Fits tone tab labels inside `avail` points: uses the standard 18 pt gap when all tabs fit,
+/// tightens gap gently to 12 pt if that's enough, otherwise distributes remaining width fairly
+/// (keeping short tabs intact and grapheme-truncating only the longest labels with `…`).
+fn fit_tones(raw_labels: &[&str], avail: f32) -> (Vec<String>, f32) {
+    let n = raw_labels.len();
+    if n == 0 {
+        return (vec![], 18.0);
+    }
+    let nat: Vec<f32> = raw_labels.iter().map(|l| crate::parts::tone_tab_size(l).0).collect();
+    let total: f32 = nat.iter().sum();
+    let gaps = (n.saturating_sub(1)) as f32;
+    if total + 18.0 * gaps <= avail + 0.5 {
+        return (raw_labels.iter().map(|s| (*s).to_string()).collect(), 18.0);
+    }
+    if total + 12.0 * gaps <= avail + 0.5 {
+        return (raw_labels.iter().map(|s| (*s).to_string()).collect(), 12.0);
+    }
+    let gap = if avail < 360.0 { 8.0 } else { 10.0 };
+    let budget = (avail - gap * gaps).max(n as f32 * 24.0);
+    // Water-filling allocation: short tabs keep their natural width; wide tabs share what's left.
+    let mut alloc = vec![0.0f32; n];
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| nat[a].total_cmp(&nat[b]));
+    let mut remaining = budget;
+    let mut left = n;
+    for idx in order {
+        let fair = remaining / left as f32;
+        let give = nat[idx].min(fair);
+        alloc[idx] = give;
+        remaining = (remaining - give).max(0.0);
+        left -= 1;
+    }
+    let shown = raw_labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            if nat[i] <= alloc[i] + 0.5 {
+                (*label).to_string()
+            } else {
+                cut_tab_label(label, alloc[i])
+            }
+        })
+        .collect();
+    (shown, gap)
+}
+
+/// Truncates a single tone tab label on grapheme boundaries until `tone_tab_size(cand).0 <= max_w`.
+fn cut_tab_label(label: &str, max_w: f32) -> String {
+    if crate::parts::tone_tab_size(label).0 <= max_w {
+        return label.to_string();
+    }
+    let gs: Vec<&str> = label.graphemes(true).collect();
+    let mut best = String::from("…");
+    for k in 1..=gs.len() {
+        let prefix: String = gs[..k].concat();
+        let cand = format!("{}…", prefix.trim_end());
+        if crate::parts::tone_tab_size(&cand).0 <= max_w {
+            best = cand;
+        } else {
+            break;
+        }
+    }
+    best
+}
+
 /// Builds the answer panel, optionally using a pre-evaluated animated `(body_h, height_moving)`
 /// from `opening::scene` so the paper's height and bottom-anchored placement stay in lockstep on
 /// the exact same frame with zero frame lag.
 pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, bool)>) -> Div {
     let scale = look.scale;
+    let pw = width();
+    let tw = text_w();
     // Each tab a button of the shared kit (`ToneTabs`): it darkens under the pointer, squeezes to
     // 0.97 while held, cross-fades between mono and brush in lockstep with the fresh painted pink
     // brushstroke (`210 ms` ease-out, or `150 ms` cross-fade under Reduce Motion).
     let l = crate::interact::get().unwrap_or_else(crate::interact::Live::still);
-    let labels: Vec<&str> = if p.tones.is_empty() {
-        TONES.to_vec()
-    } else {
-        p.tones.iter().map(String::as_str).collect()
+    let raw_labels: Vec<&str> = {
+        let cleaned: Vec<&str> = p.tones.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        if cleaned.is_empty() { TONES.to_vec() } else { cleaned }
     };
-    let selected = p.selected.min(labels.len().saturating_sub(1));
-    let marker = tone_marker_live(&l, "panel-tones", &labels, selected, scale);
+    let (shown_labels, tab_gap) = fit_tones(&raw_labels, tw);
+    let shown_refs: Vec<&str> = shown_labels.iter().map(String::as_str).collect();
+    let selected = p.selected.min(shown_refs.len().saturating_sub(1));
+    let marker = tone_marker_live_gap(&l, "panel-tones", &shown_refs, selected, tab_gap, scale);
     let mut tabs = div().id("tones").role(Role::TabList).aria_label("Tone")
-        .relative().flex().flex_row().gap(z(18.0)).child(marker);
+        .relative().w(z(tw)).flex().flex_row().gap(z(tab_gap)).child(marker);
     let label_curve = if l.reduce_motion { crate::interact::Curve::FAST } else { crate::interact::Curve::Ease(0.21) };
-    for (i, label) in labels.iter().enumerate() {
+    for (i, label) in shown_refs.iter().enumerate() {
         let chosen = i == selected;
+        let full_label = raw_labels[i];
         let (w, h) = crate::parts::tone_tab_size(label);
         let chosen_k = l.track(&format!("panel-tone-sel-{i}"), chosen as u8 as f32, label_curve);
         let label_s = (*label).to_string();
         let tab = crate::interact::pressable(&l, &format!("tone-{i}"), w, h, 0.97, look.pick.map(|pick| pick(i)),
             move |hover| crate::parts::tone_tab_blend(&label_s, chosen_k, hover).into_any_element());
         // Buttons, as Swift's `ToneTabs` are (each a `Button`, the chosen one selected).
-        tabs = tabs.child(tab.role(Role::Button).aria_label(*label).aria_selected(chosen));
+        let mut tab = tab.role(Role::Button).aria_label(full_label).aria_selected(chosen);
+        if *label != full_label {
+            let full = full_label.to_string();
+            tab = tab.tooltip(move |_, cx| crate::parts::tooltip_view(full.clone(), cx));
+        }
+        tabs = tabs.child(tab);
     }
 
     // Critically damped body height (`240 ms`, `0.0` bounce — never wobbles reading text) paired
@@ -110,7 +220,7 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
     };
     let scrolls = !(height_moving || swap.is_some()) && natural_height(p) > MAX_BODY.get() + 0.5;
     let body = if height_moving || swap.is_some() {
-        let mut stage = div().relative().w(z(TEXT_W)).h(z(cur_h.max(0.0))).overflow_hidden();
+        let mut stage = div().relative().w(z(tw)).h(z(cur_h.max(0.0))).overflow_hidden();
         let (in_alpha, in_dy) = match swap {
             Some((out_panel, elapsed)) => {
                 if l.reduce_motion {
@@ -148,11 +258,11 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
         let fade = |a: f32, down: bool| {
             let (clear, paper) = (gpui::Rgba { a: 0.0, ..col(ink::PAPER) }, gpui::Rgba { a: 0.95 * a, ..col(ink::PAPER) });
             let (from, to) = if down { (clear, paper) } else { (paper, clear) };
-            div().absolute().left_0().w(z(TEXT_W)).h(z(FADE))
+            div().absolute().left_0().w(z(tw)).h(z(FADE))
                 .bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(from, 0.0), gpui::linear_color_stop(to, 1.0)))
         };
-        div().relative().w(z(TEXT_W)).h(z(room))
-            .child(div().id("answer-scroll").w(z(TEXT_W)).h(z(room)).overflow_y_scroll().track_scroll(&handle).child(content(p, scale)))
+        div().relative().w(z(tw)).h(z(room))
+            .child(div().id("answer-scroll").w(z(tw)).h(z(room)).overflow_y_scroll().track_scroll(&handle).child(content(p, scale)))
             .child(fade((y / (LINE + LINE_GAP)).min(1.0), false).top_0())
             .child(fade(((travel - y) / (LINE + LINE_GAP)).min(1.0), true).bottom_0())
             .into_any_element()
@@ -160,13 +270,13 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
         content(p, scale).into_any_element()
     };
 
-    let paper = div().relative().flex().flex_col().w(z(WIDTH)).bg(col(ink::PAPER))
+    let paper = div().relative().flex().flex_col().w(z(pw)).overflow_hidden().bg(col(ink::PAPER))
         .shadow(vec![BoxShadow { color: gpui::black().opacity(0.10), offset: point(z(0.0), z(1.0)), blur_radius: z(1.2), spread_radius: z(0.0), inset: false }])
-        .child(div().pl(z(16.0)).pt(z(14.0)).pb(z(10.0)).child(tabs))
-        .child(div().pl(z(6.0)).child(pen_rule(11, WIDTH - 12.0, over(hue::I12, 0.85, ink::PAPER), 1.2)))
+        .child(div().pl(z(16.0)).pr(z(16.0)).pt(z(14.0)).pb(z(10.0)).child(tabs))
+        .child(div().pl(z(6.0)).child(pen_rule(11, pw - 12.0, over(hue::I12, 0.85, ink::PAPER), 1.2)))
         .child(div().relative().pl(z(16.0)).pr(z(16.0)).pt(z(14.0)).pb(z(if scrolls { 0.0 } else { BELOW_ANSWER })).child(div().id("answer").role(Role::Label).aria_label(spoken(p)).child(body))
-            .children(scrollbar(p, selected, &l, scale).map(|bar| at(bar, 16.0 + TEXT_W + 3.0, 14.0))))
-        .child(div().pl(z(16.0)).child(pen_rule(29, TEXT_W, over(hue::I12, 0.3, ink::PAPER), 1.0)))
+            .children(scrollbar(p, selected, &l, scale).map(|bar| at(bar, 16.0 + tw + 3.0, 14.0))))
+        .child(div().pl(z(16.0)).child(pen_rule(29, tw, over(hue::I12, 0.3, ink::PAPER), 1.0)))
         .child(footer(p, look))
         // The paper's tooth over everything on it, sized at paint time to the paper.
         .child(div().absolute().top_0().left_0().size_full().child(grain_canvas(scale, height_moving)));
@@ -175,7 +285,7 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
     // shadow pools below. The sheet itself is clear: only its shadow is drawn.
     let sheet = div().absolute().top(z(18.0)).bottom(z(-18.0)).left(z(16.0)).right(z(16.0))
         .shadow(vec![BoxShadow { color: gpui::black().opacity(0.24), offset: point(z(0.0), z(0.0)), blur_radius: z(18.0), spread_radius: z(0.0), inset: false }]);
-    div().relative().w(z(WIDTH)).child(sheet).child(paper)
+    div().relative().w(z(pw)).child(sheet).child(paper)
 }
 
 /// `.grain(0.22)` over the paper, printed for whatever size the paper comes out.
@@ -355,11 +465,27 @@ fn answer_scroll(p: &Panel, selected: usize, l: &crate::interact::Live) -> Scrol
     })
 }
 
+/// Caps oversized raw drafts to `MAX_DRAFT_GRAPHEMES` graphemes so a huge document waiting on
+/// `TOO_LONG` never renders hundreds of unvirtualized rows on the main thread.
+fn display_draft(s: &str) -> Cow<'_, str> {
+    if s.len() <= MAX_DRAFT_GRAPHEMES {
+        return Cow::Borrowed(s);
+    }
+    let mut it = s.graphemes(true);
+    let kept: String = it.by_ref().take(MAX_DRAFT_GRAPHEMES).collect();
+    if it.next().is_none() {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(format!("{}…", kept.trim_end()))
+    }
+}
+
 /// How tall the paper for a draft of `text` is likely to stand on a screen `screen_h` points
 /// tall: as tall as the draft and a line (an answer often runs a line longer), within what the
 /// answer may take (`max_body`), for choosing above or below its box.
 pub fn paper_guess(text: &str, screen_h: f32) -> f32 {
-    CHROME + (para_height(&plain(text)) + LINE + LINE_GAP).min(max_body(screen_h))
+    let draft = display_draft(text);
+    CHROME + (para_height(&plain(&draft)) + LINE + LINE_GAP).min(max_body(screen_h))
 }
 
 /// Deterministic height of the answer's room (`content`, up to where it scrolls) in points,
@@ -370,22 +496,59 @@ pub fn body_height(p: &Panel) -> f32 {
     natural_height(p).min(MAX_BODY.get())
 }
 
+/// Clamped lines (max `MAX_YOU_WROTE_LINES`) for the `"You wrote: ..."` caption on translations,
+/// measured accurately for any script (CJK, Arabic, Vietnamese, URLs).
+fn you_wrote_lines(original: &str) -> (Vec<String>, bool) {
+    let draft = display_draft(original);
+    let wrote = format!("You wrote: {draft}");
+    let tw = text_w();
+    let wrapped = wrap_runs(&[(wrote, Ink::Plain)], tw, caption());
+    let mut lines: Vec<String> = wrapped.into_iter().map(|line| line.into_iter().map(|(g, _)| g).collect()).collect();
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    if lines.len() <= MAX_YOU_WROTE_LINES {
+        return (lines, false);
+    }
+    let mut kept = lines[..MAX_YOU_WROTE_LINES].to_vec();
+    let last = kept[MAX_YOU_WROTE_LINES - 1].trim_end().to_string();
+    // Always append a visible "…" on line 3, shrinking by graphemes until it fits inside `tw`.
+    let gs: Vec<&str> = last.graphemes(true).collect();
+    let mut trimmed = String::from("…");
+    for k in (0..=gs.len()).rev() {
+        let prefix: String = gs[..k].concat();
+        let cand = format!("{}…", prefix.trim_end());
+        if measured_w(caption(), &cand) <= tw {
+            trimmed = cand;
+            break;
+        }
+    }
+    kept[MAX_YOU_WROTE_LINES - 1] = trimmed;
+    (kept, true)
+}
+
 /// How tall `content(p, ...)` lays out, all of it.
 fn natural_height(p: &Panel) -> f32 {
     match &p.phase {
-        Phase::Preparing => para_height(&plain(&p.original)) + 8.0 + 11.0 * MONO_LINE,
+        Phase::Preparing => {
+            let draft = display_draft(&p.original);
+            para_height(&plain(&draft)) + 8.0 + 11.0 * MONO_LINE
+        }
         // The draft holds the height while the answer streams in; an answer that runs past it
         // grows the paper a line at a time (Swift's `ZStack` is as tall as the taller of the two).
-        Phase::Generating(partial) => para_height(&plain(&p.original)).min(MAX_BODY.get()).max(para_height(&plain(partial))),
-        Phase::Failed(_) => para_height(&plain(&p.original)),
+        Phase::Generating(partial) => {
+            let draft = display_draft(&p.original);
+            para_height(&plain(&draft)).min(MAX_BODY.get()).max(para_height(&plain(partial)))
+        }
+        Phase::Failed(_) => {
+            let draft = display_draft(&p.original);
+            para_height(&plain(&draft))
+        }
         Phase::Done(a) => {
             let mut h = para_height(&runs(p));
             if a.translated {
-                let wrote = format!("You wrote: {}", p.original);
-                let cols = (TEXT_W / (11.0 * MONO_ADVANCE)).floor().max(1.0) as usize;
-                let chars: Vec<(char, Ink)> = wrote.chars().map(|c| (c, Ink::Plain)).collect();
-                let lines = wrap(&chars, cols).len().max(1);
-                h += 12.0 + lines as f32 * (11.0 * MONO_LINE);
+                let (lines, _) = you_wrote_lines(&p.original);
+                h += 12.0 + lines.len().max(1) as f32 * (11.0 * MONO_LINE);
             }
             h
         }
@@ -393,10 +556,7 @@ fn natural_height(p: &Panel) -> f32 {
 }
 
 fn para_height(runs: &[(String, Ink)]) -> f32 {
-    let chars: Vec<(char, Ink)> = runs.iter().flat_map(|(s, k)| s.chars().map(move |c| (c, *k))).collect();
-    let adv = SUB * MONO_ADVANCE;
-    let columns = (TEXT_W / adv).floor() as usize;
-    let n = wrap(&chars, columns).len();
+    let n = wrap_runs(runs, text_w(), subtitle()).len();
     if n == 0 {
         0.0
     } else {
@@ -450,61 +610,235 @@ fn runs(p: &Panel) -> Vec<(String, Ink)> {
     out
 }
 
-/// Lines as Core Text breaks a monospaced paragraph: greedily at spaces, trailing spaces
-/// hanging past the edge. Each line is its characters with their ink.
-fn wrap(chars: &[(char, Ink)], columns: usize) -> Vec<Vec<(char, Ink)>> {
+/// True when `g` is a CJK/ideographic grapheme that can wrap without surrounding spaces.
+fn is_cjk_grapheme(g: &str) -> bool {
+    let Some(c) = g.chars().next() else { return false };
+    let cp = c as u32;
+    (0x3040..=0x30FF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0x4E00..=0x9FFF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0x20000..=0x2FA1F).contains(&cp)
+}
+
+fn is_ws_grapheme(g: &str) -> bool {
+    !g.is_empty() && g.chars().all(char::is_whitespace)
+}
+
+/// Splits runs into grapheme clusters (normalizing `\r\n` and `\r` to `\n`) and wraps them to
+/// `max_w` points in `ts`: fast fixed-column math for printable ASCII (preserving exact Core Text
+/// mono line breaks while still bounding long space runs), and GPUI-shaped visual widths +
+/// CJK/grapheme boundaries for non-ASCII, RTL, emoji ZWJ, and tabs.
+fn wrap_runs(runs: &[(String, Ink)], max_w: f32, ts: Ts) -> Vec<Vec<(String, Ink)>> {
+    let mut gs: Vec<(String, Ink)> = Vec::new();
+    let mut ascii_mono = ts.mono;
+    for (s, ink) in runs {
+        for g in s.graphemes(true) {
+            if g == "\r\n" || g == "\r" || g == "\n" {
+                gs.push(("\n".into(), *ink));
+            } else {
+                if ascii_mono && (!g.is_ascii() || g == "\t") {
+                    ascii_mono = false;
+                }
+                gs.push((g.to_string(), *ink));
+            }
+        }
+    }
+    if gs.is_empty() {
+        return vec![];
+    }
+
+    if ascii_mono {
+        let adv = ts.size * MONO_ADVANCE;
+        let columns = (max_w / adv).floor().max(1.0) as usize;
+        let mut lines = Vec::new();
+        let mut start = 0;
+        while start < gs.len() {
+            let mut end = start;
+            let mut last_break = None;
+            let mut i = start;
+            while i < gs.len() {
+                if gs[i].0 == "\n" {
+                    break;
+                }
+                let ws = is_ws_grapheme(&gs[i].0);
+                // Allow a single trailing space to hang past the edge (matching Core Text),
+                // but break long space-only runs so 80+ consecutive spaces never overflow.
+                if (!ws && i - start + 1 > columns) || (ws && i - start >= columns + 1) {
+                    break;
+                }
+                if ws && (i + 1 == gs.len() || !is_ws_grapheme(&gs[i + 1].0)) {
+                    last_break = Some(i + 1);
+                }
+                i += 1;
+            }
+            if i >= gs.len() {
+                end = gs.len();
+            } else if gs[i].0 == "\n" {
+                end = i;
+            } else if let Some(b) = last_break {
+                end = b;
+            } else {
+                end = end.max(i).max(start + 1);
+            }
+            lines.push(gs[start..end].to_vec());
+            start = if end < gs.len() && gs[end].0 == "\n" { end + 1 } else { end };
+        }
+        return lines;
+    }
+
+    // Shaped / grapheme-safe wrapper for non-ASCII, CJK, Arabic RTL, emoji ZWJ, and tabs.
     let mut lines = Vec::new();
     let mut start = 0;
-    while start < chars.len() {
-        let mut end = start;
-        let mut last_break = None;
+    let mut buf = String::new();
+    while start < gs.len() {
+        buf.clear();
+        let mut last_break: Option<usize> = None;
         let mut i = start;
-        while i < chars.len() {
-            if chars[i].0 == '\n' {
+        let mut est_w = 0.0f32;
+        let adv = ts.size * MONO_ADVANCE;
+        while i < gs.len() {
+            let g = gs[i].0.as_str();
+            if g == "\n" {
                 break;
             }
-            if !chars[i].0.is_whitespace() && i - start + 1 > columns {
-                break;
+            let ws = is_ws_grapheme(g);
+            buf.push_str(g);
+            est_w += fallback_grapheme_w(g, adv);
+            // Only invoke the platform shaper once the rough width approaches `max_w` (or on
+            // wide/complex runs), keeping long multi-script lines fast and pixel-exact.
+            let over = if est_w > max_w * 0.65 || g == "\t" {
+                measured_w(ts, &buf) > max_w + 0.5
+            } else {
+                false
+            };
+            if over {
+                if !ws || i - start >= 1 {
+                    // Allow a single trailing space at the end of a wrapped line.
+                    if ws && i > start && !is_ws_grapheme(&gs[i - 1].0) {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
             }
-            if chars[i].0.is_whitespace() && (i + 1 == chars.len() || !chars[i + 1].0.is_whitespace()) {
+            if ws && (i + 1 == gs.len() || !is_ws_grapheme(&gs[i + 1].0)) {
+                last_break = Some(i + 1);
+            } else if is_cjk_grapheme(g) {
                 last_break = Some(i + 1);
             }
             i += 1;
         }
-        if i >= chars.len() {
-            end = chars.len();
-        } else if chars[i].0 == '\n' {
-            end = i;
+        let end = if i >= gs.len() {
+            gs.len()
+        } else if gs[i].0 == "\n" {
+            i
         } else if let Some(b) = last_break {
-            end = b;
+            b
         } else {
-            end = end.max(i).max(start + 1);
-        }
-        lines.push(chars[start..end].to_vec());
-        start = if end < chars.len() && chars[end].0 == '\n' { end + 1 } else { end };
+            i.max(start + 1)
+        };
+        lines.push(gs[start..end].to_vec());
+        start = if end < gs.len() && gs[end].0 == "\n" { end + 1 } else { end };
     }
     lines
+}
+
+/// Computes visual horizontal `(x0, x1)` spans for `added_ranges` on one line using GPUI's shaped
+/// glyph positions, handling CJK wide glyphs, ZWJ emoji, combining marks, and RTL bidi order.
+fn shaped_marker_spans(line: &str, added_ranges: &[(usize, usize)], max_w: f32) -> Vec<(f32, f32)> {
+    if added_ranges.is_empty() || line.is_empty() {
+        return vec![];
+    }
+    let Some(shaped) = shape_line(subtitle(), line) else {
+        // Fallback for unit tests with no platform `TextSystem`.
+        let adv = SUB * MONO_ADVANCE;
+        let mut out = Vec::new();
+        let mut x = 0.0f32;
+        let mut byte = 0usize;
+        for g in line.graphemes(true) {
+            let gw = fallback_grapheme_w(g, adv);
+            let next_byte = byte + g.len();
+            if added_ranges.iter().any(|&(s, e)| byte >= s && byte < e) {
+                if let Some((_, last_x1)) = out.last_mut().filter(|(_, x1): &&mut (f32, f32)| (x - *x1).abs() < 0.5) {
+                    *last_x1 = (x + gw).min(max_w);
+                } else {
+                    out.push((x, (x + gw).min(max_w)));
+                }
+            }
+            x += gw;
+            byte = next_byte;
+        }
+        return out;
+    };
+
+    let mut glyphs: Vec<(f32, usize)> = shaped
+        .runs
+        .iter()
+        .flat_map(|r| r.glyphs.iter().map(|g| (f32::from(g.position.x), g.index)))
+        .collect();
+    if glyphs.is_empty() {
+        return vec![];
+    }
+    glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Group glyphs sharing the same visual x (e.g. base glyph + combining diacritic) into columns.
+    let line_w = f32::from(shaped.width()).min(max_w);
+    let mut cols: Vec<(f32, bool)> = Vec::new();
+    let mut k = 0;
+    while k < glyphs.len() {
+        let x0 = glyphs[k].0;
+        let mut marked = false;
+        while k < glyphs.len() && (glyphs[k].0 - x0).abs() < 0.05 {
+            let idx = glyphs[k].1;
+            if added_ranges.iter().any(|&(s, e)| idx >= s && idx < e) {
+                marked = true;
+            }
+            k += 1;
+        }
+        cols.push((x0, marked));
+    }
+
+    let mut spans: Vec<(f32, f32)> = Vec::new();
+    for i in 0..cols.len() {
+        let (x0, marked) = cols[i];
+        if !marked {
+            continue;
+        }
+        let x1 = cols.get(i + 1).map(|(nx, _)| *nx).unwrap_or(line_w).min(max_w);
+        if x1 <= x0 + 0.1 {
+            continue;
+        }
+        if let Some((_, last_x1)) = spans.last_mut().filter(|(_, prev_x1)| (x0 - *prev_x1).abs() <= 1.0) {
+            *last_x1 = x1;
+        } else {
+            spans.push((x0, x1));
+        }
+    }
+    spans
 }
 
 /// A paragraph of the panel's text at 13.5 with 5 points between lines, the pink marker
 /// printed behind Iris's words (`PrintedMarker`) and removals struck in espresso.
 fn paragraph(runs: &[(String, Ink)], color: Rgb8, scale: f32) -> Div {
-    let chars: Vec<(char, Ink)> = runs.iter().flat_map(|(s, k)| s.chars().map(move |c| (c, *k))).collect();
+    let tw = text_w();
     let adv = SUB * MONO_ADVANCE;
-    let columns = (TEXT_W / adv).floor() as usize;
-    let lines = wrap(&chars, columns);
-    let mut para = div().flex().flex_col().gap(z(LINE_GAP)).w(z(TEXT_W));
-    let mut markers = Vec::new();
+    let lines = wrap_runs(runs, tw, subtitle());
+    let mut para = div().flex().flex_col().gap(z(LINE_GAP)).w(z(tw)).overflow_hidden();
+    let mut markers: Vec<(usize, f32, f32)> = Vec::new();
     for (n, line) in lines.iter().enumerate() {
-        let s: String = line.iter().map(|c| c.0).collect();
+        let s: String = line.iter().map(|(g, _)| g.as_str()).collect();
+        let ascii_fast = s.bytes().all(|b| (0x20..=0x7E).contains(&b));
         let mut highlights = Vec::new();
+        let mut added_bytes = Vec::new();
         let mut byte = 0;
         let mut i = 0;
         while i < line.len() {
             let kind = line[i].1;
             let (start_col, start_byte) = (i, byte);
             while i < line.len() && line[i].1 == kind {
-                byte += line[i].0.len_utf8();
+                byte += line[i].0.len();
                 i += 1;
             }
             match kind {
@@ -513,20 +847,35 @@ fn paragraph(runs: &[(String, Ink)], color: Rgb8, scale: f32) -> Div {
                     strikethrough: Some(StrikethroughStyle { thickness: z(1.0), color: Some(col(ink::ESPRESSO).into()) }),
                     ..Default::default()
                 })),
-                Ink::Added => markers.push((n, start_col, i - start_col)),
+                Ink::Added => {
+                    if ascii_fast {
+                        let x0 = start_col as f32 * adv;
+                        let x1 = i as f32 * adv;
+                        markers.push((n, x0, x1));
+                    } else {
+                        added_bytes.push((start_byte, byte));
+                    }
+                }
                 Ink::Plain => {}
+            }
+        }
+        if !added_bytes.is_empty() {
+            for (x0, x1) in shaped_marker_spans(&s, &added_bytes, tw) {
+                markers.push((n, x0, x1));
             }
         }
         // Lines spaced out (`lineSpacing(5)`) sit on whole-point lines in SwiftUI: 17, not 16.2.
         para = para.child(styled(subtitle().line(LINE), color).child(StyledText::new(s).with_highlights(highlights)));
     }
     // The markers go first, behind the words.
-    let mut with_markers = div().relative().w(z(TEXT_W));
-    for (n, c0, len) in markers {
-        let x = c0 as f32 * adv - 1.5;
+    let mut with_markers = div().relative().w(z(tw));
+    for (n, x0, x1) in markers {
+        let x = x0 - 1.5;
         let y = n as f32 * (LINE + LINE_GAP) + 1.0;
-        let (w, h) = (len as f32 * adv + 3.0, LINE - 2.0);
-        with_markers = with_markers.child(at(printed(w, h, &marker_tile(x, y, w, h, scale)), x, y));
+        let (w, h) = ((x1 - x0) + 3.0, LINE - 2.0);
+        if w > 0.5 {
+            with_markers = with_markers.child(at(printed(w, h, &marker_tile(x, y, w, h, scale)), x, y));
+        }
     }
     with_markers.child(para)
 }
@@ -562,19 +911,24 @@ fn plain(s: &str) -> Vec<(String, Ink)> {
 }
 
 fn content(p: &Panel, scale: f32) -> Div {
+    let tw = text_w();
     match &p.phase {
-        Phase::Preparing => div().flex().flex_col().gap(z(8.0))
-            .child(paragraph(&plain(&p.original), hue::I9, scale))
-            .child(div().flex().flex_row().gap(z(6.0)).items_center().child(ink_dots(hue::I11, 4.0)).child(t("Loading the model…", caption(), hue::I11))),
+        Phase::Preparing => {
+            let draft = display_draft(&p.original);
+            div().flex().flex_col().gap(z(8.0))
+                .child(paragraph(&plain(&draft), hue::I9, scale))
+                .child(div().flex().flex_row().gap(z(6.0)).items_center().child(ink_dots(hue::I11, 4.0)).child(t("Loading the model…", caption(), hue::I11)))
+        }
         Phase::Generating(partial) => {
+            let draft = display_draft(&p.original);
             // The draft's height is held while the answer streams in (up to what the paper shows,
             // so a long draft leaves nothing blank to scroll into); once the answer runs past it,
             // the answer so far holds it (as `body_height` says).
-            let held = para_height(&plain(&p.original)).min(MAX_BODY.get());
+            let held = para_height(&plain(&draft)).min(MAX_BODY.get());
             let shown = if partial.is_empty() {
                 // `WaitingText`: breathe gently (1.0 ↔ 0.45 over 0.8 s each way) while waiting
                 // for the first word; still in snapshots and under Reduce Motion.
-                let waiting = paragraph(&plain(&p.original), hue::I9, scale);
+                let waiting = paragraph(&plain(&draft), hue::I9, scale);
                 if let Some(l) = crate::interact::get().filter(|l| l.view.is_some() && !l.reduce_motion && !crate::app::settings().light_mode_active()) {
                     let t = l.pulse_elapsed();
                     let wave = 0.5 + 0.5 * (std::f32::consts::PI * t / 0.8).cos();
@@ -585,38 +939,103 @@ fn content(p: &Panel, scale: f32) -> Div {
             } else {
                 paragraph(&plain(partial), hue::I12, scale)
             };
-            div().w(z(TEXT_W)).min_h(z(held)).child(shown)
+            div().w(z(tw)).min_h(z(held)).child(shown)
         }
         Phase::Done(a) => {
             let mut c = div().flex().flex_col().gap(z(12.0)).child(paragraph(&runs(p), hue::I12, scale));
             if a.translated {
-                let wrote = format!("You wrote: {}", p.original);
-                c = c.child(div().id("you-wrote").role(Role::Label).aria_label(wrote.clone()).w(z(TEXT_W)).font_family(caption().family).text_size(z(11.0)).line_height(z(11.0 * MONO_LINE))
-                    .text_color(col(hue::I10)).child(wrote));
+                let wrote_full = format!("You wrote: {}", p.original);
+                let (lines, truncated) = you_wrote_lines(&p.original);
+                let mut block = div()
+                    .id("you-wrote")
+                    .role(Role::Label)
+                    .aria_label(wrote_full.clone())
+                    .flex()
+                    .flex_col()
+                    .w(z(tw))
+                    .overflow_hidden();
+                for line in lines {
+                    block = block.child(styled(caption(), hue::I10).child(line));
+                }
+                if truncated {
+                    let tip = wrote_full;
+                    block = block.tooltip(move |_, cx| crate::parts::tooltip_view(tip.clone(), cx));
+                }
+                c = c.child(block);
             }
             c
         }
         // The draft in grey, untouched: what went wrong is the red pen at the bottom left.
-        Phase::Failed(_) => paragraph(&plain(&p.original), hue::I9, scale),
+        Phase::Failed(_) => {
+            let draft = display_draft(&p.original);
+            paragraph(&plain(&draft), hue::I9, scale)
+        }
     }
 }
 
 // MARK: - The bottom row
 
-/// Cuts `s` to `room` points of mono text at `size`, ending in "…", as SwiftUI truncates.
-fn cut(s: &str, size: f32, room: f32) -> String {
-    let adv = size * MONO_ADVANCE;
-    // Core Text lets a line overrun its room by a hair (widths land on half points).
-    let fit = ((room + 0.5) / adv).floor().max(1.0) as usize;
-    if s.chars().count() <= fit {
+/// Cuts `s` to `room` points in `ts` on grapheme boundaries, ending in `"…"`.
+fn cut_end(s: &str, ts: Ts, room: f32) -> String {
+    let room = room.max(0.0);
+    if measured_w(ts, s) <= room + 0.5 {
         return s.to_string();
     }
-    let kept: String = s.chars().take(fit - 1).collect();
-    format!("{}…", kept.trim_end())
+    let gs: Vec<&str> = s.graphemes(true).collect();
+    let mut best = String::from("…");
+    for k in 1..=gs.len() {
+        let prefix: String = gs[..k].concat();
+        let cand = format!("{}…", prefix.trim_end());
+        if measured_w(ts, &cand) <= room + 0.5 {
+            best = cand;
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+/// Middle-truncates `s` on grapheme boundaries (`Microsoft…Insiders`) so distinguishing suffixes
+/// stay visible in tight spaces. Falls back to end-truncation if too short for both halves.
+fn cut_middle(s: &str, ts: Ts, room: f32) -> String {
+    let room = room.max(0.0);
+    if measured_w(ts, s) <= room + 0.5 {
+        return s.to_string();
+    }
+    let gs: Vec<&str> = s.graphemes(true).collect();
+    if gs.len() <= 4 {
+        return cut_end(s, ts, room);
+    }
+    let mut best: Option<String> = None;
+    let mut lo = 2usize;
+    let mut hi = gs.len() - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let head = (mid + 1) / 2;
+        let tail = mid - head;
+        if tail == 0 || head + tail >= gs.len() {
+            break;
+        }
+        let left: String = gs[..head].concat();
+        let right: String = gs[gs.len() - tail..].concat();
+        let cand = format!("{}…{}", left.trim_end(), right.trim_start());
+        if measured_w(ts, &cand) <= room + 0.5 {
+            best = Some(cand);
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    best.unwrap_or_else(|| cut_end(s, ts, room))
 }
 
 fn footer(p: &Panel, look: &Look) -> Div {
     let scale = look.scale;
+    let pw = width();
+    let tw = text_w();
     let f = p.footer();
     let answered = p.answer().is_some();
     let working = matches!(p.phase, Phase::Preparing | Phase::Generating(_));
@@ -643,38 +1062,10 @@ fn footer(p: &Panel, look: &Look) -> Div {
         }
     };
 
-    // The note, fixed unless it's a badge.
-    let badge_words = match &f.note {
-        Note::Translated => Some("Translated to English, check it reads right"),
-        Note::BigRewrite => Some("Big rewrite, read it before replacing"),
-        _ => None,
-    };
-    let fixed_note: Option<(Div, f32)> = match &f.note.clone() {
-        Note::Copied => Some(done_note("copied", 20.0, scale)),
-        Note::Retry(r) => {
-            let mut w = r.clone();
-            if let Some(first) = w.get_mut(0..1) {
-                first.make_ascii_lowercase();
-            }
-            Some(done_note(&w, 20.0, scale))
-        }
-        Note::LooksGood => Some(looks_good(scale)),
-        Note::Problem(words) => Some(problem_note(words, scale)),
-        Note::Keys { next_tone, try_again } => {
-            let mut r = div().flex().flex_row().flex_none().gap(z(12.0));
-            let mut w = 0.0;
-            if *next_tone {
-                r = r.child(key_hint(&crate::keys::key("⇥"), "Next tone", scale));
-                w += key_hint_w(&crate::keys::key("⇥"), "Next tone");
-            }
-            if *try_again {
-                r = r.child(key_hint(&crate::keys::command_chip("R"), "Try again", scale));
-                w += key_hint_w(&crate::keys::command_chip("R"), "Try again") + if *next_tone { 12.0 } else { 0.0 };
-            }
-            Some((r, w))
-        }
-        _ => None,
-    };
+    // Tab's hint at the right when a failed check offers no Try again.
+    let hint_w = key_hint_w(&crate::keys::key("⇥"), "Next tone");
+    let hint = f.next_tone && button.is_none();
+    let right_w = button.as_ref().map_or(0.0, |(_, w)| *w) + if hint { hint_w } else { 0.0 };
 
     // The app: "into" (or "nothing to change in") and its name on tape.
     let app = f.app.as_ref().map(|label| {
@@ -690,76 +1081,161 @@ fn footer(p: &Panel, look: &Look) -> Div {
         (lead, name, icon)
     });
 
-    // SwiftUI's HStack: fixed things take their width; the two that can be cut short share
-    // what's left, the less flexible first.
-    let mut children = 0;
-    let mut fixed = 0.0;
-    if let Some((_, w)) = &fixed_note { fixed += w; children += 1; }
-    if let Some((_, w)) = &button { fixed += w; children += 1; }
-    // Tab's hint at the right when a failed check offers no Try again: with it, the row is the
-    // note and the one button, whatever the note's length.
-    let hint_w = key_hint_w(&crate::keys::key("⇥"), "Next tone");
-    let hint = f.next_tone && button.is_none();
-    if hint { fixed += hint_w; children += 1; }
-    children += 1; // the spacer
-    let mut flex: Vec<(usize, f32, f32)> = Vec::new(); // (which, natural, fixed part)
-    if let Some(words) = badge_words {
-        children += 1;
-        flex.push((0, badge_w(words), 16.0));
-    }
-    if let Some((_, name, icon)) = &app {
-        children += 1;
-        // The tape alone beside the button (no "into" before it: the button says what happens).
-        let fixed_part = tape_w(0.0, icon.is_some());
-        flex.push((1, fixed_part + mono_w(name, 10.5, 0.0), fixed_part));
-    }
-    let gaps = 12.0 * (children as f32 - 1.0);
-    // The spacer keeps its 8-point minimum.
-    let mut room = TEXT_W - fixed - gaps - 8.0;
-    let mut given = [0.0f32; 2];
-    let total: f32 = flex.iter().map(|f| f.1).sum();
-    if total <= room {
-        for f in &flex {
-            given[f.0] = f.1;
-        }
-    } else {
-        flex.sort_by(|a, b| (a.1 - a.2).total_cmp(&(b.1 - b.2)));
-        let mut left = flex.len();
-        for f in &flex {
-            let offer = room / left as f32;
-            let take = offer.min(f.1);
-            // A cut name reports the width it shows.
-            let shown = match f.0 {
-                0 => 16.0 + mono_w(&cut(badge_words.unwrap(), 11.0, take - 16.0), 11.0, 0.0),
-                _ => f.2 + mono_w(&cut(app.as_ref().unwrap().1, 10.5, take - f.2), 10.5, 0.0),
+    // The note, fixed unless it's a badge; constrained so long problem/retry notes never push
+    // right-hand actions off the paper or crush the app tape into "…".
+    let badge_words = match &f.note {
+        Note::Translated => Some("Translated to English, check it reads right"),
+        Note::BigRewrite => Some("Big rewrite, read it before replacing"),
+        _ => None,
+    };
+    let mut note_tooltip: Option<String> = None;
+    let fixed_note: Option<(Div, f32)> = match &f.note.clone() {
+        Note::Copied => Some(done_note("copied", 20.0, scale)),
+        Note::Retry(r) => {
+            let mut chars = r.chars();
+            let lower = match chars.next() {
+                Some(first) => format!("{}{}", first.to_lowercase(), chars.as_str()),
+                None => String::new(),
             };
-            given[f.0] = shown.min(take);
-            room -= given[f.0];
-            left -= 1;
+            let reserve_for_app = if app.is_some() && tw >= 440.0 { 112.0 } else { 0.0 };
+            let max_w = (tw - right_w - 20.0 - reserve_for_app).max(120.0);
+            let (e, w, was_cut) = done_note_fit(&lower, 20.0, max_w, scale);
+            if was_cut {
+                note_tooltip = Some(r.clone());
+            }
+            Some((e, w))
         }
+        Note::LooksGood => Some(looks_good(scale)),
+        Note::Problem(words) => {
+            let max_w = (tw - right_w - 20.0).max(120.0);
+            Some(problem_note_fit(words, max_w, scale))
+        }
+        Note::Keys { next_tone, try_again } => {
+            let next_w = key_hint_w(&crate::keys::key("⇥"), "Next tone");
+            let retry_w = key_hint_w(&crate::keys::command_chip("R"), "Try again");
+            let avail = (tw - right_w - 20.0).max(0.0);
+            let show_next = *next_tone && next_w <= avail;
+            let show_retry = *try_again && (retry_w + if show_next { next_w + 12.0 } else { 0.0 }) <= avail;
+            if !show_next && !show_retry {
+                None
+            } else {
+                let mut r = div().flex().flex_row().flex_none().gap(z(12.0));
+                let mut w = 0.0;
+                if show_next {
+                    r = r.child(key_hint(&crate::keys::key("⇥"), "Next tone", scale));
+                    w += next_w;
+                }
+                if show_retry {
+                    r = r.child(key_hint(&crate::keys::command_chip("R"), "Try again", scale));
+                    w += retry_w + if show_next { 12.0 } else { 0.0 };
+                }
+                Some((r, w))
+            }
+        }
+        _ => None,
+    };
+
+    // Priority footer budget: fixed controls first, then keep warning badges readable while
+    // middle-truncating (or hiding if < 4 chars fit) the app tape. Never produces negative widths.
+    let mut fixed = 0.0f32;
+    let mut fixed_count = 1usize; // spacer
+    if let Some((_, w)) = &fixed_note { fixed += w; fixed_count += 1; }
+    if let Some((_, w)) = &button { fixed += w; fixed_count += 1; }
+    if hint { fixed += hint_w; fixed_count += 1; }
+
+    let tape_ts = martian(10.5, 430);
+    let badge_nat = badge_words.map(badge_w);
+    let app_metrics = app.as_ref().map(|(_, name, icon)| {
+        let fixed_part = tape_w(0.0, icon.is_some());
+        let text_nat = measured_w(tape_ts, name);
+        let nat = fixed_part + text_nat;
+        // Minimum readable tape (~4 chars); below this we omit the tape rather than show "…".
+        let min_w = (fixed_part + 28.0).min(nat);
+        (fixed_part, nat, min_w)
+    });
+
+    let mut badge_given: Option<f32> = None;
+    let mut app_given: Option<f32> = None;
+
+    match (badge_nat, app_metrics) {
+        (Some(bn), Some((_, an, amin))) => {
+            let gaps_both = 12.0 * (fixed_count + 1) as f32;
+            let room_both = (tw - fixed - gaps_both - 8.0).max(0.0);
+            if bn + an <= room_both {
+                badge_given = Some(bn);
+                app_given = Some(an);
+            } else if bn + amin <= room_both {
+                // Keep the warning badge 100% untruncated; let the app tape middle-truncate.
+                badge_given = Some(bn);
+                app_given = Some((room_both - bn).min(an));
+            } else if an <= 76.0 && room_both >= 240.0 + an {
+                // Short app name (e.g. "Slack") beside a long Windows badge: keep app intact.
+                app_given = Some(an);
+                badge_given = Some((room_both - an).max(24.0));
+            } else {
+                // Not enough room for a readable tape: omit the tape and reclaim its gap for the badge.
+                let gaps_one = 12.0 * fixed_count as f32;
+                let room_one = (tw - fixed - gaps_one - 8.0).max(0.0);
+                if room_one >= 40.0 {
+                    badge_given = Some(bn.min(room_one));
+                }
+            }
+        }
+        (Some(bn), None) => {
+            let gaps = 12.0 * fixed_count as f32;
+            let room = (tw - fixed - gaps - 8.0).max(0.0);
+            if room >= 40.0 {
+                badge_given = Some(bn.min(room));
+            }
+        }
+        (None, Some((_, an, amin))) => {
+            let gaps = 12.0 * fixed_count as f32;
+            let room = (tw - fixed - gaps - 8.0).max(0.0);
+            if room >= amin {
+                app_given = Some(an.min(room));
+            }
+        }
+        (None, None) => {}
     }
 
-    let mut r = div().flex().flex_row().items_center().gap(z(12.0)).px(z(16.0)).py(z(10.0)).w(z(WIDTH));
+    let mut r = div().flex().flex_row().items_center().gap(z(12.0)).px(z(16.0)).py(z(10.0)).w(z(pw));
     if let Some((e, _)) = fixed_note {
-        r = r.child(div().id("note").role(Role::Label).aria_label(note_words(&f.note)).child(e));
+        let mut el = div().id("note").role(Role::Label).aria_label(note_words(&f.note)).child(e);
+        if let Some(tip) = note_tooltip {
+            el = el.tooltip(move |_, cx| crate::parts::tooltip_view(tip.clone(), cx));
+        }
+        r = r.child(el);
     }
-    if let Some(words) = badge_words {
-        let w = given[0];
+    if let (Some(words), Some(w)) = (badge_words, badge_given) {
+        let shown = cut_end(words, caption(), (w - 16.0).max(8.0));
+        let final_w = (16.0 + measured_w(caption(), &shown)).min(w).max(24.0);
         // Heard whole, as Swift's `Badge` text is, even when the line cuts it.
-        r = r.child(div().id("badge").role(Role::Label).aria_label(words).child(badge(&cut(words, 11.0, w - 16.0), w)));
+        let mut el = div().id("badge").role(Role::Label).aria_label(words).child(badge(&shown, final_w));
+        if shown != words {
+            let tip = words.to_string();
+            el = el.tooltip(move |_, cx| crate::parts::tooltip_view(tip.clone(), cx));
+        }
+        r = r.child(el);
     }
     r = r.child(div().flex_grow_1());
-    if let Some((lead, name, icon)) = app {
+    if let (Some((lead, name, icon)), Some(w)) = (app, app_given) {
         let fixed_part = tape_w(0.0, icon.is_some());
-        let shown = cut(name, 10.5, given[1] - fixed_part);
+        let shown = cut_middle(name, tape_ts, (w - fixed_part).max(8.0));
+        let shown_w = measured_w(tape_ts, &shown);
+        let icon_key = p.app_bundle.as_deref().unwrap_or(name);
         let tape = match &icon {
-            Some((px_, faded)) => tape_label(&shown, Some(px_), *faded, mono_w(&shown, 10.5, 0.0), scale),
-            None => tape_label(&shown, None, false, mono_w(&shown, 10.5, 0.0), scale),
+            Some((px_, faded)) => tape_label_keyed(&shown, icon_key, Some(px_), *faded, shown_w, scale),
+            None => tape_label_keyed(&shown, icon_key, None, false, shown_w, scale),
         };
         // VoiceOver says what the tape means.
         let spoken = if lead == "into" { format!("Replaces your text in {name}") } else { format!("Nothing to change in {name}") };
-        r = r.child(div().flex().flex_row().flex_none().items_center().child(tape)
-            .id("app").role(Role::Label).aria_label(spoken));
+        let mut el = div().flex().flex_row().flex_none().items_center().child(tape)
+            .id("app").role(Role::Label).aria_label(spoken);
+        if shown != name {
+            let tip = name.to_string();
+            el = el.tooltip(move |_, cx| crate::parts::tooltip_view(tip.clone(), cx));
+        }
+        r = r.child(el);
     }
     if hint {
         r = r.child(div().id("next-tone").role(Role::Label).aria_label("Tab for the next tone").child(key_hint(&crate::keys::key("⇥"), "Next tone", scale)));
@@ -882,5 +1358,45 @@ mod tests {
         assert_ne!(k1, body_swap_key(&p, 2));
         p.phase = Phase::Done(Answer::tone(&p.original, "Hi, I've reviewed the PR.", false));
         assert_ne!(k1, body_swap_key(&p, 1));
+    }
+
+    #[test]
+    fn break_ui_edge_cases_hold() {
+        // Grapheme wrapping never bisects a ZWJ emoji straddling the wrap column.
+        let zwj_url = "https://example.com/team/platform-infra/onboarding-checklist-v12/👩🏽‍💻priya-notes";
+        let lines = super::wrap_runs(&[(zwj_url.into(), super::Ink::Plain)], super::text_w(), crate::parts::subtitle());
+        let joined: Vec<String> = lines.iter().map(|l| l.iter().map(|(g, _)| g.as_str()).collect()).collect();
+        assert!(joined.iter().any(|l| l.contains("👩🏽‍💻")), "ZWJ emoji must stay intact on one line: {joined:?}");
+
+        // Pure CJK wraps into multiple lines instead of overflowing on 1 line.
+        let cjk = "明天下午三点半在会议室开会讨论第三季度产品路线图和客户反馈，请通知王秀英、李明、张伟和陈敏准时参加并提前阅读完整设计文档。";
+        let cjk_lines = super::wrap_runs(&[(cjk.into(), super::Ink::Plain)], super::text_w(), crate::parts::subtitle());
+        assert!(cjk_lines.len() >= 2, "CJK line must wrap inside panel width, got {}", cjk_lines.len());
+
+        // Long space-only runs wrap instead of running unbounded past the edge.
+        let spaces = " ".repeat(180);
+        let sp_lines = super::wrap_runs(&[(spaces, super::Ink::Plain)], super::text_w(), crate::parts::subtitle());
+        assert!(sp_lines.len() >= 2, "excessive spaces must wrap");
+
+        // Translated "You wrote:" clamps to at most 3 lines with a trailing ellipsis.
+        let long_cjk = std::iter::repeat_n(cjk, 12).collect::<Vec<_>>().join("\n");
+        let (yw, cut) = super::you_wrote_lines(&long_cjk);
+        assert!(cut && yw.len() == super::MAX_YOU_WROTE_LINES);
+        assert!(yw.last().unwrap().ends_with('…'), "clamped line 3 must end with ellipsis: {:?}", yw.last());
+
+        // Tone fitting keeps 6 overlong custom tones inside text_w.
+        let long_tones = ["Fix", "Customer update", "Executive summary", "Benachrichtigungseinstellungen", "🦊 Casual", "中文回复"];
+        let (fitted, gap) = super::fit_tones(&long_tones, super::text_w());
+        let total: f32 = fitted.iter().map(|l| crate::parts::tone_tab_size(l).0).sum::<f32>() + gap * 5.0;
+        assert!(total <= super::text_w() + 1.0, "fitted tabs overflowed: {total} > {}", super::text_w());
+
+        // Middle-truncation keeps prefix and suffix on grapheme boundaries.
+        let mid = super::cut_middle("Microsoft Visual Studio Code - Insiders", crate::parts::martian(10.5, 430), 100.0);
+        assert!(mid.contains('…') && mid.starts_with("Micro") && mid.ends_with("ders"), "unexpected middle cut: {mid}");
+
+        // Huge captured draft preview is bounded to MAX_DRAFT_GRAPHEMES.
+        let huge = "a".repeat(20_000);
+        let capped = super::display_draft(&huge);
+        assert!(capped.ends_with('…') && capped.len() < 7_000);
     }
 }

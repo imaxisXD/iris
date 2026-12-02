@@ -352,6 +352,8 @@ fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Capt
     // `PanelController.show`: above or below the box as set (the other side when there's no
     // room), or by the pointer; kept on the screen.
     let visible = crate::visible_frame_at(at.0, at.1);
+    crate::panel::set_width(crate::panel::width_for_screen(visible[2] as f32));
+    crate::opening::set_show_flower(visible[2] >= 740.0);
     let ((x, y), below) = crate::opening::screen_place(frame, s.placement == crate::store::Placement::BelowField,
         s.placement == crate::store::Placement::NearPointer, pointer, visible, crate::panel::paper_guess(&captured.text, visible[3] as f32) as f64);
     if below {
@@ -362,8 +364,8 @@ fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Capt
     // the screen's edge never hangs the window off it.
     let [vx, vy, vw, vh] = crate::visible_frame_at(at.0, at.1);
     let (sw, sh) = (crate::opening::SCENE.0 as f64, crate::opening::SCENE.1 as f64);
-    let nx = if vw >= sw { x.clamp(vx, vx + vw - sw) } else { x };
-    let ny = if vh >= sh { y.clamp(vy, vy + vh - sh) } else { y };
+    let nx = if vw >= sw { x.clamp(vx, vx + vw - sw) } else { vx };
+    let ny = if vh >= sh { y.clamp(vy, vy + vh - sh) } else { vy };
     let shift = ((x - nx) as f32, (y - ny) as f32);
     let origin = point(px(nx as f32), px(ny as f32));
     news(&format!("panel open: {} chars from {}", captured.text.chars().count(), captured.app_name.clone().unwrap_or_else(|| "an app".into())));

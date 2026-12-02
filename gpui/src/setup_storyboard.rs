@@ -61,15 +61,16 @@
 //!  *  180ms   THE ONE LIVING BUD sprouts beside the box's bottom-left corner & gazes in
 //!  *  245ms   Tab/Return & Quick Fix keycap hints settle cleanly below
 //!  *
-//!  * ── ACT 4: DONE ("CURTAIN UP, THREE TAPED SCRAPS, BUTTERFLY FLIGHT") ──────────
-//!  *    0ms   Living Plate curtain rises (144 → 300pt) revealing full Ready garden
-//!  *   70ms   Monumental 52pt `ALL ✻ SET` snaps into riso registration
-//!  *  115ms   Scrap 1 (`you wrote`) rises onto plate edge (+30pt → 0)
-//!  *  195ms   Scrap 2 (`find me up here`) rises (+30pt → 0, +80ms wave)
-//!  *  260ms   Scrap 3 (`all set`) rises (+30pt → 0, +65ms wave)
-//!  *  360ms   Orange butterfly lifts off from garden on quadratic Bézier flight path,
-//!  *          leaving a live hand-drawn dotted pen trail behind it (360ms → 1160ms)
-//!  * 1120ms   Pink `BrushRing` draws itself around the menu bar mark as it lands!
+//!  * ── ACT 4: DONE ("CURTAIN UP, ONE TAPED SHEET, THE FLOCK") ────────────────────
+//!  *    0ms   Living Plate curtain rises revealing the full Ready garden
+//!  *   70ms   Monumental `ALL ✻ SET` snaps into riso registration; Iris's pride spring
+//!  *  115ms   The `find me up here` sheet rises onto the plate edge (+30pt → 0):
+//!  *          the menu bar, the keys, and one closing row (Open at login · Done)
+//!  *  180ms+  The flock lifts off (`FLOCK`, staggered to 1.3s): eight butterflies in four
+//!  *          species at three depths (back: small, hazed, soft; mid: sharp; front: big,
+//!  *          translucent, blurred) drift slowly (2.5–3.6s) to the menu bar flower, then
+//!  *          keep circling it on loops of their own for as long as Done is open
+//!  * 2650ms   Pink `BrushRing` draws itself round the flower as the orange monarch arrives first
 //!  * ───────────────────────────────────────────────────────────────────────────── */
 
 use crate::rig::curve;
@@ -144,7 +145,38 @@ pub mod timing {
     pub mod download {
         pub const HEADLINE: f64 = 80.0;         // GETTING / ✻ THE MODEL riso snap
         pub const PROGRESS_ROW: f64 = 140.0;    // progress strip + MAKE IT ✻ YOURS header
-        pub const STUDIO_BASE: f64 = 185.0;     // 3 studio columns start shrinking wave
+        pub const STUDIO_BASE: f64 = 185.0;     // chapter rail & stage enter
+    }
+
+    /* ─────────────────────────────────────────────────────────
+     * MAKE IT ✻ YOURS — INSIDE SETTINGS SHOWCASE STORYBOARD
+     *
+     * 5800ms per chapter × 4 features = 23200ms continuous tour.
+     * Pure visual showcase inside the torn-green `#yours` Iris
+     * Settings window; clicking any chapter or sidebar item jumps
+     * immediately and pauses auto-advance.
+     *
+     *    0ms   outgoing miniature Settings page exits as one unit:
+     *            opacity 1 → 0, dy 0 → -10pt (160ms)
+     *  165ms   incoming Settings page header settles (zero overlap):
+     *            dy +14pt → 0, opacity 0 → 1 (spring 340ms/0.16)
+     *  225ms   visual items stagger in (+55ms per item, dy +8pt → 0)
+     *  400ms   feature visual beat plays:
+     *            01 Tones:     pink MarkerSwipe sweeps Fix; at 2900ms swaps to Friendly
+     *            02 Words:     kept-word rows stagger in; pink "kept" underline draws under Northwind
+     *            03 Apps:      1Password & Terminal BrushCross spring-stamps (1.28 → 1.0)
+     *            04 Shortcuts: drawn ⌃ ⌥ G keycaps press down in staggered chord at 900ms
+     * 5800ms   active pink chapter bar fills → advances smoothly to next feature
+     * ───────────────────────────────────────────────────────── */
+    pub mod yours {
+        pub const CHAPTER_MS: f64 = 5800.0;     // full dwell per feature chapter
+        pub const EXIT_MS: f64 = 160.0;         // outgoing page lift & fade duration
+        pub const ENTER_DELAY_MS: f64 = 165.0;  // incoming starts cleanly after outgoing clears
+        pub const ITEMS_DELAY_MS: f64 = 225.0;  // staggered visual elements begin
+        pub const ITEM_STAGGER_MS: f64 = 55.0;  // delay between consecutive items
+        pub const BEAT_MS: f64 = 400.0;         // feature visual micro-beat trigger
+        pub const TONE_SWAP_MS: f64 = 2900.0;   // Chapter 0 auto-swaps Fix -> Friendly
+        pub const KEY_PRESS_MS: f64 = 900.0;    // Chapter 3 shortcut chord press beat
     }
 
     pub mod try_act {
@@ -157,9 +189,9 @@ pub mod timing {
     pub mod finale {
         pub const HEADLINE: f64 = 70.0;         // monumental 52pt ALL ✻ SET riso snap
         pub const SCRAPS_BASE: f64 = 115.0;     // 3 taped scraps start shrinking wave
-        pub const FLIGHT_START: f64 = 360.0;    // orange butterfly lifts off from garden
-        pub const FLIGHT_END: f64 = 1160.0;     // butterfly lands on menu bar flower mark
-        pub const RING_DRAW: f64 = 1120.0;      // pink BrushRing draws as butterfly lands
+        pub const FLIGHT_START: f64 = 300.0;    // the orange monarch leads the flock off the bloom
+        pub const FLIGHT_END: f64 = 2800.0;     // …and reaches the menu bar flower first (FLOCK[3])
+        pub const RING_DRAW: f64 = 2650.0;      // pink BrushRing draws as the monarch arrives
         pub const RING_DUR: f64 = 420.0;        // duration of pink BrushRing reveal
     }
 }
@@ -172,10 +204,30 @@ pub const RING_SPRING: SpringCfg = SpringCfg { visual_duration: 0.30, bounce: 0.
 pub const SWITCH_SPRING: SpringCfg = SpringCfg { visual_duration: 0.28, bounce: 0.26 };
 pub const STAMP_SPRING: SpringCfg = SpringCfg { visual_duration: 0.24, bounce: 0.34 };
 pub const PLACEMENT_SPRING: SpringCfg = SpringCfg { visual_duration: 0.32, bounce: 0.22 };
+pub const YOURS_STAGE_SPRING: SpringCfg = SpringCfg { visual_duration: 0.34, bounce: 0.16 };
 
 pub const CARD_OFFSET_Y: f32 = 16.0;
+pub const YOURS_ENTER_OFFSET_Y: f32 = 14.0;
+pub const YOURS_EXIT_OFFSET_Y: f32 = -10.0;
+pub const YOURS_ITEM_OFFSET_Y: f32 = 10.0;
 pub const SCRAP_OFFSET_Y: f32 = 30.0;
 pub const MODEL_HOVER_LIFT_Y: f32 = 3.0;
+
+/// Data-driven metadata for one `MAKE IT ✻ YOURS` framed Settings showcase chapter.
+#[derive(Clone, Copy, Debug)]
+pub struct YoursFeatureMeta {
+    pub folio: &'static str,
+    pub rail_title: &'static str,
+    pub compact_title: &'static str,
+    pub cue: &'static str,
+}
+
+pub const YOURS_FEATURES: [YoursFeatureMeta; 4] = [
+    YoursFeatureMeta { folio: "01", rail_title: "Tones", compact_title: "Tones", cue: "Match any voice" },
+    YoursFeatureMeta { folio: "02", rail_title: "Words", compact_title: "Words", cue: "Names stay untouched" },
+    YoursFeatureMeta { folio: "03", rail_title: "Apps", compact_title: "Apps", cue: "Quiet where you want" },
+    YoursFeatureMeta { folio: "04", rail_title: "Shortcuts", compact_title: "Keys", cue: "Your own keys" },
+];
 
 // MARK: - Sampled Output Types (Pure, Reversible, Scrubbable)
 
@@ -260,6 +312,30 @@ pub struct DownloadFrame {
     pub headline: HeadlineSample,
     pub progress_row: EnterSample,
     pub studio_cols: [EnterSample; 3],
+}
+
+/// Complete sampled frame for the `MAKE IT ✻ YOURS` framed Iris Settings showcase during download.
+#[derive(Clone, Copy, Debug)]
+pub struct YoursFrame {
+    pub active_idx: usize,
+    pub prev_idx: Option<usize>,
+    pub exit: EnterSample,
+    pub enter: EnterSample,
+    pub items: [EnterSample; 5],
+    /// Active chapter progress (`0.0..1.0`) driving the filling pink progress line.
+    pub progress: f32,
+    /// Tone index previewed on Chapter 0 (`0 = Fix`, auto-demos `1 = Friendly` at `TONE_SWAP_MS`).
+    pub demo_tone_idx: usize,
+    /// Seconds elapsed in current tone's pink `MarkerSwipe` on Chapter 0.
+    pub demo_tone_swipe: f64,
+    /// Protected-word shield underline progress (`0.0 → 1.0`) on Chapter 1 (`Words`).
+    pub shield_draw: f32,
+    /// Spring stamp scale (`1.28 → 1.0`) for quiet-app `BrushCross` on Chapter 2 (`Apps`).
+    pub quiet_demo_stamp: f32,
+    /// Staggered keycap press state (`0.0 = up`, `1.0 = pressed pink`) on Chapter 3 (`Shortcuts`).
+    pub key_press: [f32; 3],
+    /// True while auto-advancing between features.
+    pub playing: bool,
 }
 
 /// Complete sampled frame for Act 3 (`3-try` Try it).
@@ -555,6 +631,121 @@ pub fn download(act_elapsed: f64, rest: bool) -> DownloadFrame {
     }
 }
 
+/// Pure, scrubbable storyboard sampler for the `MAKE IT ✻ YOURS` framed Iris Settings showcase.
+pub fn yours_tour(
+    tour_elapsed: f64,
+    manual_feature: Option<(usize, Option<usize>, f64)>,
+    manual_tone: Option<(usize, f64)>,
+    rest: bool,
+) -> YoursFrame {
+    use timing::yours as yt;
+    let count = YOURS_FEATURES.len();
+    if rest {
+        let active_idx = manual_feature.map_or(0, |(idx, _, _)| idx % count);
+        let demo_tone_idx = manual_tone.map_or(0, |(ti, _)| ti.min(3));
+        return YoursFrame {
+            active_idx,
+            prev_idx: None,
+            exit: EnterSample { dy: 0.0, opacity: 0.0 },
+            enter: EnterSample::REST,
+            items: [EnterSample::REST; 5],
+            progress: 1.0,
+            demo_tone_idx,
+            demo_tone_swipe: 10.0,
+            shield_draw: 1.0,
+            quiet_demo_stamp: 1.0,
+            key_press: [0.0; 3],
+            playing: false,
+        };
+    }
+
+    let (active_idx, prev_idx, local_ms, progress, playing) = if let Some((idx, prev, since_s)) = manual_feature {
+        let lm = (since_s * 1000.0).max(0.0);
+        let prev_vis = prev.filter(|&p| p != idx % count && lm < yt::EXIT_MS);
+        (idx % count, prev_vis, lm, 1.0f32, false)
+    } else {
+        let total_ms = (tour_elapsed * 1000.0).max(0.0);
+        let step = (total_ms / yt::CHAPTER_MS).floor() as usize;
+        let idx = step % count;
+        let lm = total_ms % yt::CHAPTER_MS;
+        let prev_vis = (step > 0 && lm < yt::EXIT_MS).then(|| (step - 1) % count);
+        let prog = (lm / yt::CHAPTER_MS).clamp(0.0, 1.0) as f32;
+        (idx, prev_vis, lm, prog, true)
+    };
+
+    // Outgoing page lifts & fades cleanly before incoming enters (zero overlap).
+    let exit_p = (local_ms / yt::EXIT_MS).clamp(0.0, 1.0);
+    let exit_dy_e = curve::ease_in(exit_p) as f32;
+    let exit_fade_e = (exit_p as f32).powf(1.15);
+    let exit = EnterSample {
+        dy: YOURS_EXIT_OFFSET_Y * exit_dy_e,
+        opacity: (1.0 - exit_fade_e).clamp(0.0, 1.0),
+    };
+
+    let enter = sample_enter(local_ms, yt::ENTER_DELAY_MS, YOURS_ENTER_OFFSET_Y, YOURS_STAGE_SPRING, false);
+    let mut items = [EnterSample::REST; 5];
+    for (i, slot) in items.iter_mut().enumerate() {
+        let delay = yt::ITEMS_DELAY_MS + i as f64 * yt::ITEM_STAGGER_MS;
+        *slot = sample_enter(local_ms, delay, YOURS_ITEM_OFFSET_Y, YOURS_STAGE_SPRING, false);
+    }
+
+    // Chapter 0 (Tones): live pink MarkerSwipe + auto-swap Fix -> Friendly at TONE_SWAP_MS.
+    let (demo_tone_idx, demo_tone_swipe) = if let Some((ti, since_s)) = manual_tone {
+        (ti.min(3), since_s.max(0.0))
+    } else if playing && local_ms >= yt::TONE_SWAP_MS {
+        (1, ((local_ms - yt::TONE_SWAP_MS) / 1000.0).max(0.0))
+    } else {
+        (0, ((local_ms - yt::BEAT_MS) / 1000.0).max(0.0))
+    };
+
+    // Chapter 1 (Words): smooth underline shield draw under protected term.
+    let shield_draw = if active_idx == 1 {
+        ease_out_at(local_ms, yt::BEAT_MS, 480.0) as f32
+    } else {
+        1.0
+    };
+
+    // Chapter 2 (Apps): spring stamp pop on 1Password's BrushCross at BEAT_MS.
+    let quiet_demo_stamp = if active_idx == 2 && local_ms >= yt::BEAT_MS && local_ms < yt::BEAT_MS + 900.0 {
+        let s = spring_at(local_ms, yt::BEAT_MS, STAMP_SPRING) as f32;
+        (1.28 - 0.28 * s).clamp(0.95, 1.32)
+    } else {
+        1.0
+    };
+
+    // Chapter 3 (Shortcuts): staggered 3-key chord press (`⌃` -> `⌥` -> `G`) down & release!
+    let mut key_press = [0.0f32; 3];
+    if active_idx == 3 {
+        let cycle_ms = (local_ms - yt::KEY_PRESS_MS).rem_euclid(2600.0);
+        if local_ms >= yt::KEY_PRESS_MS && cycle_ms < 1400.0 {
+            for (k, slot) in key_press.iter_mut().enumerate() {
+                let down_at = k as f64 * 120.0;
+                let up_at = 980.0;
+                if cycle_ms >= down_at && cycle_ms < up_at {
+                    *slot = ease_out_at(cycle_ms, down_at, 110.0) as f32;
+                } else if cycle_ms >= up_at {
+                    *slot = (1.0 - ease_out_at(cycle_ms, up_at, 180.0)) as f32;
+                }
+            }
+        }
+    }
+
+    YoursFrame {
+        active_idx,
+        prev_idx,
+        exit,
+        enter,
+        items,
+        progress,
+        demo_tone_idx,
+        demo_tone_swipe,
+        shield_draw,
+        quiet_demo_stamp,
+        key_press,
+        playing,
+    }
+}
+
 pub fn try_act(act_elapsed: f64, live_time: f64, rest: bool) -> TryFrame {
     if rest {
         return TryFrame {
@@ -611,6 +802,1033 @@ pub fn finale(finale_elapsed: f64, rest: bool) -> FinaleFrame {
     }
 }
 
+// MARK: - The Done Flock: butterflies at three depths drift to the menu bar flower and circle it
+
+/// How near the camera one flock butterfly flies. Depth reads through size, focus and haze:
+/// `Back` small, hazed toward the far hill and softly out of focus; `Mid` small and sharp (the
+/// ones your eye follows); `Front` big, translucent and blurred, passing right in front of the lens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlockPlane {
+    Back,
+    Mid,
+    Front,
+}
+
+/// Where one flock butterfly sets off from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FlockStart {
+    /// Offset in points from Iris's foot `(iris_x, plate_h)`: the sky around the bloom, where
+    /// the Done garden's butterflies were circling.
+    Iris(f32, f32),
+    /// Fraction of the stage `(x · w, y · h)`; values outside `0..1` start off the edge.
+    Stage(f32, f32),
+}
+
+/// One butterfly of the Done flock: who it is, where it leaves from, when, and the loop it settles
+/// into around the menu bar flower.
+#[derive(Clone, Copy, Debug)]
+pub struct FlockSpec {
+    pub species: FlySpecies,
+    pub plane: FlockPlane,
+    pub start: FlockStart,
+    /// Lift-off, ms after the finale starts.
+    pub depart_ms: f64,
+    /// How long the drift to the flower takes (slow on purpose: 2.4 – 3.6 s).
+    pub travel_ms: f64,
+    /// Loop radii around the flower, points (scaled down on compact windows).
+    pub rx: f32,
+    pub ry: f32,
+    /// The loop's centre, offset from the flower (front flies loop higher, clear of the words).
+    pub cx: f32,
+    pub cy: f32,
+    /// Seconds per lap; negative goes the other way round.
+    pub lap_s: f64,
+    /// Loop angle (radians) at the moment it arrives; also its rest pose.
+    pub phase: f32,
+    pub flap_ms: f64,
+    /// Drawn wingspan, points.
+    pub size: f32,
+    /// How high the drift arcs above the straight line, points.
+    pub lift: f32,
+}
+
+/// The Done flock, back to front. The orange monarch leads (first away, first to arrive, the
+/// tightest loop: it's the one that "shows you the menu bar"); the rest follow in every species.
+/// `FLOCK_COMPACT` names the five that fly on small windows.
+pub const FLOCK: [FlockSpec; 8] = [
+    // Back: small, hazed, softly out of focus, wide slow loops.
+    FlockSpec { species: FlySpecies::Swallowtail, plane: FlockPlane::Back, start: FlockStart::Iris(-114.0, -150.0), depart_ms: 180.0, travel_ms: 3400.0, rx: 96.0, ry: 32.0, cx: -6.0, cy: -10.0, lap_s: -12.5, phase: 3.6, flap_ms: 230.0, size: 16.0, lift: 30.0 },
+    FlockSpec { species: FlySpecies::White, plane: FlockPlane::Back, start: FlockStart::Stage(0.82, -0.08), depart_ms: 520.0, travel_ms: 3600.0, rx: 78.0, ry: 40.0, cx: 4.0, cy: -4.0, lap_s: 10.8, phase: 5.4, flap_ms: 210.0, size: 14.0, lift: 18.0 },
+    FlockSpec { species: FlySpecies::Rose, plane: FlockPlane::Back, start: FlockStart::Stage(1.06, 0.30), depart_ms: 900.0, travel_ms: 3300.0, rx: 70.0, ry: 24.0, cx: -10.0, cy: 8.0, lap_s: -9.6, phase: 1.2, flap_ms: 220.0, size: 15.0, lift: 26.0 },
+    // Mid: sharp, the ones the eye follows. The monarch leads.
+    FlockSpec { species: FlySpecies::Monarch, plane: FlockPlane::Mid, start: FlockStart::Iris(12.0, -96.0), depart_ms: 300.0, travel_ms: 2500.0, rx: 44.0, ry: 19.0, cx: 0.0, cy: -4.0, lap_s: 6.4, phase: 4.4, flap_ms: 175.0, size: 28.0, lift: 44.0 },
+    FlockSpec { species: FlySpecies::Rose, plane: FlockPlane::Mid, start: FlockStart::Iris(-84.0, -108.0), depart_ms: 640.0, travel_ms: 2800.0, rx: 62.0, ry: 27.0, cx: -4.0, cy: -6.0, lap_s: -7.8, phase: 0.6, flap_ms: 190.0, size: 24.0, lift: 36.0 },
+    FlockSpec { species: FlySpecies::Swallowtail, plane: FlockPlane::Mid, start: FlockStart::Stage(1.08, 0.34), depart_ms: 1050.0, travel_ms: 2900.0, rx: 52.0, ry: 23.0, cx: 2.0, cy: -2.0, lap_s: 8.6, phase: 2.5, flap_ms: 200.0, size: 26.0, lift: 64.0 },
+    // Front: big, translucent, blurred, looping high so they never sit on the words or the buttons.
+    FlockSpec { species: FlySpecies::Monarch, plane: FlockPlane::Front, start: FlockStart::Stage(0.94, -0.16), depart_ms: 760.0, travel_ms: 3200.0, rx: 58.0, ry: 22.0, cx: -22.0, cy: -46.0, lap_s: -11.2, phase: 0.2, flap_ms: 290.0, size: 48.0, lift: 12.0 },
+    FlockSpec { species: FlySpecies::Rose, plane: FlockPlane::Front, start: FlockStart::Iris(70.0, -60.0), depart_ms: 1300.0, travel_ms: 3000.0, rx: 50.0, ry: 18.0, cx: 10.0, cy: -52.0, lap_s: 13.4, phase: 3.3, flap_ms: 320.0, size: 40.0, lift: 30.0 },
+];
+
+/// Indices into `FLOCK` that fly on compact windows (one per depth, every colour, the monarch).
+pub const FLOCK_COMPACT: [usize; 5] = [0, 3, 4, 5, 6];
+
+/// Where one flock butterfly is at one moment, in stage points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlockPose {
+    pub x: f32,
+    pub y: f32,
+    pub heading_idx: usize,
+    pub flap_idx: usize,
+    /// Size multiplier from where it is on its loop: the near (lower) half swings a little bigger.
+    pub depth_scale: f32,
+    /// True once it has reached its loop around the flower.
+    pub arrived: bool,
+}
+
+/// The stage geometry a flock flies across (all in the same points as the overlay it's drawn in).
+#[derive(Clone, Copy, Debug)]
+pub struct FlockStage {
+    pub w: f32,
+    pub h: f32,
+    /// Iris's foot.
+    pub iris: (f32, f32),
+    /// The menu bar flower the flock circles.
+    pub flower: (f32, f32),
+    /// Loop size multiplier (1 on wide windows, smaller on compact ones).
+    pub loop_k: f32,
+}
+
+fn flock_start(spec: &FlockSpec, stage: &FlockStage) -> (f32, f32) {
+    match spec.start {
+        FlockStart::Iris(dx, dy) => (stage.iris.0 + dx, stage.iris.1 + dy),
+        FlockStart::Stage(fx, fy) => (fx * stage.w, fy * stage.h),
+    }
+}
+
+/// The point on the loop at `t` seconds after the finale started. The angle runs the whole time
+/// (also before it arrives), so the drift's end point slides along the loop and lands on it with
+/// the loop's own speed: no kink when it arrives.
+fn flock_loop(spec: &FlockSpec, i: usize, stage: &FlockStage, t: f64, rest: bool) -> ((f32, f32), f32) {
+    let arrive = (spec.depart_ms + spec.travel_ms) / 1000.0;
+    let ang = if rest { spec.phase as f64 } else { spec.phase as f64 + std::f64::consts::TAU * (t - arrive) / spec.lap_s };
+    let k = stage.loop_k;
+    let bob = if rest { 0.0 } else { ((t * 2.3 + i as f64 * 1.7).sin() * 2.2) as f32 };
+    let x = stage.flower.0 + (spec.cx + spec.rx * ang.cos() as f32) * k;
+    let y = stage.flower.1 + (spec.cy + spec.ry * ang.sin() as f32) * k + bob;
+    ((x, y), ang.sin() as f32)
+}
+
+fn flock_point(spec: &FlockSpec, i: usize, stage: &FlockStage, t: f64, rest: bool) -> ((f32, f32), f32, bool) {
+    let (on_loop, z) = flock_loop(spec, i, stage, t, rest);
+    if rest {
+        return (on_loop, z, true);
+    }
+    let start = flock_start(spec, stage);
+    let depart = spec.depart_ms / 1000.0;
+    // A small lazy hover where it waits, frozen at lift-off so the drift starts where it was.
+    let hover = |tt: f64| -> (f32, f32) {
+        let s = tt + i as f64 * 0.9;
+        (((s * 1.3).sin() * 3.0) as f32, ((s * 2.1).sin() * 2.4) as f32)
+    };
+    if t < depart {
+        let h = hover(t);
+        return ((start.0 + h.0, start.1 + h.1), 0.0, false);
+    }
+    let h0 = hover(depart);
+    let from = (start.0 + h0.0, start.1 + h0.1);
+    let u = ((t - depart) * 1000.0 / spec.travel_ms).clamp(0.0, 1.0) as f32;
+    if u >= 1.0 {
+        return (on_loop, z, true);
+    }
+    // Smootherstep: leaves gently, arrives with zero speed relative to the sliding loop point.
+    let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+    let ctrl = ((from.0 + on_loop.0) * 0.5, from.1.min(on_loop.1) - spec.lift);
+    let v = 1.0 - e;
+    let bx = v * v * from.0 + 2.0 * v * e * ctrl.0 + e * e * on_loop.0;
+    let by = v * v * from.1 + 2.0 * v * e * ctrl.1 + e * e * on_loop.1;
+    // A butterfly never flies straight: a soft sideways weave that fades in and out with the drift.
+    let (dx, dy) = (on_loop.0 - from.0, on_loop.1 - from.1);
+    let len = dx.hypot(dy).max(1.0);
+    let (nx, ny) = (-dy / len, dx / len);
+    let weave = (u * std::f32::consts::PI).sin() * 10.0 * (u * 3.0 * std::f32::consts::PI + spec.phase).sin();
+    ((bx + nx * weave, by + ny * weave), z * e, false)
+}
+
+/// Samples one flock butterfly at `finale_elapsed` seconds. Pure in time, so snapshots, scrubbing
+/// and the live window agree; under Reduce Motion each sits still on its loop, wings open.
+pub fn flock_pose(i: usize, stage: &FlockStage, finale_elapsed: f64, rest: bool) -> FlockPose {
+    let spec = &FLOCK[i];
+    let t = finale_elapsed.max(0.0);
+    let ((x, y), z, arrived) = flock_point(spec, i, stage, t, rest);
+    let (vx, vy) = if rest {
+        // Facing along the loop, the way it was going round.
+        let s = if spec.lap_s < 0.0 { -1.0 } else { 1.0 };
+        (-spec.phase.sin() * spec.rx * s, spec.phase.cos() * spec.ry * s)
+    } else {
+        let ((x2, y2), _, _) = flock_point(spec, i, stage, t + 0.05, rest);
+        (x2 - x, y2 - y)
+    };
+    FlockPose {
+        x,
+        y,
+        heading_idx: heading_bucket(vx, vy),
+        flap_idx: flap_frame(t, spec.flap_ms, i as f64 * 0.37, rest),
+        depth_scale: 1.0 + 0.10 * z,
+        arrived,
+    }
+}
+
+// MARK: - The Done gust: Iris lets go of its own petals, all the time Done is open
+
+/// Where the gust blows.
+#[derive(Clone, Copy, Debug)]
+pub struct GustStage {
+    /// The bloom's centre, where every petal leaves from.
+    pub bloom: (f32, f32),
+    /// Petals fade out before this height (the meadow's crest / the paper's edge)…
+    pub ground_y: f32,
+    /// …and before this x while level with the headline (nothing crosses the words)…
+    pub fade_x: f32,
+    /// …the headline and its subtitle end at this height…
+    pub words_bottom: f32,
+    /// …and below them, before this x (the far left of the sky).
+    pub fade_x_low: f32,
+}
+
+/// One petal of the gust at one moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GustPetal {
+    pub x: f32,
+    pub y: f32,
+    pub shape: usize,
+    pub rot_idx: usize,
+    pub size: f32,
+    pub alpha: f32,
+    /// How near the lens it rides (as the flock: back small, hazed and soft; mid sharp; front big
+    /// and blurred). Far petals drift slower, near ones faster, so they never move as one sheet.
+    pub plane: FlockPlane,
+    /// Its width as it tumbles (1 flat to the eye, down to 0.2 edge-on): about half the petals
+    /// turn over and over in the air, the rest glide flat.
+    pub tumble: f32,
+}
+
+/// The first gust: this many petals in the first 0.6 s…
+pub const GUST_BURST: usize = 9;
+/// …then one petal this often (seconds), for as long as Done is open.
+pub const GUST_EVERY: f64 = 0.42;
+/// How long one petal rides the breeze (seconds).
+pub const GUST_LIFE: f64 = 6.0;
+/// When the first petal lets go (with the bloom's pride spring).
+pub const GUST_START: f64 = 0.15;
+/// Reduce Motion and snapshots: the gust as it hangs at this moment, still.
+pub const GUST_REST_AT: f64 = 3.2;
+
+fn gust_spawn(i: usize) -> f64 {
+    if i < GUST_BURST {
+        GUST_START + i as f64 * 0.065
+    } else {
+        GUST_START + GUST_BURST as f64 * 0.065 + (i - GUST_BURST) as f64 * GUST_EVERY
+    }
+}
+
+/// A petal's own dice, the same every time (so scrubbing, snapshots and the live window agree).
+fn gust_dice(i: usize, k: u32) -> f32 {
+    let mut h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (k as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
+    (h % 10_000) as f32 / 10_000.0
+}
+
+/// Every petal in the air `finale_elapsed` seconds into Done. Pure in time; under Reduce Motion
+/// the gust holds still as it was at `GUST_REST_AT`.
+pub fn gust_petals(finale_elapsed: f64, stage: &GustStage, rest: bool) -> Vec<GustPetal> {
+    let t = if rest { GUST_REST_AT } else { finale_elapsed.max(0.0) };
+    let mut out = Vec::new();
+    if t < GUST_START {
+        return out;
+    }
+    // Only the petals that could still be in the air.
+    let steady0 = GUST_START + GUST_BURST as f64 * 0.065;
+    let last = if t < steady0 { ((t - GUST_START) / 0.065).floor() as usize } else { GUST_BURST + ((t - steady0) / GUST_EVERY).floor() as usize };
+    let first = if t - GUST_LIFE < steady0 { 0 } else { GUST_BURST + ((t - GUST_LIFE - steady0) / GUST_EVERY).floor().max(0.0) as usize };
+    for i in first..=last {
+        let s = (t - gust_spawn(i)) as f32;
+        if !(0.0..GUST_LIFE as f32).contains(&s) {
+            continue;
+        }
+        let burst = i < GUST_BURST;
+        let d = |k| gust_dice(i, k);
+        let plane = match d(11) {
+            v if v < 0.26 => FlockPlane::Back,
+            v if v < 0.82 => FlockPlane::Mid,
+            _ => FlockPlane::Front,
+        };
+        // Parallax: far petals cross slower and smaller, near ones faster and bigger.
+        let (depth_speed, depth_size, depth_alpha) = match plane {
+            FlockPlane::Back => (0.6, 0.62, 0.75),
+            FlockPlane::Mid => (1.0, 1.0, 1.0),
+            FlockPlane::Front => (1.35, 1.9, 0.82),
+        };
+        let vx = -if burst { 95.0 + 80.0 * d(1) } else { 55.0 + 55.0 * d(1) } * depth_speed;
+        let vy = -(6.0 + 18.0 * d(2));
+        let g = 4.0 + 6.0 * d(3);
+        let wob = 4.0 + 8.0 * d(4);
+        let fq = 1.1 + 1.0 * d(5);
+        let ph = d(6) * std::f32::consts::TAU;
+        let spin = (d(7) - 0.5) * 400.0;
+        let x0 = stage.bloom.0 + (d(8) - 0.5) * 30.0;
+        let y0 = stage.bloom.1 + (d(9) - 0.5) * 22.0;
+        let x = x0 + vx * s + (s * 0.8 + ph).sin() * 14.0 * s.min(1.0);
+        let y = y0 + vy * s + 0.5 * g * s * s + (s * fq * std::f32::consts::TAU / 2.0 + ph).sin() * wob;
+        let fade_in = (s / 0.25).min(1.0);
+        let fade_age = ((GUST_LIFE as f32 - s) / 0.8).clamp(0.0, 1.0);
+        let fade_ground = ((stage.ground_y - y) / 26.0).clamp(0.0, 1.0);
+        let edge = if y < stage.words_bottom { stage.fade_x } else { stage.fade_x_low };
+        let fade_words = ((x - edge) / 70.0).clamp(0.0, 1.0);
+        let alpha = fade_in * fade_age * fade_ground * fade_words * depth_alpha;
+        if alpha <= 0.01 {
+            continue;
+        }
+        let rot = (ph.to_degrees() + spin * s).rem_euclid(360.0);
+        out.push(GustPetal {
+            x,
+            y,
+            shape: i % 3,
+            rot_idx: ((rot / 30.0).round() as usize) % 12,
+            size: (1.0 + 0.45 * d(10)) * depth_size,
+            alpha,
+            plane,
+            tumble: if d(12) < 0.55 {
+                let rate = 2.0 + 3.5 * d(13);
+                0.2 + 0.8 * (s * rate + d(14) * std::f32::consts::TAU).cos().abs()
+            } else {
+                1.0
+            },
+        });
+    }
+    out
+}
+
+// MARK: - The Meadow Plate 6-Act Sky Diorama Storyboard + Tactile Paper Peel
+
+/// Fine-grained diorama station (splits `Downloading` vs `Loading` so sun, rain cloud, and rose
+/// butterfly choreograph their exact §2.5 beats).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SkyStation {
+    Hello,
+    Allow,
+    Model,
+    Downloading,
+    Loading,
+    TryIt,
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlySpecies {
+    Monarch,
+    Rose,
+    Swallowtail,
+    White,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlyPlane {
+    P2Far,
+    P3Sharp,
+    P4Bokeh,
+}
+
+/// Positioning coordinate space for one butterfly in `SkyFrame`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlyCoord {
+    /// Offset in points from the Iris anchor `(x_i, plate_h)` (used for P3 perches & orbits).
+    FromIris,
+    /// Offset in points horizontally from `x_i`, vertically normalized by `plate_h` (`y = plate_h + pos_y * plate_h`).
+    FromIrisRelY,
+    /// Column-relative band (`x = col_x + pos_x * col_w`, `y = plate_h + pos_y` in pt).
+    ColumnBand,
+    /// Full window-normalized (`x = pos_x * win_w`, `y = pos_y * plate_h`).
+    PlateFrac,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FlyPose {
+    pub active: bool,
+    pub species: FlySpecies,
+    pub plane: FlyPlane,
+    pub coord: FlyCoord,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    /// Heading bucket `0..8` (45° steps around 360°; 0 = upright/north).
+    pub heading_idx: usize,
+    /// Wing flap frame `0..6` (`0` = fully open, `5` = tucked/closed).
+    pub flap_idx: usize,
+    pub alpha: f32,
+    /// Perched with wings folded closed (rain shelter / returning wait).
+    pub wings_closed: bool,
+}
+
+impl FlyPose {
+    pub const INACTIVE: Self = Self {
+        active: false,
+        species: FlySpecies::White,
+        plane: FlyPlane::P2Far,
+        coord: FlyCoord::FromIris,
+        pos_x: 0.0,
+        pos_y: 0.0,
+        heading_idx: 0,
+        flap_idx: 0,
+        alpha: 0.0,
+        wings_closed: false,
+    };
+}
+
+/// Complete diorama facts derived from `Progress(state.facts)` + live interaction signals.
+#[derive(Clone, Copy, Debug)]
+pub struct SkyFacts {
+    pub station: SkyStation,
+    pub prev_station: Option<SkyStation>,
+    pub download_frac: f32,
+    pub download_paused: bool,
+    pub granted: bool,
+    pub stuck: bool,
+    pub returning: bool,
+    pub model_failed: bool,
+    pub loading_failed: bool,
+    pub model_on_disk: bool,
+    pub tried: bool,
+    pub shortcut_taken: bool,
+    /// True while pointer hovers `Start setup` on Welcome (anticipation: petals loosen 0 -> 0.15).
+    pub hover_start_cta: bool,
+    pub hover_cta_elapsed: f64,
+    /// Highest `iris_open` reached in this session so bloom NEVER shrinks backward mid-session.
+    pub session_max_open: f32,
+}
+
+impl SkyFacts {
+    pub fn rest_for(station: SkyStation) -> Self {
+        Self {
+            station,
+            prev_station: None,
+            download_frac: if station == SkyStation::Downloading { 0.37 } else { 0.0 },
+            download_paused: false,
+            granted: false,
+            stuck: false,
+            returning: false,
+            model_failed: false,
+            loading_failed: false,
+            model_on_disk: matches!(station, SkyStation::TryIt | SkyStation::Done),
+            tried: station == SkyStation::Done,
+            shortcut_taken: false,
+            hover_start_cta: false,
+            hover_cta_elapsed: 10.0,
+            session_max_open: 0.0,
+        }
+    }
+}
+
+/// Pure sampled diorama state for all 5 depth planes on the Living Plate.
+#[derive(Clone, Copy, Debug)]
+pub struct SkyFrame {
+    /// `0.0` = sun centre on hill crest, `1.0` = zenith (Done ripple centre).
+    pub sun_rise: f32,
+    /// Act beam strength `0..1` before ambient 13s breathing.
+    pub beams: f32,
+    /// True on Welcome: beams fan up-right from the low rising sun.
+    pub beams_rising: bool,
+    /// `0..1` rain streaks opacity.
+    pub rain: f32,
+    /// `0..1` Bayer rain cloud opacity (0.5 foreshadow on Model, 1.0 full on Download).
+    pub rain_cloud_alpha: f32,
+    /// Horizontal offset in points for the rain cloud (drifts off-left on Loading).
+    pub rain_cloud_x: f32,
+    /// Direct bloom openness `0..1` driving `RigClock.bloom_open`.
+    pub iris_open: f32,
+    /// Pride scale pop (`1.0` normally, `1.06` spring peak on Done at 70ms).
+    pub iris_pride_scale: f32,
+    /// Up to 5 simultaneous butterflies across P2 / P3 / P4.
+    pub flies: [FlyPose; 5],
+    /// Elapsed seconds since grant 5-petal burst started (`None` when inactive).
+    pub petals_burst: Option<f64>,
+    /// One-shot per-plane vertical "dolly exhale" breath in points (`[P0, P1, P2, P3, P4]`).
+    pub dolly: [f32; 5],
+}
+
+/// Rest-pose `(sun_rise, beams, beams_rising, rain, rain_cloud_alpha, iris_open)` per station.
+fn rest_sky_base(f: &SkyFacts) -> (f32, f32, bool, f32, f32, f32) {
+    match f.station {
+        SkyStation::Hello => (0.15, 0.35, true, 0.0, 0.0, 0.0),
+        SkyStation::Allow => {
+            if f.returning {
+                (0.35, 0.25, false, 0.0, 0.0, 0.70)
+            } else {
+                (0.35, 0.45, false, 0.0, 0.0, 0.0)
+            }
+        }
+        SkyStation::Model => (0.50, 0.50, false, 0.0, 0.50, 0.70),
+        SkyStation::Downloading => {
+            let open = (0.70 + 0.25 * f.download_frac.clamp(0.0, 1.0)).clamp(0.70, 0.95);
+            let rain = if f.download_paused { 0.0 } else { 1.0 };
+            (0.50, 0.15, false, rain, 1.0, open)
+        }
+        SkyStation::Loading => {
+            let sun = if f.loading_failed { 0.50 } else { 0.75 };
+            let beams = if f.loading_failed { 0.35 } else { 0.70 };
+            (sun, beams, false, 0.0, 0.0, 0.95)
+        }
+        SkyStation::TryIt => (0.85, 0.40, false, 0.0, 0.0, 0.95),
+        SkyStation::Done => (1.0, 0.75, false, 0.0, 0.0, 1.0),
+    }
+}
+
+/// Converts a velocity vector `(vx, vy)` into an 8-way heading bucket (`0..8`, 0 = north/up, clockwise).
+pub fn heading_bucket(vx: f32, vy: f32) -> usize {
+    if vx.hypot(vy) < 1e-4 {
+        return 0;
+    }
+    // angle 0 = up (-y), clockwise positive
+    let deg = vx.atan2(-vy).to_degrees().rem_euclid(360.0);
+    (((deg + 22.5) / 45.0).floor() as usize) % 8
+}
+
+/// Discrete 6-frame wing flap index (`0` = wide open, `4` = nearly shut; `5` reserved for folded perch).
+fn flap_frame(t: f64, period_ms: f64, phase: f64, rest: bool) -> usize {
+    if rest {
+        return 0;
+    }
+    let u = ((t * 1000.0 + phase * period_ms) / period_ms).rem_euclid(1.0);
+    let tri = 1.0 - (2.0 * u - 1.0).abs(); // 0 -> 1 -> 0
+    (tri * 4.49).floor().clamp(0.0, 4.0) as usize
+}
+
+/// Pure, scrubbable, reversible Meadow Plate sampler covering every act, grant beat, and edge state
+/// in `/tmp/iris-sky-diorama-spec.md` §2.5.
+/// - `act_elapsed`: seconds since entering `facts.station`.
+/// - `sub_elapsed`: seconds since grant trigger (on Allow), pause/resume toggle, or fixed trigger.
+/// - `live_t`: continuous ambient clock (ignored when `rest == true`).
+pub fn sky(facts: &SkyFacts, act_elapsed: f64, sub_elapsed: Option<f64>, live_t: f64, rest: bool) -> SkyFrame {
+    let (target_sun, target_beams, beams_rising, target_rain, target_rc_alpha, mut base_open) = rest_sky_base(facts);
+
+    // Enforce session monotonicity: iris_open never decreases within a session (Returning starts at 0.70).
+    if !facts.returning && facts.station != SkyStation::Hello {
+        base_open = base_open.max(facts.session_max_open);
+    }
+
+    let t = act_elapsed.max(0.0);
+    let t_ms = t * 1000.0;
+
+    // 1. Sun rise & beam transitions via PLATE_SPRING from previous station.
+    let (prev_sun, prev_beams) = match facts.prev_station {
+        Some(prev) if prev != facts.station => {
+            let mut pf = *facts;
+            pf.station = prev;
+            let (ps, pb, _, _, _, _) = rest_sky_base(&pf);
+            (ps, pb)
+        }
+        _ => (target_sun, target_beams),
+    };
+    let plate_s = if rest {
+        1.0
+    } else {
+        spring_at(t_ms, 0.0, PLATE_SPRING).clamp(0.0, 1.06) as f32
+    };
+    let mut sun_rise = (prev_sun + (target_sun - prev_sun) * plate_s).clamp(0.0, 1.04);
+    let mut beams = (prev_beams + (target_beams - prev_beams) * plate_s).clamp(0.0, 1.0);
+
+    // Welcome beam fade-in (290ms -> +900ms ease-out).
+    if !rest && facts.station == SkyStation::Hello {
+        let bf = ease_out_at(t_ms, 290.0, 900.0) as f32;
+        beams = target_beams * bf;
+    }
+
+    // 2. Rain & rain cloud choreography.
+    let mut rain = target_rain;
+    let mut rain_cloud_alpha = target_rc_alpha;
+    let mut rain_cloud_x = 0.0f32;
+    if !rest {
+        match facts.station {
+            SkyStation::Model => {
+                // 180ms: rain cloud fades in to 0.50 foreshadowing.
+                rain_cloud_alpha = 0.50 * ease_out_at(t_ms, 180.0, 420.0) as f32;
+            }
+            SkyStation::Downloading => {
+                // 0..600ms: cloud swells to full; 120ms: rain streaks 0 -> 1 (or 1 -> 0 over 500ms if paused).
+                rain_cloud_alpha = (0.50 + 0.50 * ease_out_at(t_ms, 0.0, 600.0) as f32).clamp(0.0, 1.0);
+                if facts.download_paused {
+                    let sub = sub_elapsed.unwrap_or(1.0);
+                    rain = (1.0 - curve::ease_out((sub / 0.5).clamp(0.0, 1.0))) as f32;
+                } else {
+                    rain = ease_out_at(t_ms, 120.0, 380.0) as f32;
+                }
+            }
+            SkyStation::Loading => {
+                if !facts.loading_failed {
+                    // 0..500ms rain stops; 0..2400ms rain cloud drifts off left; 250ms sun & beams lift.
+                    let came_from_dl = facts.prev_station == Some(SkyStation::Downloading);
+                    if came_from_dl {
+                        rain = (1.0 - ease_out_at(t_ms, 0.0, 500.0)) as f32;
+                        let drift = curve::ease_in_out((t / 2.4).clamp(0.0, 1.0)) as f32;
+                        rain_cloud_alpha = (1.0 - drift).clamp(0.0, 1.0);
+                        rain_cloud_x = -drift * 420.0;
+                    }
+                    let lift = ease_out_at(t_ms, 250.0, 620.0) as f32;
+                    sun_rise = 0.50 + (0.75 - 0.50) * lift;
+                    beams = 0.15 + (0.70 - 0.15) * lift;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Iris bloom openness + CTA hover anticipation + Grant bloom + Done pride spring.
+    let mut iris_open = base_open;
+    let mut iris_pride_scale = 1.0f32;
+    let mut petals_burst: Option<f64> = None;
+    let mut dolly = [0.0f32; 5];
+
+    if facts.station == SkyStation::Hello && !rest {
+        // Hovering `Start setup` loosens petal tips 0 -> 0.15 via SWITCH_SPRING, back on leave!
+        let s = spring_at(facts.hover_cta_elapsed * 1000.0, 0.0, SWITCH_SPRING).clamp(0.0, 1.0) as f32;
+        iris_open = if facts.hover_start_cta {
+            0.15 * s
+        } else {
+            0.15 * (1.0 - s)
+        };
+    }
+
+    if facts.station == SkyStation::Loading && !rest && facts.prev_station == Some(SkyStation::Model) {
+        // Model already on disk (skipped download): spring 0.70 -> 0.95 smoothly.
+        let s = spring_at(t_ms, 60.0, SpringCfg { visual_duration: 0.48, bounce: 0.16 }).clamp(0.0, 1.0) as f32;
+        iris_open = 0.70 + 0.25 * s;
+    }
+
+    if facts.station == SkyStation::Done && !rest {
+        // 70ms: 1.06 pride scale spring peak!
+        let dt = (t - 0.07).max(0.0);
+        if dt > 0.0 && dt < 0.7 {
+            iris_pride_scale = 1.0 + 0.06 * curve::bump(dt, 0.46) as f32;
+        }
+    }
+
+    // ★ GRANT choreography on Allow!
+    let grant_ge = if facts.station == SkyStation::Allow && facts.granted {
+        sub_elapsed
+    } else {
+        None
+    };
+    if let Some(ge) = grant_ge {
+        let gm = ge * 1000.0;
+        if rest {
+            // Reduce Motion grant cut: jump cleanly to Model rest pose!
+            sun_rise = 0.50;
+            beams = 0.50;
+            iris_open = 0.70;
+        } else {
+            let start_open = if facts.returning { 0.70 } else { 0.0 };
+            let open_s = spring_at(gm, 60.0, SpringCfg { visual_duration: 0.52, bounce: 0.18 }).clamp(0.0, 1.04) as f32;
+            iris_open = (start_open + (0.70 - start_open) * open_s).clamp(0.0, 0.76);
+            // 60ms beams 0.45 -> 0.85 surge (300ms), settle to 0.60 by 1200ms
+            let surge_up = ease_out_at(gm, 60.0, 300.0) as f32;
+            let settle = ease_out_at(gm, 360.0, 840.0) as f32;
+            beams = 0.45 + 0.40 * surge_up - 0.25 * settle;
+            // 120ms: 5-petal burst!
+            if gm >= 120.0 && gm < 1600.0 {
+                petals_burst = Some((gm - 120.0) / 1000.0);
+            }
+            // 200ms: DOLLY "exhale" (P1 -1pt, P2 +1.5pt, P4 -4pt y, spring back over 700ms)
+            if gm >= 200.0 && gm < 950.0 {
+                let d_env = curve::bump((gm - 200.0) / 1000.0, 0.70) as f32;
+                dolly = [0.0, -1.0 * d_env, 1.5 * d_env, 0.0, -4.0 * d_env];
+            }
+        }
+    }
+
+    // 4. Per-act butterfly choreography (§2.3 & §2.5).
+    let mut flies = [FlyPose::INACTIVE; 5];
+    let lt = if rest { 0.0 } else { live_t };
+    let two_pi = std::f64::consts::TAU;
+
+    match facts.station {
+        SkyStation::Hello => {
+            // Far white butterfly: distant peek at (-210, -0.62P); graceful gliding wave every 9.5s live.
+            let (px, py, vx, vy, alpha) = if rest {
+                (-210.0, -0.62, 1.0, -0.2, 0.85)
+            } else {
+                let ph = (lt / 9.5).rem_euclid(1.0);
+                let u = (ph * two_pi).sin();
+                let x = -210.0 + (u * 58.0) as f32;
+                let y = -0.62 - (ph * two_pi * 2.0).sin() as f32 * 0.10;
+                let dx = (ph * two_pi).cos() as f32;
+                let dy = -(ph * two_pi * 2.0).cos() as f32 * 0.35;
+                (x, y, dx, dy, 0.85)
+            };
+            flies[0] = FlyPose {
+                active: true,
+                species: FlySpecies::White,
+                plane: FlyPlane::P2Far,
+                coord: FlyCoord::FromIrisRelY,
+                pos_x: px,
+                pos_y: py,
+                heading_idx: if rest { 1 } else { heading_bucket(vx, vy) },
+                flap_idx: flap_frame(lt, 200.0, 0.1, rest),
+                alpha,
+                wings_closed: false,
+            };
+        }
+        SkyStation::Allow => {
+            if let Some(ge) = grant_ge {
+                let gm = ge * 1000.0;
+                if rest {
+                    // Cut to Model rest pose under Reduce Motion
+                    flies[0] = FlyPose {
+                        active: true,
+                        species: FlySpecies::Monarch,
+                        plane: FlyPlane::P3Sharp,
+                        coord: FlyCoord::FromIris,
+                        pos_x: 14.0,
+                        pos_y: -86.0,
+                        heading_idx: 7,
+                        flap_idx: 0,
+                        alpha: 1.0,
+                        wings_closed: false,
+                    };
+                } else {
+                    // White startles off (340-700ms) to far edge (unless returning, which had monarch).
+                    if !facts.returning && gm < 740.0 {
+                        let flee = ease_out_at(gm, 340.0, 360.0) as f32;
+                        flies[1] = FlyPose {
+                            active: true,
+                            species: FlySpecies::White,
+                            plane: FlyPlane::P2Far,
+                            coord: FlyCoord::FromIrisRelY,
+                            pos_x: -46.0 - flee * 220.0,
+                            pos_y: -0.55 - flee * 0.28,
+                            heading_idx: 6,
+                            flap_idx: flap_frame(lt, 150.0, 0.2, false),
+                            alpha: (1.0 - flee).clamp(0.0, 1.0),
+                            wings_closed: false,
+                        };
+                    }
+                    // Monarch arrives at 340ms on quadratic Bézier, lands at (+14, -86) by 900ms!
+                    if gm >= 340.0 || facts.returning {
+                        let u = if facts.returning {
+                            ease_out_at(gm, 200.0, 480.0) as f32
+                        } else {
+                            ease_out_at(gm, 340.0, 560.0) as f32
+                        };
+                        let (sx, sy) = if facts.returning { (-18.0, -40.0) } else { (140.0, -165.0) };
+                        let (cx, cy) = if facts.returning { (22.0, -98.0) } else { (72.0, -135.0) };
+                        let (ex, ey) = (14.0, -86.0);
+                        let v = 1.0 - u;
+                        let mx = v * v * sx + 2.0 * v * u * cx + u * u * ex;
+                        let my = v * v * sy + 2.0 * v * u * cy + u * u * ey;
+                        let vx = 2.0 * v * (cx - sx) + 2.0 * u * (ex - cx);
+                        let vy = 2.0 * v * (cy - sy) + 2.0 * u * (ey - cy);
+                        flies[0] = FlyPose {
+                            active: true,
+                            species: FlySpecies::Monarch,
+                            plane: FlyPlane::P3Sharp,
+                            coord: FlyCoord::FromIris,
+                            pos_x: mx,
+                            pos_y: my,
+                            heading_idx: if u > 0.96 { 7 } else { heading_bucket(vx, vy) },
+                            flap_idx: if u > 0.96 { 0 } else { flap_frame(lt, 200.0, 0.0, false) },
+                            alpha: (u * 3.0).clamp(0.0, 1.0),
+                            wings_closed: false,
+                        };
+                    }
+                }
+            } else if facts.returning {
+                // Returning: monarch perched on leaf, wings closed and waiting.
+                flies[0] = FlyPose {
+                    active: true,
+                    species: FlySpecies::Monarch,
+                    plane: FlyPlane::P3Sharp,
+                    coord: FlyCoord::FromIris,
+                    pos_x: -18.0,
+                    pos_y: -40.0,
+                    heading_idx: 1,
+                    flap_idx: 5,
+                    alpha: 1.0,
+                    wings_closed: true,
+                };
+            } else if facts.stuck {
+                // Stuck: white butterfly holds STILL on the bud (nothing celebrates until trust lands!).
+                flies[0] = FlyPose {
+                    active: true,
+                    species: FlySpecies::White,
+                    plane: FlyPlane::P2Far,
+                    coord: FlyCoord::FromIris,
+                    pos_x: -12.0,
+                    pos_y: -62.0,
+                    heading_idx: 1,
+                    flap_idx: 0,
+                    alpha: 0.92,
+                    wings_closed: false,
+                };
+            } else {
+                // Curious white circling bud smoothly every 8.0s at r = 46pt (rest at (-46, -0.55P)).
+                let (px, py, h_idx) = if rest {
+                    (-46.0, -0.55, 1)
+                } else {
+                    let intro = ease_out_at(t_ms, 205.0, 480.0) as f32;
+                    let ang = lt * two_pi / 8.0;
+                    let x = (-46.0 * ang.cos() as f32) * intro + -95.0 * (1.0 - intro);
+                    let y = -0.55 + (ang.sin() as f32) * 0.13;
+                    let vx = (46.0 * ang.sin()) as f32;
+                    let vy = (18.0 * ang.cos()) as f32;
+                    (x, y, heading_bucket(vx, vy))
+                };
+                flies[0] = FlyPose {
+                    active: true,
+                    species: FlySpecies::White,
+                    plane: FlyPlane::P2Far,
+                    coord: FlyCoord::FromIrisRelY,
+                    pos_x: px,
+                    pos_y: py,
+                    heading_idx: h_idx,
+                    flap_idx: flap_frame(lt, 195.0, 0.3, rest),
+                    alpha: 0.90,
+                    wings_closed: false,
+                };
+            }
+        }
+        SkyStation::Model => {
+            // Orange Monarch gently hovers & bobs in open sky upper-left of bloom with lively wing beats;
+            // far white loops smoothly across upper-mid open sky.
+            let (mx, my, mh) = if rest {
+                (-64.0, -102.0, 1)
+            } else {
+                let a = lt * two_pi / 7.5;
+                let b = lt * two_pi / 4.2;
+                let x = -64.0 + (a.sin() * 18.0) as f32;
+                let y = -102.0 + (b.cos() * 10.0) as f32;
+                let vx = (a.cos() * 18.0) as f32;
+                let vy = (-b.sin() * 10.0) as f32;
+                (x, y, heading_bucket(vx, vy))
+            };
+            flies[0] = FlyPose {
+                active: true,
+                species: FlySpecies::Monarch,
+                plane: FlyPlane::P3Sharp,
+                coord: FlyCoord::FromIris,
+                pos_x: mx,
+                pos_y: my,
+                heading_idx: mh,
+                flap_idx: flap_frame(lt, 210.0, 0.15, rest),
+                alpha: 1.0,
+                wings_closed: false,
+            };
+            let (wx, wy, wh) = if rest {
+                (-236.0, -0.58, 1)
+            } else {
+                let ang = lt * two_pi / 9.5;
+                (-236.0 + (ang.cos() * 36.0) as f32, -0.58 + (ang.sin() * 0.11) as f32, heading_bucket((-ang.sin()) as f32, ang.cos() as f32))
+            };
+            flies[1] = FlyPose {
+                active: true,
+                species: FlySpecies::White,
+                plane: FlyPlane::P2Far,
+                coord: FlyCoord::FromIrisRelY,
+                pos_x: wx,
+                pos_y: wy,
+                heading_idx: wh,
+                flap_idx: flap_frame(lt, 195.0, 0.5, rest),
+                alpha: 0.82,
+                wings_closed: false,
+            };
+        }
+        SkyStation::Downloading => {
+            // Orange Monarch flutters playfully in open sky left of Iris while rain falls (clear of bloom at all widths!).
+            let (mx, my, mh) = if rest {
+                (-82.0, -96.0, 1)
+            } else {
+                let a = lt * two_pi / 6.8;
+                let b = lt * two_pi / 3.9;
+                let x = -82.0 + (a.sin() * 20.0) as f32;
+                let y = -96.0 + (b.cos() * 11.0) as f32;
+                let vx = (a.cos() * 20.0) as f32;
+                let vy = (-b.sin() * 11.0) as f32;
+                (x, y, heading_bucket(vx, vy))
+            };
+            flies[0] = FlyPose {
+                active: true,
+                species: FlySpecies::Monarch,
+                plane: FlyPlane::P3Sharp,
+                coord: FlyCoord::FromIris,
+                pos_x: mx,
+                pos_y: my,
+                heading_idx: mh,
+                flap_idx: flap_frame(lt, 195.0, 0.0, rest),
+                alpha: 1.0,
+                wings_closed: false,
+            };
+        }
+        SkyStation::Loading => {
+            // Rain stops: monarch dances smoothly right of bloom (+68, -118); rose arrives & glides left (-84, -96)!
+            let m_out = if rest { 1.0 } else { ease_out_at(t_ms, 260.0, 520.0) as f32 };
+            let (mx, my, mh) = if rest {
+                (68.0, -118.0, 7)
+            } else {
+                let ang = lt * two_pi / 7.2;
+                let x = -56.0 + (68.0 - (-56.0)) * m_out + (ang.sin() * 18.0) as f32 * m_out;
+                let y = -88.0 + (-118.0 - (-88.0)) * m_out + (ang.cos() * 11.0) as f32 * m_out;
+                let vx = (ang.cos() * 18.0) as f32 + (1.0 - m_out) * 80.0;
+                let vy = (-ang.sin() * 11.0) as f32;
+                (x, y, heading_bucket(vx, vy))
+            };
+            flies[0] = FlyPose {
+                active: true,
+                species: FlySpecies::Monarch,
+                plane: FlyPlane::P3Sharp,
+                coord: FlyCoord::FromIris,
+                pos_x: mx,
+                pos_y: my,
+                heading_idx: mh,
+                flap_idx: flap_frame(lt, 190.0, 0.1, rest),
+                alpha: 1.0,
+                wings_closed: false,
+            };
+            if !facts.loading_failed {
+                let r_in = if rest { 1.0 } else { ease_out_at(t_ms, 420.0, 620.0) as f32 };
+                if r_in > 0.01 {
+                    let ang = lt * two_pi / 6.4;
+                    let rx = -84.0 + (1.0 - r_in) * 160.0 + if rest { 0.0 } else { (ang.cos() * 18.0) as f32 };
+                    let ry = -96.0 - (1.0 - r_in) * 56.0 + if rest { 0.0 } else { (ang.sin() * 11.0) as f32 };
+                    flies[1] = FlyPose {
+                        active: true,
+                        species: FlySpecies::Rose,
+                        plane: FlyPlane::P3Sharp,
+                        coord: FlyCoord::FromIris,
+                        pos_x: rx,
+                        pos_y: ry,
+                        heading_idx: if rest { 1 } else { heading_bucket((-ang.sin()) as f32, ang.cos() as f32) },
+                        flap_idx: flap_frame(lt, 180.0, 0.4, rest),
+                        alpha: r_in,
+                        wings_closed: false,
+                    };
+                }
+            }
+        }
+        SkyStation::TryIt => {
+            // Escort: monarch and rose glide gracefully along the low sky band with lively wing beats!
+            let m_bob = if rest { 0.0 } else { ((lt * two_pi / 5.4).sin() * 12.0) as f32 };
+            let m_dx = if rest { 0.0 } else { ((lt * two_pi / 8.5).cos() * 0.06) as f32 };
+            let m_vx = if rest { 1.0 } else { -((lt * two_pi / 8.5).sin()) as f32 };
+            let m_vy = if rest { 0.0 } else { ((lt * two_pi / 5.4).cos()) as f32 * 0.6 };
+            flies[0] = FlyPose {
+                active: true,
+                species: FlySpecies::Monarch,
+                plane: FlyPlane::P3Sharp,
+                coord: FlyCoord::ColumnBand,
+                pos_x: 0.54 + m_dx,
+                pos_y: -40.0 + m_bob,
+                heading_idx: if rest { 2 } else { heading_bucket(m_vx, m_vy) },
+                flap_idx: flap_frame(lt, 195.0, 0.2, rest),
+                alpha: 1.0,
+                wings_closed: false,
+            };
+            let r_bob = if rest { 0.0 } else { ((lt * two_pi / 4.6 + 1.2).sin() * 12.0) as f32 };
+            let r_dx = if rest { 0.0 } else { ((lt * two_pi / 7.0).sin() * 0.06) as f32 };
+            let r_vx = if rest { -1.0 } else { ((lt * two_pi / 7.0).cos()) as f32 };
+            let r_vy = if rest { 0.0 } else { ((lt * two_pi / 4.6 + 1.2).cos()) as f32 * 0.6 };
+            flies[1] = FlyPose {
+                active: true,
+                species: FlySpecies::Rose,
+                plane: FlyPlane::P3Sharp,
+                coord: FlyCoord::ColumnBand,
+                pos_x: 0.72 + r_dx,
+                pos_y: -30.0 + r_bob,
+                heading_idx: if rest { 6 } else { heading_bucket(r_vx, r_vy) },
+                flap_idx: flap_frame(lt, 175.0, 0.6, rest),
+                alpha: 1.0,
+                wings_closed: false,
+            };
+            // ★ FIXED beat: swallowtail + white enter from right edge at 140ms!
+            if facts.tried {
+                let ft = sub_elapsed.unwrap_or(1.0) * 1000.0;
+                let arrive = if rest { 1.0 } else { ease_out_at(ft, 140.0, 520.0) as f32 };
+                if arrive > 0.01 {
+                    flies[2] = FlyPose {
+                        active: true,
+                        species: FlySpecies::Swallowtail,
+                        plane: FlyPlane::P3Sharp,
+                        coord: FlyCoord::ColumnBand,
+                        pos_x: 0.84 + (1.0 - arrive) * 0.20,
+                        pos_y: -44.0,
+                        heading_idx: 6,
+                        flap_idx: flap_frame(lt, 210.0, 0.0, rest),
+                        alpha: arrive,
+                        wings_closed: false,
+                    };
+                    flies[3] = FlyPose {
+                        active: true,
+                        species: FlySpecies::White,
+                        plane: FlyPlane::P3Sharp,
+                        coord: FlyCoord::ColumnBand,
+                        pos_x: 0.64 + (1.0 - arrive) * 0.28,
+                        pos_y: -48.0,
+                        heading_idx: 7,
+                        flap_idx: flap_frame(lt, 230.0, 0.5, rest),
+                        alpha: arrive,
+                        wings_closed: false,
+                    };
+                }
+            }
+        }
+        SkyStation::Done => {
+            // No sky butterflies of its own: the Done flock (`FLOCK`, drawn by `setup::act_done`)
+            // lifts off from the sky round the bloom and flies to the menu bar flower, so the
+            // garden's butterflies are the ones you watch leave (one flock, never two).
+        }
+    }
+
+    SkyFrame {
+        sun_rise,
+        beams,
+        beams_rising,
+        rain,
+        rain_cloud_alpha,
+        rain_cloud_x,
+        iris_open: iris_open.clamp(0.0, 1.0),
+        iris_pride_scale,
+        flies,
+        petals_burst,
+        dolly,
+    }
+}
+
+/// Soumya-inspired tactile torn-paper peel reveal across the Living Plate on act transition / replay.
+/// Completely inactive (`progress >= 1.0`) at rest and under Reduce Motion / `--snap`.
+#[derive(Clone, Copy, Debug)]
+pub struct PeelFrame {
+    pub active: bool,
+    /// `0.0` (peel starts at top-left) .. `1.0` (completely peeled off bottom-right).
+    pub progress: f32,
+    /// Width of the curled paper slip lip in points (swells early, tapers cleanly to 0 at exit).
+    pub curl_width: f32,
+    pub shadow_alpha: f32,
+}
+
+pub const PEEL_DURATION_SECS: f64 = 0.46;
+
+pub fn peel(act_elapsed: f64, has_prev_station: bool, rest: bool) -> PeelFrame {
+    if rest || !has_prev_station || act_elapsed < 0.0 || act_elapsed >= PEEL_DURATION_SECS {
+        return PeelFrame { active: false, progress: 1.0, curl_width: 0.0, shadow_alpha: 0.0 };
+    }
+    let u = (act_elapsed / PEEL_DURATION_SECS).clamp(0.0, 1.0);
+    let p = curve::ease_out(u) as f32;
+    let envelope = (u * std::f64::consts::PI).sin() as f32;
+    PeelFrame {
+        active: true,
+        progress: p,
+        curl_width: 24.0 * (0.35 + 0.65 * envelope),
+        shadow_alpha: 0.22 * envelope,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,15 +1864,243 @@ mod tests {
 
     #[test]
     fn finale_ring_triggers_right_as_butterfly_lands() {
-        let mid = finale(0.75, false);
+        let mid = finale(1.5, false);
         assert!(mid.butterfly_airborne);
         assert!(!mid.butterfly_landed);
         assert!(mid.flight_t > 0.2 && mid.flight_t < 0.8);
         assert_eq!(mid.ring_p, 0.0);
 
-        let landed = finale(1.8, false);
+        let landed = finale(3.4, false);
         assert!(landed.butterfly_landed);
         assert_eq!(landed.flight_t, 1.0);
         assert_eq!(landed.ring_p, 1.0);
+    }
+
+    fn stage() -> FlockStage {
+        FlockStage { w: 960.0, h: 560.0, iris: (790.0, 288.0), flower: (430.0, 350.0), loop_k: 1.0 }
+    }
+
+    #[test]
+    fn the_monarch_leads_the_flock_and_the_ring_waits_for_it() {
+        let lead = &FLOCK[3];
+        assert_eq!(lead.species, FlySpecies::Monarch);
+        assert_eq!(lead.depart_ms, timing::finale::FLIGHT_START);
+        assert_eq!(lead.depart_ms + lead.travel_ms, timing::finale::FLIGHT_END);
+        for (i, f) in FLOCK.iter().enumerate() {
+            if i != 3 {
+                assert!(f.depart_ms + f.travel_ms > timing::finale::FLIGHT_END, "{i} arrives before the monarch");
+            }
+            // Slow on purpose: nobody darts.
+            assert!(f.travel_ms >= 2400.0, "{i} flies too fast");
+        }
+        assert!(timing::finale::RING_DRAW < timing::finale::FLIGHT_END);
+    }
+
+    #[test]
+    fn the_flock_has_every_colour_at_every_depth() {
+        for plane in [FlockPlane::Back, FlockPlane::Mid, FlockPlane::Front] {
+            assert!(FLOCK.iter().any(|f| f.plane == plane));
+        }
+        for sp in [FlySpecies::Monarch, FlySpecies::Rose, FlySpecies::Swallowtail, FlySpecies::White] {
+            assert!(FLOCK.iter().any(|f| f.species == sp));
+        }
+        // Depth reads through size: every back fly smaller than every mid fly, every mid than every front.
+        let max_of = |p| FLOCK.iter().filter(|f| f.plane == p).map(|f| f.size).fold(0.0f32, f32::max);
+        let min_of = |p| FLOCK.iter().filter(|f| f.plane == p).map(|f| f.size).fold(f32::MAX, f32::min);
+        assert!(max_of(FlockPlane::Back) < min_of(FlockPlane::Mid));
+        assert!(max_of(FlockPlane::Mid) < min_of(FlockPlane::Front));
+        let compact: Vec<_> = FLOCK_COMPACT.iter().map(|&i| FLOCK[i].plane).collect();
+        assert!(compact.contains(&FlockPlane::Back) && compact.contains(&FlockPlane::Front));
+    }
+
+    #[test]
+    fn the_flock_drifts_in_then_circles_the_flower_without_a_jump() {
+        let st = stage();
+        for i in 0..FLOCK.len() {
+            let f = &FLOCK[i];
+            let arrive = (f.depart_ms + f.travel_ms) / 1000.0;
+            let before = flock_pose(i, &st, arrive - 0.004, false);
+            let after = flock_pose(i, &st, arrive + 0.004, false);
+            assert!(!before.arrived && after.arrived);
+            assert!((before.x - after.x).hypot(before.y - after.y) < 3.0, "{i} jumps as it arrives");
+            // Circling: within its loop round the flower, and still moving seconds later.
+            let a = flock_pose(i, &st, arrive + 3.0, false);
+            let b = flock_pose(i, &st, arrive + 4.0, false);
+            let reach = f.cx.abs().max(f.cy.abs()) + f.rx.max(f.ry) + 4.0;
+            assert!((a.x - st.flower.0).hypot(a.y - st.flower.1) <= reach, "{i} strays from the flower");
+            assert!((a.x - b.x).hypot(a.y - b.y) > 4.0, "{i} stopped circling");
+            // Sampling every frame of the drift never teleports.
+            let mut prev = flock_pose(i, &st, 0.0, false);
+            let mut t = 0.0;
+            while t < arrive + 1.0 {
+                t += 1.0 / 60.0;
+                let p = flock_pose(i, &st, t, false);
+                assert!((p.x - prev.x).hypot(p.y - prev.y) < 14.0, "{i} teleports at {t:.2}s");
+                prev = p;
+            }
+        }
+    }
+
+    fn gust_stage() -> GustStage {
+        GustStage { bloom: (830.0, 200.0), ground_y: 300.0, fade_x: 560.0, words_bottom: 214.0, fade_x_low: 160.0 }
+    }
+
+    #[test]
+    fn the_gust_never_stops_and_never_crowds() {
+        let st = gust_stage();
+        assert!(gust_petals(0.05, &st, false).is_empty());
+        for t in [1.0, 5.0, 30.0, 600.0, 3600.0] {
+            let p = gust_petals(t, &st, false);
+            assert!(!p.is_empty(), "no petals at {t}s");
+            assert!(p.len() <= 20, "{} petals at {t}s", p.len());
+        }
+    }
+
+    #[test]
+    fn gust_petals_stay_off_the_words_and_the_paper() {
+        let st = gust_stage();
+        let mut t = 0.0;
+        while t < 20.0 {
+            for p in gust_petals(t, &st, false) {
+                let edge = if p.y < st.words_bottom { st.fade_x } else { st.fade_x_low };
+                assert!(p.x > edge, "a petal over the words at {t:.2}s");
+                assert!(p.y < st.ground_y, "a petal on the paper at {t:.2}s");
+            }
+            t += 1.0 / 30.0;
+        }
+    }
+
+    #[test]
+    fn gust_petals_ride_at_every_depth_and_some_tumble() {
+        let st = gust_stage();
+        let mut planes = std::collections::HashSet::new();
+        let (mut tumbling, mut flat) = (0, 0);
+        let mut t = 1.0;
+        while t < 60.0 {
+            for p in gust_petals(t, &st, false) {
+                planes.insert(format!("{:?}", p.plane));
+                if p.tumble < 0.999 { tumbling += 1 } else { flat += 1 }
+            }
+            t += 0.5;
+        }
+        assert_eq!(planes.len(), 3, "{planes:?}");
+        assert!(tumbling > 0 && flat > 0);
+    }
+
+    #[test]
+    fn gust_petals_drift_without_jumping_and_rest_still() {
+        let st = gust_stage();
+        let a = gust_petals(4.0, &st, false);
+        let b = gust_petals(4.0 + 1.0 / 60.0, &st, false);
+        for p in &a {
+            let near = b.iter().map(|q| (q.x - p.x).hypot(q.y - p.y)).fold(f32::MAX, f32::min);
+            assert!(near < 8.0, "a petal jumped {near}pt in one frame");
+        }
+        assert_eq!(gust_petals(0.0, &st, true), gust_petals(99.0, &st, true));
+        assert!(!gust_petals(0.0, &st, true).is_empty());
+    }
+
+    #[test]
+    fn the_flock_rests_still_on_its_loops() {
+        let st = stage();
+        for i in 0..FLOCK.len() {
+            let a = flock_pose(i, &st, 0.0, true);
+            let b = flock_pose(i, &st, 37.0, true);
+            assert_eq!(a, b);
+            assert!(a.arrived);
+            assert_eq!(a.flap_idx, 0);
+        }
+    }
+
+    #[test]
+    fn sky_storyboard_matches_all_rest_poses_and_edge_states() {
+        let h = sky(&SkyFacts::rest_for(SkyStation::Hello), 10.0, None, 0.0, true);
+        assert!((h.sun_rise - 0.15).abs() < 1e-4);
+        assert!(h.beams_rising);
+        assert_eq!(h.iris_open, 0.0);
+        assert_eq!(h.flies.iter().filter(|f| f.active).count(), 1);
+        assert_eq!(h.flies[0].species, FlySpecies::White);
+
+        // Allow stuck holds white butterfly still on bud with zero bloom
+        let mut stuck = SkyFacts::rest_for(SkyStation::Allow);
+        stuck.stuck = true;
+        let a_stuck = sky(&stuck, 10.0, None, 0.0, true);
+        assert_eq!(a_stuck.iris_open, 0.0);
+        assert_eq!(a_stuck.flies[0].species, FlySpecies::White);
+
+        // Allow returning starts open at 0.70 with monarch wings-closed
+        let mut ret = SkyFacts::rest_for(SkyStation::Allow);
+        ret.returning = true;
+        let a_ret = sky(&ret, 10.0, None, 0.0, true);
+        assert!((a_ret.iris_open - 0.70).abs() < 1e-4);
+        assert_eq!(a_ret.flies[0].species, FlySpecies::Monarch);
+        assert!(a_ret.flies[0].wings_closed);
+
+        // Download opens flower with fraction f and keeps monarch actively hovering clear of bloom
+        let mut dl = SkyFacts::rest_for(SkyStation::Downloading);
+        dl.download_frac = 0.40;
+        let s_dl = sky(&dl, 10.0, None, 0.0, true);
+        assert!((s_dl.iris_open - 0.80).abs() < 1e-4);
+        assert_eq!(s_dl.rain, 1.0);
+        assert_eq!(s_dl.rain_cloud_alpha, 1.0);
+        assert!(!s_dl.flies[0].wings_closed);
+        let s_dl_a = sky(&dl, 2.0, None, 1.0, false);
+        let s_dl_b = sky(&dl, 3.0, None, 2.0, false);
+        assert!((s_dl_a.flies[0].pos_x - s_dl_b.flies[0].pos_x).abs() > 1.0);
+
+        // Loading has monarch + rose and 0.95 open
+        let s_load = sky(&SkyFacts::rest_for(SkyStation::Loading), 10.0, None, 0.0, true);
+        assert!((s_load.iris_open - 0.95).abs() < 1e-4);
+        assert_eq!(s_load.flies.iter().filter(|f| f.active).count(), 2);
+
+        // Done has full 1.0 bloom, 1.0 sun_rise, 3 sharp orbits + 1 bokeh rose
+        let s_done = sky(&SkyFacts::rest_for(SkyStation::Done), 10.0, None, 0.0, true);
+        assert_eq!(s_done.sun_rise, 1.0);
+        assert_eq!(s_done.iris_open, 1.0);
+        // The Done garden's butterflies are the flock (`FLOCK`), drawn over the page, not the sky.
+        assert_eq!(s_done.flies.iter().filter(|f| f.active).count(), 0);
+
+        // Peel is strictly inactive at rest
+        assert!(!peel(0.15, true, true).active);
+        assert!(peel(0.15, true, false).active);
+        assert!(!peel(0.60, true, false).active);
+    }
+
+    #[test]
+    fn yours_tour_cycles_features_and_holds_rest() {
+        let r = yours_tour(9.0, None, None, true);
+        assert_eq!(r.active_idx, 0);
+        assert!(!r.playing);
+        assert_eq!(r.progress, 1.0);
+        assert!(r.prev_idx.is_none());
+
+        // Auto-advances through all 4 chapters cleanly every 5.8s
+        let c0 = yours_tour(1.2, None, None, false);
+        assert_eq!(c0.active_idx, 0);
+        assert_eq!(c0.demo_tone_idx, 0);
+        assert!(c0.playing);
+
+        let c0_swap = yours_tour(3.3, None, None, false);
+        assert_eq!(c0_swap.active_idx, 0);
+        assert_eq!(c0_swap.demo_tone_idx, 1);
+
+        let mid_tx = yours_tour(5.87, None, None, false);
+        assert_eq!(mid_tx.active_idx, 1);
+        assert_eq!(mid_tx.prev_idx, Some(0));
+        assert!(mid_tx.exit.opacity > 0.0 && mid_tx.exit.opacity < 1.0);
+
+        let c1 = yours_tour(7.2, None, None, false);
+        assert_eq!(c1.active_idx, 1);
+        assert!(c1.shield_draw > 0.9);
+
+        let c3 = yours_tour(18.7, None, None, false);
+        assert_eq!(c3.active_idx, 3);
+        assert!(c3.key_press[0] > 0.5);
+
+        // Manual click jumps immediately & pauses auto-advance
+        let man = yours_tour(1.0, Some((2, Some(0), 0.08)), None, false);
+        assert_eq!(man.active_idx, 2);
+        assert_eq!(man.prev_idx, Some(0));
+        assert!(!man.playing);
     }
 }

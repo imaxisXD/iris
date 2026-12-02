@@ -351,6 +351,13 @@ pub struct SetupLive {
     allow_granted_at: Option<Instant>,
     shown_step: Option<Option<Step>>,
     shown_station: Option<Station>,
+    shown_sky_station: Option<crate::setup_storyboard::SkyStation>,
+    prev_sky_station: Option<crate::setup_storyboard::SkyStation>,
+    hover_start_cta: bool,
+    hover_cta_at: Instant,
+    session_max_open: f32,
+    download_paused: bool,
+    download_pause_at: Option<Instant>,
     // Living Plate height spring & act choreography:
     plate_from: f32,
     plate_current: f32,
@@ -367,11 +374,17 @@ pub struct SetupLive {
     // Model specimen rack hover/pick storyboard:
     hovered_model: Option<usize>,
     model_pick_at: Instant,
-    // Make-It-Yours interactive springs:
+    // Make-It-Yours interactive springs + feature-highlight tour:
     stamped_at: [Option<Instant>; 5],
     place_from: f32,
     place_target: f32,
     place_at: Option<Instant>,
+    yours_tour_at: Instant,
+    yours_manual_idx: Option<usize>,
+    yours_prev_idx: Option<usize>,
+    yours_switch_at: Instant,
+    yours_tone: Option<(usize, Instant)>,
+    yours_place_pinned: bool,
     // Done finale:
     finale_at: Option<Instant>,
     scroll: ScrollHandle,
@@ -452,6 +465,13 @@ impl SetupLive {
             allow_granted_at: None,
             shown_step: None,
             shown_station: None,
+            shown_sky_station: None,
+            prev_sky_station: None,
+            hover_start_cta: false,
+            hover_cta_at: now,
+            session_max_open: 0.0,
+            download_paused: false,
+            download_pause_at: None,
             plate_from: setup::target_plate_h(if intro_done { Station::Allow } else { Station::Hello }, setup::HEIGHT),
             plate_current: setup::target_plate_h(if intro_done { Station::Allow } else { Station::Hello }, setup::HEIGHT),
             act_changed_at: now,
@@ -468,6 +488,12 @@ impl SetupLive {
             place_from: init_place,
             place_target: init_place,
             place_at: None,
+            yours_tour_at: now,
+            yours_manual_idx: None,
+            yours_prev_idx: None,
+            yours_switch_at: now,
+            yours_tone: None,
+            yours_place_pinned: false,
             finale_at: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -556,11 +582,28 @@ impl SetupLive {
         (self.place_from + (self.place_target - self.place_from) * s).clamp(-0.08, 1.08)
     }
 
+    fn current_yours_idx(&self) -> usize {
+        let count = crate::setup_storyboard::YOURS_FEATURES.len();
+        if let Some(idx) = self.yours_manual_idx {
+            return idx % count;
+        }
+        let ch_ms = crate::setup_storyboard::timing::yours::CHAPTER_MS;
+        let step = ((self.yours_tour_at.elapsed().as_secs_f64() * 1000.0) / ch_ms).floor() as usize;
+        step % count
+    }
+
     fn act(&mut self, a: Act, window: &mut Window, cx: &mut Context<Self>) {
         news(&format!("setup: pressed {a:?}"));
         match a {
             Act::FinishIntro => {
                 self.intro_done = true;
+                self.hover_start_cta = false;
+            }
+            Act::HoverStartCta(entered) => {
+                if self.hover_start_cta != entered {
+                    self.hover_start_cta = entered;
+                    self.hover_cta_at = Instant::now();
+                }
             }
             Act::PokeFlower => {
                 let can_burst = self.burst_at.is_none_or(|t0| t0.elapsed() >= Duration::from_millis(1200));
@@ -582,6 +625,8 @@ impl SetupLive {
             }
             Act::Relaunch => relaunch(cx),
             Act::Download | Act::TryAgain => {
+                self.download_paused = false;
+                self.download_pause_at = None;
                 PRETEND_NO_MODEL.set(false);
                 crate::update_watch::check_before_setup_download(cx, |_| brain::load(true));
             }
@@ -609,14 +654,51 @@ impl SetupLive {
                 }
             }
             Act::ReplayAct => {
+                self.prev_sky_station = self.shown_sky_station;
                 self.act_changed_at = Instant::now();
                 self.demo_at = Instant::now();
                 self.model_pick_at = Instant::now();
+                self.yours_tour_at = Instant::now();
+                self.yours_manual_idx = None;
+                self.yours_prev_idx = None;
+                self.yours_tone = None;
                 if self.shown_station == Some(Station::Done) {
                     self.finale_at = Some(Instant::now());
                 }
             }
+            Act::PickYoursFeature(idx) => {
+                let count = crate::setup_storyboard::YOURS_FEATURES.len();
+                let next = idx % count;
+                let prev = self.current_yours_idx();
+                self.yours_prev_idx = (prev != next).then_some(prev);
+                self.yours_manual_idx = Some(next);
+                self.yours_switch_at = Instant::now();
+            }
+            Act::ToggleYoursTour => {
+                let cur = self.current_yours_idx();
+                if self.yours_manual_idx.is_some() {
+                    // Resume auto-tour cleanly from the currently visible feature!
+                    let ch_ms = crate::setup_storyboard::timing::yours::CHAPTER_MS;
+                    let offset = Duration::from_secs_f64((cur as f64 * ch_ms) / 1000.0);
+                    self.yours_tour_at = Instant::now().checked_sub(offset).unwrap_or_else(Instant::now);
+                    self.yours_manual_idx = None;
+                    self.yours_prev_idx = None;
+                } else {
+                    self.yours_manual_idx = Some(cur);
+                    self.yours_prev_idx = None;
+                    self.yours_switch_at = Instant::now()
+                        .checked_sub(Duration::from_secs(2))
+                        .unwrap_or_else(Instant::now);
+                }
+            }
+            Act::PickYoursTone(ti) => {
+                self.yours_manual_idx = Some(0);
+                self.yours_prev_idx = None;
+                self.yours_tone = Some((ti.min(3), Instant::now()));
+            }
             Act::ToggleQuietApp(bundle, name, idx) => {
+                self.yours_manual_idx = Some(1);
+                self.yours_prev_idx = None;
                 let mut turned_off = false;
                 crate::app::change(|s| {
                     if let Some(pos) = s.excluded_apps.iter().position(|a| a.bundle_id == bundle) {
@@ -631,6 +713,8 @@ impl SetupLive {
                 }
             }
             Act::AddKeptWord => {
+                self.yours_manual_idx = Some(2);
+                self.yours_prev_idx = None;
                 let word = self.word_field.read(cx).trimmed().to_string();
                 if !word.is_empty() && !crate::app::settings().glossary.contains(&word) {
                     crate::app::change(|s| s.glossary.push(word));
@@ -638,9 +722,14 @@ impl SetupLive {
                 crate::text_field::clear(&self.word_field, cx);
             }
             Act::RemoveKeptWord(word) => {
+                self.yours_manual_idx = Some(2);
+                self.yours_prev_idx = None;
                 crate::app::change(|s| s.glossary.retain(|w| w != &word));
             }
             Act::SetPlacement(pl) => {
+                self.yours_manual_idx = Some(3);
+                self.yours_prev_idx = None;
+                self.yours_place_pinned = true;
                 let cur = self.current_placement_pos();
                 self.place_from = cur;
                 self.place_target = if pl == Placement::AboveField { 0.0 } else { 1.0 };
@@ -706,6 +795,7 @@ impl SetupLive {
                 }
             }
         }
+        let light_mode = s.light_mode_active();
         SetupState {
             id: "live",
             facts: self.facts(cx),
@@ -737,7 +827,18 @@ impl SetupLive {
                 glossary: s.glossary,
                 placement: s.placement,
                 word_field: Some(crate::text_field::Field::of(&self.word_field, window, cx)),
+                yours_elapsed: self.yours_tour_at.elapsed().as_secs_f64(),
+                yours_manual: self.yours_manual_idx.map(|idx| (idx, self.yours_prev_idx, self.yours_switch_at.elapsed().as_secs_f64())),
+                yours_tone: self.yours_tone.map(|(ti, t0)| (ti, t0.elapsed().as_secs_f64())),
+                yours_place_pinned: self.yours_place_pinned,
                 rest_pose,
+                prev_sky_station: self.prev_sky_station,
+                hover_start_cta: self.hover_start_cta,
+                hover_cta_elapsed: self.hover_cta_at.elapsed().as_secs_f64(),
+                session_max_open: self.session_max_open,
+                download_paused: self.download_paused,
+                download_pause_elapsed: self.download_pause_at.map(|t0| t0.elapsed().as_secs_f64()),
+                light_mode,
             }),
         }
     }
@@ -793,14 +894,21 @@ impl Render for SetupLive {
         }
         self.shown_step = Some(step);
 
-        // Living Plate spring height + Done finale timestamp on station transition!
+        // Living Plate spring height + Meadow Plate station tracking + Done finale timestamp!
         let st = setup::station_of(&state);
+        let sky_st = setup::sky_station_of(&state);
         let target_h = setup::target_plate_h(st, desk_h);
         let rest_pose = self.reduce_motion || crate::driven::on();
-        if let Some(prev) = self.shown_station {
-            if prev != st {
+        if let Some(prev_sky) = self.shown_sky_station {
+            if prev_sky != sky_st {
+                self.prev_sky_station = Some(prev_sky);
                 self.plate_from = self.plate_current;
                 self.act_changed_at = Instant::now();
+                if st == Station::Downloading && self.shown_station != Some(Station::Downloading) {
+                    self.yours_tour_at = Instant::now();
+                    self.yours_manual_idx = None;
+                    self.yours_prev_idx = None;
+                }
                 if st == Station::Done {
                     self.finale_at = Some(Instant::now());
                 }
@@ -812,7 +920,29 @@ impl Render for SetupLive {
                 self.finale_at = Some(Instant::now());
             }
         }
+        // Hold Chapter 03 (`Words I keep`) automatically while the user is typing in the word field!
+        if st == Station::Downloading && self.word_field.read(cx).focus_handle().is_focused(window) {
+            self.yours_manual_idx = Some(2);
+            self.yours_prev_idx = None;
+        }
         self.shown_station = Some(st);
+        self.shown_sky_station = Some(sky_st);
+
+        // Track monotonic session max bloom openness (`iris_open` never decreases within a session).
+        let open_now = match sky_st {
+            crate::setup_storyboard::SkyStation::Hello => 0.0,
+            crate::setup_storyboard::SkyStation::Allow => if self.allow_granted_at.is_some() || Progress(state.facts).is_returning() { 0.70 } else { 0.0 },
+            crate::setup_storyboard::SkyStation::Model => 0.70,
+            crate::setup_storyboard::SkyStation::Downloading => match state.facts.activity {
+                Activity::Downloading(f) => (0.70 + 0.25 * f as f32).clamp(0.70, 0.95),
+                _ => 0.70,
+            },
+            crate::setup_storyboard::SkyStation::Loading | crate::setup_storyboard::SkyStation::TryIt => 0.95,
+            crate::setup_storyboard::SkyStation::Done => 1.0,
+        };
+        if open_now > self.session_max_open {
+            self.session_max_open = open_now;
+        }
 
         let plate_cfg = crate::setup_storyboard::PLATE_SPRING;
         let plate_anim = !rest_pose && self.act_changed_at.elapsed() < Duration::from_millis(620);
@@ -851,10 +981,22 @@ impl Render for SetupLive {
             live.hovered_model = self.hovered_model;
             live.model_pick_elapsed = self.model_pick_at.elapsed().as_secs_f64();
             live.finale_elapsed = self.finale_at.map(|t0| t0.elapsed().as_secs_f64());
+            live.prev_sky_station = self.prev_sky_station;
+            live.hover_start_cta = self.hover_start_cta;
+            live.hover_cta_elapsed = self.hover_cta_at.elapsed().as_secs_f64();
+            live.session_max_open = self.session_max_open;
         }
 
-        // Drive 60fps animation frames only during active storyboards / springs / bursts / swipes / finale!
+        // Drive 60fps animation frames only during active storyboards / springs / bursts / swipes / peel / finale!
         let act_story_live = !rest_pose && self.act_changed_at.elapsed() < Duration::from_millis(1450);
+        let sky_transition_live = !rest_pose
+            && self.prev_sky_station.is_some()
+            && self.act_changed_at.elapsed()
+                < Duration::from_millis(if sky_st == crate::setup_storyboard::SkyStation::Loading { 2450 } else { 1500 });
+        let fly_arrival_live = !rest_pose
+            && matches!(sky_st, crate::setup_storyboard::SkyStation::Loading | crate::setup_storyboard::SkyStation::TryIt)
+            && self.act_changed_at.elapsed() < Duration::from_millis(1650);
+        let cta_hover_live = !rest_pose && st == Station::Hello && self.hover_cta_at.elapsed() < Duration::from_millis(480);
         let burst_live = !rest_pose && self.burst_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(1180));
         let demo_swipe_live = !rest_pose && st == Station::Hello && self.demo_at.elapsed() < Duration::from_millis(750);
         let model_pick_live = !rest_pose && st == Station::Model && self.model_pick_at.elapsed() < Duration::from_millis(750);
@@ -862,9 +1004,14 @@ impl Render for SetupLive {
         let grant_live = !rest_pose && self.allow_granted_at.is_some();
         let stamp_live = !rest_pose && self.stamped_at.iter().any(|t| t.is_some_and(|t0| t0.elapsed() < Duration::from_millis(420)));
         let place_live = !rest_pose && self.place_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(450));
-        let finale_live = !rest_pose && st == Station::Done && self.finale_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(1750));
+        // The Done flock (`setup_storyboard::FLOCK`) keeps circling the menu bar flower for as long
+        // as Done is open, so frames run the whole time (never under Reduce Motion: it rests still).
+        let finale_live = !rest_pose && st == Station::Done && self.finale_at.is_some();
         if plate_anim
             || act_story_live
+            || sky_transition_live
+            || fly_arrival_live
+            || cta_hover_live
             || gaze_active
             || burst_live
             || demo_swipe_live

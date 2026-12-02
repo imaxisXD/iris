@@ -97,9 +97,11 @@ fn chevron(turn: f32) -> Pen {
     p
 }
 
-/// `Dropdown`: Oat Press printed keycap trigger; a click opens Iris's own printed `MenuList`
-/// (`menu_panel`) under it with the current choice in Caveat Brush over a pink marker. Hover or
-/// open deepens the oat plate and reveals a pink off-register lip; pressed snaps back in register.
+/// `Dropdown`: a value in a field, so it wears the text field's grey well (`WellField`), with
+/// pink only on the small printed cap that holds its chevron; a click opens Iris's own printed
+/// `MenuList` (`menu_panel`) under it with the current choice in Caveat Brush over a pink marker.
+/// Hover or open deepens the well and slides the cap's pink further off register; pressed snaps
+/// it back into register.
 pub fn menu(options: Vec<String>, selected: usize, icon: Option<&Img>, w: f32, pick: impl Fn(usize, &mut App) + 'static) -> AnyElement {
     let id = format!("dropdown-{}", options.join("|"));
     menu_id(&id, options, selected, icon, w, pick)
@@ -133,7 +135,9 @@ pub fn menu_id(id: &str, options: Vec<String>, selected: usize, icon: Option<&Im
     name(el, Role::ComboBox, &label).into_any_element()
 }
 
-/// Draws the Same-Drum Pink dropdown trigger face (used by live `menu_id` and static `--scene dropdowns`).
+/// Draws the dropdown's trigger (used by live `menu_id` and static `--scene dropdowns`): the text
+/// field's grey well (i3, i4 hovered or open), the value in ink, and at the right a small pink cap
+/// printed off register under its own pen edge, holding the hand chevron.
 #[allow(clippy::too_many_arguments)]
 pub fn oat_dropdown_face(
     label: &str,
@@ -148,12 +152,14 @@ pub fn oat_dropdown_face(
     scale: f32,
 ) -> Div {
     let active = if open || (reduce_motion && pressed > 0.5) { 1.0 } else { hover };
-    let drop_y = if pressed > 0.01 { 1.2 - 0.9 * pressed } else if open { 0.6 } else { 1.2 + 0.5 * hover };
-    let drop_a = if pressed > 0.01 { 0.20 * (1.0 - 0.4 * pressed) } else if open { 0.15 } else { 0.20 + 0.06 * hover };
-    let px_ = if open { -0.4 * (1.0 - pressed) } else { (-0.8 - 0.4 * hover) * (1.0 - pressed) };
-    let py_ = if open { -0.2 * (1.0 - pressed) } else { (-0.5 - 0.3 * hover) * (1.0 - pressed) };
+    let cap = h - 8.0;
+    let (cx, cy) = (w - cap - 4.0, 4.0);
+    // The cap's pink lands up and left of its pen edge; further when hovered or open, back in
+    // register while pressed (Reduce Motion: it stays where it is, the well deepens instead).
+    let lift = if reduce_motion { 1.0 } else { 1.0 - pressed };
+    let off = (0.8 + 0.5 * active) * lift;
 
-    let mut inner = row().w(z(w)).h(z(h)).px(z(10.0)).gap(z(8.0)).items_center();
+    let mut inner = row().w(z(w)).h(z(h)).pl(z(10.0)).pr(z(4.0 + (cap - 9.0) / 2.0)).gap(z(8.0)).items_center();
     if let Some(i) = icon {
         inner = inner.child(div().flex_none().ml(z(-2.0)).child(printed(20.0, 20.0, i)));
     }
@@ -162,16 +168,10 @@ pub fn oat_dropdown_face(
         .child(grow())
         .child(drawn(9.0, 5.0, chevron(turn), Some(1.6), col(hue::I12)));
 
-    let tint = 0.26 + 0.16 * active;
     sized(w, h)
-        .child(at(hand_fill(71, 0.3, w, h, drop(drop_a)), 0.0, drop_y))
-        .child(at(hand_fill(72, 0.45, w, h, col(ink::PAPER)), px_, py_))
-        .child(at(
-            faded(hand_printed_screen(72, 0.45, w, h, ink::PINK, 72, 0.85, 0.85, ink::PAPER, scale), tint),
-            px_,
-            py_,
-        ))
-        .child(at(hand_outline(73, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0))
+        .child(at(hand_fill(81, 0.4, w, h, col(mix(hue::I3, hue::I4, active))), 0.0, 0.0))
+        .child(at(hand_printed(91, 0.35, cap, cap, ink::PINK, 91, scale), cx - off, cy - off * 0.6))
+        .child(at(hand_outline(93, 0.35, 1.5, cap, cap, col(hue::I12), 1.2), cx, cy))
         .child(at(inner, 0.0, 0.0))
 }
 
@@ -418,7 +418,7 @@ pub struct Button {
     pub id: Option<String>,
     /// Placed over a sky-blue `ScreenPlate` (Settings › Model & memory): deepens the drop shadow.
     pub on_sky: bool,
-    /// Action menu attached to this button is currently open (holds hover oat + pink lip).
+    /// Action menu attached to this button is currently open (holds the hovered stroke).
     pub open: bool,
 }
 
@@ -491,11 +491,16 @@ impl Button {
     fn height(&self) -> f32 {
         if self.compact { 26.0 } else { 32.0 }
     }
+    /// Brushed buttons (primary and secondary) keep 6 more points each side for the stroke's
+    /// blunt landing and ragged lift.
+    fn brushed(&self) -> bool {
+        matches!(self.kind, Kind::Primary | Kind::Secondary)
+    }
     fn lead(&self) -> f32 {
-        (if self.icon.is_some() { 10.0 } else { 12.0 }) + if self.kind == Kind::Primary { 6.0 } else { 0.0 }
+        (if self.icon.is_some() { 10.0 } else { 12.0 }) + if self.brushed() { 6.0 } else { 0.0 }
     }
     fn trail(&self) -> f32 {
-        12.0 + if self.kind == Kind::Primary { 6.0 } else { 0.0 }
+        12.0 + if self.brushed() { 6.0 } else { 0.0 }
     }
     /// SwiftUI gives fixed-size words whole pixels (at 2×, half points).
     fn title_w(&self) -> f32 {
@@ -503,7 +508,7 @@ impl Button {
         (w * 2.0 - 0.01).ceil() / 2.0
     }
     fn chips_w(&self) -> f32 {
-        self.key_chip.as_deref().map_or(0.0, |k| 6.0 + button_chips(k, 0, hue::I12, ink::PAPER, 1.0).1)
+        self.key_chip.as_deref().map_or(0.0, |k| 6.0 + button_chips(k, 1.0).1)
     }
     /// Its width, in points.
     pub fn width(&self) -> f32 {
@@ -520,6 +525,35 @@ impl Button {
         }
     }
 }
+
+/// The secondary's pale pink: the brand pink 42% of the way to paper, a real ink of its own so
+/// its specks and dry streaks read (the pink faded to a quarter left them invisible).
+const SECONDARY_PINK: Rgb8 = (246, 184, 207);
+/// Hovered or open: 25% of the way to paper.
+const SECONDARY_PINK_HOT: Rgb8 = (244, 164, 194);
+
+/// The secondary's stroke, `w`×`h`: the primary's own brush (`Face.brush`), one pass in pale pink
+/// instead of two in espresso: same blunt landing, ragged lift and dry streaks, less ink. Paper
+/// under it, so the streaks show paper on the sky band too. `active` (hovered, its menu open):
+/// the stroke runs drier and deeper. Can't act: the same stroke in warm grey. Any button that
+/// stands second to the primary wears it (Settings' plate buttons on Model & memory too).
+pub fn secondary_stroke(w: f32, h: f32, active: f32, enabled: bool, scale: f32) -> Div {
+    let plate = riso::Plate { w, h, scale };
+    let print = |key: &str, rgb: Rgb8, dry: f32| riso::cached(format!("sec-slab-{key}-{w}-{h}"), &plate, || {
+        riso::print_on(&plate, rgb, BRUSH + 11, 0.7, 1.0, ink::PAPER, &slab_mask(&plate, BRUSH, dry), 1.0, |c| c)
+    });
+    let paper = riso::cached(format!("sec-slab-paper-{w}-{h}"), &plate, || riso::flat(&plate, ink::PAPER, &slab_mask(&plate, BRUSH, 0.0), 1.0));
+    let face = sized(w, h).child(at(printed(w, h, &paper), 0.0, 0.0));
+    if !enabled {
+        return face.child(at(printed(w, h, &print("off", SECONDARY_GREY, 1.9)), 0.0, 0.0));
+    }
+    face.child(at(faded(printed(w, h, &print("rest", SECONDARY_PINK, 1.9)), 1.0 - active), 0.0, 0.0))
+        .child(at(faded(printed(w, h, &print("hot", SECONDARY_PINK_HOT, 2.6)), active), 0.0, 0.0))
+}
+
+/// A secondary that can't act: warm grey between the off switch's i3 and i9, so the stroke still
+/// reads under the button's 0.6 fade.
+const SECONDARY_GREY: Rgb8 = (0xD6, 0xCC, 0xC4);
 
 /// The pen glyphs a button can lead with.
 fn button_glyph(name: &str, size: f32) -> Pen {
@@ -572,32 +606,12 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
                 .child(at(faded(printed(w, h, &drier), hover), 0.0, 0.0));
         }
         Kind::Secondary => {
-            // Same-Drum Pink keycap: `ink::PINK` printed through the toggle's riso screen weave
-            // off register over opaque paper under a full espresso pen line and crisp drop; hover
-            // deepens the pink impression and lifts slightly; open seats cleanly above its slip.
-            if !b.enabled {
-                face = face
-                    .child(at(hand_fill(seed + 3, 0.4, w, h, col(hue::I3)), 0.0, 0.0))
-                    .child(at(hand_outline(seed, 0.45, 2.0, w, h, over(hue::I12, 0.48, hue::I1), 1.2), 0.0, 0.0));
-            } else {
-                let active = if b.open || (reduce_motion && pressed > 0.5) { 1.0 } else { hover };
-                let drop_y = if pressed > 0.01 { 1.2 - 0.9 * pressed } else if b.open { 0.6 } else { 1.2 + 0.5 * hover };
-                let base_drop = if b.on_sky { 0.30 } else if b.open { 0.15 } else { 0.20 };
-                let drop_a = (base_drop + if b.open { 0.0 } else { 0.06 * hover }) * (1.0 - 0.4 * pressed);
-                let px_ = if b.open { -0.4 * (1.0 - pressed) } else { (-0.8 - 0.4 * hover) * (1.0 - pressed) };
-                let py_ = if b.open { -0.2 * (1.0 - pressed) } else { (-0.5 - 0.3 * hover) * (1.0 - pressed) };
-                let tint = 0.26 + 0.16 * active;
-                // Opaque paper backing keeps sky plates from peeking through riso specks.
-                face = face
-                    .child(at(hand_fill(seed + 9, 0.3, w, h, drop(drop_a)), 0.0, drop_y))
-                    .child(at(hand_fill(seed + 3, 0.45, w, h, col(ink::PAPER)), px_, py_))
-                    .child(at(
-                        faded(hand_printed_screen(seed + 3, 0.45, w, h, ink::PINK, seed + 3, 0.85, 0.85, ink::PAPER, scale), tint),
-                        px_,
-                        py_,
-                    ))
-                    .child(at(hand_outline(seed, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0));
-            }
+            // The primary's own brush (`Face.brush`), one pass in pale pink instead of two in
+            // espresso: same blunt landing, ragged lift and dry streaks, less ink. Paper under it,
+            // so the streaks show paper on the sky band too. Hover or an open menu: the stroke
+            // runs drier and deeper. Can't act: the same stroke in warm grey.
+            let active = if b.open || (reduce_motion && pressed > 0.5) { 1.0 } else { hover };
+            face = face.child(at(secondary_stroke(w, h, active, b.enabled, scale), 0.0, 0.0));
         }
         Kind::Ghost => {
             // The one hover in Iris: a pen-drawn grey ink wash.
@@ -622,8 +636,7 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
     let ts = if crate::parts::zoom() < 0.999 { body() } else { body().tracked(-0.12) };
     words = words.child(div().flex_none().w(z(b.title_w())).child(t(b.title.clone(), ts, text)));
     if let Some(k) = &b.key_chip {
-        let under = if b.kind == Kind::Primary { ink::INK } else if b.kind == Kind::Secondary { hue::BLUSH } else { ink::PAPER };
-        words = words.child(button_chips(k, seed, text, under, scale).0);
+        words = words.child(button_chips(k, scale).0);
     }
     face = face.child(at(words, 0.0, 0.0));
     if st.focused {

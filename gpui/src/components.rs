@@ -56,11 +56,28 @@ fn build(scale: f32) -> Div {
             .child(controls::icon_button("chevron.up", true, "Up", nothing()))
             .child(controls::icon_button("trash", true, "Delete", nothing()))
             .into_any_element()), "Icon"));
-    let mut caps = div().flex().flex_row().gap(z(6.0));
-    for k in ["↵", "⇥", "⌘C", "esc"] {
+    let mut caps = div().flex().flex_row().gap(z(6.0)).items_center();
+    for k in ["↵", "⇥", "⌘", "C", "esc", "1–9"] {
         caps = caps.child(keycap(k, scale));
     }
-    let keycaps = div().flex().flex_row().child(cell(caps, "Keycaps"));
+    let labeled = div().flex().flex_row().gap(z(5.0)).items_end()
+        .child(crate::pages::shortcuts::labeled_keycap("control", Some("⌃"), 70, false, scale))
+        .child(crate::pages::shortcuts::labeled_keycap("option", Some("⌥"), 77, true, scale))
+        .child(crate::pages::shortcuts::labeled_keycap("G", None, 84, true, scale))
+        .child(crate::pages::shortcuts::labeled_keycap("Ctrl", None, 91, false, scale))
+        .child(crate::pages::shortcuts::bare_keycap("control", Some("⌃"), 95, scale))
+        .child(crate::pages::shortcuts::bare_keycap("…", None, 97, scale));
+    let demo = div().flex().flex_row().gap(z(6.0)).items_end()
+        .child(crate::pages::notes::drawn_keycap((Some("⌃"), "control"), 0.0, 70, scale))
+        .child(crate::pages::notes::drawn_keycap((Some("⌥"), "option"), 0.5, 79, scale))
+        .child(crate::pages::notes::drawn_keycap((None, "G"), 1.0, 88, scale))
+        .child(crate::pages::notes::drawn_keycap((None, "Alt"), 0.0, 93, scale))
+        .child(crate::pages::notes::drawn_keycap((None, "Space"), 0.0, 97, scale));
+    let keycaps = div().flex().flex_col().gap(z(14.0))
+        .child(div().flex().flex_row().gap(z(22.0)).items_end()
+            .child(cell(caps, "Keycaps · chip"))
+            .child(cell(labeled, "labeled · rest, set, bare")))
+        .child(div().flex().flex_row().child(cell(demo, "demo · up, half, down")));
     let focus_row = div().flex().flex_row().gap(z(26.0)).items_center().py(z(8.0))
         .child(cell(focused(&|| controls::toggle(true, "On", scale, nothing())), "Switch, focused"))
         .child(cell(focused(&|| controls::checkbox(true, 1.0, "On", scale, Some(nothing()))), "Check, focused"))

@@ -27,11 +27,9 @@ use gpui::{
     AnyElement, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
     StatefulInteractiveElement, Styled, div,
 };
-use skrifa::{FontRef, MetadataProvider};
-use skrifa::prelude::{LocationRef, Size};
-use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-use crate::garden::{self, Stage};
+use crate::garden::Stage;
 use crate::letters;
 use crate::parts::*;
 use crate::pen::{self, Pen};
@@ -39,6 +37,7 @@ use crate::raster::Sheet;
 use crate::rig::{self, RigClock, curve};
 use crate::riso::{self, Img, Plate, Rgb8, col, hue, ink, over, str_seed};
 use crate::settings_kit::{dry_brush_x_rgba, ink_label, martian_line};
+use crate::setup_sky;
 use crate::setup_storyboard as sb;
 use crate::store::{AppRef, Placement};
 
@@ -321,14 +320,32 @@ pub struct Live {
     pub glossary: Vec<String>,
     pub placement: Placement,
     pub word_field: Option<crate::text_field::Field>,
+    /// Live `MAKE IT ✻ YOURS` feature-highlight tour state.
+    pub yours_elapsed: f64,
+    pub yours_manual: Option<(usize, Option<usize>, f64)>,
+    pub yours_tone: Option<(usize, f64)>,
+    pub yours_place_pinned: bool,
     /// True when Reduce Motion or driven snapshot mode pins everything to rest pose.
     pub rest_pose: bool,
+    /// Previous sky station (drives `PLATE_SPRING` sun/beam transitions and the live torn-paper peel!).
+    pub prev_sky_station: Option<sb::SkyStation>,
+    /// True while pointer hovers `Start setup` on Welcome (anticipation: petals loosen 0 -> 0.15).
+    pub hover_start_cta: bool,
+    pub hover_cta_elapsed: f64,
+    /// Highest `iris_open` reached in this session (monotonic bloom growth).
+    pub session_max_open: f32,
+    /// True when download was stopped/paused mid-flight.
+    pub download_paused: bool,
+    pub download_pause_elapsed: Option<f64>,
+    /// Light mode flag (15fps, dust & petals off, beams frozen at mean).
+    pub light_mode: bool,
 }
 
 /// What a button or interactive tile in the live setup window asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     FinishIntro,
+    HoverStartCta(bool),
     PokeFlower,
     PickDemoTone(usize),
     OpenSystemSettings,
@@ -340,6 +357,9 @@ pub enum Act {
     Use(usize),
     HoverModel(Option<usize>),
     ReplayAct,
+    PickYoursFeature(usize),
+    ToggleYoursTour,
+    PickYoursTone(usize),
     ToggleQuietApp(&'static str, &'static str, usize),
     AddKeptWord,
     RemoveKeptWord(String),
@@ -525,6 +545,7 @@ fn return_key() -> Vec<(Option<&'static str>, &'static str)> {
 }
 
 /// Plain-words side caption after keycaps (never repeating "twice" next to two caps or printing `^`).
+#[allow(dead_code)]
 fn keycap_side_caption(t: crate::store::Trigger) -> Option<String> {
     match t {
         crate::store::Trigger::Keys(_) => None,
@@ -584,11 +605,28 @@ pub(crate) fn station_of(state: &SetupState) -> Station {
     }
 }
 
+/// Fine-grained Meadow Plate station (splits `Downloading` vs `Loading`).
+pub(crate) fn sky_station_of(state: &SetupState) -> sb::SkyStation {
+    match station_of(state) {
+        Station::Hello => sb::SkyStation::Hello,
+        Station::Allow => sb::SkyStation::Allow,
+        Station::Model => sb::SkyStation::Model,
+        Station::Downloading => match state.facts.activity {
+            Activity::Loading => sb::SkyStation::Loading,
+            _ => sb::SkyStation::Downloading,
+        },
+        Station::TryIt => sb::SkyStation::TryIt,
+        Station::Done => sb::SkyStation::Done,
+    }
+}
+
 /// Builds a deterministic scrubbed `Live` state at `at` seconds into an act's Interface Craft storyboard
 /// (used by `--scene setup-story-<id> --at <seconds>` to inspect any storyboard beat frame-by-frame).
 #[allow(dead_code)]
 pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
     let at = at.max(0.0);
+    let is_grant = id == "1-allow-grant";
+    let is_hover = id == "0-hello-hover";
     Live {
         chosen: 0,
         recommended: 0,
@@ -600,15 +638,15 @@ pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
         quick_trigger: crate::store::Settings::default().quick_fix_shortcut,
         launch_at_login: false,
         practice: None,
-        intro_done: id != "0-hello",
-        allow_just_granted: false,
-        grant_elapsed: None,
-        gaze: if id == "0-hello" { (0.45, -0.15) } else { (0.30, 0.12) },
+        intro_done: !matches!(id, "0-hello" | "0-hello-hover"),
+        allow_just_granted: is_grant,
+        grant_elapsed: is_grant.then_some(at),
+        gaze: if id.starts_with("0-hello") { (0.45, -0.15) } else { (0.30, 0.12) },
         burst_elapsed: if id == "0-hello" && at >= 1.5 { Some(at - 1.5) } else { None },
         plate_h: None,
-        act_elapsed: at,
+        act_elapsed: if is_hover { at.max(1.4) } else { at },
         demo_tone: 0,
-        demo_elapsed: (at - 0.33).max(0.0),
+        demo_elapsed: (if is_hover { at.max(1.4) } else { at } - 0.33).max(0.0),
         hovered_model: if id == "2-model" && at >= 0.9 { Some(1) } else { None },
         model_pick_elapsed: if id == "2-model" && at >= 0.9 { at - 0.9 } else { at },
         stamped_elapsed: [None; 5],
@@ -621,7 +659,26 @@ pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
         glossary: vec!["Northwind".into(), "Figma".into()],
         placement: Placement::BelowField,
         word_field: None,
+        yours_elapsed: at,
+        yours_manual: None,
+        yours_tone: None,
+        yours_place_pinned: false,
         rest_pose: false,
+        prev_sky_station: match id {
+            "1-allow" => Some(sb::SkyStation::Hello),
+            "2-model" => Some(sb::SkyStation::Allow),
+            "2-downloading" => Some(sb::SkyStation::Model),
+            "2-loading" => Some(sb::SkyStation::Downloading),
+            "3-try" => Some(sb::SkyStation::Loading),
+            "done" => Some(sb::SkyStation::TryIt),
+            _ => None,
+        },
+        hover_start_cta: is_hover,
+        hover_cta_elapsed: if is_hover { at.max(0.4) } else { 10.0 },
+        session_max_open: 0.0,
+        download_paused: false,
+        download_pause_elapsed: None,
+        light_mode: false,
     }
 }
 
@@ -629,12 +686,12 @@ pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
 pub(crate) fn target_plate_h(st: Station, desk_h: f32) -> f32 {
     let compact = desk_h < 480.0;
     let (ratio, lo, hi) = match st {
-        Station::Hello => if compact { (0.44, 174.0, 194.0) } else { (0.54, 210.0, 410.0) },
-        Station::Allow => if compact { (0.29, 114.0, 132.0) } else { (0.33, 136.0, 268.0) },
-        Station::Model => if compact { (0.26, 104.0, 122.0) } else { (0.28, 120.0, 236.0) },
-        Station::Downloading => if compact { (0.41, 162.0, 184.0) } else { (0.46, 188.0, 388.0) },
-        Station::TryIt => if compact { (0.22, 88.0, 104.0) } else { (0.23, 100.0, 192.0) },
-        Station::Done => if compact { (0.40, 160.0, 176.0) } else { (0.48, 196.0, 392.0) },
+        Station::Hello => if compact { (0.44, 174.0, 194.0) } else { (0.54, 210.0, 450.0) },
+        Station::Allow => if compact { (0.26, 102.0, 118.0) } else { (0.34, 136.0, 316.0) },
+        Station::Model => if compact { (0.26, 104.0, 122.0) } else { (0.30, 120.0, 276.0) },
+        Station::Downloading => if compact { (0.41, 162.0, 184.0) } else { (0.46, 188.0, 420.0) },
+        Station::TryIt => if compact { (0.22, 88.0, 104.0) } else { (0.24, 100.0, 228.0) },
+        Station::Done => if compact { (0.40, 160.0, 176.0) } else { (0.52, 196.0, 460.0) },
     };
     (desk_h * ratio).clamp(lo, hi).round()
 }
@@ -716,18 +773,109 @@ fn render_page(
         state.live.as_ref().and_then(|l| l.plate_h).unwrap_or(target_h)
     };
 
-    // Paper body & act-specific overlays rendered over the Living Plate.
-    let (body_el, body_h, plate_overlay, front_overlay) =
-        render_act(st, &p, state, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest);
+    // Build Meadow Plate diorama facts & sample the pure 6-act sky storyboard + live torn-paper peel!
+    let sky_st = sky_station_of(state);
+    let live = state.live.as_ref();
+    let sky_facts = sb::SkyFacts {
+        station: sky_st,
+        prev_station: live.and_then(|l| l.prev_sky_station),
+        download_frac: match state.facts.activity {
+            Activity::Downloading(f) => f as f32,
+            _ => 0.0,
+        },
+        download_paused: live.is_some_and(|l| l.download_paused),
+        granted: live.is_some_and(|l| l.allow_just_granted),
+        stuck: state.facts.back_from_settings_untrusted,
+        returning: p.is_returning(),
+        model_failed: st == Station::Model && matches!(state.facts.activity, Activity::Failed(_)),
+        loading_failed: state.facts.model_on_disk && matches!(state.facts.activity, Activity::Failed(_)),
+        model_on_disk: state.facts.model_on_disk,
+        tried: state.facts.tried,
+        shortcut_taken: state.shortcut_taken,
+        hover_start_cta: live.is_some_and(|l| l.hover_start_cta),
+        hover_cta_elapsed: live.map_or(10.0, |l| l.hover_cta_elapsed),
+        session_max_open: live.map_or(0.0, |l| l.session_max_open),
+    };
+    let act_elapsed = live.map_or(10.0, |l| l.act_elapsed);
+    let sub_elapsed = live.and_then(|l| {
+        if l.allow_just_granted {
+            l.grant_elapsed
+        } else if l.download_paused {
+            l.download_pause_elapsed
+        } else {
+            None
+        }
+    });
+    let live_t = if rest { 0.0 } else { (time - GARDEN_T).max(0.0) };
+    let sky = sb::sky(&sky_facts, act_elapsed, sub_elapsed, live_t, rest);
+    let peel = sb::peel(act_elapsed, sky_facts.prev_station.is_some(), rest);
+    let iris_x = col_x + col_w - if compact { 58.0 } else { 92.0 };
+    let gaze = if rest { (0.0, 0.0) } else { live.map_or((0.0, 0.0), |l| l.gaze) };
+
+    // Paper body & act-specific overlays rendered over the Meadow Plate (all acts share `sky`!).
+    let act = render_act(st, &p, state, &sky, iris_x, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest);
+    let body_el = act.body;
+    let body_h = act.body_h;
+    let front_overlay = act.front_overlay;
+
+    // Wordmark on its own clear top row (clicking replays act + peel in live window!).
+    let logo_sz = if compact { 18.0 } else if plate_h >= 260.0 { 23.0 } else { 21.0 };
+    let (logo, logo_w, logo_h) = letters::iris_logo(logo_sz, scale);
+    let logo_y = if compact { 10.0 } else { 16.0 };
+    let logo_el: AnyElement = if state.live.is_some() && !rest {
+        clickable(logo, "setup-replay-logo", Act::ReplayAct)
+    } else {
+        logo.into_any_element()
+    };
+
+    let plate_layout = setup_sky::PlateLayout {
+        win_w,
+        col_x,
+        col_w,
+        plate_h,
+        compact,
+        light_mode: live.is_some_and(|l| l.light_mode),
+        station: sky_st,
+        returning: p.is_returning(),
+        iris_x,
+        logo: setup_sky::Reserve::new(col_x, logo_y, logo_w, logo_h),
+        headline: act.headline_reserve,
+        done_scrap_cols: if st == Station::Done && !compact { Some((col_x, col_x + col_w)) } else { None },
+    };
+    let meadow = setup_sky::build(&plate_layout, &sky, &peel, gaze, time, scale, rest, logo_el);
+
+    // Combine P3 subject layer: act's headlines & Iris rig FIRST, then sharp butterflies + burst ON TOP
+    // so perched/orbiting butterflies are never clipped behind Iris's opaque petals!
+    let mut combined_plate_over = sized(win_w, plate_h + 80.0);
+    if let Some(po) = act.plate_overlay {
+        combined_plate_over = combined_plate_over.child(at(po, 0.0, 0.0));
+    }
+    combined_plate_over = combined_plate_over.child(at(meadow.subject_flies, 0.0, 0.0));
 
     let total_h = desk_h.max(plate_h + body_h);
-    let plate_el = living_plate(st, state, win_w, col_x, col_w, plate_h, time, scale, compact, rest);
+    let spray_el = crate::setup_proof::plate_spray_layer(win_w, col_x, col_w, scale);
 
     if total_h > desk_h + 2.0 {
         if let Some(sh) = scroll {
             // DESIGN.md: "the plate stays put while the page scrolls under it" — so the ink
             // scrollbar lives strictly inside the warm paper area below `plate_h`!
             let view_h = (desk_h - plate_h).max(120.0);
+            let scroll_h = body_h.max(act.content_bottom_in_body + 32.0);
+            let proof_spec = crate::setup_proof::ProofSpec {
+                win_w,
+                col_x,
+                col_w,
+                plate_h,
+                sheet_bottom: plate_h + scroll_h,
+                content_bottom: plate_h + act.content_bottom_in_body,
+                keep_outs: act.keep_outs,
+                allow_left_rise: st != Station::TryIt,
+                left_keep_out_pad: if st == Station::TryIt { 64.0 } else { 48.0 },
+            };
+            let proof_el = crate::setup_proof::paper_layer(&proof_spec, plate_h, scale);
+            let scroll_sheet = sized(win_w, scroll_h)
+                .child(at(proof_el, 0.0, 0.0))
+                .child(at(body_el, 0.0, 0.0));
             let scroller = div()
                 .id("setup-page")
                 .absolute()
@@ -737,251 +885,215 @@ fn render_page(
                 .h(z(view_h))
                 .overflow_y_scroll()
                 .track_scroll(sh)
-                .child(body_el.flex_none());
-            let travel = (body_h - view_h).max(0.0);
+                .child(scroll_sheet.flex_none());
+            let travel = (scroll_h - view_h).max(0.0);
             let mut wrap = sized(win_w, desk_h)
                 .bg(col(ink::PAPER))
                 .overflow_hidden()
+                .child(at(spray_el, 0.0, plate_h))
                 .child(scroller)
-                .child(at(plate_el, 0.0, 0.0));
-            if let Some(po) = plate_overlay {
-                wrap = wrap.child(at(po, 0.0, 0.0));
+                .child(at(meadow.living_plate, 0.0, 0.0))
+                .child(at(combined_plate_over, 0.0, 0.0));
+            if let Some(lens) = meadow.lens_overlay {
+                wrap = wrap.child(at(lens, 0.0, 0.0));
             }
             if let Some(fo) = front_overlay {
                 wrap = wrap.child(at(fo, 0.0, 0.0));
             }
+            if let Some(peel_el) = meadow.peel_overlay {
+                wrap = wrap.child(at(peel_el, 0.0, 0.0));
+            }
             if travel > 2.0
-                && let Some(sb_el) = crate::settings_kit::ink_scrollbar(
-                    "setup-scrollbar",
-                    "Scroll setup",
-                    sh,
-                    (view_h - 16.0).max(0.0),
-                    travel,
-                    scale,
-                )
+                && let Some(sb_el) = setup_scrollbar(sh, (view_h - 16.0).max(0.0), travel, scale)
             {
-                wrap = wrap.child(at(sb_el, win_w - 14.0, plate_h + 8.0));
+                wrap = wrap.child(at(sb_el, win_w - 12.0, plate_h + 8.0));
             }
             return wrap;
         }
     }
 
+    // S2 (refined): Gently settle the editorial block on tall wide sheets, capped at 32pt so no dead
+    // gap opens between the Meadow Plate and the step tabs while taller plates balance the window.
+    let free_slack = desk_h - plate_h - act.content_bottom_in_body;
+    let body_push = if !compact && st != Station::Done && free_slack > 160.0 {
+        (free_slack * 0.22).min(32.0).round()
+    } else {
+        0.0
+    };
+    let proof_spec = crate::setup_proof::ProofSpec {
+        win_w,
+        col_x,
+        col_w,
+        plate_h,
+        sheet_bottom: total_h,
+        content_bottom: plate_h + body_push + act.content_bottom_in_body,
+        keep_outs: act.keep_outs,
+        allow_left_rise: st != Station::TryIt,
+        left_keep_out_pad: if st == Station::TryIt { 64.0 } else { 48.0 },
+    };
+    let proof_el = crate::setup_proof::paper_layer(&proof_spec, 0.0, scale);
     let mut content = sized(win_w, total_h)
         .bg(col(ink::PAPER))
-        .child(at(plate_el, 0.0, 0.0))
-        .child(at(body_el, 0.0, plate_h));
-    if let Some(po) = plate_overlay {
-        content = content.child(at(po, 0.0, 0.0));
+        .child(at(proof_el, 0.0, 0.0))
+        .child(at(spray_el, 0.0, plate_h))
+        .child(at(body_el, 0.0, plate_h + body_push))
+        .child(at(meadow.living_plate, 0.0, 0.0))
+        .child(at(combined_plate_over, 0.0, 0.0));
+    if let Some(lens) = meadow.lens_overlay {
+        content = content.child(at(lens, 0.0, 0.0));
     }
     if let Some(fo) = front_overlay {
         content = content.child(at(fo, 0.0, 0.0));
     }
+    if let Some(peel_el) = meadow.peel_overlay {
+        content = content.child(at(peel_el, 0.0, 0.0));
+    }
     sized(win_w, desk_h).overflow_hidden().child(at(content, 0.0, 0.0))
 }
 
-/// Full-bleed sky plate across the top with a seeded hand-drawn organic contour bottom edge,
-/// giant cropped Londrina ghost typography, Iris wordmark, and act-specific sky atmosphere.
-fn living_plate(
-    st: Station,
-    state: &SetupState,
-    win_w: f32,
-    col_x: f32,
-    col_w: f32,
-    plate_h: f32,
+/// Subtle onboarding-only scrollbar (M3): when the thumb covers > 75% of the track, hides cleanly
+/// at rest and appears only while scrolled or hovered at 2pt in `hue::I3` (espresso on hover only).
+fn setup_scrollbar(
+    handle: &gpui::ScrollHandle,
+    room: f32,
+    travel: f32,
+    scale: f32,
+) -> Option<AnyElement> {
+    use gpui::{DispatchPhase, MouseDownEvent, MouseMoveEvent, MouseUpEvent, canvas, point};
+    if !(room > 32.0 && travel > 0.5) {
+        return None;
+    }
+    thread_local! {
+        static DRAG: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    }
+    const W: f32 = 10.0;
+    let whole = room + travel;
+    let shown = (-f32::from(handle.offset().y) / zoom()).clamp(0.0, travel);
+    let len = (room * room / whole).max(28.0).min(room);
+    let thumb_ratio = len / room;
+    let top = if travel > 0.0 { shown / travel * (room - len) } else { 0.0 };
+    let live = crate::interact::get();
+    let hv = live.as_ref().filter(|l| l.view.is_some()).map_or(0.0, |l| l.hover("setup-scrollbar"));
+    let dragging = DRAG.get().is_some();
+    let active = hv > 0.02 || dragging || shown > 1.5;
+
+    // Hide near-fit (>75% thumb) scrollbars completely at rest so they never read as a stray bar.
+    let visible = thumb_ratio <= 0.75 || active;
+    let thumb_rgb = if hv > 0.02 || dragging { ink::INK } else { hue::I3 };
+    let thumb_alpha = if !visible { 0.0 } else if hv > 0.02 || dragging { 0.85 } else { 0.90 };
+
+    let mut bar = div().id("setup-scrollbar").relative().w(z(W)).h(z(room)).cursor_pointer();
+    if visible {
+        let len_r = len.round().max(12.0);
+        let plate = Plate { w: 4.0, h: len_r, scale };
+        let key = format!("setup-scroll-thumb-{}-{}", len_r as i32, if hv > 0.02 || dragging { "hov" } else { "i3" });
+        let img = riso::cached(key, &plate, || {
+            let line: Vec<[f32; 2]> = (0..=10)
+                .map(|i| {
+                    let t = i as f32 / 10.0;
+                    [2.0 + 0.2 * (t * 4.0).sin(), 1.0 + t * (len_r - 2.0)]
+                })
+                .collect();
+            let mask = plate.fill(&crate::settings_kit::ribbon(&line, 2.0, 0.7, 0.7, false).skia().unwrap());
+            riso::print(&plate, thumb_rgb, 63, &mask, 1.0)
+        });
+        bar = bar.child(at(div().opacity(thumb_alpha).child(printed(4.0, len_r, &img)), 3.0, top));
+    }
+    if let Some(l) = live.filter(|l| l.view.is_some()) {
+        bar = bar.on_hover(l.hover_handler("setup-scrollbar", None));
+    }
+    let handle_down = handle.clone();
+    let handle_move = handle.clone();
+    let drag = canvas(|_, _, _| (), move |b, _, window, _| {
+        let k = zoom();
+        let (y0, h) = (f32::from(b.origin.y) / k, f32::from(b.size.height) / k);
+        let span = (h - len).max(1.0);
+        let set_to = move |hdl: &gpui::ScrollHandle, y: f32, grab: f32| {
+            let t = ((y - y0 - grab) / span).clamp(0.0, 1.0);
+            hdl.set_offset(point(z(0.0), z(-t * travel)));
+        };
+        let hd = handle_down.clone();
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, _| {
+            if phase != DispatchPhase::Bubble || e.button != MouseButton::Left || !b.contains(&e.position) {
+                return;
+            }
+            let y = f32::from(e.position.y) / k;
+            let grab = if y >= y0 + top && y <= y0 + top + len { y - y0 - top } else { len / 2.0 };
+            DRAG.set(Some(grab));
+            set_to(&hd, y, grab);
+            window.refresh();
+        });
+        let hm = handle_move.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, _, window, _| {
+            if let (Some(grab), true) = (DRAG.get(), e.dragging()) {
+                set_to(&hm, f32::from(e.position.y) / k, grab);
+                window.refresh();
+            }
+        });
+        window.on_mouse_event(move |_: &MouseUpEvent, _, _, _| {
+            DRAG.set(None);
+        });
+    }).absolute().top_0().left_0().size_full();
+    Some(bar.role(Role::ScrollBar).aria_label("Scroll setup").child(drag).into_any_element())
+}
+
+/// Renders the ONE living Iris rig on the Meadow Plate at `(foot_x, foot_y)` using direct
+/// `bloom_open` hold sampling (`0.0` sleeping bud → `0.15` hover → `0.70` → `0.70+0.25f` → `0.95` → `1.0`).
+#[allow(clippy::too_many_arguments)]
+fn plate_iris_rig(
+    cache_tag: &str,
+    bloom_open: f32,
+    rig_size: f32,
+    foot_x: f32,
+    foot_y: f32,
+    arrived_age: f64,
+    gaze: (f64, f64),
+    burst_elapsed: Option<f64>,
+    breeze: bool,
     time: f64,
     scale: f32,
-    compact: bool,
     rest: bool,
-) -> Div {
-    let sky_img = sky_plate_img(win_w, plate_h, scale);
-    let mut d = sized(win_w, plate_h + 6.0)
-        .overflow_hidden()
-        .child(at(printed(win_w, plate_h + 4.0, &sky_img), 0.0, 0.0));
-
-    // Giant Londrina ghost lettering in warm paper (~24% opacity), cropped cleanly by the plate!
-    let (ghost_word, scrolls) = match st {
-        Station::Hello => ("FIX|WRITE|TONE", true),
-        Station::Allow => (if Progress(state.facts).is_returning() { "AGAIN" } else { "HELLO" }, false),
-        Station::Model => ("MODEL", false),
-        Station::Downloading => match state.facts.activity {
-            Activity::Loading => ("WAKING UP", true),
-            _ => ("SETTING UP", true),
-        },
-        Station::TryIt => ("TRY", false),
-        Station::Done => ("ALL SET", false),
+) -> (Img, f32, f32, f32, f32) {
+    let k = rig_size / 92.0;
+    let rw = (rig::CANVAS.0 as f32 * k).round();
+    let rh = (rig::CANVAS.1 as f32 * k).round();
+    let flower_x = foot_x - rig::BASE.0 as f32 * k;
+    let flower_y = foot_y - rig::BASE.1 as f32 * k;
+    let clock = RigClock {
+        now: time,
+        arrived: Some(time - arrived_age),
+        bloomed: None,
+        wilted: None,
+        full: false,
+        replaced: true,
+        bloom_open: Some(bloom_open),
     };
-    let ghost_sz = (plate_h * if st == Station::Hello { 0.40 } else { 0.58 }).clamp(74.0, 174.0);
-    let elapsed = if rest { 0.0 } else { (time - GARDEN_T).max(0.0) };
-    let ghost = ghost_ticker(ghost_word, ghost_sz, win_w, plate_h, elapsed, scrolls, scale);
-    d = d.child(at(ghost, 0.0, 0.0));
-
-    // Iris logo gets its own clear top row (DESIGN.md: never sits directly on a headline!).
-    let logo_sz = if compact { 18.0 } else if plate_h >= 260.0 { 23.0 } else { 21.0 };
-    let (logo, _, _) = letters::iris_logo(logo_sz, scale);
-    let logo_el: AnyElement = if state.live.is_some() && !rest {
-        clickable(logo, "setup-replay-logo", Act::ReplayAct)
+    let img = if rest {
+        let plate = Plate { w: rw, h: rh, scale };
+        let (pw, ph) = plate.px();
+        let open_q = (bloom_open * 100.0).round() as i32;
+        riso::cached(format!("meadow-iris-ground-{cache_tag}-o{open_q}-{}-{}", rw as i32, rh as i32), &plate, || {
+            rig::draw_rig_meadow_at(&clock, (0.0, 0.0), None, None, rig_size, scale, pw, ph)
+        })
     } else {
-        logo.into_any_element()
+        let (pw, ph, rgba) = rig::draw_rig_meadow(&clock, gaze, burst_elapsed, breeze.then_some(time), rig_size, scale);
+        riso::frame_image(pw, ph, rgba)
     };
-    d = d.child(at(logo_el, col_x, if compact { 10.0 } else { 16.0 }));
-
-    // Quiet sky atmosphere on Try (sun + clouds only, NO flower because the bud stands by the box).
-    if st == Station::TryIt && !compact {
-        let zoom = (plate_h / 185.0).clamp(0.55, 0.86);
-        let (sky_l, side) = garden::sky_layer(Stage::Warming, 0.0, time, 0.0, true, zoom, scale);
-        d = d.child(at(printed(side, side, &sky_l), col_x + col_w - side + 12.0, -14.0));
-    }
-    d
-}
-
-/// Printed riso sky plate with a hand-cut organic bottom contour (±1.5pt wobble, never flat).
-fn sky_plate_img(w: f32, h: f32, scale: f32) -> Img {
-    let rw = ((w / 4.0).ceil() * 4.0).max(320.0);
-    let rh = ((h / 4.0).ceil() * 4.0).max(88.0);
-    let total_h = rh + 4.0;
-    let plate = Plate { w: rw, h: total_h, scale };
-    riso::cached(format!("living-plate-{}-{}", rw as i32, rh as i32), &plate, || {
-        let mut pb = PathBuilder::new();
-        pb.move_to(0.0, 0.0);
-        pb.line_to(rw, 0.0);
-        pb.line_to(rw, rh);
-        let steps = ((rw / 28.0).ceil() as usize).max(10);
-        for i in (0..steps).rev() {
-            let fx = i as f32 / steps as f32;
-            let x = rw * fx;
-            let wob = ((fx * 23.0 + 0.7).sin() * 0.9 + (fx * 53.0 + 1.4).cos() * 0.6).clamp(-1.5, 1.5);
-            pb.line_to(x, rh + wob);
-        }
-        pb.close();
-        let mut mask = plate.mask();
-        if let Some(path) = pb.finish() {
-            mask.fill_path(&path, FillRule::Winding, true, plate.transform());
-        }
-        riso::print_with(&plate, SKY, 13, 1.0, 1.0, &mask, 1.0, |c| c)
-    })
-}
-
-/// Monumental Londrina ghost lettering printed in warm paper (~24% opacity), cropped at the plate bottom.
-/// Separates `|`-delimited tokens with printed `✻` stars (e.g. `FIX|WRITE|TONE` → `FIX ✻ WRITE ✻ TONE ✻`).
-fn ghost_ticker(word: &str, size: f32, win_w: f32, plate_h: f32, elapsed: f64, scrolls: bool, scale: f32) -> Div {
-    let font = FontRef::new(letters::LONDRINA).unwrap();
-    let size_i = (size / 4.0).round() as i32 * 4;
-    let sz = size_i as f32;
-    let rh = ((plate_h / 4.0).ceil() * 4.0).max(88.0);
-    let parts: Vec<&str> = word.split('|').collect();
-    let gap = sz * 0.48;
-    let total_w: f32 = parts.iter().map(|p| londrina_advance(&font, p, sz)).sum::<f32>()
-        + if parts.len() > 1 { (parts.len() - 1) as f32 * gap } else { 0.0 };
-
-    if !scrolls {
-        let tw = (total_w + 24.0).min(win_w + 40.0).max(160.0);
-        let plate = Plate { w: tw, h: rh, scale };
-        let tile = riso::cached(format!("setup-ghost-{word}-{size_i}-{}", rh as i32), &plate, || {
-            render_ghost_tile(&font, &parts, sz, rh, false, &plate)
-        });
-        return sized(win_w, plate_h)
-            .overflow_hidden()
-            .child(at(printed(tw, rh, &tile), -6.0, 0.0));
-    }
-
-    let cycle = (total_w + gap).max(1.0);
-    let speed = 15.0_f64;
-    let period = cycle as f64 / speed;
-    let travelled = (elapsed.rem_euclid(period) * speed) as f32;
-    let copies = ((win_w + 40.0) / cycle).ceil().max(1.0) as usize + 1;
-    let pad = 12.0;
-    let tile_w = (cycle + pad * 2.0).ceil();
-    let plate = Plate { w: tile_w, h: rh, scale };
-    let tile = riso::cached(format!("setup-ghost-scroll-{word}-{size_i}-{}", rh as i32), &plate, || {
-        render_ghost_tile(&font, &parts, sz, rh, true, &plate)
-    });
-    let mut strip = sized(win_w, plate_h).overflow_hidden();
-    for k in 0..copies {
-        let x = travelled - cycle + k as f32 * cycle - pad;
-        strip = strip.child(at(printed(tile_w, rh, &tile), x, 0.0));
-    }
-    strip
-}
-
-fn render_ghost_tile(font: &FontRef, parts: &[&str], size: f32, h: f32, trailing_star: bool, plate: &Plate) -> Vec<u8> {
-    let m = font.metrics(Size::new(size), LocationRef::default());
-    let baseline = h + size * 0.14 + m.descent;
-    let pad = if trailing_star { 12.0 } else { 0.0 };
-    let gap = size * 0.48;
-    let mut glyphs = Mask::new(plate.px().0, plate.px().1).unwrap();
-    let mut cursor = pad;
-    let mut outline = GhostOutline { b: PathBuilder::new(), x: cursor, y: baseline };
-    for (idx, part) in parts.iter().enumerate() {
-        outline.x = cursor;
-        draw_londrina(font, part, size, &mut outline);
-        let w = londrina_advance(font, part, size);
-        cursor += w;
-        if idx + 1 < parts.len() || trailing_star {
-            letters::star_into(&mut glyphs, plate, cursor + gap * 0.5, baseline - size * 0.34, size * 0.15);
-            cursor += gap;
-        }
-    }
-    if let Some(p) = outline.b.finish() {
-        glyphs.fill_path(&p, FillRule::Winding, true, plate.transform());
-    }
-    let paper = ink::PAPER;
-    let mut rgba = vec![0u8; (plate.px().0 * plate.px().1 * 4) as usize];
-    for (c, &g) in rgba.chunks_exact_mut(4).zip(glyphs.data()) {
-        let a = (g as f32 * 0.25).round().min(255.0) as u8;
-        if a > 0 {
-            c[0] = paper.0;
-            c[1] = paper.1;
-            c[2] = paper.2;
-            c[3] = a;
-        }
-    }
-    rgba
-}
-
-struct GhostOutline {
-    b: PathBuilder,
-    x: f32,
-    y: f32,
-}
-
-impl skrifa::outline::OutlinePen for GhostOutline {
-    fn move_to(&mut self, x: f32, y: f32) { self.b.move_to(self.x + x, self.y - y); }
-    fn line_to(&mut self, x: f32, y: f32) { self.b.line_to(self.x + x, self.y - y); }
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) { self.b.quad_to(self.x + cx, self.y - cy, self.x + x, self.y - y); }
-    fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
-        self.b.cubic_to(self.x + c1x, self.y - c1y, self.x + c2x, self.y - c2y, self.x + x, self.y - y);
-    }
-    fn close(&mut self) { self.b.close(); }
-}
-
-fn londrina_advance(font: &FontRef, s: &str, size: f32) -> f32 {
-    use skrifa::MetadataProvider;
-    let cm = font.charmap();
-    let gm = font.glyph_metrics(Size::new(size), LocationRef::default());
-    s.chars().filter_map(|c| cm.map(c)).map(|g| gm.advance_width(g).unwrap_or(0.0)).sum()
-}
-
-fn draw_londrina(font: &FontRef, s: &str, size: f32, pen: &mut GhostOutline) {
-    use skrifa::MetadataProvider;
-    use skrifa::outline::DrawSettings;
-    let cm = font.charmap();
-    let outlines = font.outline_glyphs();
-    let gm = font.glyph_metrics(Size::new(size), LocationRef::default());
-    for c in s.chars() {
-        let Some(gid) = cm.map(c) else { continue };
-        if let Some(g) = outlines.get(gid) {
-            let _ = g.draw(DrawSettings::unhinted(Size::new(size), LocationRef::default()), &mut *pen);
-        }
-        pen.x += gm.advance_width(gid).unwrap_or(0.0);
-    }
+    (img, flower_x, flower_y, rw, rh)
 }
 
 /// Zine running head across the top of the paper: `01 Allow · 02 Get the model · 03 Try it`.
-fn running_head(p: &Progress, col_w: f32, scale: f32) -> (Div, f32) {
+/// M2: `AFTER n` tags are strictly all-or-none per width (compact drops every `AFTER n`).
+fn running_head(p: &Progress, col_w: f32, compact: bool, scale: f32) -> (Div, f32) {
     let items = steps();
     let n = items.len() as f32;
     let gap = 18.0;
     let item_w = ((col_w - gap * (n - 1.0)) / n).max(100.0);
+    let show_after = !compact
+        && items.iter().all(|&s| {
+            let tw = mono_w(s.title(), 11.0, 0.0);
+            22.0 + tw + 60.0 <= item_w
+        });
     let h = 34.0;
     let mut row = sized(col_w, h);
     for (idx, &step) in items.iter().enumerate() {
@@ -1020,7 +1132,7 @@ fn running_head(p: &Progress, col_w: f32, scale: f32) -> (Div, f32) {
                 cell = cell
                     .child(at(t(num, martian(10.5, 450), hue::I9), 0.0, 7.0))
                     .child(at(t(title, martian(11.0, 450), hue::I10), 22.0, 6.5));
-                if 22.0 + tw + 56.0 <= item_w {
+                if show_after {
                     cell = cell.child(at(t(after, martian(9.0, 450), hue::I9), 22.0 + tw + 10.0, 8.5));
                 }
             }
@@ -1052,11 +1164,27 @@ fn welcome_running_head(col_w: f32) -> (Div, f32) {
 
 // MARK: - Act Dispatcher
 
+struct ActOutput {
+    body: Div,
+    body_h: f32,
+    /// True bottom of all UI elements in body-local coordinates (`y = 0` at `plate_h`).
+    content_bottom_in_body: f32,
+    /// Flower / bud / garden bounds in page coordinates (`y = 0` at top of Living Plate).
+    keep_outs: Vec<crate::setup_proof::KeepOut>,
+    /// Plate-local headline + subtitle reserve (`+16pt` padding enforced for sky clouds, ghost word,
+    /// beams, dust, petals, and butterfly keep-out per §2.6).
+    headline_reserve: Option<setup_sky::Reserve>,
+    plate_overlay: Option<Div>,
+    front_overlay: Option<Div>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_act(
     st: Station,
     p: &Progress,
     state: &SetupState,
+    sky: &sb::SkyFrame,
+    iris_x: f32,
     win_w: f32,
     col_x: f32,
     col_w: f32,
@@ -1066,14 +1194,14 @@ fn render_act(
     scale: f32,
     compact: bool,
     rest: bool,
-) -> (Div, f32, Option<Div>, Option<Div>) {
+) -> ActOutput {
     match st {
-        Station::Hello => act_welcome(state, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
-        Station::Allow => act_allow(p, state, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
-        Station::Model => act_model(p, state, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
-        Station::Downloading => act_downloading(p, state, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
+        Station::Hello => act_welcome(state, sky, iris_x, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
+        Station::Allow => act_allow(p, state, sky, iris_x, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
+        Station::Model => act_model(p, state, sky, iris_x, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
+        Station::Downloading => act_downloading(p, state, sky, iris_x, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
         Station::TryIt => act_try(p, state, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
-        Station::Done => act_done(state, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
+        Station::Done => act_done(state, sky, iris_x, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
     }
 }
 
@@ -1116,6 +1244,8 @@ fn welcome_demo_segments(tone: usize) -> Vec<(&'static str, bool, bool)> {
 #[allow(clippy::too_many_arguments)]
 fn act_welcome(
     state: &SetupState,
+    sky: &sb::SkyFrame,
+    iris_x: f32,
     win_w: f32,
     col_x: f32,
     col_w: f32,
@@ -1125,24 +1255,20 @@ fn act_welcome(
     scale: f32,
     compact: bool,
     rest: bool,
-) -> (Div, f32, Option<Div>, Option<Div>) {
+) -> ActOutput {
     let live = state.live.as_ref();
     let act_elapsed = live.map_or(10.0, |l| l.act_elapsed);
     let story = sb::welcome(act_elapsed, rest);
     let gaze = if rest { (0.0, 0.0) } else { live.map_or((0.0, 0.0), |l| l.gaze) };
     let burst_elapsed = if rest { None } else { live.and_then(|l| l.burst_elapsed) };
-    let startle = burst_elapsed
-        .map(|bt| if bt < 0.6 { (1.0 - bt / 0.6).clamp(0.0, 1.0) } else { 0.0 })
-        .unwrap_or(0.0);
 
-    // Plate overlay: monumental `hero.jpg` typography lifted cleanly above the cropped ghost marquee
-    // + living sky & pointer-reactive ~230pt Iris bloom that literally sprouts & unfolds on launch!
+    // Plate overlay: monumental `hero.jpg` typography + monumental sleeping Iris bud standing in
+    // the meadow crest (`bloom_open = 0.0`, loosening 15% when `Start setup` is hovered!).
     let mut plate_over = sized(win_w, plate_h + 70.0);
     let head_sz = if compact { 23.0 } else { 38.0 };
-    let (h1, _) = riso_display("FIX YOUR GRAMMAR.", head_sz, story.line1, scale);
-    let (h2, _) = riso_display("KEEP YOUR VOICE.", head_sz, story.line2, scale);
-    // Clear air between logo row (`y=16..46` standard, `y=10..33` compact) and headline!
-    let head_y = if compact { 48.0 } else { (plate_h * 0.23).clamp(74.0, 94.0) };
+    let (h1, h1_w) = riso_display("FIX YOUR GRAMMAR.", head_sz, story.line1, scale);
+    let (h2, h2_w) = riso_display("KEEP YOUR VOICE.", head_sz, story.line2, scale);
+    let head_y = if compact { 46.0 } else { (plate_h * 0.22).clamp(72.0, 92.0) };
     let stair = if compact { 14.0 } else { 30.0 };
     let line_step = head_sz * 1.12;
     plate_over = plate_over
@@ -1155,54 +1281,47 @@ fn act_welcome(
         .child(at(h2, col_x + stair + STAR_ADVANCE * head_sz + 8.0, head_y + line_step));
 
     let sub = crate::words::w("Grammar and tone in every app on your Mac.");
+    let sub_sz = if compact { 10.5 } else { 13.0 };
+    let sub_y = head_y + line_step * 2.0 + if compact { 5.0 } else { 9.0 };
     plate_over = plate_over.child(at(
-        enter_wrap(t(sub, martian(if compact { 10.5 } else { 13.0 }, 450), hue::I12), story.subtitle),
+        enter_wrap(t(sub, martian(sub_sz, 450), hue::I12), story.subtitle),
         col_x,
-        head_y + line_step * 2.0 + if compact { 5.0 } else { 9.0 },
+        sub_y,
     ));
 
-    // Hero sky atmosphere (sun + drifting clouds + orbiting orange butterflies) + monumental living `rig` bloom!
-    let hero_zoom = if compact { 0.68 } else { (plate_h / 290.0).clamp(0.95, 1.28) };
-    let (sky_l, sky_side) = garden::sky_layer(Stage::Ready, 0.0, time, startle, true, hero_zoom, scale);
-    let hero_cx = col_x + col_w - if compact { 64.0 } else { 108.0 };
-    plate_over = plate_over.child(at(
-        printed(sky_side, sky_side, &sky_l),
-        hero_cx - sky_side * 0.54,
-        (plate_h - sky_side * 0.88).max(-16.0),
-    ));
+    let hl_w = h1_w
+        .max(stair + STAR_ADVANCE * head_sz + 8.0 + h2_w)
+        .max(mono_w(sub, sub_sz, 0.0));
+    let hl_bottom = sub_y + sub_sz * MONO_LINE;
+    let headline_reserve = Some(setup_sky::Reserve::new(col_x - 8.0, head_y - 8.0, hl_w + 20.0, (hl_bottom - head_y) + 18.0));
 
-    // Giant pointer-reactive open Iris bloom (`rig::draw_rig_gazed`), rising from horizon via storyboard!
-    let rig_size = if compact { 94.0 } else { (plate_h * 0.44).clamp(124.0, 152.0) };
+    // Monumental sleeping bud (`bloom_open = sky.iris_open`: 0.0 rest, 0.15 on CTA hover) rooted
+    // cleanly inside the meadow ground band so its foot/soil stays ≥ 10pt clear of every body line!
+    let rig_size = if compact { 92.0 } else { (plate_h * 0.44).clamp(124.0, 152.0) };
     let k = rig_size / 92.0;
-    let rw = (rig::CANVAS.0 as f32 * k).round();
-    let rh = (rig::CANVAS.1 as f32 * k).round();
+    let foot_x = iris_x;
+    let foot_y = plate_h - if compact { 3.0 } else { 4.0 };
+    let mut keep_outs = Vec::new();
     if let Some(arr_age) = story.flower_arrived_age {
-        let clock = RigClock {
-            now: time,
-            arrived: Some(time - arr_age),
-            bloomed: story.flower_bloomed_age.map(|ba| time - ba),
-            wilted: None,
-            full: false,
-            replaced: true,
-        };
-        let flower_img = if rest {
-            let plate = Plate { w: rw, h: rh, scale };
-            let (pw, ph) = plate.px();
-            riso::cached(format!("welcome-hero-flower-{}-{}", rw as i32, rh as i32), &plate, || {
-                rig::draw_rig_gazed_at(&clock, (0.0, 0.0), None, rig_size, scale, pw, ph)
-            })
-        } else {
-            let (pw, ph, rgba) = rig::draw_rig_gazed(&clock, gaze, burst_elapsed, rig_size, scale);
-            riso::frame_image(pw, ph, rgba)
-        };
-        let foot_x = hero_cx;
-        let foot_y = plate_h + if compact { 8.0 } else { 16.0 };
-        let flower_x = foot_x - (rig::BASE.0 as f32 * k);
-        let flower_y = foot_y - (rig::BASE.1 as f32 * k);
+        let (flower_img, flower_x, flower_y, rw, rh) = plate_iris_rig(
+            "welcome-bud",
+            sky.iris_open,
+            rig_size,
+            foot_x,
+            foot_y,
+            arr_age,
+            gaze,
+            burst_elapsed,
+            false,
+            time,
+            scale,
+            rest,
+        );
+        keep_outs.push(crate::setup_proof::KeepOut::new(flower_x, flower_y, rw, rh));
         let flower_el = clickable(printed(rw, rh, &flower_img), "hero-flower", Act::PokeFlower);
         plate_over = plate_over.child(at(flower_el, flower_x, flower_y));
 
-        // Click burst: 11 spinning riso petals fanning wide across the sky like `hero.jpg`!
+        // Click burst: 11 spinning riso petals fanning wide across the sky when user pokes Iris!
         if let Some(bt) = burst_elapsed
             && bt >= 0.0
             && bt < 1.25
@@ -1225,14 +1344,17 @@ fn act_welcome(
     let demo_elapsed = if rest { 10.0 } else { live.map_or(10.0, |l| l.demo_elapsed) };
 
     let mut body = sized(win_w, body_min_h)
-        .bg(col(ink::PAPER))
         .child(at(enter_wrap(rhead, story.subtitle), col_x, if compact { 10.0 } else { 16.0 }));
 
     let y_content = if compact { 10.0 + rhead_h + 10.0 } else { 16.0 + rhead_h + 18.0 };
     let demo_w = if compact { col_w } else { (col_w - 292.0).max(400.0) };
     let (demo_el, demo_h) = welcome_tone_demo(demo_tone, demo_elapsed, demo_w, scale, rest);
 
-    let (start_btn, start_w) = primary("Start setup", None, Act::FinishIntro, scale);
+    let (start_raw, start_w) = primary("Start setup", None, Act::FinishIntro, scale);
+    let start_btn = div()
+        .id("setup-start-hover")
+        .on_hover(|&entered, window, cx| dispatch(Act::HoverStartCta(entered), window, cx))
+        .child(start_raw);
     let step_note = if crate::keys::is_mac() {
         "Three small steps. Nothing to sign up for."
     } else {
@@ -1246,19 +1368,38 @@ fn act_welcome(
         body = body
             .child(at(enter_wrap(demo_el, story.demo), col_x, y_content))
             .child(at(enter_wrap(cta_row, story.cta), col_x, y_content + demo_h + 10.0));
-        return (body, (y_content + demo_h + 56.0).max(body_min_h), Some(plate_over), None);
+        let content_bottom = y_content + demo_h + 48.0;
+        return ActOutput {
+            body,
+            body_h: (content_bottom + 8.0).max(body_min_h),
+            content_bottom_in_body: content_bottom,
+            keep_outs,
+            headline_reserve,
+            plate_overlay: Some(plate_over),
+            front_overlay: None,
+        };
     }
 
     let cta_w = 256.0;
     let (note_el, note_h) = caption_para(step_note, hue::I10, cta_w, true);
-    let cta_block = sized(cta_w, 40.0 + note_h + 8.0)
+    let cta_h = 42.0 + note_h;
+    let cta_block = sized(cta_w, cta_h + 6.0)
         .child(at(start_btn, 0.0, 0.0))
         .child(at(note_el, 0.0, 42.0));
 
     body = body
         .child(at(enter_wrap(demo_el, story.demo), col_x, y_content))
         .child(at(enter_wrap(cta_block, story.cta), col_x + demo_w + 36.0, y_content + 34.0));
-    (body, (y_content + demo_h + 22.0).max(body_min_h), Some(plate_over), None)
+    let content_bottom = (y_content + demo_h).max(y_content + 34.0 + cta_h);
+    ActOutput {
+        body,
+        body_h: (content_bottom + 22.0).max(body_min_h),
+        content_bottom_in_body: content_bottom,
+        keep_outs,
+        headline_reserve,
+        plate_overlay: Some(plate_over),
+        front_overlay: None,
+    }
 }
 
 /// Interactive `Fix · Friendly · Shorter` tone demo with staggered pink `marker_swipe`s & espresso strikes.
@@ -1446,6 +1587,8 @@ fn petal_burst_img(bt: f64, w: f32, h: f32, scale: f32) -> Img {
 fn act_allow(
     p: &Progress,
     state: &SetupState,
+    sky: &sb::SkyFrame,
+    iris_x: f32,
     win_w: f32,
     col_x: f32,
     col_w: f32,
@@ -1455,7 +1598,7 @@ fn act_allow(
     scale: f32,
     compact: bool,
     rest: bool,
-) -> (Div, f32, Option<Div>, Option<Div>) {
+) -> ActOutput {
     let stuck = p.0.back_from_settings_untrusted;
     let returning = p.is_returning();
     let live = state.live.as_ref();
@@ -1464,71 +1607,68 @@ fn act_allow(
     let grant_t = live.and_then(|l| l.grant_elapsed);
     let story = sb::allow(act_elapsed, (time - GARDEN_T).max(0.0), granted, stuck, grant_t, rest);
 
-    // Plate overlay: ONE flower — bud perched right above the Accessibility spotlight, blooming live on grant!
+    // Plate overlay: ONE flower — curious bud perched above the Accessibility spotlight (`bloom_open = 0.0`
+    // first-time, `0.70` returning, blooming smoothly `0 -> 0.70` on Grant!).
     let mut plate_over = sized(win_w, plate_h + 64.0);
     let rig_size = if compact { 76.0 } else { 112.0 };
-    let k = rig_size / 92.0;
-    let rw = (rig::CANVAS.0 as f32 * k).round();
-    let rh = (rig::CANVAS.1 as f32 * k).round();
-    let clock = RigClock {
-        now: time,
-        arrived: Some(time - 10.0),
-        bloomed: story.grant_bloom_age.map(|gt| time - gt),
-        wilted: None,
-        full: story.grant_bloom_age.is_some(),
-        replaced: true,
-    };
     let raw_gaze = if rest { (0.0, 0.0) } else { live.map_or((0.0, 0.0), |l| l.gaze) };
     let gaze = (
         (raw_gaze.0 * 0.65 + story.bud_peek_bias.0).clamp(-1.0, 1.0),
         (raw_gaze.1 * 0.65 + story.bud_peek_bias.1).clamp(-1.0, 1.0),
     );
-    let flower_img = if rest && grant_t.is_none() {
-        let plate = Plate { w: rw, h: rh, scale };
-        let (pw, ph) = plate.px();
-        riso::cached(format!("allow-bud-{}-{}", rw as i32, rh as i32), &plate, || {
-            rig::draw_rig_gazed_at(&clock, (0.0, 0.0), None, rig_size, scale, pw, ph)
-        })
-    } else {
-        let (pw, ph, rgba) = rig::draw_rig_gazed(&clock, gaze, None, rig_size, scale);
-        riso::frame_image(pw, ph, rgba)
-    };
-    let foot_x = col_x + col_w - if compact { 58.0 } else { 118.0 };
-    let foot_y = plate_h + if compact { 10.0 } else { 14.0 };
-    // When granted, bring the first butterfly in beside the blooming flower!
-    if story.grant_butterfly_started {
-        let (sky_l, side) = garden::sky_layer(Stage::Allowed, 0.0, time, 0.0, false, 0.78, scale);
-        plate_over = plate_over.child(at(printed(side, side, &sky_l), foot_x - side * 0.5, (plate_h - side * 0.85).max(-10.0)));
-    }
-    plate_over = plate_over.child(at(
-        printed(rw, rh, &flower_img),
-        foot_x - rig::BASE.0 as f32 * k,
-        foot_y - rig::BASE.1 as f32 * k,
-    ));
+    let foot_y = plate_h - if compact { 3.0 } else { 4.0 };
+    let (flower_img, flower_x, flower_y, rw, rh) = plate_iris_rig(
+        "allow",
+        sky.iris_open,
+        rig_size,
+        iris_x,
+        foot_y,
+        10.0,
+        gaze,
+        None,
+        false,
+        time,
+        scale,
+        rest && grant_t.is_none(),
+    );
+    let keep_outs = vec![crate::setup_proof::KeepOut::new(flower_x, flower_y, rw, rh)];
+    plate_over = plate_over.child(at(printed(rw, rh, &flower_img), flower_x, flower_y));
 
-    // Paper below: running head + 2 editorial columns split by a vertical pen rule
+    // Breathable editorial split (`better-layout`): crisp short message group, ≥2× space before the
+    // single primary action, generous gutter before the Accessibility spotlight.
+    // Decide compact spotlight by true fit, not a hardcoded height cutoff (M2/M3 at both 580×440 and 600×520):
+    // if the stacked full Accessibility mockup's Iris row would land below `desk_h - 12`, switch to the
+    // crisp single-row spotlight so the Iris switch is ALWAYS visible above the fold!
+    let use_mini_spotlight = compact && (plate_h + 10.0 + 34.0 + 10.0 + 210.0 + 20.0 + 126.0 > desk_h - 12.0);
+    let tight_compact = compact && desk_h < 480.0;
     let body_min_h = (desk_h - plate_h).max(240.0);
-    let (rhead, rhead_h) = running_head(p, col_w, scale);
-    let y0 = if compact { 10.0 + rhead_h + 12.0 } else { 16.0 + rhead_h + 20.0 };
+    let (rhead, rhead_h) = running_head(p, col_w, compact, scale);
+    let y0 = if tight_compact {
+        6.0 + rhead_h + 6.0
+    } else if compact {
+        10.0 + rhead_h + 10.0
+    } else {
+        16.0 + rhead_h + 26.0
+    };
 
-    let left_w = if compact { col_w } else { (col_w * 0.54).min(468.0) };
-    let mut left = Stack::new(left_w, if compact { 9.0 } else { 11.0 });
+    let left_w = if compact { col_w } else { (col_w * 0.49).min(420.0) };
+    let mut left = Stack::new(left_w, if tight_compact { 8.0 } else if compact { 12.0 } else { 16.0 });
     let (hl1, hl2) = if returning { ("ALLOW", "IRIS AGAIN") } else { ("LET IRIS", "IN") };
-    left.push(riso_stacked_headline(hl1, hl2, if compact { 28.0 } else { 40.0 }, story.headline, scale));
+    left.push(riso_stacked_headline(hl1, hl2, if tight_compact { 26.0 } else if compact { 28.0 } else { 40.0 }, story.headline, scale));
 
-    let mut copy_stack = Stack::new(left_w, if compact { 9.0 } else { 11.0 });
-    if stuck {
+    let (copy_el, copy_h) = if stuck {
+        let mut copy_stack = Stack::new(left_w, if compact { 9.0 } else { 11.0 });
         copy_stack.push(problem_line("the switch is on, but I can't see it", scale));
         copy_stack.push(body_para(
-            "macOS sometimes keeps an old copy of the permission. Clear it and add Iris again:",
+            "macOS kept an old permission. Re-add Iris in Accessibility:",
             hue::I11,
             left_w,
             true,
         ));
         copy_stack.push(numbered_steps(
             &[
-                "In Accessibility, select Iris and press −.",
-                "Press +, and choose Iris in Applications.",
+                "Select Iris and press −.",
+                "Press +, then choose Iris in Applications.",
                 "Quit and reopen Iris.",
             ],
             left_w,
@@ -1557,103 +1697,210 @@ fn act_allow(
                 72.0,
             ));
         }
+        copy_stack.done()
     } else {
+        // Group 1 (message + trust): tight 10pt internal rhythm; Group 2 (action + path): separated by 26pt (≥2×).
         let words = if returning {
-            "macOS turned off Iris's permission, often after an update. Everything else is as you left it."
+            "macOS reset permission. Turn Iris back on."
         } else {
-            "Iris reads the text box you're typing in and pastes the fix back. macOS asks you to allow that once."
+            "Allow Iris once to fix text in any app."
         };
-        copy_stack.push(body_para(words, hue::I11, left_w, true));
-        // "Nothing leaves this Mac." — said ONCE in all of Setup, as InkLabel under body and ABOVE button!
+        let (para_el, para_h) = body_para(words, hue::I11, left_w, true);
         let (priv_lbl, _) = ink_label(crate::words::w("Nothing leaves this Mac."), 10.5, scale);
-        copy_stack.push((priv_lbl, 22.0));
         let (open, _) = primary("Open System Settings", None, Act::OpenSystemSettings, scale);
-        copy_stack.push((open, 34.0));
-        copy_stack.push(caption_para(
-            "Privacy & Security › Accessibility › Iris. Iris moves on by itself. On a company Mac, IT may need to allow it.",
+        let (path_el, path_h) = caption_para(
+            "Privacy & Security › Accessibility › Iris",
             hue::I10,
             left_w,
             false,
-        ));
-    }
-    let (copy_el, copy_h) = copy_stack.done();
+        );
+        let y_priv = para_h + if tight_compact { 6.0 } else { 10.0 };
+        let y_btn = y_priv + 22.0 + if tight_compact { 10.0 } else if compact { 18.0 } else { 24.0 };
+        let y_path = y_btn + 34.0 + if tight_compact { 6.0 } else { 10.0 };
+        let total_h = y_path + path_h;
+        let block = sized(left_w, total_h)
+            .child(at(para_el, 0.0, 0.0))
+            .child(at(priv_lbl, 0.0, y_priv))
+            .child(at(open, 0.0, y_btn))
+            .child(at(path_el, 0.0, y_path));
+        (block, total_h)
+    };
     left.push((enter_wrap(copy_el, story.copy), copy_h));
     let (left_el, left_h) = left.done();
 
     let mut body = sized(win_w, body_min_h)
-        .bg(col(ink::PAPER))
         .child(at(rhead, col_x, if compact { 10.0 } else { 16.0 }))
         .child(at(left_el, col_x, y0));
 
     if !compact {
-        let div_x = col_x + left_w + 26.0;
+        let div_x = col_x + left_w + 30.0;
         let spot_x = div_x + 28.0;
-        let spot_w = (col_x + col_w - spot_x).clamp(280.0, 344.0);
-        let spot = allow_spotlight(spot_w, granted, stuck, &story, scale, rest);
-        let rule_h = left_h.max(220.0);
+        let spot_w = (col_x + col_w - spot_x).clamp(304.0, 384.0);
+        let (spot, spot_content_h) = allow_spotlight(spot_w, granted, stuck, &story, scale, rest);
+        let spot_y = (y0 - 4.0).max(8.0);
+        let rule_h = left_h.max(spot_content_h - 4.0);
         body = body
-            .child(at(vertical_pen_rule(451, rule_h, over(hue::I12, 0.18, ink::PAPER)), div_x, y0 + 6.0))
-            .child(at(enter_wrap(spot, story.spotlight), spot_x, y0 + 14.0));
-        return (body, (y0 + rule_h + 24.0).max(body_min_h), Some(plate_over), None);
+            .child(at(vertical_pen_rule(451, rule_h, over(hue::I12, 0.16, ink::PAPER)), div_x, y0 + 4.0))
+            .child(at(enter_wrap(spot, story.spotlight), spot_x, spot_y));
+        let content_bottom = (y0 + left_h).max(spot_y + spot_content_h);
+        return ActOutput {
+            body,
+            body_h: (content_bottom + 24.0).max(body_min_h),
+            content_bottom_in_body: content_bottom,
+            keep_outs,
+            headline_reserve: None,
+            plate_overlay: Some(plate_over),
+            front_overlay: None,
+        };
     }
 
-    if desk_h >= 480.0 {
-        let spot = allow_spotlight(col_w.min(340.0), granted, stuck, &story, scale, rest);
-        body = body.child(at(enter_wrap(spot, story.spotlight), col_x, y0 + left_h + 18.0));
-        return (body, y0 + left_h + 236.0, Some(plate_over), None);
+    let full_iris_row_bottom = plate_h + y0 + left_h + 20.0 + 168.0;
+    if !use_mini_spotlight && full_iris_row_bottom <= desk_h - 12.0 {
+        let (spot, spot_content_h) = allow_spotlight(col_w.min(368.0), granted, stuck, &story, scale, rest);
+        let spot_y = y0 + left_h + 18.0;
+        body = body.child(at(enter_wrap(spot, story.spotlight), col_x, spot_y));
+        let content_bottom = spot_y + spot_content_h;
+        return ActOutput {
+            body,
+            body_h: (content_bottom + 20.0).max(body_min_h),
+            content_bottom_in_body: content_bottom,
+            keep_outs,
+            headline_reserve: None,
+            plate_overlay: Some(plate_over),
+            front_overlay: None,
+        };
     }
-    (body, (y0 + left_h + 16.0).max(body_min_h), Some(plate_over), None)
+    // M2/M3: Compact layouts (`580×440`, `600×520`) keep a sleek single-row macOS Accessibility cue
+    // on a mini torn green poster strip right under the breadcrumb cleanly above the fold!
+    let row_w = col_w.min(368.0);
+    let (mini_row, mini_h) = compact_allow_spotlight(row_w, granted, stuck, &story, scale, rest);
+    let spot_y = y0 + left_h + if tight_compact { 5.0 } else { 10.0 };
+    body = body.child(at(enter_wrap(mini_row, story.spotlight), col_x, spot_y));
+    let content_bottom = spot_y + mini_h;
+    ActOutput {
+        body,
+        body_h: (content_bottom + 8.0).max(body_min_h),
+        content_bottom_in_body: content_bottom,
+        keep_outs,
+        headline_reserve: None,
+        plate_overlay: Some(plate_over),
+        front_overlay: None,
+    }
 }
 
-/// Live-animated Accessibility spotlight pane with pen-drawn dots, blush Iris row, spring toggle,
-/// printed pink ink tap ripple, and gliding hand-drawn pen cursor.
-fn allow_spotlight(w: f32, granted: bool, stuck: bool, story: &sb::AllowFrame, scale: f32, rest: bool) -> Div {
-    let h = 192.0;
+/// Compact single-row Accessibility cue for `580×440` & `600×520` (M2/M3): top-left corner of
+/// the MacBook bezel on a torn blush print mat revealing the green desktop wallpaper and the
+/// rounded `Iris` System Settings row with `Caveat Brush` `"this one"` + curved arrow + switch.
+fn compact_allow_spotlight(w: f32, granted: bool, stuck: bool, story: &sb::AllowFrame, scale: f32, rest: bool) -> (Div, f32) {
+    let h = 58.0;
+    let (stage, stage_w, stage_h, sx, sy, _) = crate::setup_proof::mac_settings_stage_img(w, h, true, 463, scale);
+    let card_x = sx + 7.0;
+    let card_y = sy + 4.0;
+    let card_w = (w - card_x - 9.0).max(220.0);
+    let card_h = 36.0;
+    let (shell, tw, th, sx_pad, sy_pad) = crate::setup_proof::mac_window_card_img(card_w, card_h, false, scale);
+
     let sw_on = granted || stuck || story.switch_t >= 0.5;
-
-    // Pen-drawn top bar with printed ink dots (never flat circles!)
-    let mut pane = sized(w, h)
-        .bg(col(ink::PAPER))
-        .child(at(sized(w, 24.0).bg(col(hue::I1)), 0.0, 0.0))
-        .child(at(pen_dots(452, scale), 10.0, 7.0))
-        .child(at(t("Accessibility", martian(10.5, 560), hue::I12), 46.0, 5.5))
-        .child(at(pen_rule(453, w, over(hue::I12, 0.16, ink::PAPER), 1.0), 0.0, 24.0));
-
-    // Row 1: Raycast (dimmed on)
-    pane = pane
-        .child(at(t("Raycast", body(), hue::I9), 18.0, 42.0))
-        .child(at(
-            div().opacity(0.42).child(crate::controls::toggle_if(true, "Raycast", scale, false, on(Act::OpenSystemSettings))),
-            w - 66.0,
-            37.0,
-        ))
-        .child(at(pen_rule(454, w - 32.0, over(hue::I12, 0.12, ink::PAPER), 1.0), 16.0, 72.0));
-
-    // Row 2: Iris (same-drum blush tint + crayon mark + live spring switch!)
-    let iris_mark = crate::menubar::mark_img(false, scale);
-    let sw_x = w - 74.0;
+    let iris_mark = crate::menubar::mark_img(scale);
+    let sw_x = card_w - 56.0;
     let sw_el: AnyElement = if rest {
         crate::controls::toggle_if(sw_on, "Iris in Accessibility", scale, false, on(Act::OpenSystemSettings))
     } else {
         spring_spotlight_toggle(story.switch_t, scale).into_any_element()
     };
-    let iris_row = sized(w - 20.0, 48.0)
-        .child(at(hand_printed(455, 0.25, w - 20.0, 48.0, hue::BLUSH_MENU, 456, scale), 0.0, 0.0))
-        .child(at(printed(17.0, 17.0, &iris_mark), 10.0, 15.5))
-        .child(at(t("Iris", martian(13.0, 560), hue::I12), 34.0, 15.5))
-        .child(at(sw_el, sw_x - 10.0, 11.0));
-    pane = pane.child(at(iris_row, 10.0, 78.0));
+    let mut inner = sized(card_w, card_h)
+        .child(at(
+            sized(card_w - 8.0, card_h - 6.0).rounded(z(6.0)).bg(col(hue::BLUSH_MENU)),
+            4.0,
+            3.0,
+        ))
+        .child(at(iris_app_tile(&iris_mark, 20.0, scale), 10.0, 8.0))
+        .child(at(t("Iris", martian(12.5, 560), hue::I12), 34.0, 10.0))
+        .child(at(sw_el, sw_x, 5.0));
+    if !granted && !stuck {
+        let (note, nw, nh) = hand_note_curl_styled("this one", 15.0, 7, pen::ArrowCurl::Right, (22.0, 13.0), true, scale);
+        let note_x = (sw_x - nw - 7.0).max(74.0);
+        inner = inner.child(at(note, note_x, (card_h - nh) * 0.5));
+    }
+    let wrap = sized(w, h)
+        .child(at(printed(stage_w, stage_h, &stage), 0.0, 0.0))
+        .child(at(printed(tw, th, &shell), card_x - sx_pad, card_y - sy_pad))
+        .child(at(inner, card_x, card_y));
+    (wrap, h)
+}
 
-    // Row 3: Magnet (dimmed off)
+/// Live-animated Accessibility spotlight framed inside the **ONE ✻ SHORTCUT** MacBook screen
+/// bezel (`Desk.tsx` + `#moment` from `iris.imabhishek.fyi`):
+/// - Hand-torn blush riso backing print peeking top-left,
+/// - Dark charcoal rounded MacBook screen bezel with subtle 1px studio rim highlight,
+/// - Frosted translucent macOS menu bar (`System Settings   File   Edit   View`),
+/// - Green botanical riso desktop wallpaper with cropped poster blooms,
+/// - Crisp floating rounded macOS `Accessibility` window with traffic lights, hairline rows,
+///   blush `Iris` highlight row, modern `Caveat Brush` `"this one"` callout, and live spring switch!
+fn allow_spotlight(w: f32, granted: bool, stuck: bool, story: &sb::AllowFrame, scale: f32, rest: bool) -> (Div, f32) {
+    let stage_h = 256.0;
+    let sw_on = granted || stuck || story.switch_t >= 0.5;
+
+    let (stage_img, stage_w_r, stage_h_r, sx, sy, bar_h) =
+        crate::setup_proof::mac_settings_stage_img(w, stage_h, false, 459, scale);
+    let win_x = sx + 14.0;
+    let win_y = sy + bar_h + 10.0;
+    let win_w = (w - win_x - 14.0).max(244.0);
+    let win_h = 180.0;
+    let (shell_img, shell_tw, shell_th, sh_pad_x, sh_pad_top) =
+        crate::setup_proof::mac_window_card_img(win_w, win_h, true, scale);
+
+    // Floating macOS window interior (clean modern System Settings › Accessibility look).
+    let title = "Accessibility";
+    let title_w = mono_w(title, 10.5, 0.0);
+    let rule_col = over(hue::I12, 0.09, (252, 250, 247));
+    let mut pane = sized(win_w, win_h)
+        .child(at(
+            t(title, martian(10.5, 560), hue::I11),
+            ((win_w - title_w) * 0.5).max(56.0),
+            6.5,
+        ));
+
+    // Row 1: Raycast (quiet dimmed on)
     pane = pane
-        .child(at(pen_rule(457, w - 32.0, over(hue::I12, 0.12, ink::PAPER), 1.0), 16.0, 132.0))
-        .child(at(t("Magnet", body(), hue::I9), 18.0, 147.0))
+        .child(at(t("Raycast", body(), hue::I9), 18.0, 40.0))
+        .child(at(
+            div().opacity(0.42).child(crate::controls::toggle_if(true, "Raycast", scale, false, on(Act::OpenSystemSettings))),
+            win_w - 64.0,
+            35.0,
+        ))
+        .child(at(sized(win_w - 32.0, 1.0).bg(rule_col), 16.0, 68.0));
+
+    // Row 2: Iris (rounded blush highlight + flower mark + modern Caveat Brush `"this one"` + live spring switch!)
+    let iris_mark = crate::menubar::mark_img(scale);
+    let sw_x = win_w - 72.0;
+    let sw_el: AnyElement = if rest {
+        crate::controls::toggle_if(sw_on, "Iris in Accessibility", scale, false, on(Act::OpenSystemSettings))
+    } else {
+        spring_spotlight_toggle(story.switch_t, scale).into_any_element()
+    };
+    let mut iris_row = sized(win_w - 18.0, 46.0)
+        .rounded(z(7.0))
+        .bg(col(hue::BLUSH_MENU))
+        .child(at(iris_app_tile(&iris_mark, 21.0, scale), 8.0, 12.5))
+        .child(at(t("Iris", martian(12.5, 560), hue::I12), 34.0, 14.5))
+        .child(at(sw_el, sw_x - 9.0, 10.0));
+    if !granted && !stuck {
+        let (note, nw, nh) = hand_note_curl_styled("this one", 16.0, 7, pen::ArrowCurl::Right, (24.0, 14.0), true, scale);
+        let note_x = (sw_x - 9.0 - nw - 7.0).max(74.0);
+        iris_row = iris_row.child(at(note, note_x, (46.0 - nh) * 0.5));
+    }
+    pane = pane.child(at(iris_row, 9.0, 74.0));
+
+    // Row 3: Magnet (quiet dimmed off)
+    pane = pane
+        .child(at(sized(win_w - 32.0, 1.0).bg(rule_col), 16.0, 126.0))
+        .child(at(t("Magnet", body(), hue::I9), 18.0, 139.0))
         .child(at(
             div().opacity(0.42).child(crate::controls::toggle_if(false, "Magnet", scale, false, on(Act::OpenSystemSettings))),
-            w - 66.0,
-            142.0,
-        ))
-        .child(at(hand_outline(458, 0.5, 0.0, w, h, col(hue::I12), 1.3), 0.0, 0.0));
+            win_w - 64.0,
+            134.0,
+        ));
 
     // Printed pink brush ring tap ripple expanding right as the pen cursor clicks Iris's switch!
     if !granted && !stuck && !rest && story.tap_ripple > 0.01 && story.tap_ripple < 0.99 {
@@ -1661,29 +1908,61 @@ fn allow_spotlight(w: f32, granted: bool, stuck: bool, story: &sb::AllowFrame, s
         let alpha = (1.0 - story.tap_ripple).powf(1.25) * 0.85;
         let ring = crate::pages::model::ring(460, side, side, side * 0.5, side * 0.5, scale);
         let cx = sw_x + 22.0;
-        let cy = 102.0;
+        let cy = 97.0;
         pane = pane.child(at(div().opacity(alpha).child(ring), cx - side * 0.5, cy - side * 0.5));
     }
 
     // Animated pen pointer gliding to Iris's switch, squeezing on click, holding, gliding back!
     if !granted && !stuck && !rest && story.cursor_progress > 0.01 {
-        let px = 88.0 + (sw_x + 18.0 - 88.0) * story.cursor_progress;
-        let py = 166.0 + (108.0 - 166.0) * story.cursor_progress + story.cursor_press * 2.0;
+        let px = 86.0 + (sw_x + 16.0 - 86.0) * story.cursor_progress;
+        let py = 154.0 + (102.0 - 154.0) * story.cursor_progress + story.cursor_press * 2.0;
         let alpha = (story.cursor_progress * 2.5).clamp(0.0, 1.0);
         pane = pane.child(at(div().opacity(alpha).child(pen_cursor(scale)), px, py));
     }
 
-    let mut wrap = sized(w, h + 30.0).child(at(pane, 0.0, 0.0));
-    if granted {
+    // Translucent macOS menu bar items (`System Settings   File   Edit   View   Window`).
+    let mut wrap = sized(w, stage_h + if granted { 34.0 } else { 4.0 })
+        .child(at(printed(stage_w_r, stage_h_r, &stage_img), 0.0, 0.0));
+    let app_title = "System Settings";
+    let app_w = mono_w(app_title, 9.2, 0.0);
+    let bar_y = sy + 4.5;
+    wrap = wrap.child(at(t(app_title, martian(9.2, 660), hue::I12), sx + 14.0, bar_y));
+    let mut mx = sx + 14.0 + app_w + 16.0;
+    for item in ["File", "Edit", "View", "Window"] {
+        let iw = mono_w(item, 8.8, 0.0);
+        if mx + iw > w - 12.0 {
+            break;
+        }
+        wrap = wrap.child(at(
+            div().opacity(0.74).child(t(item, martian(8.8, 430), hue::I12)),
+            mx,
+            bar_y + 0.5,
+        ));
+        mx += iw + 13.0;
+    }
+    wrap = wrap
+        .child(at(printed(shell_tw, shell_th, &shell_img), win_x - sh_pad_x, win_y - sh_pad_top))
+        .child(at(pane, win_x, win_y));
+
+    let used_h = if granted {
         let tick = drawn(13.0, 11.0, pen::hand_tick(13.0, 11.0), Some(2.1), col(ink::PINK_TEXT));
         wrap = wrap
-            .child(at(tick, 4.0, h + 11.0))
-            .child(at(t("allowed", brush_px(21.0, scale), ink::PINK_TEXT), 22.0, h + 4.0));
-    } else if !stuck {
-        let (note, nw, _) = hand_note("this one", 17.0, 7, false, (20.0, 13.0), true, scale);
-        wrap = wrap.child(at(note, (w - nw - 6.0).max(0.0), h + 4.0));
-    }
-    wrap
+            .child(at(tick, 4.0, stage_h + 12.0))
+            .child(at(t("allowed", brush_px(21.0, scale), ink::PINK_TEXT), 22.0, stage_h + 5.0));
+        stage_h + 32.0
+    } else {
+        stage_h + 2.0
+    };
+    (wrap, used_h)
+}
+
+/// Iris as System Settings lists it: the white-and-pink menu bar flower on a small printed
+/// espresso tile, like an app icon (white crayon needs the dark behind it).
+fn iris_app_tile(mark: &Img, side: f32, scale: f32) -> Div {
+    let m = (side * 0.78).round();
+    sized(side, side)
+        .child(at(hand_printed(468, 0.25, side, side, ink::ESPRESSO, 468, scale), 0.0, 0.0))
+        .child(at(printed(m, m, mark), (side - m) * 0.5, (side - m) * 0.5))
 }
 
 /// Smooth spring-driven toggle rendered inside the live Accessibility spotlight loop.
@@ -1711,6 +1990,7 @@ fn spring_spotlight_toggle(t_on: f32, scale: f32) -> Div {
         .child(at(div().opacity(0.0).w(z(scale.min(1.0))), 0.0, 0.0))
 }
 
+#[allow(dead_code)]
 fn pen_dots(seed: i64, scale: f32) -> Div {
     let w = 32.0;
     let h = 10.0;
@@ -1759,6 +2039,8 @@ fn pen_cursor(scale: f32) -> Div {
 fn act_model(
     p: &Progress,
     state: &SetupState,
+    sky: &sb::SkyFrame,
+    iris_x: f32,
     win_w: f32,
     col_x: f32,
     col_w: f32,
@@ -1768,7 +2050,7 @@ fn act_model(
     scale: f32,
     compact: bool,
     rest: bool,
-) -> (Div, f32, Option<Div>, Option<Div>) {
+) -> ActOutput {
     let sel = chosen(state);
     let rec = state.live.as_ref().map_or_else(default_model, |l| l.recommended);
     let hovered = if rest { None } else { state.live.as_ref().and_then(|l| l.hovered_model) };
@@ -1778,25 +2060,36 @@ fn act_model(
     let story = sb::model(act_elapsed, pick_elapsed, rest);
     let m_sel = &models()[sel];
     let has_failure = matches!(p.0.activity, Activity::Failed(_));
+    let gaze = if rest { (0.0, 0.0) } else { state.live.as_ref().map_or((0.0, 0.0), |l| l.gaze) };
 
-    // Plate overlay: open Iris bloom + 1 butterfly (Allowed) on the plate's right edge!
+    // Plate overlay: opening Iris bloom (`bloom_open = 0.70`) standing in the meadow crest!
     let mut plate_over = sized(win_w, plate_h + 44.0);
-    let g_zoom = if compact { 0.60 } else { (plate_h / 195.0).clamp(0.68, 0.94) };
-    let (g_img, g_side) = garden::garden(Stage::Allowed, 0.0, None, time, g_zoom, scale);
-    plate_over = plate_over.child(at(
-        printed(g_side, g_side, &g_img),
-        col_x + col_w - g_side + 12.0,
-        plate_h - g_side + 26.0,
-    ));
+    let rig_size = if compact { 72.0 } else { (plate_h * 0.60).clamp(96.0, 118.0) };
+    let foot_y = plate_h - if compact { 3.0 } else { 4.0 };
+    let (flower_img, flower_x, flower_y, rw, rh) = plate_iris_rig(
+        "model",
+        sky.iris_open,
+        rig_size,
+        iris_x,
+        foot_y,
+        10.0,
+        gaze,
+        None,
+        false,
+        time,
+        scale,
+        rest,
+    );
+    let keep_outs = vec![crate::setup_proof::KeepOut::new(flower_x, flower_y, rw, rh)];
+    plate_over = plate_over.child(at(printed(rw, rh, &flower_img), flower_x, flower_y));
 
     let body_min_h = (desk_h - plate_h).max(340.0);
-    let (rhead, rhead_h) = running_head(p, col_w, scale);
+    let (rhead, rhead_h) = running_head(p, col_w, compact, scale);
     let y_head = if has_failure { 10.0 + rhead_h + 8.0 } else { 14.0 + rhead_h + 12.0 };
 
     // Header row: `GET ✻ THE MODEL` left, primary Download CTA (or error recovery) right!
     let (headline_el, headline_h) = riso_inline_headline("GET", "THE MODEL", if compact { 24.0 } else { 30.0 }, story.headline, scale);
     let mut body = sized(win_w, body_min_h)
-        .bg(col(ink::PAPER))
         .child(at(rhead, col_x, if has_failure { 10.0 } else { 14.0 }))
         .child(at(headline_el, col_x, y_head));
 
@@ -1831,27 +2124,23 @@ fn act_model(
         }
         _ => {
             let intro = if p.is_returning() {
-                crate::words::w("The model isn't on this Mac any more. Pick one to download it again.")
+                crate::words::w("Model missing on this Mac. Pick one to download.")
             } else {
-                crate::words::w("Iris writes with a model that lives on this Mac. It downloads once.")
+                crate::words::w("Downloads once. Stays on this Mac.")
             };
             let title = format!("Download {}", m_sel.name.to_lowercase());
             let (btn, bw) = primary(&title, Some("arrow.down"), Act::Download, scale);
-            let note = format!("One time, {}.", m_sel.download_size());
             if !compact {
-                let nw = mono_w(&note, 11.0, 0.0);
                 body = body
-                    .child(at(t(intro, caption(), hue::I10), col_x, y_head + headline_h + 3.0))
-                    .child(at(btn, col_x + col_w - bw, y_head + 2.0))
-                    .child(at(t(note, caption(), hue::I10), col_x + col_w - nw, y_head + 38.0));
+                    .child(at(t(intro, caption(), hue::I10), col_x, y_head + headline_h + 4.0))
+                    .child(at(btn, col_x + col_w - bw, y_head + 4.0));
                 y_cols = y_head + headline_h + 24.0;
             } else {
                 let (intro_el, ih) = caption_para(intro, hue::I10, col_w, true);
                 body = body
                     .child(at(intro_el, col_x, y_head + headline_h + 4.0))
-                    .child(at(btn, col_x, y_head + headline_h + ih + 10.0))
-                    .child(at(t(note, caption(), hue::I10), col_x + bw + 12.0, y_head + headline_h + ih + 18.0));
-                y_cols = y_head + headline_h + ih + 50.0;
+                    .child(at(btn, col_x, y_head + headline_h + ih + 10.0));
+                y_cols = y_head + headline_h + ih + 48.0;
             }
         }
     }
@@ -1881,7 +2170,7 @@ fn act_model(
         let fig_el = crate::pages::model::stacked_figure_sized(
             &fig_v,
             unit,
-            if on_disk { "on disk" } else { "to download" },
+            if on_disk { "on disk" } else { "" },
             16.0,
             scale,
         );
@@ -1898,23 +2187,29 @@ fn act_model(
         cell = cell
             .child(at(fig, (cw - 80.0) / 2.0, 8.0 + lift_y))
             .child(at(lbl, (cw - lbl_w) / 2.0, 82.0 + lift_y))
-            .child(at(fig_el, (cw - 104.0).max(0.0) / 2.0, 104.0 + lift_y));
+            .child(at(fig_el, (cw - 74.0).max(0.0) / 2.0, 104.0 + lift_y));
 
-        // Measured pips + Memory compactly inside each brewer column!
+        // Overall quality dots (En + Hi avg: 4.5 / 3.5 / 2.5 — clearly distinct per model) +
+        // honest answer speed (zero repeated GB/RAM size in onboarding!).
         if let Some(st) = crate::model_compare::Strengths::of(m.id) {
+            let overall = (st.english + st.hindi) / 2;
+            let spd = if st.seconds < 0.1 {
+                format!("{:.2}s", st.seconds)
+            } else if st.seconds < 0.25 {
+                format!("{:.2}s", st.seconds)
+            } else {
+                format!("{:.1}s", st.seconds)
+            };
             let pip_row = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(z(8.0))
+                .gap(z(5.0))
                 .w(z(cw - 12.0))
-                .child(
-                    div().flex().flex_row().items_center().gap(z(4.0))
-                        .child(t("En", martian(9.5, 450), hue::I10))
-                        .child(crate::model_compare::pip_row(crate::model_compare::dots_share(st.english), 501 + i as i64 * 10, scale)),
-                )
-                .child(t(format!("{:.1} GB RAM", st.memory_gb), martian(9.5, 560), hue::I11));
+                .child(t("Quality", martian(9.5, 450), hue::I10))
+                .child(crate::model_compare::pip_row(crate::model_compare::dots_share(overall), 501 + i as i64 * 10, scale))
+                .child(t(format!("· {spd}"), martian(9.5, 500), hue::I11));
             cell = cell.child(at(pip_row, 6.0, 134.0 + lift_y));
         }
         if is_rec {
@@ -1950,8 +2245,17 @@ fn act_model(
         .child(at(pen_rule(530, col_w, over(hue::I12, 0.16, ink::PAPER), 1.0), col_x, y_strip))
         .child(at(enter_wrap(strip_el, story.feel_strip), col_x, y_strip + 8.0));
 
-    let total_h = (y_strip + 8.0 + strip_h + 12.0).max(body_min_h);
-    (body, total_h, Some(plate_over), None)
+    let content_bottom = y_strip + 8.0 + strip_h;
+    let total_h = (content_bottom + 12.0).max(body_min_h);
+    ActOutput {
+        body,
+        body_h: total_h,
+        content_bottom_in_body: content_bottom,
+        keep_outs,
+        headline_reserve: None,
+        plate_overlay: Some(plate_over),
+        front_overlay: None,
+    }
 }
 
 /// Honest "same sentence" strip under the model columns: re-swipes live per hovered/selected model!
@@ -1960,12 +2264,12 @@ fn model_feel_strip(model_idx: usize, swipe_elapsed: f64, w: f32, scale: f32, re
     let pace = crate::model_compare::Strengths::of(m.id)
         .map(|s| {
             if s.seconds < 0.1 {
-                format!("about {:.2} s", s.seconds)
+                format!("~{:.2} s", s.seconds)
             } else {
-                format!("about {:.1} s", s.seconds)
+                format!("~{:.1} s", s.seconds)
             }
         })
-        .unwrap_or_else(|| "about 1.0 s".into());
+        .unwrap_or_else(|| "~1.0 s".into());
     let segs: Vec<(&str, bool, bool)> = match model_idx {
         0 => vec![
             ("Hey, ", true, false),
@@ -1994,7 +2298,7 @@ fn model_feel_strip(model_idx: usize, swipe_elapsed: f64, w: f32, scale: f32, re
             (" fine but one thing need to change before merge", false, false),
         ],
     };
-    let head = format!("{} · {} · how it fixes the same sentence:", m.name, pace);
+    let head = format!("{} · {}", m.name, pace);
     let (sent, sh) = swiped_sentence(&segs, w, swipe_elapsed, 540 + model_idx as i64 * 9, scale, rest);
     let h = 18.0 + sh + 4.0;
     let d = sized(w, h)
@@ -2029,6 +2333,8 @@ fn quiet_apps_catalog() -> &'static [(&'static str, &'static str, &'static str, 
 fn act_downloading(
     p: &Progress,
     state: &SetupState,
+    sky: &sb::SkyFrame,
+    iris_x: f32,
     win_w: f32,
     col_x: f32,
     col_w: f32,
@@ -2038,39 +2344,66 @@ fn act_downloading(
     scale: f32,
     compact: bool,
     rest: bool,
-) -> (Div, f32, Option<Div>, Option<Div>) {
+) -> ActOutput {
     let m = &models()[chosen(state)];
     let act_elapsed = state.live.as_ref().map_or(10.0, |l| l.act_elapsed);
     let story = sb::download(act_elapsed, rest);
-    let (stage, prog) = match state.facts.activity {
-        Activity::Downloading(f) => (Stage::Watering, f),
-        Activity::Loading => (Stage::Warming, 1.0),
-        _ => (Stage::Ready, 1.0),
+    let prog = match state.facts.activity {
+        Activity::Downloading(f) => f,
+        _ => 1.0,
     };
 
-    // HERO LIVING GARDEN on the Living Plate (~230pt+ tall!)
+    // HERO LIVING IRIS on the Meadow Plate: drinks rain & literally unfurls (`0.70 + 0.25*f` -> `0.95`)!
+    // Foot planted squarely in the meadow ground band (`plate_h - 4pt`) so stem/leaf/soil stay
+    // ≥ 12pt clear above the `Stop download` button and progress strip on EVERY viewport size!
     let mut plate_over = sized(win_w, plate_h + 52.0);
-    let g_zoom = if compact { 0.74 } else { (plate_h / 236.0).clamp(1.02, 1.32) };
-    let (g_img, g_side) = garden::garden(stage, prog, None, time, g_zoom, scale);
-    let g_x = col_x + col_w * if compact { 0.62 } else { 0.66 } - g_side * 0.42;
-    let g_y = plate_h - g_side + if compact { 26.0 } else { 36.0 };
-    plate_over = plate_over.child(at(printed(g_side, g_side, &g_img), g_x, g_y));
+    let rig_size = if compact { 86.0 } else { (plate_h * 0.45).clamp(116.0, 146.0) };
+    let foot_y = plate_h - if compact { 3.0 } else { 5.0 };
+    let live_t = if rest { 0.0 } else { (time - GARDEN_T).max(0.0) };
+    let rain_wind = if !rest && sky.rain > 0.2 {
+        (((live_t * 2.1).sin() * 0.42 + 0.18) * sky.rain as f64, 0.08 * sky.rain as f64)
+    } else {
+        (0.0, 0.0)
+    };
+    let raw_gaze = if rest { (0.0, 0.0) } else { state.live.as_ref().map_or((0.0, 0.0), |l| l.gaze) };
+    let gaze = ((raw_gaze.0 * 0.5 + rain_wind.0).clamp(-1.0, 1.0), (raw_gaze.1 * 0.5 + rain_wind.1).clamp(-1.0, 1.0));
+    let (flower_img, flower_x, flower_y, rw, rh) = plate_iris_rig(
+        "download",
+        sky.iris_open,
+        rig_size,
+        iris_x,
+        foot_y,
+        10.0,
+        gaze,
+        None,
+        false,
+        time,
+        scale,
+        rest,
+    );
+    let keep_outs = vec![crate::setup_proof::KeepOut::new(flower_x, flower_y, rw, rh)];
+    plate_over = plate_over.child(at(printed(rw, rh, &flower_img), flower_x, flower_y));
 
     // Left of sky plate: bold display status title with generous clear air below the wordmark row!
     let lead_line = match state.facts.activity {
         Activity::Loading => ("WAKING", "IT UP"),
         _ => ("GETTING", "THE MODEL"),
     };
-    let (pl_head, _) = riso_stacked_headline(lead_line.0, lead_line.1, if compact { 24.0 } else { 36.0 }, story.headline, scale);
-    plate_over = plate_over.child(at(pl_head, col_x, if compact { 52.0 } else { 78.0 }));
+    let head_sz = if compact { 24.0 } else { 36.0 };
+    let head_y = if compact { 50.0 } else { 72.0 };
+    let (pl_head, pl_head_h) = riso_stacked_headline(lead_line.0, lead_line.1, head_sz, story.headline, scale);
+    plate_over = plate_over.child(at(pl_head, col_x, head_y));
+    let est_w = head_sz * 0.65 + STAR_ADVANCE * head_sz + 8.0 + mono_w(lead_line.1, head_sz * 0.85, 0.0);
+    let headline_reserve = Some(setup_sky::Reserve::new(col_x - 8.0, head_y - 8.0, est_w.max(240.0) + 20.0, pl_head_h + 18.0));
 
-    // Paper below: Row 1 = progress strip on warm paper; Row 2 = `MAKE IT ✻ YOURS` 3-column studio!
-    let body_min_h = (desk_h - plate_h).max(290.0);
-    let mut body = sized(win_w, body_min_h).bg(col(ink::PAPER));
+    // Paper below: Row 1 = progress strip on warm paper;
+    // Row 2 = `MAKE IT ✻ YOURS` framed Iris Settings showcase (matching `iris.imabhishek.fyi` `#yours`!).
+    let body_min_h = (desk_h - plate_h).max(260.0);
+    let mut body = sized(win_w, body_min_h);
 
-    // Paper Row 1: progress bar / loading dots + Stop download
-    let y_prog = 14.0;
-    let mut prog_row = sized(col_w, 34.0);
+    // Paper Row 1: progress bar / loading dots + Stop download (clear below meadow contour).
+    let y_prog = if compact { 6.0 } else { 12.0 };
+    let mut prog_row = sized(col_w, 32.0);
     match state.facts.activity {
         Activity::Loading => {
             let dot_t = if rest { 5.86 / 5.0 } else { (time - GARDEN_T) as f32 };
@@ -2085,7 +2418,7 @@ fn act_downloading(
             let lw = brush_w("getting the model", 20.0);
             let fig = m.downloaded(prog);
             let fw = mono_w(&fig, 11.0, 0.0);
-            let track_w = (col_w - lw - fw - sw - 48.0).clamp(110.0, 340.0);
+            let track_w = (col_w - lw - fw - sw - 48.0).clamp(96.0, 340.0);
             prog_row = prog_row
                 .child(at(label, 0.0, 1.0))
                 .child(at(crate::slip::progress_track(prog, track_w, scale), lw + 16.0, 5.0))
@@ -2095,171 +2428,553 @@ fn act_downloading(
     }
     body = body.child(at(enter_wrap(prog_row, story.progress_row), col_x, y_prog));
 
-    let y_rule = y_prog + 40.0;
+    let y_rule = y_prog + if compact { 32.0 } else { 34.0 };
     body = body.child(at(pen_rule(601, col_w, over(hue::I12, 0.16, ink::PAPER), 1.0), col_x, y_rule));
 
-    // Studio header: `MAKE IT ✻ YOURS` (wraps cleanly on narrow!)
-    let y_studio = y_rule + 12.0;
-    let (sh_el, sh_h) = riso_inline_headline("MAKE IT", "YOURS", 22.0, sb::HeadlineSample::REST, scale);
-    let studio_note = crate::words::w("Saved to Settings right away. Close anytime; the menu bar flower says when it's ready.");
-    let mut studio_hdr_h = sh_h;
+    let yours_elapsed = state.live.as_ref().map_or(0.0, |l| l.yours_elapsed);
+    let yours_manual = state.live.as_ref().and_then(|l| l.yours_manual);
+    let yours_tone = state.live.as_ref().and_then(|l| l.yours_tone);
+    let yours = sb::yours_tour(yours_elapsed, yours_manual, yours_tone, rest);
+    let _ = p;
+
     if compact {
-        let (cap_el, cap_h) = caption_para(studio_note, hue::I10, col_w, true);
+        // Compact (`580×440`): inline `MAKE IT ✻ YOURS` + 4 horizontal chapter tabs + framed green Settings card!
+        let y_hdr = y_rule + 4.0;
+        let (sh_el, sh_h) = riso_inline_headline("MAKE IT", "YOURS", 18.0, sb::HeadlineSample::REST, scale);
+        body = body.child(at(sh_el, col_x, y_hdr));
+
+        let y_tabs = y_hdr + sh_h + 2.0;
+        let tab_h = 22.0;
+        let tab_w = (col_w / 4.0).floor();
+        let mut tabs = sized(col_w, tab_h);
+        for (idx, meta) in sb::YOURS_FEATURES.iter().enumerate() {
+            let active = idx == yours.active_idx;
+            let track_w = (tab_w - 12.0).max(40.0);
+            let mut tab = sized(tab_w, tab_h);
+            if active {
+                let bw = brush_w(meta.compact_title, 15.5);
+                let (mk, mpad) = marker_swipe(bw + 6.0, 5.0, 670 + idx as i64, 0.0, scale);
+                tab = tab
+                    .child(at(mk, 0.0, 12.0 - mpad))
+                    .child(at(t(meta.compact_title, brush_px(15.5, scale), hue::I12), 2.0, -1.0))
+                    .child(at(sized(track_w, 2.0).bg(over(hue::I12, 0.12, ink::PAPER)), 0.0, tab_h - 3.0))
+                    .child(at(
+                        sized((track_w * yours.progress).max(2.0), 2.0).bg(col(ink::PINK_TEXT)),
+                        0.0,
+                        tab_h - 3.0,
+                    ));
+            } else {
+                tab = tab
+                    .child(at(t(meta.compact_title, martian(10.5, 450), hue::I10), 2.0, 2.0))
+                    .child(at(sized(track_w, 1.0).bg(over(hue::I12, 0.12, ink::PAPER)), 0.0, tab_h - 2.0));
+            }
+            tabs = tabs.child(at(
+                clickable(tab, &format!("yours-tab-{idx}"), Act::PickYoursFeature(idx)),
+                idx as f32 * tab_w,
+                0.0,
+            ));
+        }
+
+        let y_stage = y_tabs + tab_h + 4.0;
+        let stage_h = 136.0;
+        let (green_img, gw, gh) = crate::setup_proof::green_yours_stage_img(col_w, stage_h, 643, scale);
+        let win_x = 8.0;
+        let win_y = 8.0;
+        let win_w = (col_w - 16.0).max(260.0);
+        let win_h = stage_h - 16.0;
+        let (win_shell, sw_tot, sh_tot, sw_px, sw_py) =
+            crate::setup_proof::iris_settings_window_img(win_w, win_h, false, scale);
+
+        let page_w = win_w - 22.0;
+        let page_h = win_h - 12.0;
+        let page_host = yours_settings_transition_host(page_w, page_h, true, &yours, scale, rest);
+
+        let framed = sized(col_w, stage_h)
+            .child(at(printed(gw, gh, &green_img), 0.0, 0.0))
+            .child(at(printed(sw_tot, sh_tot, &win_shell), win_x - sw_px, win_y - sw_py))
+            .child(at(page_host, win_x + 11.0, win_y + 6.0));
+
         body = body
-            .child(at(sh_el, col_x, y_studio))
-            .child(at(cap_el, col_x, y_studio + sh_h + 3.0));
-        studio_hdr_h = sh_h + 3.0 + cap_h;
-    } else {
-        body = body
-            .child(at(sh_el, col_x, y_studio))
-            .child(at(t(studio_note, caption(), hue::I10), col_x + 228.0, y_studio + 6.0));
+            .child(at(enter_wrap(tabs, story.studio_cols[0]), col_x, y_tabs))
+            .child(at(enter_wrap(framed, story.studio_cols[1]), col_x, y_stage));
+
+        let content_bottom = y_stage + stage_h;
+        return ActOutput {
+            body,
+            body_h: (content_bottom + 8.0).max(body_min_h),
+            content_bottom_in_body: content_bottom,
+            keep_outs,
+            headline_reserve,
+            plate_overlay: Some(plate_over),
+            front_overlay: None,
+        };
     }
 
-    // Live Make-It-Yours settings values
-    let excluded: Vec<String> = match &state.live {
-        Some(l) => l.excluded_apps.iter().map(|a| a.bundle_id.clone()).collect(),
-        None => vec![quiet_apps_catalog()[0].0.to_string()],
-    };
-    let glossary: Vec<String> = match &state.live {
-        Some(l) => l.glossary.clone(),
-        None => vec!["Northwind".into(), "Figma".into()],
-    };
-    let placement = state.live.as_ref().map_or(Placement::BelowField, |l| l.placement);
-    let place_pos = if rest {
-        if placement == Placement::AboveField { 0.0 } else { 1.0 }
-    } else {
-        state.live.as_ref().map_or(1.0, |l| l.placement_pos)
-    };
-    let stamped = state.live.as_ref().map_or([None; 5], |l| l.stamped_elapsed);
+    // Desktop (`960 / 1440 / 1920`): `iris.imabhishek.fyi` `#yours` visual layout —
+    // Left stacked `MAKE IT / ✻ YOURS` + 4 clickable chapters; Right torn-green riso poster sheet
+    // with paper-white `"Inside Settings ⤵"` + floating rounded Iris Settings window & live sidebar!
+    let y_show = y_rule + 8.0;
+    let rail_w = 240.0;
+    let stage_x = col_x + rail_w + 32.0;
+    let stage_w = (col_w - rail_w - 32.0).max(400.0);
+    let stage_h = 220.0;
 
-    let y_cols = y_studio + studio_hdr_h + 12.0;
-    let col_h = 166.0;
-
-    // Column 1: Quiet apps (with spring-stamped authentic ink `BrushCross`!)
-    let w1 = if compact { col_w } else { (col_w * 0.42).round() };
-    let w2 = if compact { col_w } else { (col_w * 0.30).round() };
-    let w3 = if compact { col_w } else { col_w - w1 - w2 - 36.0 };
-
-    let mut c1 = sized(w1, col_h)
-        .child(at(t("01", martian(10.0, 560), ink::PINK_TEXT), 0.0, 5.0))
-        .child(at(t("where I stay quiet", brush_px(18.0, scale), hue::I12), 20.0, 0.0));
-    let app_step = (w1 / 5.0).min(72.0);
-    for (idx, &(bundle, name, abbr, color)) in quiet_apps_catalog().iter().enumerate() {
-        let is_off = excluded.iter().any(|b| b == bundle);
-        let seed = 610 + idx as i64 * 11;
-        let bs = 38.0;
-        let mut icon = sized(bs, bs)
-            .child(at(hand_printed(seed, 0.35, bs, bs, color, seed + 2, scale), 0.0, 0.0))
-            .child(at(hand_outline(seed + 1, 0.35, 0.0, bs, bs, col(hue::I12), 1.25), 0.0, 0.0));
-        if is_off {
-            let bounce = sb::stamp_scale(stamped[idx], rest);
-            let xs = (bs * bounce).round();
-            let plate = Plate { w: bs, h: bs, scale };
-            let x_img = riso::cached(format!("setup-brushcross-{seed}"), &plate, || {
-                dry_brush_x_rgba(ink::INK, seed, 0.14, &plate, Transform::identity())
-            });
-            icon = icon.child(at(printed(xs, xs, &x_img), (bs - xs) / 2.0, (bs - xs) / 2.0));
+    // Left column: stacked `MAKE IT / ✻ YOURS` + 4 clean clickable chapters with filling pink track.
+    let (sh_el, sh_h) = riso_stacked_headline("MAKE IT", "YOURS", 24.0, sb::HeadlineSample::REST, scale);
+    let mut left_col = sized(rail_w, stage_h).child(at(sh_el, 0.0, 0.0));
+    let mut ry = sh_h + 8.0;
+    let track_w = rail_w - 14.0;
+    for (idx, meta) in sb::YOURS_FEATURES.iter().enumerate() {
+        let active = idx == yours.active_idx;
+        let row_h = if active { 40.0 } else { 28.0 };
+        let mut row = sized(rail_w, row_h);
+        if active {
+            let bw = brush_w(meta.rail_title, 19.0);
+            let (mk, mpad) = marker_swipe(bw + 6.0, 5.0, 675 + idx as i64, 0.0, scale);
+            row = row
+                .child(at(mk, 0.0, 15.0 - mpad))
+                .child(at(t(meta.rail_title, brush_px(19.0, scale), hue::I12), 2.0, -1.0))
+                .child(at(t(meta.cue, caption(), hue::I11), 2.0, 21.0))
+                .child(at(sized(track_w, 2.0).bg(over(hue::I12, 0.12, ink::PAPER)), 0.0, row_h - 3.0))
+                .child(at(
+                    sized((track_w * yours.progress).max(3.0), 2.0).bg(col(ink::PINK_TEXT)),
+                    0.0,
+                    row_h - 3.0,
+                ));
         } else {
-            let aw = mono_w(abbr, 12.5, 0.0);
-            icon = icon.child(at(t(abbr, martian(12.5, 560), ink::PAPER), (bs - aw) / 2.0, (bs - 12.5 * MONO_LINE) / 2.0));
+            row = row
+                .child(at(t(meta.rail_title, martian(11.5, 450), hue::I10), 2.0, 5.0))
+                .child(at(sized(track_w, 1.0).bg(over(hue::I12, 0.12, ink::PAPER)), 0.0, row_h - 3.0));
         }
-        let nw = mono_w(name, 9.5, 0.0);
-        let mut tile = sized(app_step, 84.0)
-            .child(at(icon, (app_step - bs) / 2.0, 0.0))
-            .child(at(t(name, martian(9.5, 450), hue::I12), (app_step - nw) / 2.0, 42.0));
-        if is_off {
-            let (tag, tw) = ink_label("off", 8.5, scale);
-            tile = tile.child(at(tag, (app_step - tw) / 2.0, 58.0));
+        left_col = left_col.child(at(
+            clickable(row, &format!("yours-rail-{idx}"), Act::PickYoursFeature(idx)),
+            0.0,
+            ry,
+        ));
+        ry += row_h + 3.0;
+    }
+    if !rest {
+        let ctrl_lbl = if yours.playing { "Pause" } else { "Auto" };
+        let ctrl_w = mono_w(ctrl_lbl, 10.0, 0.0);
+        let ctrl = sized(ctrl_w + 4.0, 16.0)
+            .child(at(t(ctrl_lbl, martian(10.0, 450), hue::I10), 0.0, 0.0))
+            .child(at(sized(ctrl_w, 1.0).bg(over(hue::I10, 0.45, ink::PAPER)), 0.0, 13.0));
+        left_col = left_col.child(at(clickable(ctrl, "yours-tour-toggle", Act::ToggleYoursTour), 2.0, (ry + 2.0).min(stage_h - 16.0)));
+    }
+
+    // Right column: Hand-torn green botanical riso poster sheet + `"Inside Settings ⤵"` + floating Iris Settings window!
+    let (green_img, gw, gh) = crate::setup_proof::green_yours_stage_img(stage_w, stage_h, 643, scale);
+    let win_x = 16.0;
+    let win_y = 30.0;
+    let win_w = (stage_w - win_x * 2.0).max(340.0);
+    let win_h = stage_h - win_y - 12.0;
+    let (win_shell, sw_tot, sh_tot, sw_px, sw_py) =
+        crate::setup_proof::iris_settings_window_img(win_w, win_h, true, scale);
+
+    // Paper-white `Caveat Brush` callout on the torn green top margin: `"Inside Settings ⤵"`
+    let note_txt = "Inside Settings";
+    let note_sz = 17.5;
+    let note_w = brush_w(note_txt, note_sz);
+    let note_arrow = drawn(
+        24.0,
+        16.0,
+        pen::hand_arrow(pen::ArrowCurl::DownRight, 24.0, 16.0),
+        Some(1.45),
+        col(ink::PAPER),
+    );
+
+    // Miniature Iris Settings window interior: left sidebar (real Riso icons + active highlight) + right visual page!
+    let side_w = 122.0;
+    let (mini_logo, _, _) = letters::iris_logo(13.0, scale);
+    let mut win_inner = sized(win_w, win_h)
+        .child(at(mini_logo, 12.0, 23.0))
+        .child(at(
+            sized(1.0, win_h - 24.0).bg(over(hue::I12, 0.12, (250, 247, 244))),
+            side_w,
+            12.0,
+        ));
+
+    const SIDE_ICONS: [crate::icons::Icon; 4] = [
+        crate::icons::Icon::Tones,
+        crate::icons::Icon::Words,
+        crate::icons::Icon::Apps,
+        crate::icons::Icon::Shortcuts,
+    ];
+    for (idx, meta) in sb::YOURS_FEATURES.iter().enumerate() {
+        let active = idx == yours.active_idx;
+        let sy = 56.0 + idx as f32 * 26.0;
+        let ic = SIDE_ICONS[idx].image_at(15.0, scale);
+        let mut srow = sized(side_w - 16.0, 23.0);
+        if active {
+            srow = srow.rounded(z(5.0)).bg(over(hue::I12, 0.09, (250, 247, 244)));
         }
-        c1 = c1.child(at(
-            clickable(tile, &format!("quiet-{bundle}"), Act::ToggleQuietApp(bundle, name, idx)),
-            idx as f32 * app_step,
-            38.0,
+        srow = srow
+            .child(at(printed(15.0, 15.0, &ic), 7.0, 4.0))
+            .child(at(
+                t(meta.rail_title, martian(10.0, if active { 600 } else { 430 }), if active { hue::I12 } else { hue::I10 }),
+                27.0,
+                5.5,
+            ));
+        win_inner = win_inner.child(at(
+            clickable(srow, &format!("yours-side-{idx}"), Act::PickYoursFeature(idx)),
+            8.0,
+            sy,
         ));
     }
-    c1 = c1.child(at(t("Click an app to turn Iris off there.", caption(), hue::I10), 0.0, 128.0));
 
-    // Column 2: Words I keep as written (WellField + tilted InkLabel stickers!)
-    let add_btn = secondary_button("Add", 28.0, Act::AddKeptWord, "add-word", scale);
-    let well_w = (w2 - add_btn.1 - 8.0).max(110.0);
-    let well: AnyElement = match state.live.as_ref().and_then(|l| l.word_field.as_ref()) {
-        Some(f) => crate::text_field::view(f, "e.g. your name, Figma", well_w, on(Act::AddKeptWord)),
-        None => crate::settings_kit::well_field("e.g. your name, Figma", well_w).into_any_element(),
-    };
-    let mut pills = div().flex().flex_row().flex_wrap().gap(z(6.0));
-    for (i, w_str) in glossary.iter().take(5).enumerate() {
-        let (lbl, _) = ink_label(&format!("{w_str} ×"), 9.5, scale);
-        pills = pills.child(clickable(lbl, &format!("rm-word-{i}"), Act::RemoveKeptWord(w_str.clone())));
-    }
-    let c2 = sized(w2, col_h)
-        .child(at(t("02", martian(10.0, 560), ink::PINK_TEXT), 0.0, 5.0))
-        .child(at(t("words I keep", brush_px(18.0, scale), hue::I12), 20.0, 0.0))
-        .child(at(well, 0.0, 38.0))
-        .child(at(add_btn.0, well_w + 8.0, 39.0))
-        .child(at(pills.w(z(w2)), 0.0, 80.0));
+    let page_x = side_w + 16.0;
+    let page_w = (win_w - page_x - 14.0).max(200.0);
+    let page_h = win_h - 18.0;
+    let page_host = yours_settings_transition_host(page_w, page_h, false, &yours, scale, rest);
+    win_inner = win_inner.child(at(page_host, page_x, 9.0));
 
-    // Column 3: Where it opens (`above · below` + LIVE ANIMATED MINI PANEL PREVIEW!)
-    let is_above = placement == Placement::AboveField;
-    let choice = |label: &str, selected: bool, seed: i64, id: &str, pl: Placement| -> AnyElement {
-        let el = if selected {
-            let bw = brush_w(label, 18.0);
-            let (m, mpad) = marker_swipe(bw + 6.0, 6.0, seed, 0.0, scale);
-            sized(bw + 10.0, 24.0)
-                .child(at(m, 0.0, 15.0 - mpad))
-                .child(at(t(label, brush_px(18.0, scale), hue::I12), 2.0, 0.0))
-        } else {
-            let tw = mono_w(label, 11.5, 0.0);
-            sized(tw + 6.0, 24.0).child(at(t(label, martian(11.5, 450), hue::I10), 2.0, 4.0))
-        };
-        clickable(el, id, Act::SetPlacement(pl))
-    };
-    let preview = placement_mini_preview(w3.min(200.0), place_pos, scale);
-    let c3 = sized(w3, col_h)
-        .child(at(t("03", martian(10.0, 560), ink::PINK_TEXT), 0.0, 5.0))
-        .child(at(t("open the panel", brush_px(18.0, scale), hue::I12), 20.0, 0.0))
-        .child(at(choice("above", is_above, 631, "place-above", Placement::AboveField), 0.0, 34.0))
-        .child(at(choice("below", !is_above, 632, "place-below", Placement::BelowField), 76.0, 34.0))
-        .child(at(preview, 0.0, 64.0));
+    let framed = sized(stage_w, stage_h)
+        .child(at(printed(gw, gh, &green_img), 0.0, 0.0))
+        .child(at(t(note_txt, brush_px(note_sz, scale), ink::PAPER), 20.0, 5.0))
+        .child(at(note_arrow, 20.0 + note_w + 5.0, 13.0))
+        .child(at(printed(sw_tot, sh_tot, &win_shell), win_x - sw_px, win_y - sw_py))
+        .child(at(win_inner, win_x, win_y));
 
-    if compact {
-        body = body
-            .child(at(enter_wrap(c1, story.studio_cols[0]), col_x, y_cols))
-            .child(at(enter_wrap(c2, story.studio_cols[1]), col_x, y_cols + 150.0))
-            .child(at(enter_wrap(c3, story.studio_cols[2]), col_x, y_cols + 290.0));
-        return (body, y_cols + 468.0, Some(plate_over), None);
-    }
-
-    let x2 = col_x + w1 + 18.0;
-    let x3 = x2 + w2 + 18.0;
-    let _ = p;
     body = body
-        .child(at(enter_wrap(c1, story.studio_cols[0]), col_x, y_cols))
-        .child(at(vertical_pen_rule(641, col_h - 14.0, over(hue::I12, 0.14, ink::PAPER)), x2 - 9.0, y_cols + 6.0))
-        .child(at(enter_wrap(c2, story.studio_cols[1]), x2, y_cols))
-        .child(at(vertical_pen_rule(642, col_h - 14.0, over(hue::I12, 0.14, ink::PAPER)), x3 - 9.0, y_cols + 6.0))
-        .child(at(enter_wrap(c3, story.studio_cols[2]), x3, y_cols));
+        .child(at(enter_wrap(left_col, story.studio_cols[0]), col_x, y_show))
+        .child(at(enter_wrap(framed, story.studio_cols[1]), stage_x, y_show));
 
-    (body, (y_cols + col_h + 12.0).max(body_min_h), Some(plate_over), None)
+    let content_bottom = y_show + stage_h;
+    ActOutput {
+        body,
+        body_h: (content_bottom + 12.0).max(body_min_h),
+        content_bottom_in_body: content_bottom,
+        keep_outs,
+        headline_reserve,
+        plate_overlay: Some(plate_over),
+        front_overlay: None,
+    }
 }
 
-/// Live spring-animated mini Iris panel popping above vs below a pen-drawn text box (`pos`: 0 = above, 1 = below).
+/// Hosts the sequenced exit (`0–135ms`) → enter (`140ms+`) transition between miniature Iris
+/// Settings showcase pages with zero ghost-text collision.
+fn yours_settings_transition_host(
+    w: f32,
+    h: f32,
+    compact: bool,
+    yours: &sb::YoursFrame,
+    scale: f32,
+    rest: bool,
+) -> Div {
+    let mut wrap = sized(w, h).overflow_hidden();
+    if let Some(prev) = yours.prev_idx
+        && yours.exit.opacity > 0.01
+    {
+        let settled_out = sb::YoursFrame {
+            items: [sb::EnterSample::REST; 5],
+            demo_tone_swipe: 10.0,
+            shield_draw: 1.0,
+            quiet_demo_stamp: 1.0,
+            key_press: [0.0; 3],
+            ..*yours
+        };
+        let out_el = yours_settings_page(prev, w, h, compact, &settled_out, scale, true);
+        wrap = wrap.child(at(enter_wrap(out_el, yours.exit), 0.0, 0.0));
+    }
+    if yours.enter.opacity > 0.01 {
+        let in_el = yours_settings_page(yours.active_idx, w, h, compact, yours, scale, rest);
+        wrap = wrap.child(at(enter_wrap(in_el, yours.enter), 0.0, 0.0));
+    }
+    wrap
+}
+
+/// Pure visual miniature Iris Settings pages inside the torn-green `#yours` floating window:
+/// `0 = Tones`, `1 = Words`, `2 = Apps`, `3 = Shortcuts`. Zero form inputs, 0 KB media bloat.
+fn yours_settings_page(
+    idx: usize,
+    w: f32,
+    h: f32,
+    compact: bool,
+    yours: &sb::YoursFrame,
+    scale: f32,
+    rest: bool,
+) -> Div {
+    let mut page = sized(w, h);
+    let rule_col = over(hue::I12, 0.14, (250, 247, 244));
+
+    match idx {
+        // 01: TONES — Visual rewrite preview (`Fix -> Friendly` auto-swap + live pink MarkerSwipe!)
+        0 => {
+            let y0 = if compact {
+                0.0
+            } else {
+                page = page
+                    .child(at(t("01 · TONES", martian(9.0, 560), ink::PINK_TEXT), 0.0, 2.0))
+                    .child(at(sized(w, 1.0).bg(rule_col), 0.0, 17.0));
+                24.0
+            };
+
+            const LABELS: [&str; 4] = ["Fix", "Friendly", "Shorter", "Clearer"];
+            let tone = yours.demo_tone_idx.min(3);
+            let mut tx = 0.0f32;
+            for (ti, &lbl) in LABELS.iter().enumerate() {
+                let active = ti == tone;
+                let el: Div = if active {
+                    let bw = brush_w(lbl, 16.5);
+                    let (m, mpad) = marker_swipe(bw + 5.0, 4.5, 680 + ti as i64, 0.0, scale);
+                    sized(bw + 8.0, 22.0)
+                        .child(at(m, 0.0, 14.0 - mpad))
+                        .child(at(t(lbl, brush_px(16.5, scale), hue::I12), 2.0, 0.0))
+                } else {
+                    let tw = mono_w(lbl, 10.5, 0.0);
+                    sized(tw + 4.0, 22.0).child(at(t(lbl, martian(10.5, 450), hue::I10), 2.0, 4.0))
+                };
+                let step_w = if active { brush_w(lbl, 16.5) + 18.0 } else { mono_w(lbl, 10.5, 0.0) + 16.0 };
+                page = page.child(at(
+                    enter_wrap(clickable(el, &format!("yours-tone-{ti}"), Act::PickYoursTone(ti)), yours.items[ti]),
+                    tx,
+                    y0,
+                ));
+                tx += step_w;
+            }
+
+            let segs: Vec<(&str, bool, bool)> = match tone {
+                0 => vec![
+                    ("Hey, ", true, false),
+                    ("I", true, false),
+                    (" checked the deck and ", false, false),
+                    ("it looks", true, false),
+                    (" good, ", true, false),
+                    ("but slide 4 ", false, false),
+                    ("needs", true, false),
+                    (" a quick tweak.", false, false),
+                ],
+                1 => vec![
+                    ("Just ", true, false),
+                    ("looked through the deck, ", true, false),
+                    ("looks great.", true, false),
+                    (" One tiny tweak on slide 4 and ", true, false),
+                    ("we're set.", true, false),
+                ],
+                2 => vec![
+                    ("Deck looks good, ", true, false),
+                    ("just one quick tweak on slide 4.", true, false),
+                ],
+                _ => vec![
+                    ("I reviewed the deck. ", true, false),
+                    ("It looks solid overall; ", true, false),
+                    ("slide 4 needs one small edit.", true, false),
+                ],
+            };
+            let box_y = y0 + if compact { 25.0 } else { 26.0 };
+            let box_h = if compact { 66.0 } else { 72.0 };
+            let (sent, _) = swiped_sentence(&segs, w - 24.0, yours.demo_tone_swipe, 690 + tone as i64 * 11, scale, rest);
+            let slip = sized(w, box_h)
+                .child(at(hand_fill(695, 0.35, w, box_h, col(I3)), 0.0, 0.0))
+                .child(at(hand_outline(696, 0.35, 0.0, w, box_h, over(hue::I12, 0.32, (250, 247, 244)), 1.0), 0.0, 0.0))
+                .child(at(sent, 12.0, if compact { 12.0 } else { 13.0 }));
+            page = page.child(at(enter_wrap(slip, yours.items[4]), 0.0, box_y));
+
+            if !compact {
+                let (chip, _) = ink_label("Rule: no exclamation marks", 9.0, scale);
+                page = page.child(at(enter_wrap(chip, yours.items[4]), 0.0, box_y + box_h + 9.0));
+            }
+        }
+
+        // 02: WORDS — Visual miniature `WORDS TO NEVER CHANGE` (direct homage to `iris-site` `#yours`!)
+        1 => {
+            let y0 = if compact {
+                0.0
+            } else {
+                page = page
+                    .child(at(t("02 · WORDS TO NEVER CHANGE", martian(9.0, 560), ink::PINK_TEXT), 0.0, 2.0))
+                    .child(at(sized(w, 1.0).bg(rule_col), 0.0, 17.0));
+                22.0
+            };
+
+            const SAMPLE_WORDS: [(&str, &str); 3] = [
+                ("Northwind", "brand"),
+                ("Kubernetes", "term"),
+                ("ACME-2041", "code"),
+            ];
+            let row_h = if compact { 22.0 } else { 25.0 };
+            for (i, &(word, kind)) in SAMPLE_WORDS.iter().enumerate() {
+                let ry = y0 + i as f32 * row_h;
+                let kw = mono_w(kind, 9.0, 0.0);
+                let row = sized(w, row_h)
+                    .child(at(t(word, martian(11.0, 560), hue::I12), 2.0, 3.0))
+                    .child(at(t(kind, martian(9.0, 430), hue::I9), w - kw - 4.0, 5.0))
+                    .child(at(sized(w, 1.0).bg(rule_col), 0.0, row_h - 1.0));
+                page = page.child(at(enter_wrap(row, yours.items[i]), 0.0, ry));
+            }
+
+            // Live sentence strip below showing pink underline drawing under `Northwind`!
+            let demo_y = y0 + SAMPLE_WORDS.len() as f32 * row_h + if compact { 6.0 } else { 12.0 };
+            let pre = "Shipped ";
+            let kept = "Northwind";
+            let post = " v2 to @maya";
+            let pre_w = mono_w(pre, 11.0, 0.0);
+            let kept_w = mono_w(kept, 11.0, 0.0);
+            let shield_w = (kept_w * yours.shield_draw).max(0.0);
+            let mut demo = sized(w, 38.0)
+                .child(at(t(pre, martian(11.0, 450), hue::I10), 2.0, 1.0))
+                .child(at(t(kept, martian(11.0, 620), hue::I12), 2.0 + pre_w, 1.0))
+                .child(at(t(post, martian(11.0, 450), hue::I10), 2.0 + pre_w + kept_w, 1.0));
+            if shield_w > 1.5 {
+                demo = demo
+                    .child(at(sized(shield_w, 2.0).bg(col(ink::PINK_TEXT)), 2.0 + pre_w, 17.0))
+                    .child(at(
+                        div().opacity(yours.shield_draw).child(t("kept", brush_px(13.5, scale), ink::PINK_TEXT)),
+                        2.0 + pre_w,
+                        19.0,
+                    ));
+            }
+            page = page.child(at(enter_wrap(demo, yours.items[3]), 0.0, demo_y));
+        }
+
+        // 03: APPS — Visual quiet apps (spring-stamped ink BrushCross) + per-app default tones!
+        2 => {
+            let y0 = if compact {
+                0.0
+            } else {
+                page = page
+                    .child(at(t("03 · APPS", martian(9.0, 560), ink::PINK_TEXT), 0.0, 2.0))
+                    .child(at(sized(w, 1.0).bg(rule_col), 0.0, 17.0));
+                26.0
+            };
+
+            const DEMO_APPS: [(&str, &str, Rgb8, bool, &str); 4] = [
+                ("1Password", "1P", SKY, true, "off"),
+                ("Terminal", ">_", (154, 158, 162), true, "off"),
+                ("Slack", "Sl", ink::PINK_TEXT, false, "Friendly"),
+                ("Mail", "Ml", TAN, false, "Formal"),
+            ];
+            let bs = if compact { 34.0 } else { 42.0 };
+            let step = (w / 4.0).floor();
+            for (i, &(name, abbr, color, is_off, badge)) in DEMO_APPS.iter().enumerate() {
+                let seed = 610 + i as i64 * 11;
+                let aw = mono_w(abbr, 12.0, 0.0);
+                let mut icon = sized(bs, bs)
+                    .child(at(hand_printed(seed, 0.35, bs, bs, color, seed + 2, scale), 0.0, 0.0))
+                    .child(at(hand_outline(seed + 1, 0.35, 0.0, bs, bs, col(hue::I12), 1.2), 0.0, 0.0))
+                    .child(at(
+                        div().opacity(if is_off { 0.65 } else { 1.0 }).child(t(abbr, martian(12.0, 560), ink::PAPER)),
+                        (bs - aw) / 2.0,
+                        (bs - 12.0 * MONO_LINE) / 2.0,
+                    ));
+                if is_off {
+                    let bounce = if i == 0 { yours.quiet_demo_stamp } else { 1.0 };
+                    let xs = (bs * bounce).round();
+                    let plate = Plate { w: bs, h: bs, scale };
+                    let x_img = riso::cached(format!("setup-yours-x-{seed}-{}", bs as i32), &plate, || {
+                        dry_brush_x_rgba(ink::INK, seed, 0.14, &plate, Transform::identity())
+                    });
+                    icon = icon.child(at(printed(xs, xs, &x_img), (bs - xs) / 2.0, (bs - xs) / 2.0));
+                }
+                let nw = mono_w(name, 9.5, 0.0);
+                let mut tile = sized(step, 92.0)
+                    .child(at(icon, (step - bs) / 2.0, 0.0))
+                    .child(at(t(name, martian(9.5, 500), hue::I12), (step - nw) / 2.0, bs + 6.0));
+                if is_off {
+                    let (tag, tw) = ink_label(badge, 8.0, scale);
+                    tile = tile.child(at(tag, (step - tw) / 2.0, bs + 22.0));
+                } else {
+                    let bw = brush_w(badge, 14.0);
+                    tile = tile.child(at(t(badge, brush_px(14.0, scale), ink::PINK_TEXT), (step - bw) / 2.0, bs + 20.0));
+                }
+                page = page.child(at(enter_wrap(tile, yours.items[i]), i as f32 * step, y0 + if compact { 10.0 } else { 6.0 }));
+            }
+        }
+
+        // 04: SHORTCUTS — Visual miniature taped "you press" cards with animated chord keycaps!
+        _ => {
+            let y0 = if compact {
+                0.0
+            } else {
+                page = page
+                    .child(at(t("04 · SHORTCUTS", martian(9.0, 560), ink::PINK_TEXT), 0.0, 2.0))
+                    .child(at(sized(w, 1.0).bg(rule_col), 0.0, 17.0));
+                26.0
+            };
+
+            let gap = 14.0;
+            let cw = ((w - gap) * 0.5).floor();
+            let ch = if compact { 86.0 } else { 102.0 };
+            let key_y = if compact { 24.0 } else { 31.0 };
+
+            // Helper: miniature drawn keycap that sinks & tints pink on press (`p: 0..1`).
+            let mini_key = |sym: &str, lbl: &str, kw: f32, p: f32, seed: i64| -> Div {
+                let kh = 32.0;
+                let fill_rgb = if p > 0.25 { hue::BLUSH } else { ink::PAPER };
+                let dy = p * 2.5;
+                let sw = mono_w(sym, 10.5, 0.0);
+                let lw = mono_w(lbl, 7.5, 0.0);
+                let mut k = sized(kw, kh)
+                    .child(at(hand_fill(seed, 0.35, kw, kh, col(fill_rgb)), 0.0, dy))
+                    .child(at(hand_outline(seed + 1, 0.35, 0.0, kw, kh, col(hue::I12), 1.1), 0.0, dy));
+                if lbl.is_empty() {
+                    k = k.child(at(t(sym, martian(12.5, 600), hue::I12), (kw - mono_w(sym, 12.5, 0.0)) * 0.5, dy + 8.0));
+                } else {
+                    k = k
+                        .child(at(t(sym, martian(10.0, 560), hue::I12), kw - sw - 5.0, dy + 4.0))
+                        .child(at(t(lbl, martian(7.5, 450), hue::I10), (kw - lw) * 0.5, dy + 19.0));
+                }
+                k
+            };
+
+            // Card 1: Open Iris (`⌃ ⌥ G` animated staggered chord press!)
+            let tape1 = tape_strip(68.0, 17.0, 710, Some("open iris"), scale);
+            let k_ctrl = mini_key(if crate::keys::is_mac() { "⌃" } else { "Ctrl" }, if crate::keys::is_mac() { "control" } else { "" }, 46.0, yours.key_press[0], 711);
+            let k_opt = mini_key(if crate::keys::is_mac() { "⌥" } else { "Alt" }, if crate::keys::is_mac() { "option" } else { "" }, 44.0, yours.key_press[1], 713);
+            let k_g = mini_key("G", "", 30.0, yours.key_press[2], 715);
+            let total_kw = 46.0 + 6.0 + 44.0 + 6.0 + 30.0;
+            let kx0 = ((cw - total_kw) * 0.5).max(8.0);
+            let card1 = sized(cw, ch)
+                .child(at(hand_fill(717, 0.35, cw, ch, col(ink::PAPER)), 0.0, 0.0))
+                .child(at(hand_outline(718, 0.35, 0.0, cw, ch, over(hue::I12, 0.45, (250, 247, 244)), 1.0), 0.0, 0.0))
+                .child(at(tape1, 10.0, -8.0))
+                .child(at(k_ctrl, kx0, key_y))
+                .child(at(k_opt, kx0 + 52.0, key_y))
+                .child(at(k_g, kx0 + 102.0, key_y))
+                .child(at(t("Open panel", caption(), hue::I10), ((cw - mono_w("Open panel", 11.0, 0.0)) * 0.5).max(8.0), ch - 22.0));
+
+            // Card 2: Quick Fix (`⌃ ×2` tap twice!)
+            let tape2 = tape_strip(68.0, 17.0, 720, Some("quick fix"), scale);
+            let k_qf = mini_key(if crate::keys::is_mac() { "⌃" } else { "Ctrl" }, if crate::keys::is_mac() { "left ctrl" } else { "" }, 54.0, 0.0, 721);
+            let qx0 = ((cw - 88.0) * 0.5).max(8.0);
+            let card2 = sized(cw, ch)
+                .child(at(hand_fill(727, 0.35, cw, ch, col(ink::PAPER)), 0.0, 0.0))
+                .child(at(hand_outline(728, 0.35, 0.0, cw, ch, over(hue::I12, 0.45, (250, 247, 244)), 1.0), 0.0, 0.0))
+                .child(at(tape2, 10.0, -8.0))
+                .child(at(k_qf, qx0, key_y))
+                .child(at(t("×2", brush_px(20.0, scale), ink::PINK_TEXT), qx0 + 62.0, key_y + 4.0))
+                .child(at(t("Fix in place", caption(), hue::I10), ((cw - mono_w("Fix in place", 11.0, 0.0)) * 0.5).max(8.0), ch - 22.0));
+
+            let cy = y0 + if compact { 12.0 } else { 10.0 };
+            page = page
+                .child(at(enter_wrap(card1, yours.items[0]), 0.0, cy))
+                .child(at(enter_wrap(card2, yours.items[1]), cw + gap, cy));
+        }
+    }
+
+    page
+}
+
+#[allow(dead_code)]
 fn placement_mini_preview(w: f32, pos: f32, scale: f32) -> Div {
-    let h = 92.0;
-    let box_y = 36.0;
-    let box_h = 22.0;
-    let panel_h = 28.0;
+    let h = 98.0;
+    let box_y = 38.0;
+    let box_h = 24.0;
+    let panel_h = 30.0;
     let panel_y = 3.0 + pos * (box_y + box_h + 5.0 - 3.0);
 
     let text_well = sized(w - 12.0, box_h)
         .child(at(hand_fill(660, 0.35, w - 12.0, box_h, col(I3)), 0.0, 0.0))
         .child(at(hand_outline(661, 0.35, 0.0, w - 12.0, box_h, over(hue::I12, 0.45, ink::PAPER), 1.0), 0.0, 0.0))
-        .child(at(t("hey, its look fine...", martian(9.0, 450), hue::I10), 7.0, 5.0));
+        .child(at(t("hey, its look fine...", martian(10.0, 450), hue::I10), 9.0, 5.0));
 
-    let (sw, spad) = marker_swipe(38.0, 6.0, 662, 0.0, scale);
+    let (sw, spad) = marker_swipe(44.0, 6.0, 662, 0.0, scale);
+    let (rep, rep_w) = ink_label("Replace ↵", 8.5, scale);
     let mini_panel = sized(w - 20.0, panel_h)
         .bg(col(ink::PAPER))
-        .child(at(sw, 6.0, 12.0 - spad))
-        .child(at(t("it looks fine.", martian(9.5, 560), hue::I12), 7.0, 7.0))
+        .child(at(sw, 8.0, 14.0 - spad))
+        .child(at(t("it looks fine.", martian(10.0, 560), hue::I12), 9.0, 8.0))
+        .child(at(rep, (w - 20.0 - rep_w - 8.0).max(118.0), 7.0))
         .child(at(hand_outline(663, 0.4, 0.0, w - 20.0, panel_h, col(ink::PINK_TEXT), 1.25), 0.0, 0.0));
 
     sized(w, h)
@@ -2282,11 +2997,11 @@ fn act_try(
     scale: f32,
     compact: bool,
     rest: bool,
-) -> (Div, f32, Option<Div>, Option<Div>) {
+) -> ActOutput {
     let act_elapsed = state.live.as_ref().map_or(10.0, |l| l.act_elapsed);
     let story = sb::try_act(act_elapsed, (time - GARDEN_T).max(0.0), rest);
     let body_min_h = (desk_h - plate_h).max(290.0);
-    let (rhead, rhead_h) = running_head(p, col_w, scale);
+    let (rhead, rhead_h) = running_head(p, col_w, compact, scale);
     let y_head = if compact { 8.0 + rhead_h + 8.0 } else { 16.0 + rhead_h + 16.0 };
 
     let open_t = open_trigger(state);
@@ -2294,7 +3009,6 @@ fn act_try(
     let (headline_el, headline_h) = riso_inline_headline("TRY", "IT ONCE", if compact { 24.0 } else { 36.0 }, story.headline, scale);
 
     let mut body = sized(win_w, body_min_h)
-        .bg(col(ink::PAPER))
         .child(at(rhead, col_x, if compact { 8.0 } else { 16.0 }))
         .child(at(headline_el, col_x, y_head));
 
@@ -2335,39 +3049,40 @@ fn act_try(
 
     // THE ONE LIVING FLOWER: Iris's rig bud sprouts right beside the practice box's bottom-left corner,
     // gazing toward the text box — teaching the real product gesture!
-    if !compact
-        && let Some(bud_age) = story.bud_arrived_age
-    {
+    let mut keep_outs = Vec::new();
+    if !compact {
         let rig_size = 76.0;
         let k = rig_size / 92.0;
         let rw = (rig::CANVAS.0 as f32 * k).round();
         let rh = (rig::CANVAS.1 as f32 * k).round();
-        let clock = RigClock {
-            now: time,
-            arrived: Some(time - bud_age),
-            bloomed: None,
-            wilted: None,
-            full: false,
-            replaced: true,
-        };
-        let gaze = if rest { (0.35, 0.1) } else { state.live.as_ref().map_or((0.35, 0.1), |l| l.gaze) };
-        let bud_img = if rest {
-            let plate = Plate { w: rw, h: rh, scale };
-            let (pw, ph) = plate.px();
-            riso::cached("setup-try-bud".to_string(), &plate, || {
-                rig::draw_rig_gazed_at(&clock, (0.35, 0.1), None, rig_size, scale, pw, ph)
-            })
-        } else {
-            let (pw, ph, rgba) = rig::draw_rig_gazed(&clock, gaze, None, rig_size, scale);
-            riso::frame_image(pw, ph, rgba)
-        };
         let foot_x = col_x + 26.0;
         let foot_y = y_box + pbox_h - 6.0;
-        body = body.child(at(
-            printed(rw, rh, &bud_img),
-            foot_x - rig::BASE.0 as f32 * k,
-            foot_y - rig::BASE.1 as f32 * k,
-        ));
+        let bx = foot_x - rig::BASE.0 as f32 * k;
+        let by = foot_y - rig::BASE.1 as f32 * k;
+        keep_outs.push(crate::setup_proof::KeepOut::new(bx, plate_h + by, rw, rh));
+        if let Some(bud_age) = story.bud_arrived_age {
+            let clock = RigClock {
+                now: time,
+                arrived: Some(time - bud_age),
+                bloomed: None,
+                wilted: None,
+                full: false,
+                replaced: true,
+                bloom_open: None,
+            };
+            let gaze = if rest { (0.35, 0.1) } else { state.live.as_ref().map_or((0.35, 0.1), |l| l.gaze) };
+            let bud_img = if rest {
+                let plate = Plate { w: rw, h: rh, scale };
+                let (pw, ph) = plate.px();
+                riso::cached("setup-try-bud".to_string(), &plate, || {
+                    rig::draw_rig_gazed_at(&clock, (0.35, 0.1), None, rig_size, scale, pw, ph)
+                })
+            } else {
+                let (pw, ph, rgba) = rig::draw_rig_gazed(&clock, gaze, None, rig_size, scale);
+                riso::frame_image(pw, ph, rgba)
+            };
+            body = body.child(at(printed(rw, rh, &bud_img), bx, by));
+        }
     }
 
     let mut y_after = y_box + pbox_h + if compact { 8.0 } else { 16.0 };
@@ -2375,16 +3090,37 @@ fn act_try(
         let mut hints = Stack::new(box_w, if compact { 6.0 } else { 10.0 });
         hints.push(key_line("Tab tries each tone. Press", &return_key(), Some("to replace it."), false, box_w, scale));
         if let Some(quick_t) = quick_trigger(state) {
-            let quick = trigger_labeled_keys(quick_t);
-            let quick_after = keycap_side_caption(quick_t);
-            hints.push(key_line("Skip the panel with Quick Fix:", &key_refs(&quick), quick_after.as_deref(), true, box_w, scale));
+            // S6: Plain human copy ("Quick Fix: press left control twice") instead of ambiguous
+            // doubled keycaps + "left side".
+            match quick_t {
+                crate::store::Trigger::TapTwice(k) => {
+                    let key_words = crate::keys::single_key_side_word(k).to_lowercase();
+                    hints.push(caption_para(&format!("Quick Fix: press {key_words} twice."), hue::I10, box_w, true));
+                }
+                crate::store::Trigger::Hold(k) => {
+                    let key_words = crate::keys::single_key_side_word(k).to_lowercase();
+                    hints.push(caption_para(&format!("Quick Fix: hold {key_words}."), hue::I10, box_w, true));
+                }
+                crate::store::Trigger::Keys(_) => {
+                    let quick = trigger_labeled_keys(quick_t);
+                    hints.push(key_line("Quick Fix:", &key_refs(&quick), None, true, box_w, scale));
+                }
+            }
         }
         let (hints_el, hints_h) = hints.done();
         body = body.child(at(enter_wrap(hints_el, story.hints), box_x, y_after));
-        y_after += hints_h + 10.0;
+        y_after += hints_h;
     }
 
-    (body, (y_after + 10.0).max(body_min_h), None, None)
+    ActOutput {
+        body,
+        body_h: (y_after + 20.0).max(body_min_h),
+        content_bottom_in_body: y_after,
+        keep_outs,
+        headline_reserve: None,
+        plate_overlay: None,
+        front_overlay: None,
+    }
 }
 
 /// The live practice box (`Role::TextInput`, `aria_label("Practice text")`).
@@ -2429,11 +3165,13 @@ fn practice_box(w: f32, field: Option<&crate::text_field::Field>, note_bob_y: f3
     (sized(w, 18.0 + h).child(at(b, 0.0, 18.0)), 18.0 + h)
 }
 
-// MARK: - Act 4: Done — The 3-Scrap Taped Bento Finale + Butterfly Dotted Flight Path!
+// MARK: - Act 4: Done — One Taped Sheet + The Flock Circling the Menu Bar Flower
 
 #[allow(clippy::too_many_arguments)]
 fn act_done(
     state: &SetupState,
+    sky: &sb::SkyFrame,
+    iris_x: f32,
     win_w: f32,
     col_x: f32,
     col_w: f32,
@@ -2443,257 +3181,330 @@ fn act_done(
     scale: f32,
     compact: bool,
     rest: bool,
-) -> (Div, f32, Option<Div>, Option<Div>) {
+) -> ActOutput {
     let finale_t = if rest {
         10.0
     } else {
         state.live.as_ref().and_then(|l| l.finale_elapsed).unwrap_or(10.0)
     };
     let story = sb::finale(finale_t, rest);
+    let gaze = if rest { (0.0, 0.0) } else { state.live.as_ref().map_or((0.0, 0.0), |l| l.gaze) };
 
-    // Plate overlay: monumental `ALL ✻ SET` with clear air below the wordmark + full Ready garden right!
+    // Plate overlay: monumental `ALL ✻ SET` + full radiant Iris bloom (`bloom_open = 1.0`, +1.06 pride spring!).
     let mut plate_over = sized(win_w, plate_h + 60.0);
-    let head_sz = if compact { 28.0 } else { 52.0 };
+    let head_sz = if compact { 28.0 } else if plate_h >= 300.0 { 62.0 } else { 52.0 };
     let (all_set, head_h) = riso_inline_headline("ALL", "SET", head_sz, story.headline, scale);
-    let head_y = if compact { 52.0 } else { (plate_h * 0.27).clamp(78.0, 108.0) };
-    let folio = format!("/{:02}", steps().len());
+    let head_y = if compact { 48.0 } else { (plate_h * 0.25).clamp(74.0, 104.0) };
+    // Congratulate the one thing they just did (their first fix), then say what's next.
+    let sub_str = if state.practice.is_some() && !compact {
+        "You fixed your first sentence. Iris is ready whenever you write."
+    } else {
+        "Iris is ready whenever you write."
+    };
+    let sub_sz = if compact { 11.5 } else { 12.5 };
+    let sub_y = head_y + head_h + if compact { 6.0 } else { 10.0 };
+    // M4: Delete code-style `/03` folio; align subtitle cleanly under `ALL ✻ SET`.
     plate_over = plate_over
         .child(at(all_set, col_x, head_y))
         .child(at(
-            div().opacity(story.headline.opacity).child(t(folio, martian(if compact { 14.0 } else { 16.0 }, 560), hue::I12)),
+            div().opacity(story.headline.opacity).child(t(sub_str, martian(sub_sz, 450), hue::I12)),
             col_x + 2.0,
-            head_y + head_h + if compact { 5.0 } else { 8.0 },
-        ))
-        .child(at(
-            div().opacity(story.headline.opacity).child(t("Iris is ready whenever you write.", martian(if compact { 11.5 } else { 12.5 }, 450), hue::I12)),
-            col_x + if compact { 38.0 } else { 44.0 },
-            head_y + head_h + if compact { 7.0 } else { 11.0 },
+            sub_y,
         ));
 
-    // Hero Ready garden (sun + full bloom + orbiting butterflies!)
-    let g_zoom = if compact { 0.64 } else { (plate_h / 236.0).clamp(0.95, 1.25) };
-    let (g_img, g_side) = garden::garden(Stage::Ready, 0.0, None, time, g_zoom, scale);
-    let g_x = col_x + col_w - g_side + if compact { 12.0 } else { 4.0 };
-    let g_y = plate_h - g_side + if compact { 20.0 } else { 28.0 };
-    plate_over = plate_over.child(at(printed(g_side, g_side, &g_img), g_x, g_y));
+    let hl_w = mono_w("ALL", head_sz * 0.85, 0.0) + STAR_ADVANCE * head_sz + 16.0 + mono_w("SET", head_sz * 0.85, 0.0);
+    let hl_w = hl_w.max(mono_w(sub_str, sub_sz, 0.0) + 4.0);
+    let headline_reserve = Some(setup_sky::Reserve::new(
+        col_x - 8.0,
+        head_y - 8.0,
+        hl_w + 20.0,
+        (sub_y + sub_sz * MONO_LINE - head_y) + 18.0,
+    ));
 
-    // Three taped paper scraps overlapping the plate's bottom edge by 24pt on desktop/wide;
-    // on narrow (`compact`), Scrap 3 (Done + Open at login + Open Settings) leads FIRST in the
-    // scrollable paper area right below the pinned sky plate so Done is 100% above the fold!
+    // Full radiant bloom (`bloom_open = 1.0`) with subtle 1.06 pride spring on Done!
+    // Plant Iris's foot cleanly 7pt ABOVE the overlapping scraps' top edge (`plate_h - overlap - 7`)
+    // so the entire stem, leaf, and soil stand visibly on the meadow grass (never clipped behind `ready to go`!).
     let overlap = if compact { 0.0 } else { 24.0 };
-    let gap = 18.0;
-    let scrap_h = if compact { 196.0 } else { 268.0 };
-    let (w1, w2, w3) = if compact {
-        (col_w, col_w, col_w)
-    } else {
-        let rem = col_w - gap * 2.0;
-        let a = (rem * 0.36).round();
-        let b = (rem * 0.32).round();
-        (a, b, rem - a - b)
-    };
+    let rig_size = (if compact { 90.0 } else { (plate_h * 0.44).clamp(120.0, 148.0) }) * sky.iris_pride_scale;
+    let foot_y = if compact { plate_h - 3.0 } else { plate_h - overlap - 7.0 };
+    let (flower_img, flower_x, flower_y, rw, rh) = plate_iris_rig(
+        "done",
+        sky.iris_open,
+        rig_size,
+        iris_x,
+        foot_y,
+        10.0,
+        gaze,
+        None,
+        true,
+        time,
+        scale,
+        rest,
+    );
+    let keep_outs = vec![crate::setup_proof::KeepOut::new(flower_x, flower_y, rw, rh)];
+    plate_over = plate_over.child(at(printed(rw, rh, &flower_img), flower_x, flower_y));
 
-    // Scrap 1: "you wrote" — blush sent bubble + same keys in any app + Change keys ghost
-    let sent_text = state.practice.as_deref().unwrap_or(FIXED);
-    let s1_inner_w = w1 - 28.0;
-    let (bubble, bh) = blush_bubble(sent_text, s1_inner_w, 751, scale);
+    // The gust: Iris lets go of its own petals (scribbled like its menu bar flower), first in a
+    // handful with the pride spring, then one at a time for as long as Done is open. They ride
+    // the breeze left across the sky and fade before the headline and the paper.
+    let gust = sb::GustStage {
+        bloom: (flower_x + rw * 0.52, foot_y - rig_size * 0.56),
+        ground_y: if compact { plate_h - 10.0 } else { plate_h - 24.0 - 22.0 },
+        fade_x: col_x + hl_w + 24.0,
+        words_bottom: sub_y + sub_sz * MONO_LINE + 14.0,
+        fade_x_low: col_x + 120.0,
+    };
+    // Far petals first, near ones last, so depth reads.
+    let mut petals = sb::gust_petals(finale_t, &gust, rest);
+    let depth = |p: sb::FlockPlane| match p {
+        sb::FlockPlane::Back => 0,
+        sb::FlockPlane::Mid => 1,
+        sb::FlockPlane::Front => 2,
+    };
+    petals.sort_by_key(|p| depth(p.plane));
+    for p in petals {
+        let (img, side) = setup_sky::scribble_petal_img(p.shape, p.rot_idx, p.plane, scale);
+        let shown = side * p.size;
+        // Tumbling petals narrow as they turn edge-on (a flip in the air), keeping their height.
+        let shown_w = (shown * p.tumble).max(2.0);
+        plate_over = plate_over.child(at(
+            div().opacity(p.alpha).child(printed(shown_w, shown, &img)),
+            setup_sky::snap_px(p.x - shown_w * 0.5, scale),
+            setup_sky::snap_px(p.y - shown * 0.5, scale),
+        ));
+    }
+
+    // One taped sheet over the plate's bottom edge (24pt on desktop/wide): where Iris lives (the
+    // menu bar, with the flock circling its flower), the keys that open it, and one closing row —
+    // Open at login on the left, Done on the right. Nothing here leaves setup for another window.
+    let is_mac = crate::keys::is_mac();
+    let sheet_w = if compact { col_w } else { col_w.min(900.0) };
+    let pad = if compact { 14.0 } else { 22.0 };
     let open_t = open_trigger(state);
     let open = trigger_labeled_keys(open_t);
-    let (krow, _) = key_row(&key_refs(&open), scale);
-    let (chg, _) = crate::controls::button(
-        &crate::controls::Button::ghost("Change keys").compact().id("setup-done-change-keys"),
-        scale,
-        on(Act::ChangeShortcut),
-    );
-    let s1_inner = sized(w1, scrap_h)
-        .child(at(bubble, 14.0, 22.0))
-        .child(at(t("Same keys in any app:", caption(), hue::I10), 14.0, (22.0 + bh + 18.0).min(scrap_h - 94.0)))
-        .child(at(krow, 14.0, (22.0 + bh + 36.0).min(scrap_h - 74.0)))
-        .child(at(chg, 10.0, scrap_h - 36.0));
-    let scrap1 = taped_scrap(w1, scrap_h, 761, "you wrote", scale, s1_inner);
-
-    // Scrap 2: "find me up here" — clean pen-drawn menu bar strip (NO 9:41, NO Wi-Fi text!) + pink BrushRing
-    let s2_inner_w = w2 - 28.0;
-    let is_mac = crate::keys::is_mac();
-    let bar_diagram = menu_bar_diagram(s2_inner_w, is_mac, story.ring_p, scale);
+    let (krow, krow_w) = key_row(&key_refs(&open), scale);
+    let login_on = state.live.as_ref().is_some_and(|l| l.launch_at_login);
+    let sw = crate::controls::toggle(login_on, "Open at login", scale, on(Act::LaunchAtLogin));
+    let (done_btn, done_w) = primary("Done", None, Act::Done, scale);
     let tip_text = if is_mac {
         "Click the flower in your menu bar anytime to check text or open Settings."
     } else {
         "Iris lives by the clock. Drag the flower out of the ^ tray to keep it in view."
     };
-    let (tip_el, _) = caption_para(tip_text, hue::I10, s2_inner_w, true);
-    let s2_inner = sized(w2, scrap_h)
-        .child(at(t(if is_mac { "in your menu bar" } else { "by your clock" }, brush_px(21.0, scale), hue::I12), 14.0, 22.0))
-        .child(at(bar_diagram, 14.0, 62.0))
-        .child(at(tip_el, 14.0, 140.0));
-    let scrap2 = taped_scrap(w2, scrap_h, 762, if is_mac { "find me up here" } else { "find me here" }, scale, s2_inner);
+    let heading = if is_mac { "in your menu bar" } else { "by your clock" };
+    let tape = if is_mac { "find me up here" } else { "find me here" };
 
-    // Scrap 3: Open at login + Open Settings + brushed Done!
-    let login_on = state.live.as_ref().is_some_and(|l| l.launch_at_login);
-    let sw = crate::controls::toggle(login_on, "Open at login", scale, on(Act::LaunchAtLogin));
-    let (settings_btn, _) = secondary_button("Open Settings", 30.0, Act::OpenSettings, "open-settings", scale);
-    let (done_btn, done_w) = primary("Done", None, Act::Done, scale);
-    let s3_inner = if compact {
-        sized(w3, scrap_h)
-            .child(at(t("all yours", brush_px(21.0, scale), hue::I12), 14.0, 20.0))
-            .child(at(sw, 14.0, 62.0))
-            .child(at(t("Open at login", body(), hue::I11), 74.0, 67.0))
-            .child(at(pen_rule(765, w3 - 28.0, over(hue::I12, 0.14, ink::PAPER), 1.0), 14.0, 106.0))
-            .child(at(done_btn, 14.0, 124.0))
-            .child(at(settings_btn, 14.0 + done_w + 14.0, 126.0))
+    // Left: the Mac's menu bar (the flock circles its flower). Right (wide) or under it (compact):
+    // the keys and the tip.
+    let (bar_w, bar_x, bar_y, bar_h) = if compact {
+        (sheet_w - pad * 2.0, pad, 16.0, 84.0)
     } else {
-        sized(w3, scrap_h)
-            .child(at(t("all yours", brush_px(21.0, scale), hue::I12), 14.0, 22.0))
-            .child(at(sw, 14.0, 68.0))
-            .child(at(t("Open at login", body(), hue::I11), 74.0, 73.0))
-            .child(at(pen_rule(765, w3 - 28.0, over(hue::I12, 0.14, ink::PAPER), 1.0), 14.0, 114.0))
-            .child(at(settings_btn, 14.0, 132.0))
-            .child(at(done_btn, 14.0, scrap_h - 52.0))
+        ((sheet_w * 0.5 - pad - 10.0).round(), pad, 26.0, 128.0)
     };
-    let scrap3 = taped_scrap(w3, scrap_h, 763, "ready to go", scale, s3_inner);
+    let (bar_scene, flower_in_scene) = menu_bar_scene(bar_w, bar_h, is_mac, story.ring_p, scale);
+    let (sheet_h, closing_y, mut inner) = if compact {
+        let keys_y = bar_y + bar_h + 12.0;
+        let rule_y = keys_y + 44.0;
+        let closing_y = rule_y + 14.0;
+        let h = closing_y + 38.0 + 14.0;
+        let label = t("Same keys in any app:", caption(), hue::I10);
+        let label_w = mono_w("Same keys in any app:", 11.0, 0.0);
+        let inner = sized(sheet_w, h)
+            .child(at(bar_scene, bar_x, bar_y))
+            .child(at(label, pad, keys_y + 9.0))
+            .child(at(krow, (pad + label_w + 10.0).min(sheet_w - pad - krow_w), keys_y))
+            .child(at(pen_rule(765, sheet_w - pad * 2.0, over(hue::I12, 0.14, ink::PAPER), 1.0), pad, rule_y));
+        (h, closing_y, inner)
+    } else {
+        let right_x = (sheet_w * 0.56).round();
+        let right_w = sheet_w - right_x - pad;
+        let (tip_el, tip_h) = caption_para(tip_text, hue::I10, right_w, true);
+        let tip_y = 100.0;
+        let rule_y = (bar_y + bar_h + 14.0).max(tip_y + tip_h + 16.0);
+        let closing_y = rule_y + 16.0;
+        let h = closing_y + 40.0 + 18.0;
+        let inner = sized(sheet_w, h)
+            .child(at(bar_scene, bar_x, bar_y))
+            .child(at(t(heading, brush_px(21.0, scale), hue::I12), right_x, 22.0))
+            .child(at(t("In any text box, press", caption(), hue::I10), right_x, 58.0))
+            .child(at(krow, right_x + mono_w("In any text box, press", 11.0, 0.0) + 10.0, 50.0))
+            .child(at(tip_el, right_x, tip_y))
+            .child(at(pen_rule(765, sheet_w - pad * 2.0, over(hue::I12, 0.14, ink::PAPER), 1.0), pad, rule_y));
+        (h, closing_y, inner)
+    };
+    inner = inner
+        .child(at(sw, pad, closing_y + 6.0))
+        .child(at(t("Open at login", body(), hue::I11), pad + 60.0, closing_y + 11.0))
+        .child(at(done_btn, sheet_w - pad - done_w, closing_y));
+    let sheet = taped_scrap(sheet_w, sheet_h, 762, tape, scale, inner);
+    // Where the flower sits inside the sheet (`taped_scrap` puts the card 8pt under its tape).
+    let flower_in_sheet = (bar_x + flower_in_scene.0, 8.0 + bar_y + flower_in_scene.1);
 
     if compact {
-        // DESIGN.md: Done button in view when it opens; page scrolls cleanly below pinned plate!
-        let y3 = 12.0;
-        let y1 = y3 + scrap_h + 22.0;
-        let y2 = y1 + scrap_h + 22.0;
-        let total_body_h = (y2 + scrap_h + 26.0).max(desk_h - plate_h);
+        // DESIGN.md: Done in view when it opens. The flock flies inside the paper area here,
+        // coming in from its edges and from under the plate.
+        let y = 12.0;
+        let content_bottom = y + sheet_h + 10.0;
+        let total_body_h = (content_bottom + 26.0).max(desk_h - plate_h);
+        let flower = (col_x + flower_in_sheet.0, y + flower_in_sheet.1);
+        let stage = sb::FlockStage {
+            w: win_w,
+            h: total_body_h,
+            iris: (iris_x, -24.0),
+            flower,
+            loop_k: 0.62,
+        };
         let body = sized(win_w, total_body_h)
-            .bg(col(ink::PAPER))
-            .child(at(enter_wrap(scrap3, story.scraps[0]), col_x, y3))
-            .child(at(enter_wrap(scrap1, story.scraps[1]), col_x, y1))
-            .child(at(enter_wrap(scrap2, story.scraps[2]), col_x, y2));
-        return (body, total_body_h, Some(plate_over), None);
+            .child(at(enter_wrap(sheet, story.scraps[0]), col_x, y))
+            .child(at(flock_overlay(&stage, &sb::FLOCK_COMPACT, finale_t, scale, rest), 0.0, 0.0));
+        return ActOutput {
+            body,
+            body_h: total_body_h,
+            content_bottom_in_body: content_bottom,
+            keep_outs,
+            headline_reserve,
+            plate_overlay: Some(plate_over),
+            front_overlay: None,
+        };
     }
 
-    let body_min_h = (desk_h - plate_h).max(scrap_h + 24.0);
-    let body = sized(win_w, body_min_h).bg(col(ink::PAPER));
+    let body_min_h = (desk_h - plate_h).max(sheet_h - overlap + 24.0);
+    let body = sized(win_w, body_min_h);
 
-    // Front overlay places the 3 taped scraps OVER the Living Plate's bottom edge by 24pt + the butterfly flight arc!
-    let mut front = sized(win_w, plate_h + body_min_h + 20.0);
-    let x1 = col_x;
-    let x2 = col_x + w1 + gap;
-    let x3 = x2 + w2 + gap;
+    // Front overlay: the sheet over the Living Plate's bottom edge, then the flock over both.
     let sy = plate_h - overlap;
-    front = front
-        .child(at(enter_wrap(scrap1, story.scraps[0]), x1, sy))
-        .child(at(enter_wrap(scrap2, story.scraps[1]), x2, sy))
-        .child(at(enter_wrap(scrap3, story.scraps[2]), x3, sy));
+    let stage_h = plate_h + body_min_h;
+    let stage = sb::FlockStage {
+        w: win_w,
+        h: stage_h,
+        iris: (iris_x, plate_h),
+        flower: (col_x + flower_in_sheet.0, sy + flower_in_sheet.1),
+        loop_k: 1.0,
+    };
+    let all: Vec<usize> = (0..sb::FLOCK.len()).collect();
+    let front = sized(win_w, stage_h)
+        .child(at(enter_wrap(sheet, story.scraps[0]), col_x, sy))
+        .child(at(flock_overlay(&stage, &all, finale_t, scale, rest), 0.0, 0.0));
 
-    // Dotted butterfly flight path departing cleanly from beside the bloom onto Scrap 2's flower mark!
-    if story.butterfly_airborne {
-        let start_pt = (g_x + g_side * 0.56, g_y + g_side * 0.44);
-        let end_pt = (x2 + 14.0 + s2_inner_w - 30.0, sy + 76.0);
-        let flight = butterfly_flight_overlay(win_w, plate_h + scrap_h, start_pt, end_pt, story.flight_t, time, scale, rest);
-        front = front.child(at(flight, 0.0, 0.0));
+    let content_bottom = sheet_h - overlap + 10.0;
+    ActOutput {
+        body,
+        body_h: (content_bottom + 26.0).max(body_min_h),
+        content_bottom_in_body: content_bottom,
+        keep_outs,
+        headline_reserve,
+        plate_overlay: Some(plate_over),
+        front_overlay: Some(front),
     }
-
-    (body, (scrap_h - overlap + 26.0).max(body_min_h), Some(plate_over), Some(front))
 }
 
-/// Clean pen-drawn menu bar (Mac) or taskbar tray (Windows) diagram inside Done Scrap 2 with pink BrushRing!
-/// Zero `9:41` fake clock & zero `Wi-Fi` text — pure pen-inked status marks & Iris's ringed flower!
-fn menu_bar_diagram(w: f32, is_mac: bool, ring_p: f32, scale: f32) -> Div {
-    let h = 58.0;
-    let mark = crate::menubar::mark_img(false, scale);
-    let mark_x = w - 42.0;
-    let mut bar = sized(w, 34.0)
-        .child(at(hand_fill(770, 0.35, w, 34.0, col(hue::I1)), 0.0, 0.0))
-        .child(at(hand_outline(771, 0.4, 0.0, w, 34.0, col(hue::I12), 1.2), 0.0, 0.0));
-    if is_mac {
-        // Three pen-inked signal arcs on the left + minimal battery outline on right (zero fake text/clock!)
-        let mut wifi = Pen::new();
-        wifi.m(2.0, 7.0);
-        wifi.q(7.5, 1.5, 13.0, 7.0);
-        wifi.m(4.5, 10.0);
-        wifi.q(7.5, 6.8, 10.5, 10.0);
-        bar = bar
-            .child(at(drawn(16.0, 14.0, wifi, Some(1.1), col(hue::I9)), 12.0, 10.0))
-            .child(at(hand_outline(773, 0.2, 0.0, 14.0, 8.0, col(hue::I9), 1.0), w - 21.0, 13.0));
-    } else {
-        bar = bar
+/// Where Iris lives, drawn so you know the place at a glance. On a Mac: the top-right corner of a
+/// MacBook (the Allow step's MacBook, mirrored: `mac_menu_bar_stage_img`) with its notch, the menu
+/// names left of it, and the status items right of it — Iris's flower beside Wi-Fi and the
+/// battery, ringed in pink once the first butterfly arrives. On Windows: a pen-drawn taskbar tray.
+/// Returns the picture and the flower's centre inside it (the flock circles that point).
+/// Ink on the Done MacBook's dark menu bar.
+const BAR_INK: Rgb8 = (250, 247, 243);
+
+fn menu_bar_scene(w: f32, h: f32, is_mac: bool, ring_p: f32, scale: f32) -> (Div, (f32, f32)) {
+    let mark = crate::menubar::mark_img(scale);
+    let ring = |cx: f32, cy: f32| -> Option<Div> {
+        (ring_p > 0.05).then(|| {
+            div()
+                .opacity(ring_p)
+                .child(crate::pages::model::ring(772, 34.0, 32.0, 17.0, 16.0, scale))
+        })
+        .map(|r| sized(34.0, 32.0).child(at(r, 0.0, 0.0)))
+        .map(|r| sized(w, h).child(at(r, cx - 17.0, cy - 16.0)))
+    };
+    if !is_mac {
+        let mark_x = w - 42.0;
+        let bar = sized(w, 34.0)
+            .child(at(hand_fill(770, 0.35, w, 34.0, col(hue::I1)), 0.0, 0.0))
+            .child(at(hand_outline(771, 0.4, 0.0, w, 34.0, col(hue::I12), 1.2), 0.0, 0.0))
             .child(at(t("^", martian(10.5, 560), hue::I10), 14.0, 10.0))
-            .child(at(hand_outline(773, 0.2, 0.0, 14.0, 8.0, col(hue::I9), 1.0), w - 21.0, 13.0));
+            .child(at(hand_outline(773, 0.2, 0.0, 14.0, 8.0, col(hue::I9), 1.0), w - 21.0, 13.0))
+            .child(at(printed(18.0, 18.0, &mark), mark_x, 8.0));
+        let flower = (mark_x + 9.0, 12.0 + 17.0);
+        let mut scene = sized(w, h).child(at(bar, 0.0, 12.0));
+        if let Some(r) = ring(flower.0, flower.1) {
+            scene = scene.child(at(r, 0.0, 0.0));
+        }
+        return (scene, flower);
     }
-    bar = bar.child(at(printed(18.0, 18.0, &mark), mark_x, 8.0));
-    if ring_p > 0.05 {
-        bar = bar.child(at(
-            div().opacity(ring_p).child(crate::pages::model::ring(772, 34.0, 32.0, 17.0, 16.0, scale)),
-            mark_x - 8.0,
-            1.0,
+
+    let (stage, sw, sh, screen_r, sy, bar_h) = crate::setup_proof::mac_menu_bar_stage_img(w, h, 771, scale);
+    let mut scene = sized(w, h).child(at(printed(sw, sh, &stage), 0.0, 0.0));
+    let text_y = sy + (bar_h - 9.0 * MONO_LINE) * 0.5;
+    // Menu names, left of the notch (the notch sits 40% across the screen).
+    let notch_l = screen_r * 0.40 - 32.0;
+    let mut mx = 12.0;
+    for (i, item) in ["Finder", "File", "Edit", "View", "Go", "Window"].into_iter().enumerate() {
+        let iw = mono_w(item, 8.8, 0.0);
+        if mx + iw > notch_l - 8.0 {
+            break;
+        }
+        let (weight, alpha) = if i == 0 { (660, 1.0) } else { (430, 0.86) };
+        scene = scene.child(at(div().opacity(alpha).child(t(item, martian(8.8, weight), BAR_INK)), mx, text_y));
+        mx += iw + 13.0;
+    }
+    // Status items, right of the notch: battery, Wi-Fi, then Iris's flower (white on the dark bar,
+    // as people see it).
+    let ink_c = col(BAR_INK);
+    let mid = sy + bar_h * 0.5;
+    let bat_x = screen_r - 30.0;
+    scene = scene
+        .child(at(hand_outline(773, 0.2, 1.5, 17.0, 8.5, ink_c, 1.0), bat_x, mid - 4.25))
+        .child(at(sized(1.6, 3.5).bg(ink_c), bat_x + 17.6, mid - 1.75))
+        .child(at(hand_fill(774, 0.1, 11.0, 4.5, col(BAR_INK)), bat_x + 2.5, mid - 2.25));
+    let mut wifi = Pen::new();
+    wifi.m(1.5, 6.5);
+    wifi.q(7.0, 1.0, 12.5, 6.5);
+    wifi.m(4.0, 9.0);
+    wifi.q(7.0, 6.2, 10.0, 9.0);
+    wifi.m(6.4, 11.4);
+    wifi.q(7.0, 10.8, 7.6, 11.4);
+    scene = scene.child(at(drawn(14.0, 13.0, wifi, Some(1.2), ink_c), screen_r - 56.0, mid - 6.5));
+    let flower = (screen_r - 80.0, mid);
+    scene = scene.child(at(printed(16.0, 16.0, &mark), flower.0 - 8.0, flower.1 - 8.0));
+    if let Some(r) = ring(flower.0, flower.1) {
+        scene = scene.child(at(r, 0.0, 0.0));
+    }
+    (scene, flower)
+}
+
+/// The Done flock (`sb::FLOCK`): each butterfly at its own depth, drawn back to front (and, within
+/// a depth, far side of its loop first), so the front ones pass over everything and the back ones
+/// sit behind the sharp ones. Decoration: no ids, no hit areas, so clicks go to the sheet under it.
+fn flock_overlay(stage: &sb::FlockStage, which: &[usize], finale_t: f64, scale: f32, rest: bool) -> Div {
+    let mut poses: Vec<(usize, sb::FlockPose)> = which.iter().map(|&i| (i, sb::flock_pose(i, stage, finale_t, rest))).collect();
+    let rank = |p: sb::FlockPlane| match p {
+        sb::FlockPlane::Back => 0,
+        sb::FlockPlane::Mid => 1,
+        sb::FlockPlane::Front => 2,
+    };
+    poses.sort_by(|a, b| {
+        rank(sb::FLOCK[a.0].plane)
+            .cmp(&rank(sb::FLOCK[b.0].plane))
+            .then(a.1.depth_scale.partial_cmp(&b.1.depth_scale).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut layer = sized(stage.w, stage.h);
+    for (i, pose) in poses {
+        let spec = &sb::FLOCK[i];
+        let (img, side) = setup_sky::flock_fly_img(spec.species, spec.plane, spec.size, pose.heading_idx, pose.flap_idx, scale);
+        let shown = side * pose.depth_scale;
+        let alpha = match spec.plane {
+            sb::FlockPlane::Back => 0.80,
+            sb::FlockPlane::Mid => 1.0,
+            sb::FlockPlane::Front => 0.78,
+        };
+        layer = layer.child(at(
+            div().opacity(alpha).child(printed(shown, shown, &img)),
+            setup_sky::snap_px(pose.x - shown * 0.5, scale),
+            setup_sky::snap_px(pose.y - shown * 0.5, scale),
         ));
     }
-    let cap_str = if is_mac { "click here" } else { "by the clock" };
-    let cap_w = mono_w(cap_str, 11.0, 0.0);
-    sized(w, h)
-        .child(at(bar, 0.0, 12.0))
-        .child(at(
-            t(cap_str, caption(), ink::PINK_TEXT),
-            (w - cap_w - 4.0).max(2.0),
-            48.0,
-        ))
-}
-
-/// Dotted pen flight path from the Done garden down onto Scrap 2's flower mark, with one orange butterfly!
-fn butterfly_flight_overlay(
-    w: f32,
-    h: f32,
-    start: (f32, f32),
-    end: (f32, f32),
-    flight_t: f64,
-    time: f64,
-    scale: f32,
-    rest: bool,
-) -> Div {
-    let ctrl = ((start.0 + end.0) * 0.52, start.1.min(end.1) - 34.0);
-    let pt = |u: f32| -> (f32, f32) {
-        let v = 1.0 - u;
-        (
-            v * v * start.0 + 2.0 * v * u * ctrl.0 + u * u * end.0,
-            v * v * start.1 + 2.0 * v * u * ctrl.1 + u * u * end.1,
-        )
-    };
-    let plate = Plate { w, h, scale };
-    let make = || {
-        let mut sh = Sheet::new(plate, 0.0, 0.0, 0.0);
-        // Dotted pen path drawn up to `flight_t`
-        let dots = 22usize;
-        for i in 0..=dots {
-            let u = i as f32 / dots as f32;
-            if u > flight_t as f32 {
-                break;
-            }
-            let (px, py) = pt(u);
-            let mut pb = PathBuilder::new();
-            pb.push_circle(px, py, 1.5);
-            if let Some(c) = pb.finish() {
-                sh.fill(&c, hue::I12, 0.55);
-            }
-        }
-        // Single orange butterfly perched or mid-flight at `flight_t`
-        let u = flight_t.clamp(0.0, 1.0) as f32;
-        let (bx, by) = pt(u);
-        let (nx, ny) = pt((u + 0.03).min(1.0));
-        let heading = if u >= 0.99 { -22.0 } else { (ny - by).atan2(nx - bx).to_degrees() + 90.0 };
-        let flap = if rest || u >= 0.99 { 0.88_f32 } else { (0.32 + 0.68 * (time * 16.0).sin().abs()) as f32 };
-        let b = garden::butterfly_raw();
-        let s = 28.0_f32;
-        let local = Transform::from_translate(bx, by)
-            .pre_rotate(heading)
-            .pre_translate(-s * flap * 0.5, -s * 0.5);
-        sh.sprite_at(&b.1, b.0, b.0, s * flap, s, local, 1.0);
-        sh.rgba()
-    };
-    let img = if rest {
-        riso::cached(
-            format!("done-flight-{}-{}-{}-{}", w as i32, h as i32, start.0 as i32, end.0 as i32),
-            &plate,
-            make,
-        )
-    } else {
-        let (pw, ph) = plate.px();
-        riso::frame_image(pw, ph, make())
-    };
-    sized(w, h).child(at(printed(w, h, &img), 0.0, 0.0))
+    layer
 }
 
 // MARK: - Shared Paper Scrap, Bubbles, Typography, Controls & Primitives
@@ -2718,19 +3529,6 @@ fn taped_scrap(w: f32, h: f32, seed: i64, tape_label: &str, scale: f32, inner: D
     sized(w, h + 10.0)
         .child(at(card, 0.0, 8.0))
         .child(at(tape_strip(tape_w, 17.0, seed + 17, Some(tape_label), scale), 14.0, 0.0))
-}
-
-fn blush_bubble(text: &str, max_w: f32, seed: i64, scale: f32) -> (Div, f32) {
-    let pad_x = 12.0;
-    let pad_y = 9.0;
-    let inner_w = (max_w - pad_x * 2.0).max(120.0);
-    let (para_el, ph) = body_para(text, hue::I12, inner_w, false);
-    let h = ph + pad_y * 2.0;
-    let bubble = sized(max_w, h)
-        .child(at(hand_printed(seed, 0.35, max_w, h, hue::BLUSH, seed + 3, scale), 0.0, 0.0))
-        .child(at(hand_outline(seed + 1, 0.35, 0.0, max_w, h, over(ink::PINK_TEXT, 0.25, ink::PAPER), 1.0), 0.0, 0.0))
-        .child(at(para_el, pad_x, pad_y));
-    (bubble, h)
 }
 
 fn vertical_pen_rule(seed: i64, h: f32, c: gpui::Rgba) -> Div {
@@ -2947,17 +3745,6 @@ fn secondary_button(title: &str, h: f32, a: Act, id: &str, scale: f32) -> (AnyEl
     crate::controls::button(&b, scale, on(a))
 }
 
-fn arrow_left(w: f32, h: f32) -> Pen {
-    let mut p = Pen::new();
-    let (a, b) = ([0.0, h - 2.0], [w, h * 0.45]);
-    p.m(a[0], a[1]);
-    p.q(w / 2.0, -4.0, b[0], b[1]);
-    p.m(b[0] - 7.0, b[1] - 5.0);
-    p.l(b[0], b[1]);
-    p.l(b[0] - 6.0, b[1] + 5.0);
-    p
-}
-
 fn rgba_of(img: &Img) -> Vec<u8> {
     let mut v = img.as_bytes(0).map(|b| b.to_vec()).unwrap_or_default();
     for px in v.chunks_exact_mut(4) {
@@ -2966,39 +3753,57 @@ fn rgba_of(img: &Img) -> Vec<u8> {
     v
 }
 
-fn hand_note(word: &str, size: f32, seed: i64, down: bool, reach: (f32, f32), flipped: bool, scale: f32) -> (Div, f32, f32) {
-    let (px, ww, wh) = letters::hand_word(word, size, seed, &[], 1.0, scale);
-    let w = ww + 3.0 + reach.0;
+/// Editorial handwritten `Caveat Brush` margin note paired with the single authoritative
+/// `pen::hand_arrow` component (barbs computed mathematically from the curve's arrival tangent),
+/// matching `iris.imabhishek.fyi`'s modern editorial callouts (`click a tone to try it`, `Inside Settings`).
+fn hand_note_curl_styled(
+    word: &str,
+    size: f32,
+    _seed: i64,
+    curl: pen::ArrowCurl,
+    reach: (f32, f32),
+    on_tinted_bg: bool,
+    scale: f32,
+) -> (Div, f32, f32) {
+    let brush_sz = (size * 1.24).clamp(18.0, 23.5);
+    let ww = brush_w(word, brush_sz) + 2.0;
+    let wh = brush_line_h(brush_sz, scale);
+    let gap = 5.0;
+    let w = ww + gap + reach.0;
     let h = wh.max(reach.1);
-    let mut arrow = if down { pen::hand_arrow_down(reach.0, reach.1) } else { arrow_left(reach.0, reach.1) };
-    if flipped {
-        arrow = mirror(&arrow, reach.0);
-    }
-    let arrow = drawn(reach.0, reach.1, arrow, Some(1.6), col(hue::I12));
-    let ay = (h - reach.1) / 2.0 + if down { reach.1 / 2.0 } else { 0.0 };
-    let pad = (ww.max(wh) * 0.06).ceil() + 2.0;
-    let word_el = turned(format!("setup-note-{word}-{size}-{seed}"), ww, wh, pad, -4.0, scale, move |sh| {
-        sh.picture(&rgba_of(&px), ww, wh, 0.0, 0.0);
-    });
+    let ink_rgb = if on_tinted_bg { ink::PINK_TEXT } else { hue::I12 };
+    let arrow = drawn(reach.0, reach.1, pen::hand_arrow(curl, reach.0, reach.1), Some(1.6), col(ink_rgb));
+    let ay = match curl {
+        pen::ArrowCurl::DownLeft | pen::ArrowCurl::DownRight => (h - reach.1) / 2.0 + reach.1 * 0.38,
+        pen::ArrowCurl::UpLeft | pen::ArrowCurl::UpRight => (h - reach.1) / 2.0 - reach.1 * 0.30,
+        pen::ArrowCurl::Left | pen::ArrowCurl::Right => (h - reach.1) / 2.0 + 1.0,
+    };
+    let word_el = t(word, brush_px(brush_sz, scale), ink_rgb);
     let wy = (h - wh) / 2.0;
-    let e = if flipped {
-        sized(w, h).child(at(arrow, 0.0, ay)).child(at(word_el, reach.0 + 3.0, wy))
+    let arrow_on_left = matches!(
+        curl,
+        pen::ArrowCurl::Left | pen::ArrowCurl::DownLeft | pen::ArrowCurl::UpLeft
+    );
+    let e = if arrow_on_left {
+        sized(w, h).child(at(arrow, 0.0, ay)).child(at(word_el, reach.0 + gap, wy))
     } else {
-        sized(w, h).child(at(word_el, 0.0, wy)).child(at(arrow, ww + 3.0, ay))
+        sized(w, h).child(at(word_el, 0.0, wy)).child(at(arrow, ww + gap, ay))
     };
     (e, w, h)
 }
 
-fn mirror(p: &Pen, w: f32) -> Pen {
-    use pen::Cmd;
-    let f = |q: [f32; 2]| [w - q[0], q[1]];
-    Pen(p.0.iter().map(|c| match *c {
-        Cmd::M(q) => Cmd::M(f(q)),
-        Cmd::L(q) => Cmd::L(f(q)),
-        Cmd::Q(a, q) => Cmd::Q(f(a), f(q)),
-        Cmd::C(a, b, q) => Cmd::C(f(a), f(b), f(q)),
-        Cmd::Z => Cmd::Z,
-    }).collect())
+fn hand_note_curl(word: &str, size: f32, seed: i64, curl: pen::ArrowCurl, reach: (f32, f32), scale: f32) -> (Div, f32, f32) {
+    hand_note_curl_styled(word, size, seed, curl, reach, false, scale)
+}
+
+fn hand_note(word: &str, size: f32, seed: i64, down: bool, reach: (f32, f32), flipped: bool, scale: f32) -> (Div, f32, f32) {
+    let curl = match (down, flipped) {
+        (true, true) => pen::ArrowCurl::DownLeft,
+        (true, false) => pen::ArrowCurl::DownRight,
+        (false, true) => pen::ArrowCurl::Left,
+        (false, false) => pen::ArrowCurl::Right,
+    };
+    hand_note_curl(word, size, seed, curl, reach, scale)
 }
 
 fn problem_line(words: &str, scale: f32) -> (AnyElement, f32) {
@@ -3144,7 +3949,18 @@ mod tests {
             glossary: vec![],
             placement: Placement::BelowField,
             word_field: None,
+            yours_elapsed: 0.0,
+            yours_manual: None,
+            yours_tone: None,
+            yours_place_pinned: false,
             rest_pose: false,
+            prev_sky_station: None,
+            hover_start_cta: false,
+            hover_cta_elapsed: 10.0,
+            session_max_open: 0.0,
+            download_paused: false,
+            download_pause_elapsed: None,
+            light_mode: false,
         };
         let fresh = SetupState {
             id: "live",

@@ -2,7 +2,7 @@
 //! the glyph outlines of Knewave, stood upright, each tilted and dropped off the line; hollow
 //! letters with the pink plate printed off register inside, fat ones in printed ink.
 
-use gpui::{Div, IntoElement, ParentElement, Styled, div, px};
+use gpui::{Div, IntoElement, ParentElement, Styled, div};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, MetadataProvider, instance::{LocationRef, Size}};
 use tiny_skia::{FillRule, FilterQuality, Mask, Paint, Pattern, PathBuilder, Pixmap, SpreadMode, Stroke, LineJoin, Transform};
@@ -189,6 +189,82 @@ pub fn hand_word(word: &str, size: f32, seed: i64, pattern: &[Style], weight: f3
     (px, w, h)
 }
 
+/// Setup margin-note `HandWord`: obeys DESIGN.md's single-special-letter rule strictly —
+/// exactly ONE letter in the note is `Style::Hollow` carrying an off-register riso pink fill
+/// (never paper-white) inside a bold espresso outline (`>= 1.45pt` on tinted blush surfaces),
+/// and every other letter is solid printed espresso (`Style::Fat` / lowercase `Style::Small`),
+/// so no thin `Sketch`/`Scribble` outline vanishes or competes as a second hollow letter.
+#[allow(dead_code)]
+pub fn hand_note_word(word: &str, size: f32, seed: i64, on_tinted_bg: bool, scale: f32) -> (crate::riso::Img, f32, f32) {
+    // Pick one prominent non-first, non-'i', non-space character for the single hollow-pink letter.
+    let chars: Vec<char> = word.chars().collect();
+    let candidates: Vec<usize> = chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| i > 0 && c != ' ' && c.to_ascii_lowercase() != 'i')
+        .map(|(i, _)| i)
+        .collect();
+    let hollow_idx = if candidates.is_empty() {
+        None
+    } else {
+        // Prefer wide bowl letters (O, M, X, H) so the off-register pink fill reads unmistakably!
+        candidates
+            .iter()
+            .copied()
+            .find(|&i| matches!(chars[i].to_ascii_uppercase(), 'O' | 'M' | 'X' | 'A' | 'D'))
+            .or_else(|| Some(candidates[(seed.rem_euclid(candidates.len() as i64)) as usize]))
+    };
+    let pattern: Vec<Style> = chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            if Some(i) == hollow_idx {
+                Style::Hollow
+            } else if c.to_ascii_lowercase() == 'i' && i > 0 {
+                Style::Small
+            } else {
+                Style::Fat
+            }
+        })
+        .collect();
+    let (letters, w, h) = layout(word, size, seed, &pattern);
+    let plate = Plate { w, h, scale };
+    let tinted_tag = if on_tinted_bg { "tinted" } else { "paper" };
+    let px = riso::cached(format!("hand-note-{word}-{size}-{seed}-{tinted_tag}"), &plate, || {
+        let (pw, ph) = plate.px();
+        let mut pm = Pixmap::new(pw, ph).unwrap();
+        let ink_tile = tile(ink::INK, seed + 3, 0.22, 0.35);
+        // Stronger pink drum pass on blush surfaces so the hollow fill reads vividly as pink, never paper.
+        let pink_rgb = if on_tinted_bg { (236, 110, 176) } else { ink::PINK };
+        let pink_tile = tile(pink_rgb, seed + 5, 0.35, 0.25);
+        fn shader(t: &Pixmap) -> tiny_skia::Shader<'_> {
+            Pattern::new(t.as_ref(), SpreadMode::Repeat, FilterQuality::Nearest, 1.0, Transform::identity())
+        }
+        for l in &letters {
+            let turn = Transform::from_scale(scale, scale).pre_concat(Transform::from_rotate_at(l.tilt, l.center.0, l.center.1));
+            match l.style {
+                Style::Hollow => {
+                    let off = turn.pre_translate(size * 0.06, size * 0.045);
+                    let paint = Paint { shader: shader(&pink_tile), anti_alias: true, ..Default::default() };
+                    pm.fill_path(&l.path, &paint, FillRule::Winding, off, None);
+                    let mut pen = Paint::default();
+                    pen.set_color_rgba8(ink::INK.0, ink::INK.1, ink::INK.2, 255);
+                    pen.anti_alias = true;
+                    let stroke_w = (size * 0.085).max(if on_tinted_bg { 1.48 } else { 1.32 });
+                    let st = Stroke { width: stroke_w, line_join: LineJoin::Round, ..Default::default() };
+                    pm.stroke_path(&l.path, &pen, &st, turn, None);
+                }
+                _ => {
+                    let paint = Paint { shader: shader(&ink_tile), anti_alias: true, ..Default::default() };
+                    pm.fill_path(&l.path, &paint, FillRule::Winding, turn, None);
+                }
+            }
+        }
+        pm.pixels().iter().flat_map(|p| { let c = p.demultiply(); [c.red(), c.green(), c.blue(), c.alpha()] }).collect()
+    });
+    (px, w, h)
+}
+
 fn face_metrics(bytes: &[u8], size: f32) -> (f32, f32) {
     let m = FontRef::new(bytes).unwrap().metrics(Size::new(size), LocationRef::default());
     (m.ascent, -m.descent)
@@ -220,7 +296,7 @@ pub fn iris_logo(size: f32, scale: f32) -> (Div, f32, f32) {
     // The Mac sets the I as type. Windows' DirectWrite set it thinner, with ClearType's coloured
     // fringes (seen in a Windows 11 VM): there it's drawn from the font's outline instead.
     let i = if crate::keys::is_mac() {
-        div().font_family("Rubik Doodle Shadow").text_size(px(s)).line_height(px(i_box)).whitespace_nowrap()
+        div().font_family("Rubik Doodle Shadow").text_size(crate::parts::z(s)).line_height(crate::parts::z(i_box)).whitespace_nowrap()
             .text_color(col(hue::I12)).child("I").into_any_element()
     } else {
         crate::parts::printed(i_w, i_box, &doodle_i(s, i_w, i_box, i_base, scale))

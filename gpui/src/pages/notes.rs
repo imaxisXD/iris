@@ -9,13 +9,12 @@
 //! (`with_zoom`) and the key faces sink by being laid out smaller; the tape, which leans 7°, is
 //! printed whole; the message's 1° lean and the key card's 0.8° are left out.
 
-use gpui::{Div, FontWeight, ParentElement, Styled, div};
+use gpui::{Div, ParentElement, Styled, div};
 
 use crate::parts::*;
 use crate::pen::{self, Pen};
 use crate::riso::{self, Img, Plate, Rgb8, col, hue, ink, over};
 use crate::settings::{Ctx, Values};
-use crate::settings_kit::martian_line;
 use crate::toast::{self, Message, faint_line, paper_shadow};
 
 type El = Div;
@@ -820,51 +819,22 @@ fn lone(key: Cap) -> bool {
     key.0.is_none() && key.1.chars().count() <= 3 && key.1 != "esc"
 }
 
-/// `DS.Font.martian(size, weight: 600)`: there's no 600 cut, so it's printed from the outlines.
-fn martian_600(s: &str, size: f32, c: Rgb8, scale: f32) -> (El, f32) {
-    martian_line(s, size, 600.0, 87.5, 0.0, size * MONO_LINE, c, scale)
-}
-
-/// The system face, semibold: it draws ⌃ ⌥ ⇧ ⌘ cleanly; the mono face doesn't.
-fn system_semibold(s: &str, size: f32, c: Rgb8) -> El {
-    let family = if cfg!(target_os = "windows") { "Segoe UI Symbol" } else { ".SystemUIFont" };
-    div().font_family(family).font_weight(FontWeight::SEMIBOLD).text_size(z(size)).line_height(z((size * 1.2).ceil()))
-        .text_color(col(c)).whitespace_nowrap().child(s.to_string())
-}
-
-/// `DrawnKeycap`: one key drawn from above in a heavy pen line, a crema face with the pink plate
-/// a few dots off it. `down` 0 up … 1 all the way down: the face sinks, the plate snaps under it
-/// and the face prints pink (its ink flicks are `key_flicks`).
+/// `DrawnKeycap`: the demo's key, 37 pt (`keycap::keycap`). `down` 0 up … 1 all the way down:
+/// the cap sinks into its rim and prints pink (its ink flicks are `key_flicks`).
 pub(crate) fn drawn_keycap(key: Cap, down: f32, seed: i64, scale: f32) -> El {
+    use crate::keycap::{Face, Label};
     let (w, h) = key_size(key);
     let (symbol, word) = key;
-    // The face sinks 7% as it goes down: laid out smaller about its middle.
-    let k = 1.0 - 0.07 * down;
-    let face = with_zoom(k, || {
-        let mut face = sized(w, h)
-            .child(at(hand_printed(seed + 1, 0.5, w, h, ink::CREMA, seed + 1, scale), 0.0, 0.0));
-        if down > 0.0 {
-            face = face.child(at(div().opacity(down).child(hand_printed(seed + 1, 0.5, w, h, ink::PINK, seed + 5, scale)), 0.0, 0.0));
-        }
-        let under = if down > 0.5 { ink::PINK } else { ink::CREMA };
-        face = face
-            .child(at(drawn(w - 8.0, h - 10.0, pen::hand_rect(seed + 2, 0.4, 1.5, false, 0.0, 0.0, w - 8.0, h - 10.0), Some(1.0), over(hue::I12, 0.28, under)), 4.0, 4.0))
-            .child(at(hand_outline(seed, 0.7, 2.5, w, h, col(hue::I12), 1.9), 0.0, 0.0));
-        match symbol {
-            Some(sym) => face
-                .child(at(div().flex().flex_row().w(z(w - 6.0)).justify_end().child(system_semibold(sym, 11.5, hue::I12)), 0.0, 4.0 - 1.0))
-                .child(at(t(word, martian(7.5, 560), hue::I12), 6.0, h - 6.0 - 7.5 * MONO_LINE)),
-            None if lone(key) => {
-                let size = if word.chars().count() == 1 { 15.5 } else { 11.5 };
-                let (e, _) = martian_600(word, size, hue::I12, scale);
-                face.child(at(div().w(z(w)).h(z(h)).flex().items_center().justify_center().child(e), 0.0, 0.0))
-            }
-            None => face.child(at(t(word.to_lowercase(), martian(8.0, 560), hue::I12), 6.0, h - 6.0 - 8.0 * MONO_LINE)),
-        }
-    });
-    sized(w, h)
-        .child(at(hand_printed(seed + 3, 0.5, w, h, ink::PINK, seed + 3, scale), -4.0 * (1.0 - down), 3.0 * (1.0 - down)))
-        .child(at(face, w * (1.0 - k) / 2.0, 1.5 * down + h * (1.0 - k) / 2.0))
+    let lower = word.to_lowercase();
+    // A letter or an F-key sits large in the middle; a key with a name (ctrl, Alt, space) has
+    // its name along the bottom, like the modifiers beside it.
+    let f_key = word.len() > 1 && word.starts_with('F') && word[1..].chars().all(|c| c.is_ascii_digit());
+    let label = match symbol {
+        Some(sym) => Label::Key(Some(sym), word),
+        None if lone(key) && (word.chars().count() == 1 || f_key) => Label::Centre(word),
+        None => Label::Key(None, &lower),
+    };
+    crate::keycap::keycap(label, w, h, Face::Rest, down, seed, scale)
 }
 
 /// The three ink flicks over a key going down (`flick` 0 … 1), placed over a key `w` wide.

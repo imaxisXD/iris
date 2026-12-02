@@ -92,6 +92,7 @@ pub fn rig_clock(t: f64, script: &Script) -> RigClock {
         wilted: (t >= script.replace).then_some(1000.0 + script.replace),
         full: script.full,
         replaced: script.replaced,
+        bloom_open: None,
     }
 }
 
@@ -133,10 +134,16 @@ pub fn rig_rgba(t: f64, script: &Script, scale: f32) -> (u32, u32, Vec<u8>) {
 /// beside the paper's foot; below it (`set_below`), it stands beside the paper, its bloom level
 /// with the paper's top.
 fn place(paper_h: f32) -> (f32, f32, (f32, f32), (f32, f32)) {
-    let room = REACH_RIGHT + 10.0;
-    let lowest = 8.0 + REACH_LEFT + room;
-    let highest = SCENE.0 - 8.0 - panel::WIDTH;
-    let x = 8.0f32.max(BOX.0.max(lowest).min(highest));
+    let pw = panel::width();
+    let show_flower = SHOW_FLOWER.get();
+    let room = if show_flower { REACH_RIGHT + 10.0 } else { 0.0 };
+    let x = if show_flower {
+        let lowest = 8.0 + REACH_LEFT + room;
+        let highest = SCENE.0 - 8.0 - pw;
+        8.0f32.max(BOX.0.max(lowest).min(highest))
+    } else {
+        MARGIN.0
+    };
     let r = ROOM.get();
     // On the screen whatever its height (`PanelLayout.place`): its top kept on, then its bottom.
     let fit = |top: f32| top.max(r.top).min(r.bottom - paper_h);
@@ -155,8 +162,16 @@ fn place(paper_h: f32) -> (f32, f32, (f32, f32), (f32, f32)) {
 thread_local! {
     /// The panel opens below its box (`PanelLayout.Side.below`).
     static BELOW: Cell<bool> = const { Cell::new(false) };
+    /// Whether the display is wide enough (`>= 740 pt`) to show the flower beside the paper.
+    static SHOW_FLOWER: Cell<bool> = const { Cell::new(true) };
     /// The room the live panel's window has (`set_room`): the drawn scene's own until then.
     static ROOM: Cell<Room> = const { Cell::new(Room::SCENE) };
+}
+
+/// Shows or hides the flower beside the paper (hidden on displays `< 740 pt` wide so the paper
+/// stays on screen with `Replace` reachable).
+pub fn set_show_flower(show: bool) {
+    SHOW_FLOWER.set(show);
 }
 
 /// How much a live panel's window has grown past the scene (above the box when the paper is
@@ -236,13 +251,18 @@ pub fn screen_place(field: Option<[f64; 4]>, prefer_below: bool, near_pointer: b
         !fits_above && (fits_below || vy + vh - (ay + ah) > ay - vy)
     };
     // In line with the box, never so far left the flower leaves the screen, nor so far right
-    // the paper does.
-    let room = (REACH_RIGHT + 10.0) as f64;
-    let lowest = vx + EDGE + REACH_LEFT as f64 + room;
-    let highest = vx + vw - EDGE - panel::WIDTH as f64;
+    // the paper does. On narrow / 200%-scaled displays (< 740 pt), shrink the paper and tuck
+    // the flower so Replace stays fully on screen.
+    let pw = panel::width_for_screen(vw as f32);
+    let show_flower = vw >= 740.0;
+    let room = if show_flower { (REACH_RIGHT + 10.0) as f64 } else { 0.0 };
+    let lowest = if show_flower { vx + EDGE + REACH_LEFT as f64 + room } else { vx + EDGE };
+    let highest = (vx + vw - EDGE - pw as f64).max(vx + EDGE);
     let paper_x = (vx + EDGE).max(ax.max(lowest).min(highest));
     let scene_x = {
         BELOW.set(below);
+        SHOW_FLOWER.set(show_flower);
+        panel::set_width(pw);
         place(paper_h as f32).0 as f64
     };
     let x = paper_x - scene_x;
@@ -361,7 +381,7 @@ pub fn scene(t: f64, script: &Script, shown: &Panel, look: &panel::Look, paper_h
         let sx = FOLDED.0 + (1.0 - FOLDED.0) * u;
         let sy = FOLDED.1 + (1.0 - FOLDED.1) * u;
         let origin = (x - MARGIN.0, paper_top - MARGIN.1);
-        let full_w = panel::WIDTH + 2.0 * MARGIN.0;
+        let full_w = panel::width() + 2.0 * MARGIN.0;
         let full_h = effective_paper_h + MARGIN.1 + MARGIN.2;
         let anchor = ((hinge.0 - origin.0) / full_w, (hinge.1 - origin.1) / full_h);
         let shown_h = (full_h * sy / sx).min(full_h);
@@ -405,7 +425,7 @@ pub fn scene(t: f64, script: &Script, shown: &Panel, look: &panel::Look, paper_h
         let _ = &measured;
     }
 
-    if let Some(img) = rig {
+    if SHOW_FLOWER.get() && let Some(img) = rig {
         // One picture pixel a device pixel (the picture is whole pixels, a touch over the canvas).
         let (left, top, w, h) = rig_box(effective_paper_h);
         let (w, h) = ((w * look.scale).ceil() / look.scale, (h * look.scale).ceil() / look.scale);
@@ -455,6 +475,15 @@ mod tests {
         // A whole page isn't a box: by the pointer.
         let ((x, _), _) = screen_place(Some([0.0, 25.0, 1728.0, 1000.0]), false, false, (900.0, 500.0), SCREEN, 200.0);
         assert!(x + BOX.0 as f64 > 900.0);
+        // Narrow / 200%-scaled display (< 740 pt): shrinks paper and tucks the flower so Replace stays on screen.
+        let narrow = [0.0, 0.0, 500.0, 440.0];
+        let ((x, _), _) = screen_place(Some([400.0, 300.0, 80.0, 30.0]), false, false, (250.0, 300.0), narrow, 200.0);
+        let paper_w = super::panel::width() as f64;
+        assert!(paper_w <= 500.0 - 16.0 + 0.01);
+        assert!(x + super::MARGIN.0 as f64 >= 8.0 - 0.01);
+        assert!(x + super::MARGIN.0 as f64 + paper_w <= 500.0 - 8.0 + 0.01);
+        super::panel::set_width(super::panel::WIDTH);
+        super::set_show_flower(true);
         set_below(false);
     }
 

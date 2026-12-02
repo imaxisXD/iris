@@ -7,9 +7,11 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use gpui::{AnyElement, Div, FontFallbacks, IntoElement, ParentElement, Pixels, Rgba, Styled, canvas, div, px};
+use gpui::{AnyElement, AppContext, Div, Font, FontFallbacks, Hsla, IntoElement, ParentElement, Pixels, Rgba, SharedString, ShapedLine, Styled, TextRun, TextSystem, WindowTextSystem, canvas, div, px};
 use skrifa::{FontRef, MetadataProvider, instance::{LocationRef, Size}};
+use unicode_segmentation::UnicodeSegmentation;
 
 
 use crate::pen::{self, Pen};
@@ -117,15 +119,91 @@ pub fn brush(size: f32) -> Ts {
     Ts { family: "Caveat Brush", bytes: CAVEAT, size, line: line_box(size, BRUSH_LINE), tracking: 0.0, mono: false }
 }
 
+thread_local! {
+    /// GPUI's fallback-capable text shaper, registered once at app/snapshot startup so layout
+    /// measurement and diff markers handle CJK, Arabic RTL, Vietnamese, and emoji accurately.
+    static TEXT_SYS: RefCell<Option<(Arc<TextSystem>, WindowTextSystem, usize)>> = const { RefCell::new(None) };
+}
+
+/// Registers GPUI's `TextSystem` for accurate non-ASCII / fallback shaping and measurement.
+pub fn set_text_system(ts: Arc<TextSystem>) {
+    let wts = WindowTextSystem::new(ts.clone());
+    TEXT_SYS.with(|slot| *slot.borrow_mut() = Some((ts, wts, 0)));
+}
+
+/// Shapes a single line (`\n`-free) using GPUI's platform text system with Iris's exact fallbacks.
+pub fn shape_line(ts: Ts, s: &str) -> Option<ShapedLine> {
+    if s.is_empty() || s.contains('\n') {
+        return None;
+    }
+    TEXT_SYS.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let (arc, wts, uses) = guard.as_mut()?;
+        *uses += 1;
+        if *uses >= 512 {
+            *wts = WindowTextSystem::new(arc.clone());
+            *uses = 0;
+        }
+        let font = Font {
+            family: ts.family.into(),
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Menlo".into(), "Segoe UI Symbol".into()])),
+            ..Default::default()
+        };
+        let run = TextRun { len: s.len(), font, color: Hsla::black(), background_color: None, underline: None, strikethrough: None };
+        Some(wts.shape_line(SharedString::from(s.to_string()), px(ts.size), &[run], None))
+    })
+}
+
+/// Fallback visual width estimate for non-ASCII graphemes when no GPUI `TextSystem` is active (unit tests).
+pub fn fallback_grapheme_w(g: &str, adv: f32) -> f32 {
+    if g == "\t" {
+        return adv * 4.0;
+    }
+    if g.is_ascii() {
+        return adv;
+    }
+    let Some(first) = g.chars().next() else { return 0.0 };
+    let cp = first as u32;
+    let wide = (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE10..=0xFE6F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0x1F300..=0x1FAFF).contains(&cp)
+        || (0x20000..=0x3FFFD).contains(&cp);
+    if wide { adv * 1.65 } else { adv }
+}
+
+/// Visual width of one line of text in `ts`, using GPUI's fallback-capable shaper for non-ASCII/tabs
+/// and preserving exact `mono_w` for printable ASCII mono.
+pub fn measured_w(ts: Ts, s: &str) -> f32 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    if ts.mono && s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return mono_w(s, ts.size, ts.tracking);
+    }
+    if let Some(line) = shape_line(ts, s) {
+        return f32::from(line.width());
+    }
+    let adv = ts.size * MONO_ADVANCE;
+    s.graphemes(true).map(|g| fallback_grapheme_w(g, adv)).sum()
+}
+
 /// The width of a line of mono text: every glyph is one advance, plus the tracking.
 pub fn mono_w(s: &str, size: f32, tracking: f32) -> f32 {
     s.chars().count() as f32 * (size * MONO_ADVANCE + tracking)
 }
 
 /// The width of brush words as SwiftUI sizes them: their advances, widened to take in ink that
-/// overhangs either end (Caveat's letters reach past their advance).
+/// overhangs either end (Caveat's letters reach past their advance). Uses GPUI's fallback-capable
+/// shaper directly whenever `s` contains characters outside Caveat Brush (CJK, Arabic, emoji, Vietnamese).
 pub fn brush_w(s: &str, size: f32) -> f32 {
-    brush_box(s, size).1
+    if s.is_empty() || crate::raster::has_all_glyphs(CAVEAT, s) {
+        return brush_box(s, size).1;
+    }
+    measured_w(brush(size), s)
 }
 
 /// (lead, width): the ink overhanging the start, and the width with both overhangs.
@@ -168,10 +246,12 @@ pub fn styled(ts: Ts, c: Rgb8) -> Div {
     d
 }
 
-/// One line of text. Tracked mono is set a cell a letter, each cell one advance plus tracking.
+/// One line of text. Tracked ASCII mono is set a cell a letter, each cell one advance plus
+/// tracking; non-ASCII strings (CJK, Arabic RTL, emoji, combining marks) render as one shaped run
+/// so ligatures, bidi ordering, and wide glyphs never collide or reverse.
 pub fn t(s: impl Into<String>, ts: Ts, c: Rgb8) -> Div {
     let s: String = s.into();
-    if ts.tracking == 0.0 || !ts.mono {
+    if ts.tracking == 0.0 || !ts.mono || !s.is_ascii() {
         return styled(ts, c).child(s);
     }
     let cell = ts.size * MONO_ADVANCE + ts.tracking;
@@ -368,21 +448,14 @@ pub fn split_keys(combo: &str) -> Vec<String> {
     caps
 }
 
-/// `Keycap` (chip): crema printed a touch off register under a pen edge, with a crisp drop.
+/// `Keycap` (chip): one key in a line of words, 19 pt tall (`keycap::chip`).
 pub fn keycap(key: &str, scale: f32) -> Div {
-    let w = (10.0 + key.chars().count() as f32 * 7.0).max(20.0);
-    let h = 19.0;
-    let s = riso::str_seed(key, 7);
-    sized(w, h)
-        .child(at(hand_fill(s + 9, 0.3, w, h, drop(0.22)), 0.0, 1.0))
-        .child(at(hand_printed(s + 3, 0.45, w, h, ink::CREMA, s + 3, scale), -0.8, -0.5))
-        .child(at(hand_outline(s, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0))
-        .child(at(div().w(z(w)).h(z(h)).flex().items_center().justify_center().child(t(key, key_face(key), hue::I12)), 0.0, -0.5))
+    crate::keycap::chip(key, crate::keycap::Face::Rest, scale)
 }
 
 pub fn keycaps_w(combo: &str) -> f32 {
     let caps = split_keys(combo);
-    caps.iter().map(|k| (10.0 + k.chars().count() as f32 * 7.0).max(20.0)).sum::<f32>() + 3.0 * (caps.len() as f32 - 1.0)
+    caps.iter().map(|k| crate::keycap::chip_size(k).0).sum::<f32>() + 3.0 * (caps.len() as f32 - 1.0)
 }
 
 /// `KeyHint`: keycaps and what they do, in small caps.
@@ -399,26 +472,14 @@ pub fn key_hint_w(key: &str, label: &str) -> f32 {
 
 // MARK: - Buttons
 
-/// `TactileButton`'s keys in its own ink: small pen-edged caps, one per key.
-pub fn button_chips(combo: &str, seed: i64, ink_c: Rgb8, under: Rgb8, scale: f32) -> (Div, f32) {
-    let mut r = div().flex().flex_row().gap(z(3.0));
+/// `TactileButton`'s keys: chip `Keycap`s at rest, one per key, 3 apart, the same key as
+/// every hint beside the button.
+pub fn button_chips(combo: &str, scale: f32) -> (Div, f32) {
+    let mut r = div().flex().flex_row().gap(z(3.0)).items_center();
     let mut w = 0.0;
-    let on_blush = under == hue::BLUSH;
     for (i, k) in split_keys(combo).iter().enumerate() {
-        let cw = (mono_w(k, 10.5, 0.0) + 8.0).max(18.0);
-        let ch = 18.0;
-        let mut chip = sized(cw, ch).flex().items_center().justify_center();
-        if on_blush {
-            chip = chip
-                .child(at(hand_fill(seed + 9 + i as i64, 0.3, cw, ch, drop(0.20)), 0.0, 1.0))
-                .child(at(hand_fill(seed + 3 + i as i64, 0.45, cw, ch, col(hue::I1)), -0.6, -0.4))
-                .child(at(hand_printed(seed + 3 + i as i64, 0.45, cw, ch, ink::CREMA, seed + 3 + i as i64, scale), -0.6, -0.4))
-                .child(at(hand_outline(seed + 5 + i as i64, 0.45, 1.8, cw, ch, col(hue::I12), 1.15), 0.0, 0.0));
-        } else {
-            chip = chip.child(at(hand_outline(seed + 5 + i as i64, 0.35, 1.5, cw, ch, over(ink_c, 0.55, under), 1.0), 0.0, 0.0));
-        }
-        r = r.child(chip.child(t(k.clone(), key_face(k), ink_c)));
-        w += cw + if i > 0 { 3.0 } else { 0.0 };
+        r = r.child(crate::keycap::chip(k, crate::keycap::Face::Rest, scale));
+        w += crate::keycap::chip_size(k).0 + if i > 0 { 3.0 } else { 0.0 };
     }
     (r, w)
 }
@@ -496,7 +557,6 @@ pub fn primary_button_sized(title: &str, h: f32, scale: f32) -> (Div, f32) {
 fn primary_button_full(title: &str, key_chip: Option<&str>, loading: bool, reserve: Option<&str>, enabled: bool, h: f32, scale: f32) -> (Div, f32) {
     let ink_c = hue::I1;
     let title_w = mono_w(title, 12.5, -0.12).max(reserve.map_or(0.0, |r| mono_w(r, 12.5, -0.12)));
-    let seed = riso::str_seed(title, 17);
     let mut content = div().flex().flex_row().gap(z(6.0)).items_center();
     let mut w = 36.0 + title_w;
     if loading {
@@ -505,7 +565,7 @@ fn primary_button_full(title: &str, key_chip: Option<&str>, loading: bool, reser
     }
     content = content.child(div().flex_none().w(z(title_w)).child(t(title, body().tracked(-0.12), ink_c)));
     if let Some(k) = key_chip {
-        let (chips, cw) = button_chips(k, seed, ink_c, ink::INK, scale);
+        let (chips, cw) = button_chips(k, scale);
         content = content.child(chips);
         w += 6.0 + cw;
     }
@@ -528,30 +588,15 @@ fn primary_button_full(title: &str, key_chip: Option<&str>, loading: bool, reser
     (if enabled { b } else { b.opacity(0.6) }, w)
 }
 
-/// `TactileButton(role: .secondary)`: Same-Drum Pink printed through the toggle's riso screen,
-/// full pen outline, crisp drop.
+/// `TactileButton(role: .secondary)` at rest, as the live button draws it (`controls::button_face`):
+/// the primary's brush in pale pink.
 pub fn secondary_button(title: &str, key_chip: Option<&str>, scale: f32) -> (Div, f32) {
-    let seed = riso::str_seed(title, 17);
-    let title_w = mono_w(title, 12.5, -0.12);
-    let mut content = div().flex().flex_row().gap(z(6.0)).items_center().child(t(title, body().tracked(-0.12), hue::I12));
-    let mut w = 24.0 + title_w;
+    let mut b = crate::controls::Button::secondary(title);
     if let Some(k) = key_chip {
-        let (chips, cw) = button_chips(k, seed, hue::I12, hue::BLUSH, scale);
-        content = content.child(chips);
-        w += 6.0 + cw;
+        b = b.key_chip(k);
     }
-    let h = 32.0;
-    let b = sized(w, h)
-        .child(at(hand_fill(seed + 9, 0.3, w, h, drop(0.20)), 0.0, 1.2))
-        .child(at(hand_fill(seed + 3, 0.45, w, h, col(ink::PAPER)), -0.8, -0.5))
-        .child(at(
-            div().opacity(0.26).child(hand_printed_screen(seed + 3, 0.45, w, h, ink::PINK, seed + 3, 0.85, 0.85, ink::PAPER, scale)),
-            -0.8,
-            -0.5,
-        ))
-        .child(at(hand_outline(seed, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0))
-        .child(at(content.h(z(h)).pl(z(12.0)).pr(z(12.0)), 0.0, 0.0));
-    (b, w)
+    let w = b.width();
+    (crate::controls::button_face(&b, crate::interact::Interaction::REST, false, scale), w)
 }
 
 /// `InkDots`: three pen dots darkening in turn, in place of a spinner: `0.25 + 0.75 × wave`,
@@ -614,20 +659,30 @@ fn tab_height() -> f32 {
 }
 
 fn tab_w(label: &str) -> f32 {
-    brush_w(label, 23.0).max(mono_w(label, 12.5, -0.12))
+    let mono = if label.is_ascii() {
+        mono_w(label, 12.5, -0.12)
+    } else {
+        measured_w(body(), label)
+    };
+    brush_w(label, 23.0).max(mono)
 }
 
-/// Where the marker sits under tone `i` in the row: (x, y, width, height, picture).
-pub fn tone_marker(labels: &[&str], i: usize, scale: f32) -> (f32, f32, f32, f32, Img) {
+/// Where the marker sits under tone `i` in the row (with `gap` between tabs): (x, y, width, height, picture).
+pub fn tone_marker_gap(labels: &[&str], i: usize, gap: f32, scale: f32) -> (f32, f32, f32, f32, Img) {
     let i = i.min(labels.len().saturating_sub(1));
     let label = labels.get(i).copied().unwrap_or("Fix");
-    let x: f32 = labels[..i].iter().map(|l| tab_w(l) + 18.0).sum();
+    let x: f32 = labels[..i].iter().map(|l| tab_w(l) + gap).sum();
     let bw = brush_w(label, 23.0);
-    let (w, h, seed, degrees) = (bw + 9.0, 6.5, i as i64 + 3, -1.1);
+    let (w, h, seed, degrees) = ((bw + 9.0).max(16.0), 6.5, i as i64 + 3, -1.1);
     let pad = marker_pad(w, degrees);
     let plate = Plate { w, h: h + 2.0 + 2.0 * pad, scale };
     let img = riso::cached(format!("marker-{seed}-{h}-{w}-{degrees}"), &plate, || marker_rgba(w, h, seed, degrees, scale).2);
     (x - 4.0, tab_height() - 8.0 + 0.75 - pad, w, plate.h, img)
+}
+
+/// Where the marker sits under tone `i` in the row: (x, y, width, height, picture).
+pub fn tone_marker(labels: &[&str], i: usize, scale: f32) -> (f32, f32, f32, f32, Img) {
+    tone_marker_gap(labels, i, 18.0, scale)
 }
 
 /// The pink brushstroke under the chosen tab, animated via `Live`: the old mark lifts/fades out
@@ -636,10 +691,14 @@ pub fn tone_marker(labels: &[&str], i: usize, scale: f32) -> (f32, f32, f32, f32
 /// clip over the cached brush image (zero per-frame CPU rasterization). Under Reduce Motion it
 /// cross-fades in place (`150 ms`) with no wipe travel.
 pub fn tone_marker_live(l: &crate::interact::Live, id: &str, labels: &[&str], selected: usize, scale: f32) -> AnyElement {
+    tone_marker_live_gap(l, id, labels, selected, 18.0, scale)
+}
+
+pub fn tone_marker_live_gap(l: &crate::interact::Live, id: &str, labels: &[&str], selected: usize, gap: f32, scale: f32) -> AnyElement {
     const BRUSH_IN: f32 = 0.21;
     const BRUSH_OUT: f32 = 0.105;
     const REDUCE_FADE: f32 = 0.15;
-    let (tx, ty, tw, th, to_img) = tone_marker(labels, selected, scale);
+    let (tx, ty, tw, th, to_img) = tone_marker_gap(labels, selected, gap, scale);
     if l.view.is_none() {
         return div().absolute().top(z(ty)).left(z(tx)).w(z(tw)).h(z(th)).child(printed_fill(&to_img)).into_any_element();
     }
@@ -647,7 +706,7 @@ pub fn tone_marker_live(l: &crate::interact::Live, id: &str, labels: &[&str], se
         let (from, to, elapsed) = l.flight_elapsed(id, selected, REDUCE_FADE);
         if from != to && elapsed < REDUCE_FADE {
             let a = ds_curve((elapsed / REDUCE_FADE).clamp(0.0, 1.0));
-            let (fx, fy, fw, fh, from_img) = tone_marker(labels, from, scale);
+            let (fx, fy, fw, fh, from_img) = tone_marker_gap(labels, from, gap, scale);
             return div().absolute().top_0().left_0().size_full()
                 .child(div().absolute().top(z(fy)).left(z(fx)).w(z(fw)).h(z(fh)).opacity(1.0 - a).child(printed_fill(&from_img)))
                 .child(div().absolute().top(z(ty)).left(z(tx)).w(z(tw)).h(z(th)).opacity(a).child(printed_fill(&to_img)))
@@ -665,7 +724,7 @@ pub fn tone_marker_live(l: &crate::interact::Live, id: &str, labels: &[&str], se
         let (clip_x, img_x) = if forward { (tx, 0.0) } else { (tx + tw - clip_w, -(tw - clip_w)) };
         let mut layer = div().absolute().top_0().left_0().size_full();
         if out_k < 0.996 {
-            let (fx, fy, fw, fh, from_img) = tone_marker(labels, from, scale);
+            let (fx, fy, fw, fh, from_img) = tone_marker_gap(labels, from, gap, scale);
             layer = layer.child(
                 div().absolute().top(z(fy)).left(z(fx)).w(z(fw)).h(z(fh))
                     .opacity(1.0 - out_k)
@@ -741,6 +800,25 @@ pub fn turned(key: String, w: f32, h: f32, pad: f32, degrees: f32, scale: f32, d
     sized(w, h).child(at(printed(plate.w, plate.h, &img), -pad, -pad))
 }
 
+/// Truncates `s` on grapheme boundaries so `brush_w(out, size) <= max_w`.
+fn cut_brush(s: &str, size: f32, max_w: f32) -> (String, bool) {
+    if brush_w(s, size) <= max_w {
+        return (s.to_string(), false);
+    }
+    let graphemes: Vec<&str> = s.graphemes(true).collect();
+    let mut best = String::from("…");
+    for n in 1..=graphemes.len() {
+        let prefix: String = graphemes[..n].concat();
+        let cand = format!("{}…", prefix.trim_end());
+        if brush_w(&cand, size) <= max_w {
+            best = cand;
+        } else {
+            break;
+        }
+    }
+    (best, true)
+}
+
 /// `DoneNote`: a pink pen tick and Iris's word in brush, a degree off straight.
 pub fn done_note(word: &str, size: f32, scale: f32) -> (Div, f32) {
     let (tw, th) = (size * 0.72, size * 0.58);
@@ -748,13 +826,42 @@ pub fn done_note(word: &str, size: f32, scale: f32) -> (Div, f32) {
     let lh = line_box(size, BRUSH_LINE);
     let base = size * BRUSH_ASCENT;
     let w = tw + 6.0 + ww;
-    let (lead, _) = brush_box(word, size);
     let word_s = word.to_string();
-    let e = turned(format!("done-{word}-{size}"), w, lh, 8.0, -2.0, scale, move |s| {
-        s.stroke(&pen::hand_tick(tw, th).translated(0.0, base - th).skia().unwrap(), 2.0, ink::PINK_TEXT);
-        word_into(s, brush(size), &word_s, tw + 6.0 + lead, base + (lh - size * 1.26) / 2.0, ink::PINK_TEXT);
-    });
-    (e, w)
+    if raster::has_all_glyphs(CAVEAT, word) {
+        let (lead, _) = brush_box(word, size);
+        let e = turned(format!("done-{word}-{size}"), w, lh, 8.0, -2.0, scale, move |s| {
+            s.stroke(&pen::hand_tick(tw, th).translated(0.0, base - th).skia().unwrap(), 2.0, ink::PINK_TEXT);
+            word_into(s, brush(size), &word_s, tw + 6.0 + lead, base + (lh - size * 1.26) / 2.0, ink::PINK_TEXT);
+        });
+        (e, w)
+    } else {
+        let tick = turned(format!("done-tick-{size}"), tw, lh, 6.0, -2.0, scale, move |s| {
+            s.stroke(&pen::hand_tick(tw, th).translated(0.0, base - th).skia().unwrap(), 2.0, ink::PINK_TEXT);
+        });
+        let e = sized(w, lh)
+            .child(at(tick, 0.0, 0.0))
+            .child(at(t(word_s, brush(size), ink::PINK_TEXT), tw + 6.0, 0.0));
+        (e, w)
+    }
+}
+
+/// `done_note` bounded to `max_w`: steps down brush size gently before truncating on a grapheme
+/// boundary, returning `(element, width, was_truncated)`.
+pub fn done_note_fit(word: &str, size: f32, max_w: f32, scale: f32) -> (Div, f32, bool) {
+    let fits = |sz: f32| sz * 0.72 + 6.0 + brush_w(word, sz) <= max_w;
+    if fits(size) {
+        let (e, w) = done_note(word, size, scale);
+        return (e, w, false);
+    }
+    let small = (size - 2.5).max(16.0);
+    if fits(small) {
+        let (e, w) = done_note(word, small, scale);
+        return (e, w, false);
+    }
+    let text_max = (max_w - small * 0.72 - 6.0).max(24.0);
+    let (shown, cut_) = cut_brush(word, small, text_max);
+    let (e, w) = done_note(&shown, small, scale);
+    (e, w, cut_)
 }
 
 /// "looks good": a green pen tick, the one green in Iris, and the brush word over the marker.
@@ -777,46 +884,133 @@ pub fn looks_good(scale: f32) -> (Div, f32) {
 /// The red pen's note in brush, two degrees off straight.
 pub fn red_note(note: &str, size: f32, scale: f32) -> (Div, f32) {
     let w = brush_w(note, size);
-    let (lead, _) = brush_box(note, size);
     let lh = line_box(size, BRUSH_LINE);
     let base = size * BRUSH_ASCENT;
     let n = note.to_string();
-    let e = turned(format!("red-{note}-{size}"), w, lh, 12.0, -2.0, scale, move |s| {
-        word_into(s, brush(size), &n, lead, base + (lh - size * 1.26) / 2.0, hue::RED_TEXT);
-    });
-    (e, w)
+    if raster::has_all_glyphs(CAVEAT, note) {
+        let (lead, _) = brush_box(note, size);
+        let e = turned(format!("red-{note}-{size}"), w, lh, 12.0, -2.0, scale, move |s| {
+            word_into(s, brush(size), &n, lead, base + (lh - size * 1.26) / 2.0, hue::RED_TEXT);
+        });
+        (e, w)
+    } else {
+        (sized(w, lh).child(t(n, brush(size), hue::RED_TEXT)), w)
+    }
+}
+
+/// Wraps a red brush note into up to 2 balanced lines fitting `max_w`.
+fn wrap_brush_two(note: &str, size: f32, max_w: f32) -> Vec<String> {
+    let words: Vec<&str> = note.split_whitespace().collect();
+    if words.len() <= 1 {
+        return vec![cut_brush(note, size, max_w).0];
+    }
+    // Prefer splitting after a sentence boundary (". " or "? ") when both halves fit cleanly.
+    let mut best: Option<(String, String, f32)> = None;
+    for split in 1..words.len() {
+        let a = words[..split].join(" ");
+        let b = words[split..].join(" ");
+        let wa = brush_w(&a, size);
+        let wb = brush_w(&b, size);
+        if wa <= max_w && wb <= max_w {
+            let sentence_bonus = if words[split - 1].ends_with(['.', '?', '!']) { -80.0 } else { 0.0 };
+            let score = (wa - wb).abs() + sentence_bonus;
+            if best.as_ref().is_none_or(|(_, _, bs)| score < *bs) {
+                best = Some((a, b, score));
+            }
+        }
+    }
+    if let Some((a, b, _)) = best {
+        return vec![a, b];
+    }
+    // Greedy fallback: pack line 1, truncate line 2 if still too long.
+    let mut line1 = String::new();
+    let mut idx = 0;
+    while idx < words.len() {
+        let cand = if line1.is_empty() { words[idx].to_string() } else { format!("{line1} {}", words[idx]) };
+        if !line1.is_empty() && brush_w(&cand, size) > max_w {
+            break;
+        }
+        line1 = cand;
+        idx += 1;
+    }
+    if idx >= words.len() {
+        return vec![cut_brush(&line1, size, max_w).0];
+    }
+    let line2 = cut_brush(&words[idx..].join(" "), size, max_w).0;
+    vec![cut_brush(&line1, size, max_w).0, line2]
 }
 
 /// A failed check at the panel's bottom left, where "looks good" sits: the red ring round "?"
 /// (the problem's pen mark, as on setup and the message by your text) and the note in red
 /// brush, two degrees off straight.
 pub fn problem_note(note: &str, scale: f32) -> (Div, f32) {
-    let size = 24.0;
-    let (words, ww) = red_note(note, size, scale);
-    let lh = line_box(size, BRUSH_LINE);
+    problem_note_fit(note, f32::INFINITY, scale)
+}
+
+/// `problem_note` constrained to `max_w`: uses 24 pt when it fits, steps gently to 21 pt, or wraps
+/// onto two balanced 19.5 pt lines so long Windows/narrow notes never push right-hand actions off-paper.
+pub fn problem_note_fit(note: &str, max_w: f32, scale: f32) -> (Div, f32) {
+    let text_max = (max_w - 32.0).max(60.0);
     let qh = line_box(20.0, BRUSH_LINE);
     let qw = brush_w("?", 20.0);
     let mark = sized(24.0, 24.0)
         .child(at(t("?", brush(20.0).line(qh), hue::RED_TEXT), (24.0 - qw) / 2.0, (24.0 - qh) / 2.0))
         .child(at(crate::toast::brush_ring(ink::RED, 9, 24.0, 24.0, 1.0, scale), 0.0, 0.0));
-    let h = lh.max(24.0);
+
+    for size in [24.0f32, 21.0] {
+        if brush_w(note, size) <= text_max {
+            let (words, ww) = red_note(note, size, scale);
+            let lh = line_box(size, BRUSH_LINE);
+            let h = lh.max(24.0);
+            let w = 24.0 + 8.0 + ww;
+            return (sized(w, h).child(at(mark, 0.0, (h - 24.0) / 2.0)).child(at(words, 32.0, (h - lh) / 2.0)), w);
+        }
+    }
+
+    let size = 19.5f32;
+    let lines = wrap_brush_two(note, size, text_max);
+    let lh = line_box(size, BRUSH_LINE);
+    let step = lh - 2.0;
+    let mut ww = 0.0f32;
+    let mut col_box = div().flex().flex_col();
+    let total_h = (lh + step * (lines.len().saturating_sub(1) as f32)).max(24.0);
+    for (idx, line) in lines.iter().enumerate() {
+        let lw = brush_w(line, size);
+        ww = ww.max(lw);
+        let (line_el, _) = if raster::has_all_glyphs(CAVEAT, line) {
+            let (lead, _) = brush_box(line, size);
+            let base = size * BRUSH_ASCENT;
+            let n = line.clone();
+            let e = turned(format!("red2-{line}-{size}-{idx}"), lw, lh, 8.0, -1.2, scale, move |s| {
+                word_into(s, brush(size), &n, lead, base + (lh - size * 1.26) / 2.0, hue::RED_TEXT);
+            });
+            (e, lw)
+        } else {
+            (sized(lw, lh).child(t(line.clone(), brush(size), hue::RED_TEXT)), lw)
+        };
+        let y = idx as f32 * step;
+        col_box = col_box.child(at(line_el, 0.0, y));
+    }
     let w = 24.0 + 8.0 + ww;
-    (sized(w, h).child(at(mark, 0.0, (h - 24.0) / 2.0)).child(at(words, 32.0, (h - lh) / 2.0)), w)
+    (sized(w, total_h)
+        .child(at(mark, 0.0, (total_h - 24.0) / 2.0))
+        .child(at(sized(ww, total_h).child(col_box), 32.0, 0.0)), w)
 }
 
 /// `Badge(tone: .warn)`: a tinted label with a pen outline (being phased out in Swift; drawn
 /// as Swift draws it). `w` is the width it was given.
 pub fn badge(words: &str, w: f32) -> Div {
+    let w = w.max(24.0);
     let seed = riso::str_seed(words, 13);
     let h = 20.0;
     sized(w, h)
         .child(at(hand_fill(seed + 3, 0.35, w, h, col(hue::WARN_TINT)), 0.0, 0.0))
         .child(at(hand_outline(seed, 0.4, 2.0, w, h, over(hue::WARN_TEXT, 0.45, hue::WARN_TINT), 1.0), 0.0, 0.0))
-        .child(at(div().w(z(w - 16.0)).h(z(h)).flex().items_center().child(t(words, caption(), hue::WARN_TEXT)), 8.0, 0.0))
+        .child(at(div().w(z((w - 16.0).max(0.0))).h(z(h)).overflow_hidden().flex().items_center().child(t(words, caption(), hue::WARN_TEXT)), 8.0, 0.0))
 }
 
 pub fn badge_w(words: &str) -> f32 {
-    16.0 + mono_w(words, 11.0, 0.0)
+    16.0 + measured_w(caption(), words)
 }
 
 // MARK: - Tape
@@ -824,21 +1018,45 @@ pub fn badge_w(words: &str) -> f32 {
 /// `TapeLabel`: the app's name in mono on pale masking tape, its icon stuck on the corner.
 /// `text_w` is the room the name was given (a long name is cut short before it gets here).
 pub fn tape_label(name: &str, icon: Option<&(Vec<u8>, u32)>, faded_icon: bool, text_w: f32, scale: f32) -> Div {
+    tape_label_keyed(name, name, icon, faded_icon, text_w, scale)
+}
+
+/// `tape_label` with an explicit `icon_key` (e.g. `bundle_id`) so two apps that truncate to the
+/// same display prefix never share each other's cached icon, and GPUI text fallback for scripts
+/// (`CJK`, Arabic, emoji, Vietnamese) outside `IrisMono-430.ttf`.
+pub fn tape_label_keyed(name: &str, icon_key: &str, icon: Option<&(Vec<u8>, u32)>, faded_icon: bool, text_w: f32, scale: f32) -> Div {
     let pad_x = 10.5 * 0.62 + 4.0;
     let pad_y = 10.5 * 0.26;
+    let text_w = text_w.max(4.0);
     let tw = text_w + 2.0 * pad_x;
     let th = line_box(10.5, MONO_LINE) + 2.0 * pad_y;
     let lead = if icon.is_some() { 16.0 } else { 0.0 };
     let name_s = name.to_string();
-    let strip = turned(format!("tape-{name}-{tw}"), tw, th, 4.0, -1.5, scale, move |s| {
-        s.fill(&pen::tape(tw, th).skia().unwrap(), riso::multiply(hue::TAPE, ink::PAPER), 1.0);
-        let ts = martian(10.5, 430);
-        word_into(s, ts, &name_s, pad_x, pad_y + (th - 2.0 * pad_y - ts.size * 1.2) / 2.0 + ts.size, hue::I12);
-    });
+    let strip = if raster::has_all_glyphs(MONO_430, name) {
+        turned(format!("tape-{name}-{tw}"), tw, th, 4.0, -1.5, scale, move |s| {
+            s.fill(&pen::tape(tw, th).skia().unwrap(), riso::multiply(hue::TAPE, ink::PAPER), 1.0);
+            let ts = martian(10.5, 430);
+            word_into(s, ts, &name_s, pad_x, pad_y + (th - 2.0 * pad_y - ts.size * 1.2) / 2.0 + ts.size, hue::I12);
+        })
+    } else {
+        let blank = turned(format!("tape-blank-{tw}"), tw, th, 4.0, -1.5, scale, move |s| {
+            s.fill(&pen::tape(tw, th).skia().unwrap(), riso::multiply(hue::TAPE, ink::PAPER), 1.0);
+        });
+        let label = div()
+            .w(z(text_w))
+            .h(z(th))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .child(styled(martian(10.5, 430), hue::I12).child(name_s));
+        sized(tw, th)
+            .child(at(blank, 0.0, 0.0))
+            .child(at(label, pad_x, 0.0))
+    };
     let mut e = sized(lead + tw, th).child(at(strip, lead, 0.0));
     if let Some((rgba, n)) = icon {
         let (rgba, n) = (rgba.clone(), *n);
-        let icon_pic = turned(format!("icon-{}-{faded_icon}", riso::str_seed(name, 3)), 22.0, 22.0, 4.0, -9.0, scale, move |s| {
+        let icon_pic = turned(format!("icon-{}-{faded_icon}", riso::str_seed(icon_key, 3)), 22.0, 22.0, 4.0, -9.0, scale, move |s| {
             let mut px_ = rgba;
             if faded_icon {
                 for a in px_.iter_mut().skip(3).step_by(4) {
@@ -857,6 +1075,30 @@ pub fn tape_label(name: &str, icon: Option<&(Vec<u8>, u32)>, faded_icon: bool, t
 fn scale_to(rgba: &[u8], n: u32, m: u32) -> Vec<u8> {
     let img = image::RgbaImage::from_raw(n, n, rgba.to_vec()).unwrap();
     image::imageops::resize(&img, m, m, image::imageops::FilterType::Triangle).into_raw()
+}
+
+/// A small warm-paper tooltip showing full text for a truncated label on hover.
+pub fn tooltip_view(text: impl Into<String>, cx: &mut gpui::App) -> gpui::AnyView {
+    struct PaperTooltip(String);
+    impl gpui::Render for PaperTooltip {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div()
+                .max_w(px(380.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(4.0))
+                .bg(col(ink::PAPER))
+                .border_1()
+                .border_color(over(hue::I12, 0.35, ink::PAPER))
+                .font_family(caption().family)
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .text_color(col(hue::I12))
+                .child(self.0.clone())
+        }
+    }
+    let text = text.into();
+    cx.new(|_| PaperTooltip(text)).into()
 }
 
 pub fn tape_w(text_w: f32, icon: bool) -> f32 {

@@ -78,12 +78,18 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
 
     // 02: a new tone. Return in either box does nothing (Swift's fields here have no submit).
     let (name, how) = (fields.map(|f| f.tone_name.clone()), fields.map(|f| f.tone_how.clone()));
-    let ready = name.as_ref().is_some_and(|f| !f.trimmed().is_empty()) && how.as_ref().is_some_and(|f| !f.trimmed().is_empty());
+    let cleaned_name = name.as_ref().map(|f| crate::tones::ToneList::clean_label(&f.trimmed())).unwrap_or_default();
+    let duplicate = !cleaned_name.is_empty() && {
+        let key = cleaned_name.to_lowercase();
+        key == "fix" || v.tones.iter().any(|t| crate::tones::ToneList::clean_label(&t.label).to_lowercase() == key)
+    };
+    let ready = !cleaned_name.is_empty() && !duplicate && how.as_ref().is_some_and(|f| !f.trimmed().is_empty());
     let add = match (&name, &how) {
         (Some(n), Some(h)) => {
             let (n, h) = (n.entity.clone(), h.entity.clone());
             act(move |_, cx| {
-                let (label, instruction) = (n.read(cx).trimmed().to_string(), h.read(cx).trimmed().to_string());
+                let label = crate::tones::ToneList::clean_label(n.read(cx).trimmed());
+                let instruction = h.read(cx).trimmed().to_string();
                 if label.is_empty() || instruction.is_empty() {
                     return;
                 }

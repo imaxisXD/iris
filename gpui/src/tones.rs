@@ -3,6 +3,7 @@
 //! recorded shortcut is checked against (`ShortcutProblem`, Hotkey.swift).
 
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brain::Mode;
 use crate::store::{KeyCombo, Settings, SingleKey, Trigger, carbon};
@@ -36,11 +37,33 @@ pub struct ToneList {
 impl ToneList {
     /// `ToneList.panelRoom`.
     pub const PANEL_ROOM: usize = 6;
+    /// Maximum display length (in grapheme clusters) for a custom tone label so the panel's
+    /// 6-tab bar stays readable.
+    pub const MAX_LABEL_CHARS: usize = 20;
+
+    /// Normalizes a tone label: collapses whitespace/newlines and bounds to `MAX_LABEL_CHARS` graphemes.
+    pub fn clean_label(raw: &str) -> String {
+        let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        collapsed.graphemes(true).take(Self::MAX_LABEL_CHARS).collect()
+    }
+
+    /// True when `name` already matches Fix or any existing built-in/custom tone (case-insensitively).
+    pub fn has_label(&self, name: &str) -> bool {
+        let key = Self::clean_label(name).to_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        key == "fix" || self.all().iter().any(|t| Self::clean_label(&t.label).to_lowercase() == key)
+    }
 
     /// The list the settings hold (`ToneList.newMac` for what they don't).
     pub fn from_settings(s: &Settings) -> ToneList {
         let custom = s.custom_tones.as_ref().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|t| {
-            Some(Mode { id: t["id"].as_str()?.into(), label: t["label"].as_str().unwrap_or("").into(), instruction: t["instruction"].as_str().unwrap_or("").into() })
+            let label = Self::clean_label(t["label"].as_str().unwrap_or(""));
+            if label.is_empty() {
+                return None;
+            }
+            Some(Mode { id: t["id"].as_str()?.into(), label, instruction: t["instruction"].as_str().unwrap_or("").into() })
         }).collect();
         let mut per_app: Vec<(String, String)> = s.app_modes.as_ref().and_then(|v| v.as_object().cloned()).unwrap_or_default().into_iter()
             .filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect();
@@ -113,10 +136,15 @@ impl ToneList {
     }
 
     /// Adds a tone of the writer's own, with an id no built-in tone can have.
+    /// Rejects blank or duplicate tone names and bounds labels to `MAX_LABEL_CHARS` graphemes.
     pub fn add(&mut self, name: &str, instruction: &str) {
+        let label = Self::clean_label(name);
+        if label.is_empty() || self.has_label(&label) {
+            return;
+        }
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let id = format!("{CUSTOM}{:08X}", (n ^ (n >> 32)) as u32);
-        self.custom.push(Mode { id, label: name.into(), instruction: instruction.into() });
+        self.custom.push(Mode { id, label, instruction: instruction.trim().into() });
         self.order = self.all().into_iter().map(|m| m.id).collect();
     }
 
@@ -419,6 +447,15 @@ mod tests {
         l.remove(&id);
         assert_eq!(l.default_id, "fix");
         assert!(l.per_app.is_empty());
+        // Tone labels cap at MAX_LABEL_CHARS graphemes and reject blanks or duplicates.
+        l.add("   ", "blank");
+        assert!(l.custom.is_empty());
+        l.add("Benachrichtigungseinstellungen", "German");
+        assert_eq!(l.custom.len(), 1);
+        assert_eq!(l.custom[0].label.chars().count(), ToneList::MAX_LABEL_CHARS);
+        l.add("fix", "duplicate built-in");
+        l.add("benachrichtigungsein", "duplicate custom");
+        assert_eq!(l.custom.len(), 1);
     }
 
     #[test]

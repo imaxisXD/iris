@@ -60,33 +60,27 @@ pub fn png(dark: bool, scale: f32) -> Vec<u8> {
     pm.encode_png().unwrap()
 }
 
-/// The same 18pt crayon flower mark as a cached GPUI `Img` for setup's mini menu bar.
-/// When `hollow` is true (during the Try act), petals draw as crisp ink outlines waiting for the first fix.
-pub fn mark_img(hollow: bool, scale: f32) -> crate::riso::Img {
+/// The menu bar flower as setup draws it, 18pt at `scale`: white crayon over the pink plate, the
+/// way it looks in the menu bar people see (pictures of it sit on a dark menu bar or a dark tile).
+pub fn mark_img(scale: f32) -> crate::riso::Img {
     let side = 18.0;
     let plate = crate::riso::Plate { w: side, h: side, scale };
-    crate::riso::cached(format!("menubar-mark-{}", if hollow { "hollow" } else { "solid" }), &plate, || {
+    crate::riso::cached("menubar-mark-white".to_string(), &plate, || {
         let (pw, ph) = plate.px();
         let mut pm = Pixmap::new(pw, ph).unwrap();
         let t = plate.transform();
         let mut ink = Paint::default();
-        ink.set_color_rgba8(42, 26, 22, 235);
+        ink.set_color_rgba8(255, 255, 255, 255);
         ink.anti_alias = true;
         let pen = |w: f32| Stroke { width: w, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
-        if hollow {
-            for p in PLATES {
-                pm.stroke_path(&smooth(p, true), &ink, &pen(0.95), t, None);
-            }
-        } else {
-            let mut pink = Paint::default();
-            pink.set_color_rgba8(240, 134, 176, 255);
-            pink.anti_alias = true;
-            for p in PLATES {
-                pm.fill_path(&smooth(p, true), &pink, FillRule::Winding, t.pre_translate(-0.8, -0.6), None);
-            }
-            for h in HATCHES {
-                pm.stroke_path(&smooth(h, false), &ink, &pen(0.75), t, None);
-            }
+        let mut pink = Paint::default();
+        pink.set_color_rgba8(240, 134, 176, 255);
+        pink.anti_alias = true;
+        for p in PLATES {
+            pm.fill_path(&smooth(p, true), &pink, FillRule::Winding, t.pre_translate(-0.8, -0.6), None);
+        }
+        for h in HATCHES {
+            pm.stroke_path(&smooth(h, false), &ink, &pen(0.75), t, None);
         }
         pm.stroke_path(&smooth(STEM, false), &ink, &pen(1.25), t, None);
         pm.stroke_path(&smooth(LEAF, false), &ink, &pen(1.05), t, None);

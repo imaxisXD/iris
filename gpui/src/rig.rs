@@ -38,11 +38,14 @@ pub struct RigClock {
     pub full: bool,
     /// Whether it went because the fix was put in (a stamp with a tick) or was dismissed.
     pub replaced: bool,
+    /// Optional direct bloom-openness override (`0.0` tight bud … `1.0` full bloom) used by Setup's
+    /// Meadow Plate hold states so fractional growth stages never land on spring overshoot frames.
+    pub bloom_open: Option<f32>,
 }
 
 impl RigClock {
     pub fn new(now: f64) -> RigClock {
-        RigClock { now, arrived: None, bloomed: None, wilted: None, full: true, replaced: true }
+        RigClock { now, arrived: None, bloomed: None, wilted: None, full: true, replaced: true, bloom_open: None }
     }
     fn since(&self, t: Option<f64>) -> Option<f64> {
         t.map(|t| self.now - t)
@@ -1054,6 +1057,9 @@ struct Pose {
     ring: f64,
     stamp_register: (f64, f64),
     boil: i64,
+    /// The patch of earth the plant comes up out of (`0`: none, `1`: full): its far side behind
+    /// the plant, its lip in front of the stem's foot and the leaf's base.
+    ground: f64,
 }
 
 const OPEN_ANGLE: [f64; 8] = [0.0, -70.0, 70.0, -122.0, 122.0, 180.0, -35.0, 35.0];
@@ -1106,6 +1112,7 @@ impl Pose {
             ring: 0.0,
             stamp_register: (1.4, 1.4),
             boil: 0,
+            ground: 0.0,
         };
         let a = c.since(c.arrived).unwrap_or(99.0);
         let b = c.since(c.bloomed);
@@ -1177,7 +1184,7 @@ impl Pose {
             16.0 + (sway(t - 0.1) - sway(t)) * 1.5 + nod
         };
         let reading = if full { ease_out((a - settled) / 0.2) } else { ease_in_out((a - settled - 0.25) / 0.4) };
-        if b.is_none() && w.is_none() {
+        if c.bloom_open.is_none() && b.is_none() && w.is_none() {
             p.lean = read_lean(t) * reading;
             p.curl = read_curl(t) * reading;
             p.head_turn = read_turn(t) * reading;
@@ -1194,7 +1201,39 @@ impl Pose {
         // Bloom.
         let gather = if full { 0.14 } else { 0.0 };
         let mut open = [0f64; 8];
-        if let Some(b) = b {
+        if let Some(direct) = c.bloom_open {
+            // Direct hold-state bloom sampling (Setup's Meadow Plate): zero spring overshoot on
+            // fractional growth poses (0.0 sleeping bud, 0.15 hover anticipation, 0.70 opening,
+            // 0.70+0.25f downloading, 0.95 loading, 1.0 radiant full bloom).
+            let f = (direct as f64).clamp(0.0, 1.0);
+            if f <= 0.001 {
+                p.bud_body = 1.0;
+                p.bud_split = 0.0;
+            } else if f <= 0.25 {
+                // Gentle tip-parting anticipation (e.g., 0.15 CTA hover): plump bud cracks ±9° max
+                // with inner blush standards peeking softly inside — never wide rabbit ears!
+                let u = ease_in_out(f / 0.25);
+                p.bud_split = 0.14 * u;
+                p.bud_body = 1.0 - 0.06 * u;
+                open[0] = 0.28 * u;
+                open[6] = 0.22 * u;
+                open[7] = 0.22 * u;
+                p.head_x = 1.0 + 0.04 * u;
+                p.head_y = 1.02 - 0.02 * u;
+            } else {
+                p.bud_split = 0.14 + 0.86 * ease_in_out(clamp((f - 0.25) / 0.20));
+                p.bud_body = (1.0 - ease_in_out(clamp((f - 0.25) / 0.18))) * 0.94;
+                let lead: [f64; 8] = [-0.04, 0.0, 0.0, 0.04, 0.04, 0.03, 0.0, 0.0];
+                for i in 0..8 {
+                    open[i] = clamp(f + lead[i] * f * (1.0 - f) * 4.0);
+                }
+                let fullness = clamp((f - 0.35) / 0.65);
+                p.head_x = 0.90 + 0.10 * fullness;
+                p.head_y = 0.92 + 0.08 * fullness;
+            }
+            // Freeze pen boil deterministically on hold frames so rest snapshots never flicker.
+            p.boil = ((t * 8.0).floor() as i64).min(8016);
+        } else if let Some(b) = b {
             let stagger: [f64; 8] = if full {
                 [0.16, 0.08, 0.11, 0.02, 0.09, 0.16, 0.12, 0.14]
             } else {
@@ -1366,6 +1405,92 @@ impl Pose {
         }
         p
     }
+
+    /// Setup's meadow flower: the gazed pose, standing in its patch of earth, and (when `breeze` is
+    /// the time in seconds) moving in the air.
+    fn new_meadow(c: &RigClock, gaze: (f64, f64), burst_elapsed: Option<f64>, breeze: Option<f64>) -> Pose {
+        let mut p = Pose::new_gazed(c, gaze, burst_elapsed);
+        p.ground = p.puddle.max(p.growth).clamp(0.0, 1.0);
+        if let Some(t) = breeze {
+            p.breathe(t);
+        }
+        p
+    }
+
+    /// The breeze, as a chain that follows through: the stem bends with the wind, the leaf a beat
+    /// later, the head later still and further, and each petal flutters on its own clock (turning
+    /// a little edge-on as it does). The wind blows the same way as the petals Iris lets go on Done
+    /// (to the left), so the plant leans into it, swells with slow gusts, and never repeats exactly.
+    fn breathe(&mut self, t: f64) {
+        self.lean += BREEZE.lean_bias + BREEZE.lean * wind(t - 0.04);
+        self.curl += BREEZE.curl_bias + BREEZE.curl * wind(t);
+        self.bend += BREEZE.bend * wind(t - 0.08);
+        self.leaf_turn += BREEZE.leaf * wind(t - 0.14);
+        self.head_turn += BREEZE.head_bias + BREEZE.head * wind(t - BREEZE.head_lag);
+        let gust = gust(t);
+        for (i, petal) in self.petals.iter_mut().enumerate() {
+            let k = i as f64;
+            let f = BREEZE.flutter_hz.0 + (BREEZE.flutter_hz.1 - BREEZE.flutter_hz.0) * (0.5 + 0.5 * noise(700 + i as i64));
+            let ph = k * 1.7 + 0.4;
+            let swing = (2.0 * PI * f * t + ph).sin();
+            petal.angle += BREEZE.flutter * (0.55 + 0.45 * gust) * swing - BREEZE.petal_drag * wind(t - 0.3 - 0.03 * k);
+            let flip = 0.5 + 0.5 * (2.0 * PI * f * 0.63 * t + ph * 1.3).sin();
+            petal.width *= 1.0 - BREEZE.flip * gust * flip;
+        }
+    }
+}
+
+/* ─────────────────────────────────────────────────────────
+ * THE BREEZE (setup's Done meadow)
+ *
+ *   wind(t)   three swells (3.4 s, 1.9 s, 1.05 s) under a slow 9.7 s gust
+ *   stem      bends with it, leaning left into the breeze
+ *   leaf      follows 0.14 s later
+ *   head      follows 0.22 s later, and further
+ *   petals    flutter 1.3–2.4 Hz each, turning edge-on in the gusts
+ * ───────────────────────────────────────────────────────── */
+
+struct Breeze {
+    lean_bias: f64,
+    lean: f64,
+    curl_bias: f64,
+    curl: f64,
+    bend: f64,
+    leaf: f64,
+    head_bias: f64,
+    head: f64,
+    head_lag: f64,
+    flutter: f64,
+    flutter_hz: (f64, f64),
+    petal_drag: f64,
+    flip: f64,
+}
+
+const BREEZE: Breeze = Breeze {
+    lean_bias: -1.4,     // degrees: leaning into the wind (top to the left)
+    lean: 1.8,           // degrees either way
+    curl_bias: -3.0,     // stem tip drift (rig units × 2)
+    curl: 7.0,
+    bend: 0.35,
+    leaf: 5.0,           // degrees
+    head_bias: -2.0,     // degrees
+    head: 6.5,
+    head_lag: 0.22,      // seconds behind the stem
+    flutter: 3.2,        // degrees per petal
+    flutter_hz: (1.3, 2.4),
+    petal_drag: 2.0,     // degrees the petals stream downwind in a swell
+    flip: 0.11,          // how far a petal turns edge-on in a gust
+};
+
+/// The slow gust the swells ride on, `0..1`.
+fn gust(t: f64) -> f64 {
+    0.5 + 0.5 * (2.0 * PI * t / 9.7 + 0.6).sin()
+}
+
+/// The wind on the plant at `t`, about `-1..1`: swells that never line up the same way twice.
+fn wind(t: f64) -> f64 {
+    let swell = 0.55 * (2.0 * PI * t / 3.4).sin() + 0.30 * (2.0 * PI * t / 1.9 + 1.1).sin() + 0.15 * (2.0 * PI * t / 1.05 + 2.3).sin();
+    swell * (0.65 + 0.35 * gust(t))
 }
 
 // MARK: - Drawing
@@ -1376,7 +1501,7 @@ fn draw(cv: &mut Canvas, ctx: &Ctx, p: &Pose, k: f64) {
     let pen = Pen { seed: p.boil };
 
     // The puddle the drop spilled, and the specks it threw.
-    if p.puddle > 0.01 {
+    if p.puddle > 0.01 && p.ground <= 0.01 {
         let (w, h) = (34.0 * p.puddle, 6.0 * p.puddle);
         let mut puddle = P::ellipse(Rect { x: -w / 2.0, y: -h / 2.0, w, h });
         puddle.add_ellipse(Rect { x: w * 0.38, y: -h * 0.15, w: 5.0 * p.puddle, h: 3.0 * p.puddle });
@@ -1389,6 +1514,11 @@ fn draw(cv: &mut Canvas, ctx: &Ctx, p: &Pose, k: f64) {
         }
         let g = ctx.translate(b.0 + fleck.at.0, b.1 + fleck.at.1);
         fill_screen(cv, &g, &blob((0.0, 0.0), fleck.size, i as i64, 0.85), (0.0, 0.0), SOIL);
+    }
+
+    // The ground's far side, behind the plant.
+    if p.ground > 0.01 {
+        draw_ground_back(cv, &ctx.translate(b.0, b.1).scale(p.ground, p.ground));
     }
 
     // The plant, leaning and ducking about its base.
@@ -1421,6 +1551,11 @@ fn draw(cv: &mut Canvas, ctx: &Ctx, p: &Pose, k: f64) {
         let c2 = (6.0 * p.bend + p.curl * 0.2, top.1 * 0.75);
         pen.taper(cv, &plant, (0.0, 0.0), c1, c2, top, (5.6, 3.2), INK);
         pen.taper(cv, &plant, (0.0, 0.0), c1, c2, top, (2.4, 1.0), PINK);
+    }
+
+    // The earth it grows out of: its lip over the stem's foot and the leaf's base.
+    if p.ground > 0.01 {
+        draw_ground_front(cv, &ctx.translate(b.0, b.1).scale(p.ground, p.ground));
     }
 
     // The head, riding the stem's tip.
@@ -1522,6 +1657,70 @@ fn draw(cv: &mut Canvas, ctx: &Ctx, p: &Pose, k: f64) {
         tick.q(9.5, -7.0, 2.5, -1.5);
         pen.stroke(cv, &st, &tick, 3.0);
     }
+}
+
+/// The ground's far side, going back into the picture behind the stem (the landing page's
+/// `groundBack`, scripts/fable-flower.mjs): no shape to it, earth petering out unevenly, its dots
+/// thinning and paling with distance, crumbs beyond. No pen line. The front lip covers its near side.
+fn draw_ground_back(cv: &mut Canvas, ctx: &Ctx) {
+    let mut rng = Rng::new(37);
+    let mut rand = || rng.next() as f64;
+    let ph = [rand() * 6.0, rand() * 6.0];
+    let mut d = P::new();
+    d.m(-42.0, 1.5);
+    let mut x: f64 = -42.0;
+    while x <= 44.0 {
+        let reach = 7.0 + 4.5 * (-((x - 4.0) * (x - 4.0)) / 900.0).exp() + 2.2 * (x * 0.23 + ph[0]).sin() + 1.4 * (x * 0.61 + ph[1]).sin()
+            + (rand() - 0.5) * 2.6;
+        let y = -(reach * (1.0 - ((x - 1.0f64).abs() / 46.0).powi(3))).max(2.5);
+        d.l(x + (rand() - 0.5) * 1.2, y);
+        x += 2.0;
+    }
+    d.l(44.0, 1.5);
+    d.z();
+    for _ in 0..22 {
+        let x = -38.0 + rand() * 80.0;
+        let back = 6.0 + rand() * 11.0;
+        let s = 0.5 + rand() * (2.4 - back * 0.08);
+        d.add_ellipse(Rect { x, y: -back, w: s * 1.6, h: s });
+    }
+    // Printed in strips, each further back a little paler and its dots a little sparser.
+    let Some(shape) = d.skia() else { return };
+    let far: Rgb = (222, 196, 170);
+    let mut y: f64 = 3.0;
+    while y > -22.0 {
+        let m = ((1.5 - y) / 17.0).clamp(0.0, 1.0);
+        let strip = cv.clip(ctx, &P::rect(Rect { x: -50.0, y: y - 1.5, w: 100.0, h: 1.5 }));
+        let ink = along(&[inks::TAN, far], m);
+        cv.fill_tiled(&strip, &shape, &dots(ink, 1.0 - 0.88 * m), 1.0);
+        y -= 1.5;
+    }
+}
+
+/// The ground the plant stands in (the landing page's `ground`): a low patch of dug earth over
+/// the stem's foot and the leaf's base, tan at its edges and espresso under the stem, its top
+/// broken into clods and dips, lopsided, a few clods thrown off to the sides. Printed in dots,
+/// never a pen line or a hill.
+fn draw_ground_front(cv: &mut Canvas, ctx: &Ctx) {
+    let mut rng = Rng::new(29);
+    let mut rand = || rng.next() as f64;
+    let mut d = P::new();
+    for i in 0..=26 {
+        let x = -36.0 + (i as f64 / 26.0) * 74.0;
+        let edge = x.abs() / 37.0;
+        let y = -1.4 - (1.0 - edge * edge) * 3.4 - (i as f64 * 2.3 + 0.6).sin().max(0.0) * 1.2 + (rand() - 0.5) * 1.6 * (0.5 + edge);
+        if i == 0 { d.m(x, y) } else { d.l(x, y) }
+    }
+    for i in (0..=26).rev() {
+        let x = -36.0 + (i as f64 / 26.0) * 74.0;
+        d.l(x + (rand() - 0.5) * 1.2, 4.6 + (rand() - 0.5) * 1.8 - if x.abs() > 30.0 { 1.6 } else { 0.0 });
+    }
+    d.z();
+    for (x, y, w, h) in [(-38.5, 0.6, 3.6, 2.6), (34.0, -0.4, 5.0, 3.2), (-31.0, 3.0, 2.8, 1.8), (24.0, -6.4, 2.6, 2.0)] {
+        d.add_ellipse(Rect { x, y, w, h });
+    }
+    // fill_screen deepens toward 0,0, the stem's foot: the middle prints deepest.
+    fill_screen(cv, ctx, &d, (0.0, 0.0), SOIL);
 }
 
 fn draw_head(cv: &mut Canvas, ctx: &Ctx, p: &Pose, pen: Pen) {
@@ -1673,6 +1872,41 @@ pub fn draw_rig_gazed_at(clock: &RigClock, gaze: (f64, f64), burst_elapsed: Opti
     straight(&cv.pm)
 }
 
+/// Setup's meadow flower: `draw_rig_gazed_at`, standing in its patch of earth, and swaying in the
+/// breeze when `breeze` is the time in seconds (`None`: still, for Reduce Motion and snapshots).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rig_meadow_at(
+    clock: &RigClock,
+    gaze: (f64, f64),
+    burst_elapsed: Option<f64>,
+    breeze: Option<f64>,
+    size: f32,
+    scale: f32,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
+    let k = size as f64 / 92.0;
+    let mut cv = Canvas::new(w, h);
+    let ctx = Ctx { ts: Affine::IDENTITY.scale(scale as f64, scale as f64), clip: None };
+    draw(&mut cv, &ctx, &Pose::new_meadow(clock, gaze, burst_elapsed, breeze), k);
+    straight(&cv.pm)
+}
+
+/// `draw_rig_meadow_at` at the rig's own canvas size.
+pub fn draw_rig_meadow(
+    clock: &RigClock,
+    gaze: (f64, f64),
+    burst_elapsed: Option<f64>,
+    breeze: Option<f64>,
+    size: f32,
+    scale: f32,
+) -> (u32, u32, Vec<u8>) {
+    let k = size as f64 / 92.0;
+    let w = (CANVAS.0 * k * scale as f64).round() as u32;
+    let h = (CANVAS.1 * k * scale as f64).round() as u32;
+    (w, h, draw_rig_meadow_at(clock, gaze, burst_elapsed, breeze, size, scale, w, h))
+}
+
 /// Same as `draw_rig`, adding live pointer gaze (`gx, gy` in `-1..1`) and optional click burst bounce.
 pub fn draw_rig_gazed(clock: &RigClock, gaze: (f64, f64), burst_elapsed: Option<f64>, size: f32, scale: f32) -> (u32, u32, Vec<u8>) {
     let k = size as f64 / 92.0;
@@ -1684,7 +1918,7 @@ pub fn draw_rig_gazed(clock: &RigClock, gaze: (f64, f64), burst_elapsed: Option<
 /// `RisoArt.flower`: the still flower (the quick show at rest, open or a closed bud), cropped
 /// `.whole`, `.bloom` or `.icon`, `points` big at `scale` pixels per point.
 pub fn flower(points: f32, crop: Crop, open: bool, scale: f32) -> (u32, u32, Vec<u8>) {
-    let clock = RigClock { now: 1010.0, arrived: Some(1000.0), bloomed: if open { Some(1001.0) } else { None }, wilted: None, full: false, replaced: true };
+    let clock = RigClock { now: 1010.0, arrived: Some(1000.0), bloomed: if open { Some(1001.0) } else { None }, wilted: None, full: false, replaced: true, bloom_open: None };
     let (x, y, side) = match crop {
         Crop::Whole => (29.0, 53.0, 122.0),
         Crop::Bloom => (48.0, 50.0, 84.0),
@@ -1696,4 +1930,52 @@ pub fn flower(points: f32, crop: Crop, open: bool, scale: f32) -> (u32, u32, Vec
     let ctx = Ctx { ts: Affine::IDENTITY.scale(s, s).translate(-x, -y), clip: None };
     draw(&mut cv, &ctx, &Pose::new(&clock), 1.0);
     (px, px, straight(&cv.pm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_clock(now: f64) -> RigClock {
+        RigClock { now, arrived: Some(now - 10.0), bloomed: None, wilted: None, full: false, replaced: true, bloom_open: Some(1.0) }
+    }
+
+    #[test]
+    fn meadow_flower_stands_in_its_ground_and_rests_still() {
+        let c = open_clock(50.0);
+        let still = Pose::new_meadow(&c, (0.0, 0.0), None, None);
+        let plain = Pose::new_gazed(&c, (0.0, 0.0), None);
+        assert!(still.ground > 0.99, "the grown flower stands in its full patch of earth");
+        assert_eq!(still.lean, plain.lean, "no breeze: the pose is the plain one");
+        assert_eq!(still.head_turn, plain.head_turn);
+        assert_eq!(Pose::new_gazed(&c, (0.0, 0.0), None).ground, 0.0, "the panel's flower has no ground");
+    }
+
+    #[test]
+    fn breeze_moves_gently_and_never_jumps() {
+        let frame = 1.0 / 60.0;
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        let mut prev: Option<Pose> = None;
+        let mut t = 0.0;
+        while t < 20.0 {
+            let p = Pose::new_meadow(&open_clock(100.0 + t), (0.0, 0.0), None, Some(t));
+            lo = lo.min(p.head_turn);
+            hi = hi.max(p.head_turn);
+            assert!(p.lean.abs() < 4.0, "the stem sways, it never topples: {}", p.lean);
+            for petal in &p.petals {
+                assert!(petal.width > 0.8, "a petal turns a little edge-on, never vanishes");
+            }
+            if let Some(q) = &prev {
+                assert!((p.lean - q.lean).abs() < 0.25, "lean jumped at {t}");
+                assert!((p.head_turn - q.head_turn).abs() < 0.8, "head jumped at {t}");
+                for (a, b) in p.petals.iter().zip(&q.petals) {
+                    assert!((a.angle - b.angle).abs() < 1.5, "a petal jumped at {t}");
+                }
+            }
+            prev = Some(p);
+            t += frame;
+        }
+        assert!(hi - lo > 6.0, "the head visibly moves in the air ({lo:.1}..{hi:.1})");
+        assert!(hi + lo < 0.0, "it leans into the wind (left), like the petals it lets go");
+    }
 }

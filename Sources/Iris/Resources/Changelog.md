@@ -12,6 +12,32 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.2 · Fits the page
+date: 2026-12-02
+
+## Every script reads cleanly in the panel
+Chinese, Japanese, Arabic, accented names, and emoji now wrap inside the paper, keep their pink highlights right under the changed words, and show clearly on tabs and app labels.
+
+## Room for every tone, warning, and screen
+The panel now narrows cleanly on smaller and zoomed-in screens so Replace always stays within reach, keeps long custom tone bars inside the paper with full names on hover, and shows the full rewrite warning alongside long app names.
+
+## The menu bar stays neat on every screen
+Long menu commands, custom shortcuts, update notices, and multi-language release notes now stay inside the menu bar card, and opening Iris near a screen edge keeps the card on screen with its pointer still aimed at the flower.
+
+## Buttons and menus that are easy to tell apart
+A second button now matches the main one beside it, only lighter, and menus you pick from match the text boxes next to them and open as a numbered paper list, so you can tell at a glance what each control does.
+
+## Keys that look the same wherever you meet them
+Every key Iris shows you, from the hints under the panel and the keys on its buttons to your shortcuts in Settings and the keys in setup, now looks like the same real key, so the keys you're asked to press are easy to spot and always look alike.
+
+- Translated drafts keep the original text to three lines, with the full original available on hover.
+- When you only keep one tone, the panel hides the Next Tone shortcut, and blank tone or app names stay out of the way.
+- Long drafts open swiftly in the panel, and longer notices wrap cleanly onto two lines so shortcuts stay on the sheet.
+- Custom tone names are kept short and distinct when you add them in Settings › Tones.
+- Setup ends on one simple page: Iris sways in the breeze and lets its petals go, butterflies circle its flower in your Mac's menu bar, and your keys, Open at login, and Done sit together, without sending you off to Settings.
+- Throughout setup, Iris's flower grows up out of a patch of earth in the meadow, like on the website.
+- On smaller or zoomed-in displays, taller menu bar and update cards scroll cleanly instead of pushing Quit or Update off the bottom, and zoomed-in logos and key labels stay sharp.
+
 # 0.9.0 · First look
 date: 2026-12-02
 

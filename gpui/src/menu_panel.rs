@@ -17,13 +17,15 @@ use gpui::*;
 use crate::interact::{self as live, Live};
 use crate::parts::*;
 use crate::riso::{self, Plate, col, hue, ink, over};
-use crate::settings_kit::{column, faded, row};
+use crate::settings_kit::{column, row};
 
 /// Row height (`DS.Size.control`), gap, paper inset, and max scroll height (~11 rows).
 pub const ROW_H: f32 = 32.0;
 pub const ROW_GAP: f32 = 2.0;
 pub const INSET: f32 = 5.0;
 pub const MAX_H: f32 = 372.0;
+/// The folio number before each row ("01", "02"), in pink like Settings' section numbers.
+const NUMBER_W: f32 = 18.0;
 const GAP: f32 = 6.0;
 const MARGIN: f32 = 12.0;
 const TOP_SAFE: f32 = 40.0;
@@ -107,7 +109,7 @@ pub fn compute_placement(
 /// Desired width of a `MenuList` for `items` and a minimum width (usually the trigger's width).
 pub fn menu_width(items: &[Item], min_w: f32, chosen: Option<usize>) -> f32 {
     let has_icons = items.iter().any(|it| !matches!(it.picture, Picture::None));
-    let icon_room = if has_icons { 18.0 + 9.0 } else { 0.0 };
+    let icon_room = if has_icons { 18.0 + 9.0 } else { 0.0 } + NUMBER_W + 9.0;
     let longest = items
         .iter()
         .enumerate()
@@ -491,7 +493,7 @@ pub fn layer<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> AnyElement
 }
 
 /// Static snapshot view of a `MenuList` (`--scene dropdowns`, `--scene app-menu`), drawn through
-/// the exact same Oat Press rendering code as the live popup.
+/// the exact same code as the live popup.
 #[allow(dead_code)]
 pub fn snapshot_list(items: &[Item], chosen: Option<usize>, highlighted: Option<usize>, width: f32, scale: f32) -> Stateful<Div> {
     let raw_h = content_height(items.len());
@@ -521,7 +523,8 @@ fn menu_list_interactive(
         let is_hi = highlighted == Some(i);
         let seed = item.title.chars().count() as i64 * 7 + (i as i64) * 3 + 5;
 
-        let mut inner = row().w(z(row_w)).h(z(ROW_H)).px(z(10.0)).gap(z(9.0)).items_center();
+        let mut inner = row().w(z(row_w)).h(z(ROW_H)).px(z(10.0)).gap(z(9.0)).items_center()
+            .child(div().flex_none().w(z(NUMBER_W)).child(t(format!("{:02}", i + 1), caption(), ink::PINK_TEXT)));
         if has_icons {
             inner = inner.child(row_icon(&item.picture, scale));
         }
@@ -546,12 +549,8 @@ fn menu_list_interactive(
 
         let mut r = sized(row_w, ROW_H);
         if is_hi && !is_chosen {
-            // Same-Drum Pink borderless hover/keyboard wash: toggle's riso weave in `ink::PINK`.
-            r = r.child(at(
-                faded(hand_printed_screen(seed, 0.5, row_w, ROW_H, ink::PINK, seed + 2, 0.85, 0.80, ink::PAPER, scale), 0.28),
-                0.0,
-                0.0,
-            ));
+            // The one hover in Iris: the grey pen wash (`penWash`), never pink (pink is chosen).
+            r = r.child(at(crate::controls::wash(seed, row_w, ROW_H, 1.0, false), 0.0, 0.0));
         }
         r = r.child(at(inner, 0.0, 0.0));
 
@@ -607,25 +606,14 @@ fn menu_list_interactive(
         rows_col.into_any_element()
     };
 
-    // Same-Drum Pink menu slip: clean neutral shadow (no colored offset), opaque paper backing
-    // under `ink::PINK` printed through the toggle's riso screen weave, lighter 55% 1pt edge.
+    // A paper card like the rest of Iris: paper on the hand-drawn drop every key and card has,
+    // edged with a faint pen (i9 at half, 0.9 pt) so it sits as lightly as the grey well that
+    // opened it. No pink sheet (pink is for what's chosen) and no soft shadow.
     let face = sized(width, height)
-        .shadow(vec![BoxShadow {
-            color: black().opacity(0.13),
-            offset: point(px(0.0), z(5.0)),
-            blur_radius: z(12.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
-        .child(at(hand_fill(95, 0.35, width, height, drop(0.14)), 0.0, 1.5))
-        .child(at(hand_fill(92, 0.4, width, height, col(ink::PAPER)), 0.0, 0.0))
-        .child(at(
-            faded(hand_printed_screen(92, 0.4, width, height, ink::PINK, 92, 0.90, 0.85, ink::PAPER, scale), 0.16),
-            0.0,
-            0.0,
-        ))
+        .child(at(hand_fill(95, 0.3, width, height, drop(0.18)), 0.0, 1.6))
+        .child(at(hand_fill(92, 0.45, width, height, col(ink::PAPER)), 0.0, 0.0))
         .child(at(content, INSET, INSET))
-        .child(at(hand_outline(91, 0.45, 1.8, width, height, over(hue::I12, 0.55, hue::BLUSH_MENU), 1.0), 0.0, 0.0));
+        .child(at(hand_outline(91, 0.45, 2.0, width, height, over(hue::I9, 0.5, ink::PAPER), 0.9), 0.0, 0.0));
 
     div()
         .flex_none()

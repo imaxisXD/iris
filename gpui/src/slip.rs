@@ -7,10 +7,14 @@
 //! paper, its shadow and its tooth are printed for whatever size the slip comes out, at paint
 //! time.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use gpui::{AnyElement, Div, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, canvas, div};
 use skrifa::outline::DrawSettings;
 use skrifa::{FontRef, MetadataProvider, instance::{LocationRef, Size}};
 use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::garden::{self, Stage};
 use crate::icons::Icon;
@@ -20,10 +24,13 @@ use crate::pen::{self, Pen};
 use crate::riso::{self, Img as Pixels, Plate, Rgb8, Rng, col, hue, ink, over};
 
 pub const WIDTH: f32 = 286.0;
+pub const MIN_WIDTH: f32 = 220.0;
+pub const MAX_WIDTH: f32 = 360.0;
 const TAIL: f32 = 11.0;
 const BAND_H: f32 = 76.0;
 const GARDEN_SCALE: f32 = 0.56;
 const PAPER_OPACITY: f32 = 0.9;
+const MAX_DETAIL_LINES: usize = 3;
 
 /// Which edge the slip's hand-cut tail sits on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -51,7 +58,12 @@ impl Tail {
             TailEdge::Bottom => 1,
             TailEdge::None => 2,
         };
-        (e, self.offset.round() as i32)
+        let off = if self.offset.is_finite() {
+            self.offset.round().clamp(-10_000.0, 10_000.0) as i32
+        } else {
+            0
+        };
+        (e, off)
     }
 }
 
@@ -61,10 +73,35 @@ thread_local! {
     /// blurs only a whole window's rectangle. Solid paper reads as the frosted one does, and
     /// never shows the words behind it. Snapshots keep the 90% the Swift snapshots draw.
     static SOLID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Upper bound on slip paper width (`MAX_WIDTH` by default; lowered on narrow / 200%-scaled
+    /// screens via `set_max_width` so the slip always stays within the display).
+    static MAX_W: std::cell::Cell<f32> = const { std::cell::Cell::new(MAX_WIDTH) };
 }
 
 pub fn set_solid_paper(solid: bool) {
     SOLID.with(|s| s.set(solid));
+}
+
+/// Active maximum slip paper width in points (`MAX_WIDTH` by default).
+pub fn max_width() -> f32 {
+    MAX_W.with(|m| m.get())
+}
+
+/// Constrains subsequent slip layouts to at most `w` points, clamped to `[MIN_WIDTH, MAX_WIDTH]`.
+#[allow(dead_code)]
+pub fn set_max_width(w: f32) {
+    let w = if w.is_finite() { w.clamp(MIN_WIDTH, MAX_WIDTH) } else { MAX_WIDTH };
+    MAX_W.with(|m| m.set(w));
+}
+
+/// Maximum slip paper width suited for a screen `visible_w` points wide (reserving 16 pt outer
+/// screen margins so the slip stays fully on screen even at 200% zoom).
+#[allow(dead_code)]
+pub fn max_width_for_screen(visible_w: f32) -> f32 {
+    if !visible_w.is_finite() {
+        return MAX_WIDTH;
+    }
+    (visible_w - 16.0).clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -180,7 +217,7 @@ pub fn rows_with_update(shortcut_taken: bool, setup_complete: bool, model_ready:
     let settings = c("settings", "Settings…", crate::keys::command(","), None, Some(Icon::General));
     let update = Command {
         id: "update",
-        title: match update_label {
+        title: match update_label.map(str::trim).filter(|s| !s.is_empty()) {
             Some(label) => Cow::Owned(label.to_string()),
             None => Cow::Borrowed("Check for Updates…"),
         },
@@ -210,15 +247,31 @@ pub fn shortcut_taken_line() -> String {
     format!("Another app uses {}, so it does nothing in Iris. Change it here.", crate::keys::trigger_inline(open_trigger()))
 }
 
+fn non_blank(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn single_line_clean(s: &str) -> Cow<'_, str> {
+    let trimmed = s.trim();
+    if !trimmed.contains(['\n', '\r', '\t']) {
+        return Cow::Borrowed(trimmed);
+    }
+    Cow::Owned(trimmed.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn sanitize_progress(f: f64) -> f64 {
+    if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 }
+}
+
 impl Slip {
     fn status_title(&self) -> &'static str {
         if self.updating.is_some() {
             "Updating"
-        } else if self.setup_line.is_some() {
+        } else if non_blank(&self.setup_line).is_some() || self.setup_garden.is_some() {
             "Setting up"
-        } else if self.update_line.is_some() {
+        } else if non_blank(&self.update_line).is_some() {
             "Update needed"
-        } else if self.problem_line.is_some() {
+        } else if non_blank(&self.problem_line).is_some() {
             "Something's off"
         } else {
             self.engine.title()
@@ -228,7 +281,9 @@ impl Slip {
         if self.updating.is_some() {
             return None;
         }
-        self.setup_line.as_deref().or(self.update_line.as_deref()).or(self.problem_line.as_deref())
+        non_blank(&self.setup_line)
+            .or_else(|| non_blank(&self.update_line))
+            .or_else(|| non_blank(&self.problem_line))
     }
 }
 
@@ -238,25 +293,267 @@ pub struct Acts<'a> {
     pub press: &'a dyn Fn(&'static str) -> Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>,
 }
 
-/// Width needed by `s` so rows with longer Windows keycap chords (e.g. Ctrl+Alt+Shift+G)
-/// never clip or collide, while keeping macOS and default Windows slips at `WIDTH` (286 pt).
+fn keycap_w(key: &str) -> f32 {
+    let base = (10.0 + key.chars().count() as f32 * 7.0).max(20.0);
+    let shaped = measured_w(key_face(key), key) + 10.0;
+    base.max(shaped)
+}
+
+fn keys_block_w(c: &Command) -> f32 {
+    let mut count = 0usize;
+    let mut caps_w = 0.0f32;
+    for k in &c.keys {
+        if !k.trim().is_empty() {
+            caps_w += keycap_w(k);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    let prefix_w = c.key_prefix
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map_or(0.0, |p| measured_w(caption(), p) + 3.0);
+    let caps_gaps = 3.0 * count.saturating_sub(1) as f32;
+    prefix_w + caps_w + caps_gaps
+}
+
+/// Width needed by `s` so rows with longer titles or Windows keycap chords (e.g. Ctrl+Alt+Shift+G)
+/// widen cleanly without clipping, while keeping macOS and default Windows slips at `WIDTH` (286 pt)
+/// and capping within `[MIN_WIDTH, max_width()]` so no extreme chord or title blows off-screen.
 pub fn width_for(s: &Slip) -> f32 {
-    let icon_room = if s.groups.iter().flatten().any(|c| c.icon.is_some()) { 30.0 } else { 0.0 };
-    let mut need = WIDTH;
+    let cap = max_width();
+    let base = WIDTH.min(cap);
+    let icon_room = if s.groups.iter().flatten().any(|c| !single_line_clean(&c.title).is_empty() && c.icon.is_some()) {
+        30.0
+    } else {
+        0.0
+    };
+    let mut need = base;
     for c in s.groups.iter().flatten() {
-        if c.keys.is_empty() {
+        let title = single_line_clean(&c.title);
+        if title.is_empty() {
             continue;
         }
-        let title_w = mono_w(&c.title, body().size, 0.0);
-        let prefix_w = c.key_prefix.map_or(0.0, |p| mono_w(p, caption().size, 0.0) + 3.0);
-        let caps_w: f32 = c.keys.iter().map(|k| (10.0 + k.chars().count() as f32 * 7.0).max(20.0)).sum();
-        let caps_gaps = 3.0 * c.keys.len().saturating_sub(1) as f32;
-        let row_w = 12.0 + 20.0 + icon_room + title_w + 24.0 + prefix_w + caps_w + caps_gaps;
+        let title_w = measured_w(body(), &title);
+        let keys_w = keys_block_w(c);
+        let row_w = if keys_w > 0.0 {
+            12.0 + 20.0 + icon_room + title_w + 24.0 + keys_w
+        } else {
+            12.0 + 20.0 + icon_room + title_w
+        };
         if row_w > need {
             need = row_w.ceil();
         }
     }
-    need
+    need.clamp(MIN_WIDTH.min(cap), cap)
+}
+
+/// Truncates `s` on Unicode grapheme boundaries so `measured_w(ts, &out) <= max_w + 0.5`,
+/// returning `(shown, was_truncated)`. Never splits a ZWJ emoji or combining sequence.
+fn cut_end(s: &str, ts: Ts, max_w: f32) -> (String, bool) {
+    let max_w = if max_w.is_finite() { max_w.max(0.0) } else { 0.0 };
+    if measured_w(ts, s) <= max_w + 0.5 {
+        return (s.to_string(), false);
+    }
+    let gs: Vec<&str> = s.graphemes(true).collect();
+    let mut best = String::from("…");
+    let mut lo = 1usize;
+    let mut hi = gs.len();
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let prefix: String = gs[..mid].concat();
+        let trimmed = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '…');
+        let cand = format!("{trimmed}…");
+        if measured_w(ts, &cand) <= max_w + 0.5 {
+            best = cand;
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    (best, true)
+}
+
+fn is_cjk_grapheme(g: &str) -> bool {
+    let Some(c) = g.chars().next() else { return false };
+    let cp = c as u32;
+    (0x3040..=0x30FF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0x4E00..=0x9FFF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0x20000..=0x2FA1F).contains(&cp)
+}
+
+fn is_ws_grapheme(g: &str) -> bool {
+    !g.is_empty() && g.chars().all(char::is_whitespace)
+}
+
+fn is_token_break_grapheme(g: &str) -> bool {
+    matches!(g, "/" | "\\" | "-" | "_" | "?" | "&" | ":" | ".")
+}
+
+/// Wraps `text` into at most `max_lines` lines within `max_w` points using real shaped widths and
+/// grapheme-safe breaking for unbreakable tokens (URLs, file paths, CJK, Arabic RTL, ZWJ emoji).
+/// When clamped, guarantees the final line ends with `'…'` and fits inside `max_w`.
+fn wrap_detail_lines(text: &str, max_w: f32, ts: Ts, max_lines: usize) -> (Vec<String>, bool) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_lines == 0 {
+        return (vec![], false);
+    }
+    let max_w = if max_w.is_finite() { max_w.max(16.0) } else { 16.0 };
+    let mut gs: Vec<&str> = Vec::new();
+    let mut ascii_mono = ts.mono;
+    for g in trimmed.graphemes(true) {
+        if g == "\r\n" || g == "\r" || g == "\n" {
+            gs.push("\n");
+        } else {
+            if ascii_mono && (!g.is_ascii() || g == "\t") {
+                ascii_mono = false;
+            }
+            gs.push(g);
+        }
+    }
+    if gs.is_empty() {
+        return (vec![], false);
+    }
+
+    let adv = ts.size * MONO_ADVANCE;
+    let columns = (max_w / adv).floor().max(1.0) as usize;
+    let mut lines: Vec<String> = Vec::with_capacity(max_lines);
+    let mut start = 0usize;
+    let mut truncated = false;
+    let mut buf = String::new();
+
+    while start < gs.len() && lines.len() < max_lines {
+        let on_last = lines.len() + 1 == max_lines;
+        let mut last_break: Option<usize> = None;
+        let mut soft_break: Option<usize> = None;
+        let mut i = start;
+
+        if ascii_mono {
+            while i < gs.len() {
+                let g = gs[i];
+                if g == "\n" {
+                    break;
+                }
+                let ws = is_ws_grapheme(g);
+                let len = i - start;
+                // Allow a single trailing space past the edge (matching Core Text), while breaking
+                // long space runs so excessive spaces never overflow.
+                if (!ws && len + 1 > columns) || (ws && (len >= columns + 1 || (len >= columns && i > start && is_ws_grapheme(gs[i - 1])))) {
+                    break;
+                }
+                if ws && (i + 1 == gs.len() || !is_ws_grapheme(gs[i + 1])) {
+                    last_break = Some(i + 1);
+                } else if is_token_break_grapheme(g) && i > start {
+                    soft_break = Some(i + 1);
+                }
+                i += 1;
+            }
+        } else {
+            buf.clear();
+            let mut est_w = 0.0f32;
+            while i < gs.len() {
+                let g = gs[i];
+                if g == "\n" {
+                    break;
+                }
+                let ws = is_ws_grapheme(g);
+                buf.push_str(g);
+                est_w += fallback_grapheme_w(g, adv);
+                let over = if est_w > max_w * 0.5 || !g.is_ascii() || g == "\t" {
+                    measured_w(ts, &buf) > max_w + 0.5
+                } else {
+                    false
+                };
+                if over {
+                    if ws && i > start && !is_ws_grapheme(gs[i - 1]) {
+                        last_break = Some(i + 1);
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if ws && (i + 1 == gs.len() || !is_ws_grapheme(gs[i + 1])) {
+                    last_break = Some(i + 1);
+                } else if is_cjk_grapheme(g) {
+                    last_break = Some(i + 1);
+                } else if is_token_break_grapheme(g) && i > start {
+                    soft_break = Some(i + 1);
+                }
+                i += 1;
+            }
+        }
+
+        if on_last {
+            let overflowed_line = i < gs.len() && gs[i] != "\n";
+            let more_after_nl = i < gs.len()
+                && gs[i] == "\n"
+                && gs[i + 1..].iter().any(|&g| g != "\n" && !is_ws_grapheme(g));
+            if overflowed_line || more_after_nl {
+                truncated = true;
+                let end = i.max(start + 1).min(gs.len());
+                let raw: String = gs[start..end].concat();
+                let raw = raw.trim_end();
+                let raw_gs: Vec<&str> = raw.graphemes(true).collect();
+                let mut fitted = String::from("…");
+                for k in (0..=raw_gs.len()).rev() {
+                    let prefix: String = raw_gs[..k].concat();
+                    let cleaned = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '…');
+                    let cand = format!("{cleaned}…");
+                    if measured_w(ts, &cand) <= max_w + 0.5 {
+                        fitted = cand;
+                        break;
+                    }
+                }
+                lines.push(fitted);
+                break;
+            }
+        }
+
+        let end = if i >= gs.len() {
+            gs.len()
+        } else if gs[i] == "\n" {
+            i
+        } else if let Some(b) = last_break {
+            b
+        } else if let Some(b) = soft_break {
+            b
+        } else {
+            i.max(start + 1)
+        };
+        let line: String = gs[start..end].concat();
+        lines.push(line.trim_end().to_string());
+        start = if end < gs.len() && gs[end] == "\n" { end + 1 } else { end };
+    }
+
+    (lines, truncated)
+}
+
+fn detail_block(detail: &str, detail_w: f32) -> gpui::Stateful<Div> {
+    let (lines, truncated) = wrap_detail_lines(detail, detail_w, caption(), MAX_DETAIL_LINES);
+    let mut block = div()
+        .id("status-detail")
+        .role(Role::Label)
+        .aria_label(detail.to_string())
+        .flex()
+        .flex_col()
+        .w(z(detail_w))
+        .overflow_hidden();
+    for line in lines {
+        block = block.child(styled(caption(), hue::I10).child(line));
+    }
+    if truncated {
+        let tip = detail.to_string();
+        block = block.tooltip(move |_, cx| tooltip_view(tip.clone(), cx));
+    }
+    block
 }
 
 /// The slip at moment `t` (the Swift snapshots draw t = 1000).
@@ -273,7 +570,7 @@ pub fn slip_live(s: &Slip, t: f64, acts: Option<&Acts>, scale: f32) -> Div {
 /// Windows taskbar, none beside a side taskbar).
 pub fn slip_live_with(s: &Slip, t: f64, acts: Option<&Acts>, tail: Tail, scale: f32) -> Div {
     let w = width_for(s);
-    let rule = || div().pl(z(10.0)).child(pen_rule(5, w - 20.0, over(hue::I12, 0.85, ink::PAPER), 1.2));
+    let rule = || div().pl(z(10.0)).child(pen_rule(5, (w - 20.0).max(16.0), over(hue::I12, 0.85, ink::PAPER), 1.2));
     let (pt, pb) = match tail.edge {
         TailEdge::Top => (12.0 + TAIL, 8.0),
         TailEdge::Bottom => (12.0, 8.0 + TAIL),
@@ -289,17 +586,40 @@ pub fn slip_live_with(s: &Slip, t: f64, acts: Option<&Acts>, tail: Tail, scale: 
         body = body.child(head).child(rule()).child(crate::page::view_live_w(page, acts.map(|a| a.press), w, scale));
         return paper(body, w, tail, scale);
     }
-    body = body.child(header(s, w, t, scale)).child(rule());
-    let icon_room = s.groups.iter().flatten().any(|c| c.icon.is_some());
-    for (index, group) in s.groups.iter().enumerate() {
+    let visible_groups: Vec<Vec<&Command>> = s
+        .groups
+        .iter()
+        .map(|group| group.iter().filter(|c| !single_line_clean(&c.title).is_empty()).collect::<Vec<_>>())
+        .filter(|group| !group.is_empty())
+        .collect();
+    body = body.child(header(s, w, t, scale));
+    if !visible_groups.is_empty() {
+        body = body.child(rule());
+    }
+    let icon_room = visible_groups.iter().flatten().any(|c| c.icon.is_some());
+    let mut seen_ids: HashSet<&'static str> = HashSet::new();
+    let mut row_idx = 0usize;
+    for (index, group) in visible_groups.into_iter().enumerate() {
         if index > 0 {
-            body = body.child(div().pl(z(14.0)).py(z(3.0)).child(pen_rule(40 + index as i64, w - 28.0, over(hue::I12, 0.3, ink::PAPER), 1.0)));
+            body = body.child(div().pl(z(14.0)).py(z(3.0)).child(pen_rule(40 + index as i64, (w - 28.0).max(16.0), over(hue::I12, 0.3, ink::PAPER), 1.0)));
         }
         let mut g = div().flex().flex_col().px(z(6.0));
         for command in group {
-            let r = slip_row(s, command, w, icon_room, scale);
+            let (row_el, tip) = slip_row(s, command, w, icon_room, scale);
             let busy = s.busy.contains(&command.id);
-            let r = div().id(command.id).role(Role::MenuItem).aria_label(command.title.to_string()).child(r);
+            let full_title = single_line_clean(&command.title).into_owned();
+            let mut r = if seen_ids.insert(command.id) {
+                div().id(command.id)
+            } else {
+                div().id((command.id, row_idx))
+            }
+            .role(Role::MenuItem)
+            .aria_label(full_title)
+            .child(row_el);
+            row_idx += 1;
+            if let Some(tip) = tip {
+                r = r.tooltip(move |_, cx| tooltip_view(tip.clone(), cx));
+            }
             g = g.child(match acts {
                 Some(a) if !busy => r.on_hover((a.hover)(command.id)).on_click((a.press)(command.id)).into_any_element(),
                 _ => r.into_any_element(),
@@ -327,6 +647,9 @@ fn paper(body: Div, slip_w: f32, tail: Tail, scale: f32) -> Div {
     let tk = tail.key();
     let back = canvas(|_, _, _| (), move |b, _, window, _| {
         let (w, h) = ((f32::from(b.size.width) / k).round(), (f32::from(b.size.height) / k).round());
+        if w < 1.0 || h < 1.0 {
+            return;
+        }
         let (img, pad) = LAST_PAPER.with(|l| {
             if (k - 1.0).abs() > 1e-4
                 && let Some((lw, lh, ls, lsolid, ltk)) = l.get()
@@ -343,6 +666,9 @@ fn paper(body: Div, slip_w: f32, tail: Tail, scale: f32) -> Div {
     }).absolute().top_0().left_0().size_full();
     let tooth = canvas(|_, _, _| (), move |b, _, window, _| {
         let (w, h) = ((f32::from(b.size.width) / k).round(), (f32::from(b.size.height) / k).round());
+        if w < 1.0 || h < 1.0 {
+            return;
+        }
         let img = LAST_GRAIN.with(|l| {
             if (k - 1.0).abs() > 1e-4
                 && let Some((lw, lh, ls, ltk)) = l.get()
@@ -358,24 +684,63 @@ fn paper(body: Div, slip_w: f32, tail: Tail, scale: f32) -> Div {
     div().relative().w(z(slip_w)).child(back).child(body).child(tooth)
 }
 
-fn slip_row(s: &Slip, c: &Command, slip_w: f32, icon_room: bool, scale: f32) -> AnyElement {
+fn slip_row(s: &Slip, c: &Command, slip_w: f32, icon_room: bool, scale: f32) -> (AnyElement, Option<String>) {
     let busy = s.busy.contains(&c.id);
     let lit = s.highlighted == Some(c.id) && !busy;
-    let w = slip_w - 12.0;
+    let w = (slip_w - 12.0).max(40.0);
+    let inner_w = (w - 20.0).max(20.0);
+    let icon_w = if icon_room { 30.0 } else { 0.0 };
+    let clean_title = single_line_clean(&c.title);
+    let visible_keys: Vec<&str> = c.keys.iter().map(String::as_str).filter(|k| !k.trim().is_empty()).collect();
+    let keys_w = keys_block_w(c);
+    let max_keys_w = (inner_w - icon_w - 48.0).max(40.0);
+    let keys_clipped = keys_w > max_keys_w;
+    let used_keys_w = keys_w.min(max_keys_w);
+    let title_budget = if !visible_keys.is_empty() {
+        (inner_w - icon_w - used_keys_w - 16.0).max(16.0)
+    } else {
+        (inner_w - icon_w).max(16.0)
+    };
+    let (shown_title, title_cut) = cut_end(&clean_title, body(), title_budget);
+    let tip = if title_cut || keys_clipped {
+        if keys_clipped {
+            let chord = match c.key_prefix.map(str::trim).filter(|p| !p.is_empty()) {
+                Some(p) => format!("{p} {}", visible_keys.join(" ")),
+                None => visible_keys.join(" "),
+            };
+            Some(format!("{clean_title} ({chord})"))
+        } else {
+            Some(clean_title.into_owned())
+        }
+    } else {
+        None
+    };
+
     let mut r = div().flex().flex_row().w(z(w)).h(z(32.0)).px(z(10.0)).gap(z(8.0)).items_center();
     if let Some(icon) = c.icon {
         r = r.child(printed(22.0, 22.0, &icon.image_at(22.0, scale)));
     } else if icon_room {
         r = r.child(sized(22.0, 22.0));
     }
-    r = r.child(t(c.title.to_string(), body(), if lit { hue::I12 } else { hue::I11 })).child(div().flex_grow_1().min_w(z(8.0)));
-    if !c.keys.is_empty() {
-        let mut ks = div().flex().flex_row().gap(z(3.0)).items_center();
-        if let Some(prefix) = c.key_prefix {
+    let label_cell = div()
+        .flex_1()
+        .min_w(z(0.0))
+        .h(z(32.0))
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .child(t(shown_title, body(), if lit { hue::I12 } else { hue::I11 }));
+    r = r.child(label_cell);
+    if !visible_keys.is_empty() {
+        let mut ks = div().flex().flex_row().flex_none().gap(z(3.0)).items_center();
+        if let Some(prefix) = c.key_prefix.map(str::trim).filter(|p| !p.is_empty()) {
             ks = ks.child(t(prefix, caption(), hue::I10));
         }
-        for key in &c.keys {
+        for key in visible_keys {
             ks = ks.child(keycap(key, scale));
+        }
+        if keys_clipped {
+            ks = ks.max_w(z(max_keys_w)).overflow_hidden();
         }
         r = r.child(ks);
     }
@@ -384,46 +749,66 @@ fn slip_row(s: &Slip, c: &Command, slip_w: f32, icon_room: bool, scale: f32) -> 
         e = e.child(at(hand_fill(c.id.len() as i64 * 7, 0.6, w, 32.0, col(hue::I3)), 0.0, 0.0));
     }
     e = e.child(at(r, 0.0, 0.0));
-    if busy { e.opacity(0.4).into_any_element() } else { e.into_any_element() }
+    let el = if busy { e.opacity(0.4).into_any_element() } else { e.into_any_element() };
+    (el, tip)
 }
 
 // MARK: - Header
 
 fn header(s: &Slip, slip_w: f32, t: f64, scale: f32) -> Div {
-    let band_w = slip_w - 20.0;
+    let band_w = (slip_w - 20.0).max(40.0);
     let (logo, _, logo_h) = letters::iris_logo(22.0, scale);
-    let stage = if s.updating.is_some() { Stage::Watering } else { s.setup_garden.unwrap_or(s.engine.stage()) };
-    let progress = s.updating.unwrap_or(match s.engine { Engine::Downloading(f) => f, _ => 0.0 });
+    let updating = s.updating.map(sanitize_progress);
+    let stage = if updating.is_some() { Stage::Watering } else { s.setup_garden.unwrap_or(s.engine.stage()) };
+    let progress = updating.unwrap_or(match s.engine { Engine::Downloading(f) => sanitize_progress(f), _ => 0.0 });
     // The garden at 56%, its bottom right on the band's edge, spilling 16 over.
-    let (g, side) = garden::garden(stage, progress, s.updating, t, GARDEN_SCALE * zoom(), scale);
+    let (g, side) = garden::garden(stage, progress, updating, t, GARDEN_SCALE * zoom(), scale);
     let side = side / zoom();
     let pad = garden::PAD * GARDEN_SCALE;
+    let title = s.status_title();
     let band = sized(band_w, BAND_H + 12.0)
-        .child(at(div().id("status").role(Role::Label).aria_label(s.status_title()).child(status_band_view(s.status_title(), band_w, t, scale)), 0.0, 0.0))
+        .child(at(div().id("status").role(Role::Label).aria_label(title).child(status_band_view(title, band_w, t, scale)), 0.0, 0.0))
         .child(at(logo, 12.0, BAND_H - 12.0 - logo_h))
         .child(at(printed(side, side, &g), band_w - garden::SIZE * GARDEN_SCALE - pad, BAND_H + 16.0 - garden::SIZE * GARDEN_SCALE - pad));
     let mut h = div().flex().flex_col().pl(z(10.0)).pr(z(10.0)).pb(z(12.0)).gap(z(8.0)).child(band);
     if let Some(detail) = s.status_detail() {
-        h = h.child(div().pl(z(6.0)).pr(z(6.0)).child(crate::page::para(detail, caption(), hue::I10, band_w - 12.0)));
+        let detail_w = (band_w - 12.0).max(24.0);
+        h = h.child(div().pl(z(6.0)).pr(z(6.0)).child(detail_block(detail, detail_w)));
     }
-    let fraction = s.updating.or(match s.engine { Engine::Downloading(f) => Some(f), _ => None });
+    let fraction = updating.or(match s.engine { Engine::Downloading(f) => Some(sanitize_progress(f)), _ => None });
     if let Some(f) = fraction {
-        h = h.child(div().pl(z(6.0)).child(progress_track(f, band_w - 12.0, scale)));
+        h = h.child(div().pl(z(6.0)).child(progress_track(f, (band_w - 12.0).max(24.0), scale)));
     }
     h
 }
 
+/// Pure layout math for `progress_track`: returns `(bar_w, label_x, label_text)` with
+/// `bar_w` capped so `label_x + brush_w(&label_text, 17.0) <= width` even at `100%` or on
+/// narrow tracks, while staying identical to `(width - 44.0) * f` on normal states.
+fn progress_layout(f: f64, width: f32) -> (f32, f32, String) {
+    let width = if width.is_finite() { width.max(24.0) } else { 24.0 };
+    let f = sanitize_progress(f) as f32;
+    let label = format!("{}%", (f * 100.0) as i32);
+    let label_w = brush_w(&label, 17.0).max(measured_w(brush(17.0), &label)).ceil();
+    let max_bar = (width - 6.0 - label_w).max(4.0);
+    let raw_w = ((width - 44.0).max(0.0) * f).max(16.0);
+    let bar_w = raw_w.min(max_bar);
+    let label_x = (bar_w + 6.0).min((width - label_w).max(0.0));
+    (bar_w, label_x, label)
+}
+
 /// `ProgressTrack`: a pink marker swipe across a faint pen line, the share in brush at its tip.
 pub fn progress_track(f: f64, width: f32, scale: f32) -> Div {
-    let f = f.clamp(0.0, 1.0) as f32;
-    let w = ((width - 44.0) * f).max(16.0);
+    let width = if width.is_finite() { width.max(24.0) } else { 24.0 };
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let (w, label_x, label) = progress_layout(f, width);
     // SwiftUI centres the line and the swipe in the box the brush figure makes (21.5 points,
     // its line rounded to a pixel), though the track keeps 18 of layout.
     let mid = (17.0 * BRUSH_LINE * scale).ceil() / scale / 2.0;
     sized(width, 18.0)
         .child(at(pen_rule(91, width, over(hue::I12, 0.18, ink::PAPER), 1.0), 0.0, mid - 1.5))
         .child(at(div().opacity(0.45).child(hand_printed_frame(92, 0.7, w, 12.0, ink::PINK, 92, scale)), 0.0, mid - 6.0))
-        .child(at(t(format!("{}%", (f * 100.0) as i32), brush(17.0), ink::PINK_TEXT), w + 6.0, mid - line_box(17.0, BRUSH_LINE) / 2.0))
+        .child(at(t(label, brush(17.0), ink::PINK_TEXT), label_x, mid - line_box(17.0, BRUSH_LINE) / 2.0))
 }
 
 /// `StatusBand`: the sky plate, the status as a ghost word in paper along its bottom edge, cut by
@@ -431,9 +816,11 @@ pub fn progress_track(f: f64, width: f32, scale: f32) -> Div {
 /// a cached single-cycle tile on the GPU (zero per-frame CPU rasterization or texture upload); when
 /// frozen (snapshots, Reduce Motion, light mode at rest), it draws a single cached composite.
 pub(crate) fn status_band_view(word: &str, w: f32, t: f64, scale: f32) -> Div {
-    let word = word.to_uppercase();
+    let w = if w.is_finite() { w.max(24.0) } else { 24.0 };
+    let t = if t.is_finite() { t } else { 1000.0 };
+    let word: String = word.trim().to_uppercase().chars().take(48).collect();
     let live = (t - 1000.0).abs() > 1e-6;
-    if !live {
+    if !live || word.is_empty() {
         return sized(w, BAND_H).child(at(printed(w, BAND_H, &status_band_static(&word, w, t, scale)), 0.0, 0.0));
     }
     let plate = Plate { w, h: BAND_H, scale };
@@ -444,6 +831,9 @@ pub(crate) fn status_band_view(word: &str, w: f32, t: f64, scale: f32) -> Div {
     let size = 72.0;
     let font = FontRef::new(LONDRINA).unwrap();
     let word_w = advance(&font, &word, size);
+    if word_w <= 0.0 {
+        return sized(w, BAND_H).child(at(printed(w, BAND_H, &sky), 0.0, 0.0));
+    }
     let (cycle, travelled, copies) = crate::parts::ticker_layout(w, word_w, size, t - 1000.0);
     let pad = 2.0;
     let tile_w = cycle + pad * 2.0;
@@ -486,15 +876,25 @@ pub(crate) fn status_band_view(word: &str, w: f32, t: f64, scale: f32) -> Div {
 }
 
 fn status_band_static(word: &str, w: f32, t: f64, scale: f32) -> Pixels {
+    let w = if w.is_finite() { w.max(24.0) } else { 24.0 };
+    let t = if t.is_finite() { t.max(0.0) } else { 1000.0 };
+    let word: String = word.trim().chars().take(48).collect();
     let plate = Plate { w, h: BAND_H, scale };
     let size = 72.0;
     let font = FontRef::new(LONDRINA).unwrap();
-    let word_w = advance(&font, word, size);
-    let key = if word_w > w - 8.0 { format!("band-{word}-{w}-{t:.3}") } else { format!("band-{word}-{w}") };
+    let word_w = if word.is_empty() { 0.0 } else { advance(&font, &word, size) };
+    let key = if !word.is_empty() && word_w > w - 8.0 {
+        format!("band-{word}-{w}-{t:.3}")
+    } else {
+        format!("band-{word}-{w}")
+    };
     riso::cached(key, &plate, || {
         let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, BAND_H).skia().unwrap());
         // `ScreenPlate`: the full screen (grid 1, specks 1), not printed ink's lighter touch.
         let mut out = riso::print_with(&plate, (120, 162, 220), 13, 1.0, 1.0, &clip, 1.0, |c| c);
+        if word.is_empty() || word_w <= 0.0 {
+            return out;
+        }
         // The ghost word: paper at 32%, its box's bottom 20 points below the band's.
         let m = font.metrics(Size::new(size), LocationRef::default());
         // The box's bottom 20 points under the band's, its baseline a descent above it; SwiftUI sets
@@ -509,14 +909,14 @@ fn status_band_static(word: &str, w: f32, t: f64, scale: f32) -> Pixels {
             }
         };
         if word_w <= w - 8.0 {
-            put(&mut glyphs, word, -4.0);
+            put(&mut glyphs, &word, -4.0);
         } else {
             let gap = size * 0.55;
             let cycle = word_w + gap;
             let travelled = (t as f32 % (cycle / 26.0)) * 26.0;
             let mut x = travelled - cycle;
             for _ in 0..3 {
-                put(&mut glyphs, word, x);
+                put(&mut glyphs, &word, x);
                 x += word_w;
                 star(&mut glyphs, &plate, x + gap / 2.0, baseline - size * 0.33, size * 0.42 * 0.42);
                 x += gap;
@@ -616,6 +1016,16 @@ fn draw_text(font: &FontRef, s: &str, size: f32, pen: &mut Outline) {
 /// `NoteShape`: a hand-cut slip with a tail at the top (macOS / top taskbar) or bottom
 /// (Windows taskbar) pointing at the flower, or plain on a side taskbar.
 fn note_shape(w: f32, h: f32, tail: Tail) -> Pen {
+    note_shape_inner(w, h, tail, true)
+}
+
+fn note_shape_inner(w: f32, h: f32, tail: Tail, draw_tail: bool) -> Pen {
+    let w = if w.is_finite() { w.max(16.0) } else { 16.0 };
+    let min_h = match tail.edge {
+        TailEdge::Top | TailEdge::Bottom => TAIL + 16.0,
+        TailEdge::None => 16.0,
+    };
+    let h = if h.is_finite() { h.max(min_h) } else { min_h };
     let mut rng = Rng::new(17);
     let p1 = rng.f() * 6.3;
     let p2 = rng.f() * 6.3;
@@ -624,13 +1034,16 @@ fn note_shape(w: f32, h: f32, tail: Tail) -> Pen {
         TailEdge::Bottom => (0.0, 0.0, w, h - TAIL),
         TailEdge::None => (0.0, 0.0, w, h),
     };
-    let cx = (bx + bw / 2.0 + tail.offset).clamp(bx + 22.0, bx + bw - 22.0);
+    let has_tail = draw_tail && tail.edge != TailEdge::None && bw >= 44.0;
+    let offset = if tail.offset.is_finite() { tail.offset } else { 0.0 };
+    let margin = 22.0f32.min(bw / 2.0);
+    let cx = (bx + bw / 2.0 + offset).clamp(bx + margin, bx + bw - margin);
     let wob = |d: f32| 0.9 * ((d * 0.045 + p1).sin() * 0.6 + (d * 0.13 + p2).sin() * 0.4);
     let mut pts = Vec::new();
     let mut d = 0.0f32;
     let mut x = bx + 3.0;
     while x < bx + bw - 3.0 {
-        if tail.edge == TailEdge::Top && x > cx - 12.0 && x < cx + 12.0 {
+        if has_tail && tail.edge == TailEdge::Top && x > cx - 12.0 && x < cx + 12.0 {
             pts.push([cx - 11.0, by]);
             pts.push([cx - 2.0, 1.5]);
             pts.push([cx + 1.5, 0.5]);
@@ -650,7 +1063,7 @@ fn note_shape(w: f32, h: f32, tail: Tail) -> Pen {
     }
     x = bx + bw - 3.0;
     while x > bx + 3.0 {
-        if tail.edge == TailEdge::Bottom && x > cx - 12.0 && x < cx + 12.0 {
+        if has_tail && tail.edge == TailEdge::Bottom && x > cx - 12.0 && x < cx + 12.0 {
             pts.push([cx + 11.0, by + bh]);
             pts.push([cx + 1.5, h - 0.5]);
             pts.push([cx - 2.0, h - 1.5]);
@@ -675,6 +1088,9 @@ fn note_shape(w: f32, h: f32, tail: Tail) -> Pen {
 /// percent or two of a Gaussian at a fraction of the cost (the exact separable blur took 77 ms
 /// for the slip's shadow; this takes a few).
 pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    if w == 0 || h == 0 || src.len() < w.saturating_mul(h) || !sigma.is_finite() || sigma <= 0.0 {
+        return src.to_vec();
+    }
     // Box widths whose three passes give this sigma (Kovesi's method).
     let n = 3.0f32;
     let ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
@@ -687,7 +1103,7 @@ pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     let mut a = src.to_vec();
     let mut b = vec![0.0f32; w * h];
     for pass in 0..3 {
-        let r = ((if pass < m { wl } else { wu }) - 1) / 2;
+        let r = (((if pass < m { wl } else { wu }) - 1) / 2).max(0);
         box_pass(&a, &mut b, w, h, r, true);
         box_pass(&b, &mut a, w, h, r, false);
     }
@@ -721,6 +1137,9 @@ fn box_pass(src: &[f32], out: &mut [f32], w: usize, h: usize, r: i32, rows: bool
 /// The slip's paper, `pad` points of room round it for the shadow: the shadow cut away under
 /// the note, the paper at 90% (the desktop shows through a little), the cut edge in a soft pen.
 fn note_paper(w: f32, h: f32, tail: Tail, scale: f32) -> (Pixels, f32) {
+    let w = if w.is_finite() { w.max(44.0) } else { 44.0 };
+    let h = if h.is_finite() { h.max(TAIL + 16.0) } else { TAIL + 16.0 };
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let pad = 40.0;
     let plate = Plate { w: w + 2.0 * pad, h: h + 2.0 * pad, scale };
     let opacity = if SOLID.with(|s| s.get()) { 1.0 } else { PAPER_OPACITY };
@@ -736,7 +1155,12 @@ fn note_paper(w: f32, h: f32, tail: Tail, scale: f32) -> (Pixels, f32) {
         };
         let note = mask_at(0.0, 0.0, &shape);
         // The drop shadow: the note pulled in 10 at the sides, dropped 9, blurred; and a contact line.
-        let narrow = note_shape(w - 20.0, h, tail);
+        // Omit the tail notch on `narrow` when `tail.offset` clamps near an edge (where `narrow`'s
+        // 10 pt inset would misalign its tail by 10 pt and cast a ghost shadow ear beside the real tail).
+        let narrow_w = (w - 20.0).max(16.0);
+        let off = if tail.offset.is_finite() { tail.offset } else { 0.0 };
+        let narrow_tail_aligned = narrow_w >= 44.0 && off.abs() <= (w / 2.0 - 32.0).max(0.0);
+        let narrow = note_shape_inner(narrow_w, h, tail, narrow_tail_aligned);
         let far = blur(&mask_at(10.0, 9.0, &narrow), pwu, phu, 9.0 * scale);
         let near = blur(&mask_at(0.0, 1.0, &shape), pwu, phu, 0.8 * scale);
         let mut edge = Mask::new(pw, ph).unwrap();
@@ -783,6 +1207,9 @@ fn note_paper(w: f32, h: f32, tail: Tail, scale: f32) -> (Pixels, f32) {
 
 /// The paper's tooth over the note, clipped to it.
 fn note_grain(w: f32, h: f32, tail: Tail, scale: f32) -> Pixels {
+    let w = if w.is_finite() { w.max(44.0) } else { 44.0 };
+    let h = if h.is_finite() { h.max(TAIL + 16.0) } else { TAIL + 16.0 };
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let plate = Plate { w, h, scale };
     let (te, toff) = tail.key();
     riso::cached(format!("note-grain-{w}-{h}-{te}-{toff}"), &plate, || {
@@ -800,6 +1227,31 @@ fn note_grain(w: f32, h: f32, tail: Tail, scale: f32) -> Pixels {
 mod tests {
     use super::*;
 
+    fn sample_slip(groups: Vec<Vec<Command>>) -> Slip {
+        Slip {
+            engine: Engine::Ready,
+            groups,
+            highlighted: None,
+            busy: vec![],
+            setup_line: None,
+            setup_garden: None,
+            update_line: None,
+            problem_line: None,
+            updating: None,
+            page: None,
+        }
+    }
+
+    fn cmd(id: &'static str, title: &'static str, keys: &[&str], key_prefix: Option<&'static str>, icon: Option<Icon>) -> Command {
+        Command {
+            id,
+            title: Cow::Borrowed(title),
+            keys: keys.iter().map(|s| (*s).to_string()).collect(),
+            key_prefix,
+            icon,
+        }
+    }
+
     #[test]
     fn setup_row_only_shows_while_setup_is_incomplete() {
         let incomplete: Vec<&str> = rows(false, false, false).into_iter().flatten().map(|c| c.id).collect();
@@ -810,6 +1262,201 @@ mod tests {
         assert!(complete.contains(&"settings"));
         assert!(complete.contains(&"update"));
         assert!(complete.contains(&"quit"));
+    }
+
+    #[test]
+    fn width_for_preserves_demo_baseline_widens_long_rows_and_caps_max() {
+        set_max_width(MAX_WIDTH);
+
+        // Default macOS & Windows rows stay at exact WIDTH (286 pt) for zero regression.
+        let mac = sample_slip(rows_with_update(false, true, true, Some("Get Iris 0.9.0…")));
+        assert_eq!(width_for(&mac), WIDTH);
+
+        let win_default = sample_slip(vec![vec![
+            cmd("check", "Check text", &["Ctrl", "Alt", "G"], None, Some(Icon::Tones)),
+            cmd("quick", "Quick Fix", &["Ctrl", "Ctrl"], None, Some(Icon::Wand)),
+        ]]);
+        assert_eq!(width_for(&win_default), WIDTH);
+
+        // Windows 4-key chord widens smoothly past 286 without hitting MAX_WIDTH.
+        let win_four = sample_slip(vec![vec![
+            cmd("check", "Check text", &["Ctrl", "Alt", "Shift", "G"], None, Some(Icon::Tones)),
+        ]]);
+        let w4 = width_for(&win_four);
+        assert!(w4 > WIDTH && w4 < MAX_WIDTH, "expected widened width in (286, 360), got {w4}");
+
+        // Long key-less command title widens the slip (previously ignored!) up to MAX_WIDTH.
+        let long_keyless = sample_slip(vec![vec![
+            cmd("update", "Get Iris 0.12.0-beta.12 (Apple Silicon)…", &[], None, Some(Icon::Updates)),
+        ]]);
+        assert_eq!(width_for(&long_keyless), MAX_WIDTH);
+
+        // Medium key-less title widens proportionally without capping prematurely.
+        let med_keyless = sample_slip(vec![vec![
+            cmd("update", "Get Iris 0.12.0-beta.12 (Arm64)…", &[], None, Some(Icon::Updates)),
+        ]]);
+        let wm = width_for(&med_keyless);
+        assert!(wm > WIDTH && wm <= MAX_WIDTH, "expected medium keyless title to widen cleanly: {wm}");
+
+        // Pathological chord + German compound title never blows past MAX_WIDTH.
+        let huge_chord = sample_slip(vec![vec![
+            cmd("custom", "Benachrichtigungseinstellungen", &["Ctrl", "Alt", "Shift", "Win", "Backspace"], None, Some(Icon::Model)),
+        ]]);
+        assert_eq!(width_for(&huge_chord), MAX_WIDTH);
+
+        // Responsive screen width cap clamps below WIDTH on narrow / 200%-zoomed screens.
+        set_max_width(max_width_for_screen(260.0));
+        assert_eq!(width_for(&mac), 244.0);
+        set_max_width(MAX_WIDTH);
+    }
+
+    #[test]
+    fn progress_track_guards_non_finite_and_keeps_100_percent_in_bounds() {
+        let width = 254.0;
+        // Normal Demo states (0.42 and 0.8) stay bit-identical to `(width - 44.0) * f`.
+        let (w42, x42, l42) = progress_layout(0.42, width);
+        assert_eq!(l42, "42%");
+        assert!((w42 - ((width - 44.0) * 0.42)).abs() < 1e-3);
+        assert!((x42 - (w42 + 6.0)).abs() < 1e-3);
+
+        let (w80, x80, l80) = progress_layout(0.8, width);
+        assert_eq!(l80, "80%");
+        assert!((w80 - ((width - 44.0) * 0.8)).abs() < 1e-3);
+        assert!((x80 - (w80 + 6.0)).abs() < 1e-3);
+
+        // 100% and >1.0 never overflow past `width`.
+        for f in [1.0, 1.5] {
+            let (w, x, label) = progress_layout(f, width);
+            assert_eq!(label, "100%");
+            let lw = brush_w(&label, 17.0);
+            assert!(x + lw <= width + 0.5, "100% label overflowed: x={x}, lw={lw}, width={width}");
+            assert!(w >= 4.0 && w.is_finite());
+        }
+
+        // NaN, +/-inf, and negative fractions safely clamp to 0%.
+        for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5, 0.0] {
+            let (w, x, label) = progress_layout(f, width);
+            assert_eq!(label, "0%", "bad label for f={f}");
+            assert!(w >= 4.0 && w.is_finite() && x.is_finite());
+            // Building the element itself must never panic Plate/Mask.
+            let _ = progress_track(f, width, 2.0);
+        }
+
+        // Narrow track width still fits 100% without overflowing.
+        let narrow = 96.0;
+        let (wn, xn, ln) = progress_layout(1.0, narrow);
+        assert_eq!(ln, "100%");
+        assert!(wn >= 4.0 && xn + brush_w(&ln, 17.0) <= narrow + 0.5, "narrow overflow: wn={wn}, xn={xn}");
+        let _ = progress_track(1.0, 12.0, 2.0);
+        let _ = progress_track(f64::NAN, f32::NAN, 0.0);
+    }
+
+    #[test]
+    fn detail_wrapping_clamps_three_lines_breaks_unbreakables_and_filters_blanks() {
+        let w = 254.0;
+        let ts = caption();
+
+        // Demo detail strings fit cleanly without truncation.
+        let (setup_lines, setup_cut) = wrap_detail_lines("Step 2 of 3: get the model.", w, ts, MAX_DETAIL_LINES);
+        assert!(!setup_cut && setup_lines == vec!["Step 2 of 3: get the model."]);
+
+        let (hard_lines, hard_cut) = wrap_detail_lines("Iris 0.9.0 fixes an issue with this copy.", w, ts, MAX_DETAIL_LINES);
+        assert!(!hard_cut && hard_lines == vec!["Iris 0.9.0 fixes an issue with this", "copy."]);
+
+        // Blank / whitespace-only status details are filtered out cleanly.
+        let mut s = sample_slip(vec![]);
+        s.problem_line = Some("   \n\t  ".into());
+        assert_eq!(s.status_detail(), None);
+        assert_eq!(s.status_title(), "Ready");
+
+        // Long unbreakable URL + path + CJK clamps to max 3 lines with guaranteed trailing ellipsis.
+        let monster = "Couldn't load model for bartholomew.fitzgerald@northwind-industries-holdings.example.com at /Users/aleksandra/Library/Application Support/Iris/models/gemma-3-4b-instruct.gguf\nSee https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved\n王秀英：无法读取本地模型缓存目录，请检查磁盘权限或释放空间后再试。";
+        let (lines, cut) = wrap_detail_lines(monster, w, ts, MAX_DETAIL_LINES);
+        assert!(cut && lines.len() == MAX_DETAIL_LINES, "expected 3 clamped lines, got {lines:?}");
+        assert!(lines.last().unwrap().ends_with('…'), "line 3 must end with ellipsis: {:?}", lines.last());
+        for line in &lines {
+            assert!(measured_w(ts, line) <= w + 0.5, "line overflowed {w}: {line:?} ({})", measured_w(ts, line));
+        }
+
+        // Pure CJK without spaces wraps cleanly inside `w`.
+        let cjk = "王秀英：无法读取本地模型缓存目录，请检查磁盘权限或释放空间后再试，如果问题持续存在请联系支持团队并附上诊断日志和完整错误详情。";
+        let (cjk_lines, cjk_cut) = wrap_detail_lines(cjk, w, ts, MAX_DETAIL_LINES);
+        assert!(cjk_lines.len() >= 2 && cjk_lines.len() <= MAX_DETAIL_LINES, "got {cjk_lines:?}");
+        if cjk_cut {
+            assert!(cjk_lines.last().unwrap().ends_with('…'));
+        }
+        for line in &cjk_lines {
+            assert!(measured_w(ts, line) <= w + 0.5, "CJK line overflowed {w}: {line:?}");
+        }
+
+        // ZWJ emoji is never bisected across wrap or truncation boundaries.
+        let zwj = "Error opening 👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻";
+        let (zwj_lines, _) = wrap_detail_lines(zwj, w, ts, MAX_DETAIL_LINES);
+        assert!(!zwj_lines.is_empty() && zwj_lines.len() <= MAX_DETAIL_LINES);
+        for line in &zwj_lines {
+            // Every partial woman/laptop/ZWJ sequence must only appear as the complete cluster.
+            let stripped = line.replace("👩🏽‍💻", "");
+            assert!(!stripped.contains('\u{200d}') && !stripped.contains('💻') && !stripped.contains('👩'), "ZWJ split in {line:?}");
+        }
+
+        // Explicit 5-line string clamps to 3 lines with ellipsis on line 3.
+        let (nl_lines, nl_cut) = wrap_detail_lines("Line 1\nLine 2\nLine 3\nLine 4\nLine 5", w, ts, MAX_DETAIL_LINES);
+        assert!(nl_cut && nl_lines == vec!["Line 1", "Line 2", "Line 3…"]);
+    }
+
+    #[test]
+    fn empty_groups_and_blank_titles_and_cut_end_behave_cleanly() {
+        // Blank update_label falls back to default "Check for Updates…" instead of vanishing.
+        let fallback_rows = rows_with_update(false, true, true, Some("   "));
+        let update_cmd = fallback_rows.iter().flatten().find(|c| c.id == "update").unwrap();
+        assert_eq!(update_cmd.title, "Check for Updates…");
+
+        // Building a slip with empty groups, blank command titles, and duplicate IDs never panics.
+        let weird = sample_slip(vec![
+            vec![],
+            vec![
+                cmd("blank1", "", &["⌘", "A"], None, Some(Icon::Tones)),
+                cmd("blank2", "   \n\t ", &[], None, None),
+            ],
+            vec![],
+            vec![
+                cmd("dup", "First command", &[], None, Some(Icon::General)),
+                cmd("dup", "Second command with emoji 👩🏽‍💻 Đặng Thị Ngọc Hân (中文模型) and very long suffix", &[], None, Some(Icon::Model)),
+            ],
+            vec![],
+        ]);
+        let _ = slip(&weird, 1000.0, 2.0);
+        let all_empty = sample_slip(vec![vec![], vec![]]);
+        let _ = slip(&all_empty, 1000.0, 2.0);
+
+        // `cut_end` preserves ZWJ clusters and avoids double ellipsis.
+        let (cut, was_cut) = cut_end("Free model memory — 👩🏽‍💻 Đặng Thị Ngọc Hân (中文模型)…", body(), 180.0);
+        assert!(was_cut && cut.ends_with('…') && !cut.ends_with("……"));
+        assert!(measured_w(body(), &cut) <= 180.5);
+    }
+
+    #[test]
+    fn note_shape_paper_and_status_band_handle_small_widths_and_extreme_tails() {
+        for edge in [TailEdge::Top, TailEdge::Bottom, TailEdge::None] {
+            for offset in [-10_000.0, -140.0, 0.0, 140.0, 10_000.0, f32::NAN, f32::INFINITY] {
+                let tail = Tail { edge, offset };
+                for (w, h) in [(0.0, 0.0), (-10.0, -5.0), (20.0, 20.0), (44.0, 40.0), (286.0, 320.0)] {
+                    let p = note_shape(w, h, tail);
+                    assert!(p.skia().is_some(), "degenerate note_shape for {edge:?} off={offset} {w}x{h}");
+                }
+                let _ = note_paper(30.0, 30.0, tail, 1.0);
+                let _ = note_grain(30.0, 30.0, tail, 1.0);
+            }
+        }
+        // Status band survives empty, overlong, and narrow inputs in both static and live modes.
+        let _ = status_band_static("", 0.0, f64::NAN, 1.0);
+        let _ = status_band_static(&"W".repeat(200), 24.0, -5.0, 1.0);
+        let _ = status_band_view("", 0.0, 1001.5, 1.0);
+        let _ = status_band_view("Something's off", 266.0, 1001.5, 1.0);
+        // Blur survives empty / zero-sigma inputs without panicking.
+        assert!(blur(&[], 0, 0, 3.0).is_empty());
+        assert_eq!(blur(&[1.0, 0.5], 2, 1, 0.0), vec![1.0, 0.5]);
+        assert_eq!(blur(&[1.0, 0.5], 2, 1, f32::NAN), vec![1.0, 0.5]);
     }
 }
 

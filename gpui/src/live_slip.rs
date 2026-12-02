@@ -34,6 +34,9 @@ pub struct Placement {
     pub size: Size<Pixels>,
     pub tail: slip::Tail,
     pub display_id: Option<DisplayId>,
+    /// Maximum window height in points (below the menu bar / above the Dock) before the slip scrolls.
+    #[cfg(not(windows))]
+    pub max_height: Option<f32>,
     #[cfg(windows)]
     pub physical_anchor: Option<PhysicalAnchor>,
 }
@@ -45,10 +48,105 @@ impl Placement {
             size: size(px(slip::WIDTH + 36.0), px(480.0)),
             tail: slip::Tail::default(),
             display_id: None,
+            #[cfg(not(windows))]
+            max_height: None,
             #[cfg(windows)]
             physical_anchor: None,
         }
     }
+}
+
+/// Pure macOS placement under a menu bar flower `anchor = [ax, ay, aw, ah]` inside the screen's
+/// usable visible frame `visible = [vx, vy, vw, vh]` (both in screen points, top-left origin).
+/// Clamps the slip paper inside `[vx + 8, vx + vw - 8]` and shifts `Tail { edge: Top, offset }`
+/// so the hand-cut tail keeps pointing straight at the menu bar flower even at screen edges, while
+/// capping height to the available vertical room below the menu bar.
+pub fn place_under_menubar(anchor: [f64; 4], visible: [f64; 4], slip_w: f32) -> Placement {
+    const SIDE_PAD: f64 = 18.0;
+    const MARGIN: f64 = 8.0;
+    const TOP_GAP: f64 = 2.0;
+    const DEFAULT_INIT_H: f32 = 480.0;
+    const MIN_HEIGHT: f32 = 160.0;
+
+    let [ax, ay, aw, ah] = anchor;
+    let [vx, vy, vw, vh] = visible;
+    let screen_cap = slip::max_width_for_screen(vw as f32);
+    let slip_w_f64 = (slip_w.min(screen_cap) as f64).max(120.0);
+    let win_w = slip_w_f64 + SIDE_PAD * 2.0;
+    let anchor_cx = ax + aw / 2.0;
+    let ideal_win_x = anchor_cx - win_w / 2.0;
+
+    // Keep the paper (`win_x + SIDE_PAD .. win_x + win_w - SIDE_PAD`) inside `[vx + MARGIN, vx + vw - MARGIN]`.
+    let min_win_x = vx + MARGIN - SIDE_PAD;
+    let max_win_x = vx + vw - MARGIN - win_w + SIDE_PAD;
+    let win_x = if max_win_x >= min_win_x {
+        ideal_win_x.clamp(min_win_x, max_win_x)
+    } else {
+        // Very narrow display: centre the paper horizontally inside the visible frame.
+        vx + (vw - win_w) / 2.0
+    };
+
+    let max_tail_off = ((slip_w_f64 / 2.0) - 22.0).max(0.0);
+    let tail_offset = (ideal_win_x - win_x).clamp(-max_tail_off, max_tail_off) as f32;
+
+    let win_y = (ay + ah + TOP_GAP).max(vy);
+    let avail_h = ((vy + vh - win_y - MARGIN) as f32)
+        .max(MIN_HEIGHT)
+        .min((vh as f32).max(MIN_HEIGHT));
+    let init_h = DEFAULT_INIT_H.min(avail_h);
+
+    Placement {
+        origin: point(px(win_x as f32), px(win_y as f32)),
+        size: size(px(win_w as f32), px(init_h)),
+        tail: slip::Tail { edge: slip::TailEdge::Top, offset: tail_offset },
+        display_id: None,
+        #[cfg(not(windows))]
+        max_height: Some(avail_h),
+        #[cfg(windows)]
+        physical_anchor: None,
+    }
+}
+
+/// Width of the slip for the app's current state (used before opening so screen clamping matches).
+pub fn current_slip_width(cx: &App) -> f32 {
+    let setup_complete = crate::live_setup::progress(cx).is_complete();
+    let ready = crate::brain::get(cx).is_some_and(|b| matches!(b.read(cx).engine, crate::brain::Engine::Ready(_)));
+    let posture = crate::update_watch::posture(cx);
+    let groups = slip::rows_with_update(
+        crate::app::shortcut_taken(),
+        setup_complete,
+        ready,
+        posture.slip_command.as_deref(),
+    );
+    let probe = Slip {
+        engine: Engine::Idle,
+        groups,
+        highlighted: None,
+        busy: vec![],
+        setup_line: None,
+        setup_garden: None,
+        update_line: posture.slip_header_line,
+        problem_line: None,
+        updating: None,
+        page: None,
+    };
+    slip::width_for(&probe)
+}
+
+/// Computes the next highlighted row ID for ↑/↓ navigation; returns `None` safely when `ids` is empty.
+fn step_highlight(ids: &[&'static str], current: Option<&'static str>, down: bool) -> Option<&'static str> {
+    if ids.is_empty() {
+        return None;
+    }
+    let at = current.and_then(|h| ids.iter().position(|i| *i == h));
+    let n = ids.len();
+    let next = match (at, down) {
+        (None, true) => 0,
+        (None, false) => n - 1,
+        (Some(i), true) => (i + 1).min(n - 1),
+        (Some(i), false) => i.saturating_sub(1),
+    };
+    Some(ids[next])
 }
 
 pub struct SlipView {
@@ -65,6 +163,15 @@ pub struct SlipView {
     pub on_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
     /// Which edge the paper's tail sits on and its offset from centre.
     pub tail: slip::Tail,
+    /// Vertical scroll state when the slip exceeds the available screen height (short/200%-zoomed screens).
+    scroll: ScrollHandle,
+    /// Last measured natural wrapper height (points) from the `fit` canvas.
+    content_h: std::rc::Rc<std::cell::Cell<f32>>,
+    /// Whether natural height exceeds the viewport cap and needs vertical scrolling.
+    needs_scroll: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Non-Windows: maximum window height in points from `Placement`.
+    #[cfg(not(windows))]
+    pub max_height: Option<f32>,
     /// Windows: physical screen anchor for bottom-up / exact placement & resizing.
     #[cfg(windows)]
     pub physical_anchor: Option<PhysicalAnchor>,
@@ -121,6 +228,11 @@ impl SlipView {
             reduce_motion: reduce_motion(),
             on_settings: None,
             tail: slip::Tail::default(),
+            scroll: ScrollHandle::new(),
+            content_h: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            needs_scroll: std::rc::Rc::new(std::cell::Cell::new(false)),
+            #[cfg(not(windows))]
+            max_height: None,
             #[cfg(windows)]
             physical_anchor: None,
             #[cfg(windows)]
@@ -150,6 +262,7 @@ impl SlipView {
                             let _ = this.update(cx, |v, cx| {
                                 if matches!(v.update, crate::updater::Phase::Answered(_, a) if a == at) {
                                     v.page = false;
+                                    v.scroll.set_offset(point(px(0.0), px(0.0)));
                                     cx.notify();
                                 }
                             });
@@ -277,11 +390,15 @@ impl SlipView {
     fn press(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         match id {
             "quit" => cx.quit(),
-            "back" => self.page = false,
+            "back" => {
+                self.page = false;
+                self.scroll.set_offset(point(px(0.0), px(0.0)));
+            }
             // Check for Updates turns the page; when an update is already known from the signed
             // feed (or already downloading), show it right away instead of making you wait again.
             "update" => {
                 self.page = true;
+                self.scroll.set_offset(point(px(0.0), px(0.0)));
                 if !self.install_phase.is_user_visible_progress() && self.known_watch_status().is_none() {
                     crate::updater::start(cx);
                 }
@@ -368,27 +485,114 @@ impl SlipView {
         cx.notify();
     }
 
+    fn effective_max_height(&self) -> Option<f32> {
+        #[cfg(windows)]
+        {
+            self.physical_anchor.map(|anchor| {
+                let avail_px = match self.tail.edge {
+                    slip::TailEdge::Bottom => (anchor.y_px - anchor.mon_top_px).max(160),
+                    slip::TailEdge::Top => (anchor.mon_bottom_px - anchor.y_px).max(160),
+                    slip::TailEdge::None => (anchor.mon_bottom_px - anchor.mon_top_px - (16.0 * anchor.scale).round() as i32).max(160),
+                };
+                (avail_px as f32 / anchor.scale).max(160.0)
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            self.max_height
+        }
+    }
+
+    fn scroll_by(&self, dy: f32) {
+        let Some(cap_h) = self.effective_max_height() else { return };
+        let travel = (self.content_h.get() - cap_h).max(0.0);
+        if travel <= 0.0 {
+            return;
+        }
+        let cur = -f32::from(self.scroll.offset().y);
+        let next = (cur + dy).clamp(0.0, travel);
+        self.scroll.set_offset(point(px(0.0), px(-next)));
+    }
+
+    fn scroll_row_into_view(&self, idx: usize, total: usize) {
+        if !self.needs_scroll.get() {
+            return;
+        }
+        let Some(cap_h) = self.effective_max_height() else { return };
+        let travel = (self.content_h.get() - cap_h).max(0.0);
+        if travel <= 0.0 || total == 0 {
+            return;
+        }
+        let cur = -f32::from(self.scroll.offset().y);
+        let next = if idx == 0 {
+            0.0
+        } else if idx + 1 >= total {
+            travel
+        } else {
+            let row_top = 120.0 + idx as f32 * 36.0;
+            let row_bot = row_top + 48.0;
+            if row_bot > cur + cap_h {
+                (row_bot - cap_h).min(travel)
+            } else if row_top < cur {
+                row_top.max(0.0)
+            } else {
+                cur
+            }
+        };
+        self.scroll.set_offset(point(px(0.0), px(-next)));
+    }
+
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let cmd = if crate::keys::is_mac() { k.modifiers.platform } else { k.modifiers.control };
-        let ids: Vec<&'static str> = slip::rows(crate::app::shortcut_taken(), self.setup_complete, self.engine == Engine::Ready)
-            .into_iter().flatten().map(|c| c.id).filter(|id| !self.busy.contains(id)).collect();
+        let ids: Vec<&'static str> = slip::rows_with_update(
+            crate::app::shortcut_taken(),
+            self.setup_complete,
+            self.engine == Engine::Ready,
+            self.update_posture.slip_command.as_deref(),
+        )
+        .into_iter()
+        .flatten()
+        .map(|c| c.id)
+        .filter(|id| !self.busy.contains(id))
+        .collect();
         match k.key.as_str() {
-            "escape" if self.page => self.page = false,
+            "escape" if self.page => {
+                self.page = false;
+                self.scroll.set_offset(point(px(0.0), px(0.0)));
+            }
             "escape" => window.remove_window(),
             "down" | "up" if !self.page => {
-                let at = self.highlighted.and_then(|h| ids.iter().position(|i| *i == h));
-                let n = ids.len();
-                let next = match (at, k.key == "down") {
-                    (None, true) => 0,
-                    (None, false) => n - 1,
-                    (Some(i), true) => (i + 1).min(n - 1),
-                    (Some(i), false) => i.saturating_sub(1),
-                };
-                self.highlighted = Some(ids[next]);
+                let down = k.key == "down";
+                let next = step_highlight(&ids, self.highlighted, down);
+                self.highlighted = next;
+                if let Some(id) = next
+                    && let Some(idx) = ids.iter().position(|i| *i == id)
+                {
+                    self.scroll_row_into_view(idx, ids.len());
+                } else if self.needs_scroll.get() {
+                    self.scroll_by(if down { 36.0 } else { -36.0 });
+                }
+            }
+            "down" | "up" if self.page => {
+                if self.needs_scroll.get() {
+                    self.scroll_by(if k.key == "down" { 36.0 } else { -36.0 });
+                } else {
+                    return;
+                }
+            }
+            "enter" | "space" if self.page => {
+                let page = update_page(&self.update, &self.watch_verdict, &self.install_phase);
+                if crate::page::has_action_button(&page) {
+                    self.press("page-action", window, cx);
+                } else {
+                    return;
+                }
             }
             "enter" | "space" if !self.page => {
-                if let Some(id) = self.highlighted {
+                if let Some(id) = self.highlighted
+                    && ids.contains(&id)
+                {
                     self.press(id, window, cx);
                 }
             }
@@ -420,7 +624,19 @@ impl Render for SlipView {
             let e = entity.clone();
             move |id: &'static str| -> Box<dyn Fn(&bool, &mut Window, &mut App)> {
                 let e = e.clone();
-                Box::new(move |inside, _, cx| if *inside { e.update(cx, |v, cx| { v.highlighted = Some(id); cx.notify() }) })
+                Box::new(move |inside, _, cx| {
+                    e.update(cx, |v, cx| {
+                        if *inside {
+                            if v.highlighted != Some(id) {
+                                v.highlighted = Some(id);
+                                cx.notify();
+                            }
+                        } else if v.highlighted == Some(id) {
+                            v.highlighted = None;
+                            cx.notify();
+                        }
+                    });
+                })
             }
         };
         let press = {
@@ -467,7 +683,11 @@ impl Render for SlipView {
         let physical_anchor = self.physical_anchor;
         #[cfg(windows)]
         let last_applied_px = self.last_applied_px.clone();
-        // The window fits the slip: measure it and resize.
+        let max_h = self.effective_max_height();
+        let content_h_cell = self.content_h.clone();
+        let needs_scroll_cell = self.needs_scroll.clone();
+        // The window fits the slip: measure it and resize, capping height to the available
+        // viewport so short/200%-zoomed screens scroll instead of clipping Quit / Update.
         let fit = canvas(|_, _, _| (), move |b, _, window, cx| {
             if trace {
                 eprintln!("frame cpu_ms={:.3}", began.elapsed().as_secs_f64() * 1000.0);
@@ -478,10 +698,20 @@ impl Render for SlipView {
                 // Keep one steady window height across the short opening spring so DirectX
                 // doesn't reallocate the swapchain every frame, then snap to exact height.
                 let want_w = slip_w + 36.0;
-                let want_h = if (k - 1.0).abs() > 0.002 {
+                let natural_h = if (k - 1.0).abs() > 0.002 {
                     ((f32::from(b.size.height) - pad_v) / k + pad_v).ceil() + 4.0
                 } else {
                     f32::from(b.size.height).ceil()
+                };
+                content_h_cell.set(natural_h);
+                let now_scroll = max_h.is_some_and(|cap| natural_h > cap + 0.5);
+                if needs_scroll_cell.get() != now_scroll {
+                    needs_scroll_cell.set(now_scroll);
+                    window.refresh();
+                }
+                let want_h = match max_h {
+                    Some(cap) => natural_h.min(cap).ceil(),
+                    None => natural_h,
                 };
                 let sf = window.scale_factor();
                 let key = ((want_w * sf).round() as i32, (want_h * sf).round() as i32);
@@ -501,29 +731,105 @@ impl Render for SlipView {
             }
             #[cfg(not(windows))]
             let _ = cx;
-            let want = size(b.size.width, b.size.height);
+            let natural_h = f32::from(b.size.height);
+            content_h_cell.set(natural_h);
+            let now_scroll = max_h.is_some_and(|cap| natural_h > cap + 0.5);
+            if needs_scroll_cell.get() != now_scroll {
+                needs_scroll_cell.set(now_scroll);
+                window.refresh();
+            }
+            let clamped_h = match max_h {
+                Some(cap) => natural_h.min(cap),
+                None => natural_h,
+            };
+            let want = size(b.size.width, px(clamped_h));
             if (window.bounds().size.height - want.height).abs() > px(0.5)
                 || (window.bounds().size.width - want.width).abs() > px(0.5)
             {
                 window.resize(want);
             }
         }).absolute().top_0().left_0().size_full();
-        // The window's root fills the window; when bottom-tailed (above a Windows taskbar),
-        // align to the bottom so the slip sits glued to the taskbar from frame 1 without jumping.
-        let mut root = div().size_full().track_focus(&self.focus)
+        // Room round the paper for its shadow (none on the tail's edge so the window never
+        // steals clicks from the menu bar or taskbar). `.flex_none()` keeps flexbox from ever
+        // compressing the slip when the window resizes.
+        let content = div()
+            .relative()
+            .flex_none()
+            .pl(px(18.0))
+            .pr(px(18.0))
+            .pt(px(pad_t))
+            .pb(px(pad_b))
+            .child(body)
+            .child(fit);
+        // The window's root fills the window; when bottom-tailed (above a Windows taskbar) and not
+        // scrolling, align to the bottom so the slip sits glued to the taskbar from frame 1.
+        let scrolls = self.needs_scroll.get() && max_h.is_some();
+        let mut root = div().relative().size_full().track_focus(&self.focus)
             // The slip's keys are its own: handled once (see the panel's).
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
                 v.key(e, window, cx);
                 cx.stop_propagation();
             }));
-        if tail.edge == slip::TailEdge::Bottom {
-            root = root.flex().flex_col().justify_end();
+        if scrolls {
+            let cap_h = max_h.unwrap_or(480.0);
+            let total_h = self.content_h.get().max(cap_h);
+            let scroll_box = div()
+                .id("slip-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(content);
+            root = root.child(scroll_box);
+            if let Some(bar) = slip_scrollbar(slip_w, cap_h, total_h, pad_t, &self.scroll) {
+                root = root.child(bar);
+            }
+        } else {
+            if tail.edge == slip::TailEdge::Bottom {
+                root = root.flex().flex_col().justify_end();
+            }
+            root = root.child(content);
         }
-        // Room round the paper for its shadow (none on the tail's edge so the window never
-        // steals clicks from the menu bar or taskbar). `.flex_none()` keeps flexbox from ever
-        // compressing the slip when the window resizes.
-        root.child(div().relative().flex_none().pl(px(18.0)).pr(px(18.0)).pt(px(pad_t)).pb(px(pad_b)).child(body).child(fit))
+        root
     }
+}
+
+/// Subtle Iris pen scrollbar shown along the paper's right margin only when a tall slip exceeds
+/// the available screen height (short or 200%-zoomed displays).
+fn slip_scrollbar(slip_w: f32, cap_h: f32, total_h: f32, pad_t: f32, scroll: &ScrollHandle) -> Option<AnyElement> {
+    if total_h <= cap_h + 0.5 {
+        return None;
+    }
+    let top_y = pad_t + 18.0;
+    let room = (cap_h - top_y - 14.0).max(40.0);
+    let travel = (total_h - cap_h).max(1.0);
+    let scrolled = (-f32::from(scroll.offset().y)).clamp(0.0, travel);
+    let thumb_h = (room * (cap_h / total_h)).max(24.0).min(room);
+    let thumb_y = (scrolled / travel) * (room - thumb_h);
+    let track = crate::parts::drawn(
+        6.0,
+        room,
+        crate::pen::hand_line_vertical(53, 0.4, 3.0, 0.0, room),
+        Some(1.0),
+        crate::riso::over(crate::riso::hue::I12, 0.25, crate::riso::ink::PAPER),
+    );
+    let thumb = crate::parts::drawn(
+        6.0,
+        thumb_h,
+        crate::pen::hand_line_vertical(57, 0.45, 3.0, 0.0, thumb_h),
+        Some(2.6),
+        crate::riso::over(crate::riso::hue::I12, 0.58, crate::riso::ink::PAPER),
+    );
+    Some(
+        div()
+            .absolute()
+            .left(px(18.0 + slip_w - 8.0))
+            .top(px(top_y))
+            .w(px(6.0))
+            .h(px(room))
+            .child(crate::parts::at(track, 0.0, 0.0))
+            .child(crate::parts::at(thumb, 0.0, thumb_y))
+            .into_any_element(),
+    )
 }
 
 #[cfg(windows)]
@@ -683,6 +989,10 @@ pub fn open_placed(
             let mut v = SlipView::new(cx);
             v.on_settings = on_settings;
             v.tail = placement.tail;
+            #[cfg(not(windows))]
+            {
+                v.max_height = placement.max_height;
+            }
             #[cfg(windows)]
             {
                 v.physical_anchor = placement.physical_anchor;
@@ -837,5 +1147,99 @@ fn update_page(
             warning: false,
         },
         Phase::Answered(status, _) => page_for_status(status),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{place_under_menubar, slip, step_highlight};
+
+    #[test]
+    fn place_under_menubar_center_stays_centered_with_zero_tail_offset() {
+        let anchor = [708.0, 0.0, 24.0, 24.0]; // centre x = 720
+        let visible = [0.0, 25.0, 1440.0, 875.0];
+        let p = place_under_menubar(anchor, visible, slip::WIDTH);
+        let win_x = f32::from(p.origin.x);
+        let win_y = f32::from(p.origin.y);
+        let win_w = f32::from(p.size.width);
+        let paper_cx = win_x + win_w / 2.0;
+        assert!((paper_cx - 720.0).abs() < 0.1, "expected paper centred at 720, got {paper_cx}");
+        assert_eq!(win_y, 26.0);
+        assert_eq!(p.tail.edge, slip::TailEdge::Top);
+        assert!(p.tail.offset.abs() < 0.01, "expected 0 tail offset, got {}", p.tail.offset);
+        assert_eq!(f32::from(p.size.height), 480.0);
+    }
+
+    #[test]
+    fn place_under_menubar_right_edge_near_clock_clamps_and_shifts_tail() {
+        let visible = [0.0, 25.0, 1440.0, 875.0];
+        // Flower beside the macOS clock: centre x = 1380.
+        let p = place_under_menubar([1368.0, 0.0, 24.0, 24.0], visible, slip::WIDTH);
+        let paper_left = f32::from(p.origin.x) + 18.0;
+        let paper_right = paper_left + slip::WIDTH;
+        assert!(paper_right <= 1440.0 - 8.0 + 0.01, "paper_right {paper_right} overflowed right margin");
+        assert!(paper_left >= 8.0 - 0.01);
+        assert_eq!(p.tail.edge, slip::TailEdge::Top);
+        let tail_screen_x = paper_left + slip::WIDTH / 2.0 + p.tail.offset;
+        assert!((tail_screen_x - 1380.0).abs() < 0.5, "tail tip {tail_screen_x} missed flower 1380");
+
+        // Extreme right corner: tail offset stays safely inside the top edge (`slip_w / 2 - 22`).
+        let p_ext = place_under_menubar([1416.0, 0.0, 24.0, 24.0], visible, slip::WIDTH);
+        let max_off = slip::WIDTH / 2.0 - 22.0;
+        assert!(p_ext.tail.offset > 0.0 && p_ext.tail.offset <= max_off + 0.01);
+    }
+
+    #[test]
+    fn place_under_menubar_left_edge_and_negative_secondary_display() {
+        let visible = [0.0, 25.0, 1440.0, 875.0];
+        let p = place_under_menubar([12.0, 0.0, 24.0, 24.0], visible, slip::WIDTH);
+        let paper_left = f32::from(p.origin.x) + 18.0;
+        assert!((paper_left - 8.0).abs() < 0.01, "expected paper_left at 8, got {paper_left}");
+        assert_eq!(p.tail.edge, slip::TailEdge::Top);
+        assert!(p.tail.offset < 0.0, "left-clamped tail should shift left, got {}", p.tail.offset);
+
+        // Secondary display to the left of primary (negative X).
+        let left_disp = [-1440.0, 25.0, 1440.0, 875.0];
+        let p2 = place_under_menubar([-50.0, 0.0, 24.0, 24.0], left_disp, slip::WIDTH);
+        let paper_right = f32::from(p2.origin.x) + 18.0 + slip::WIDTH;
+        assert!(paper_right <= -8.0 + 0.01, "secondary right edge overflow: {paper_right}");
+        assert!(p2.tail.offset > 0.0);
+    }
+
+    #[test]
+    fn place_under_menubar_narrow_and_short_200pct_display() {
+        // 200%-zoomed narrow & short screen: 290x340 usable area below a 25pt menu bar.
+        let visible = [0.0, 25.0, 290.0, 340.0];
+        let p = place_under_menubar([250.0, 0.0, 24.0, 24.0], visible, slip::WIDTH);
+        let paper_left = f32::from(p.origin.x) + 18.0;
+        let paper_w = f32::from(p.size.width) - 36.0;
+        let paper_right = paper_left + paper_w;
+        assert!(paper_w <= 290.0 - 16.0 + 0.01, "expected clamped paper width, got {paper_w}");
+        assert!(paper_left >= 8.0 - 0.01 && paper_right <= 290.0 - 8.0 + 0.01, "narrow display paper [{paper_left}, {paper_right}]");
+        let win_h = f32::from(p.size.height);
+        let win_y = f32::from(p.origin.y);
+        assert!(win_y + win_h <= 25.0 + 340.0 + 0.01, "short display bottom {} exceeded 365", win_y + win_h);
+        #[cfg(not(windows))]
+        assert_eq!(p.max_height, Some(331.0));
+    }
+
+    #[test]
+    fn step_highlight_empty_ids_never_panics_and_navigates_cleanly() {
+        // Empty ids (e.g. all rows busy) must never panic on `n - 1`.
+        assert_eq!(step_highlight(&[], None, true), None);
+        assert_eq!(step_highlight(&[], None, false), None);
+        assert_eq!(step_highlight(&[], Some("check"), true), None);
+        assert_eq!(step_highlight(&[], Some("check"), false), None);
+
+        let ids = ["check", "quick", "quit"];
+        assert_eq!(step_highlight(&ids, None, true), Some("check"));
+        assert_eq!(step_highlight(&ids, None, false), Some("quit"));
+        assert_eq!(step_highlight(&ids, Some("check"), true), Some("quick"));
+        assert_eq!(step_highlight(&ids, Some("quit"), true), Some("quit"));
+        assert_eq!(step_highlight(&ids, Some("quick"), false), Some("check"));
+        assert_eq!(step_highlight(&ids, Some("check"), false), Some("check"));
+        // Stale highlighted id (row became busy) resets cleanly.
+        assert_eq!(step_highlight(&ids, Some("model"), true), Some("check"));
+        assert_eq!(step_highlight(&ids, Some("model"), false), Some("quit"));
     }
 }

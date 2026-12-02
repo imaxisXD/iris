@@ -803,10 +803,12 @@ impl OpeningView {
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
         let grown = (h - opening::SCENE.1).max(0.0);
         let (ox, oy) = crate::window_origin(window).unwrap_or((f32::from(b.origin.x) as f64, f32::from(b.origin.y) as f64));
-        let [_, vy, _, vh] = crate::visible_frame_at(ox + w as f64 / 2.0, oy + h as f64 / 2.0);
-        let (oy, vy, vh) = (oy as f32, vy as f32, vh as f32);
+        let [_, vy, vw, vh] = crate::visible_frame_at(ox + w as f64 / 2.0, oy + h as f64 / 2.0);
+        let (oy, vy, vw, vh) = (oy as f32, vy as f32, vw as f32, vh as f32);
         let below = opening::below();
         let sy = self.shift.1;
+        crate::panel::set_width(crate::panel::width_for_screen(vw));
+        crate::opening::set_show_flower(vw >= 740.0);
         crate::panel::set_max_body(crate::panel::max_body(vh));
         opening::set_room(opening::Room {
             above: if below { 0.0 } else { grown },

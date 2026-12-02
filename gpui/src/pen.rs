@@ -207,16 +207,87 @@ pub fn hand_tick(w: f32, h: f32) -> Pen {
     p
 }
 
+/// Which way a hand-drawn margin arrow (`HandArrow`) curls from its note to the thing it marks.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrowCurl {
+    /// Note on the left, arches gently over and points right at the target.
+    Right,
+    /// Note on the right, arches gently over and points left at the target.
+    Left,
+    /// Note above-left, curls over and points down at a target below.
+    DownRight,
+    /// Note above-right, curls over and points down at a target below.
+    DownLeft,
+    /// Note below-left, sweeps out and curls up-right toward a target above.
+    UpRight,
+    /// Note below-right, sweeps out and curls up-left toward a target above.
+    UpLeft,
+}
+
+/// One hand-drawn quadratic-bezier arrow from `start` through `ctrl` to `tip`, with two barbs
+/// aligned directly to the curve's arrival tangent at `tip` so the head never twists or collapses
+/// onto the shaft at any aspect ratio or direction.
+pub fn hand_arrow_between(start: [f32; 2], ctrl: [f32; 2], tip: [f32; 2]) -> Pen {
+    let mut p = Pen::new();
+    p.m(start[0], start[1]);
+    p.q(ctrl[0], ctrl[1], tip[0], tip[1]);
+
+    // Arrival tangent of Q(start, ctrl, tip) at t = 1 is proportional to (tip - ctrl).
+    let (dx, dy) = if (tip[0] - ctrl[0]).hypot(tip[1] - ctrl[1]) > 1e-3 {
+        (tip[0] - ctrl[0], tip[1] - ctrl[1])
+    } else {
+        (tip[0] - start[0], tip[1] - start[1])
+    };
+    let len = dx.hypot(dy).max(1e-4);
+    let (ux, uy) = (dx / len, dy / len);
+
+    // Proportional barb length with a slight hand-drawn asymmetry around -u (33° and 35°).
+    let span = (tip[0] - start[0]).hypot(tip[1] - start[1]);
+    let barb = (span * 0.30).clamp(5.0, 7.6);
+    let barb_at = |rad: f32, scale: f32| -> [f32; 2] {
+        let (s, c) = rad.sin_cos();
+        let bx = (-ux) * c - (-uy) * s;
+        let by = (-ux) * s + (-uy) * c;
+        [tip[0] + bx * barb * scale, tip[1] + by * barb * scale]
+    };
+    let left = barb_at(33.0f32.to_radians(), 1.0);
+    let right = barb_at(-35.0f32.to_radians(), 0.94);
+
+    p.m(left[0], left[1]);
+    p.l(tip[0], tip[1]);
+    p.l(right[0], right[1]);
+    p
+}
+
+/// `HandArrow`: a single authoritative curved pen arrow with tangent-aligned barbs inside `0..w × 0..h`.
+pub fn hand_arrow(curl: ArrowCurl, w: f32, h: f32) -> Pen {
+    let mx = |q: [f32; 2]| [w - q[0], q[1]];
+    match curl {
+        ArrowCurl::Right => {
+            hand_arrow_between([1.5, h * 0.68], [w * 0.46, h * 0.14], [w - 2.0, h * 0.56])
+        }
+        ArrowCurl::Left => {
+            hand_arrow_between(mx([1.5, h * 0.68]), mx([w * 0.46, h * 0.14]), mx([w - 2.0, h * 0.56]))
+        }
+        ArrowCurl::DownRight => {
+            hand_arrow_between([1.5, 3.0], [w - 1.5, 2.0], [w - 4.0, h - 2.0])
+        }
+        ArrowCurl::DownLeft => {
+            hand_arrow_between(mx([1.5, 3.0]), mx([w - 1.5, 2.0]), mx([w - 4.0, h - 2.0]))
+        }
+        ArrowCurl::UpRight => {
+            hand_arrow_between([1.5, h - 3.0], [w * 0.68, h - 2.0], [w - 4.0, 2.0])
+        }
+        ArrowCurl::UpLeft => {
+            hand_arrow_between(mx([1.5, h - 3.0]), mx([w * 0.68, h - 2.0]), mx([w - 4.0, 2.0]))
+        }
+    }
+}
+
 /// `HandArrow(curl: .down)`: curls over and points down, at a button below the note.
 pub fn hand_arrow_down(w: f32, h: f32) -> Pen {
-    let mut p = Pen::new();
-    let (a, b) = ([0.0, 3.0], [w - 3.0, h]);
-    p.m(a[0], a[1]);
-    p.q(w, 0.0, b[0], b[1]);
-    p.m(b[0] - 5.0, b[1] - 7.0);
-    p.l(b[0], b[1]);
-    p.l(b[0] + 5.0, b[1] - 6.0);
-    p
+    hand_arrow(ArrowCurl::DownRight, w, h)
 }
 
 /// `HandEllipse`: an editor's pen loop that overshoots its start.
@@ -385,4 +456,63 @@ pub fn pen_stroke(points: &[[f32; 2]], w: f32, h: f32, width: f32, start_taper: 
     let mut all = left;
     all.extend(right.into_iter().rev());
     Pen::poly(&all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hand_arrow_barbs_align_to_arrival_tangent_across_all_curls_and_sizes() {
+        let curls = [
+            ArrowCurl::Right,
+            ArrowCurl::Left,
+            ArrowCurl::DownRight,
+            ArrowCurl::DownLeft,
+            ArrowCurl::UpRight,
+            ArrowCurl::UpLeft,
+        ];
+        let sizes = [(20.0, 13.0), (24.0, 14.0), (22.0, 16.0), (26.0, 24.0), (34.0, 18.0)];
+        for curl in curls {
+            for (w, h) in sizes {
+                let p = hand_arrow(curl, w, h);
+                assert_eq!(p.0.len(), 5, "expected M, Q, M, L, L for {curl:?} {w}x{h}");
+                let (ctrl, tip) = match p.0[1] {
+                    Cmd::Q(c, t) => (c, t),
+                    other => panic!("expected Q shaft, got {other:?}"),
+                };
+                let (b1, tip2, b2) = match (p.0[2], p.0[3], p.0[4]) {
+                    (Cmd::M(a), Cmd::L(b), Cmd::L(c)) => (a, b, c),
+                    other => panic!("expected M/L/L barbs, got {other:?}"),
+                };
+                assert_eq!(tip, tip2, "arrowhead apex must meet shaft tip exactly for {curl:?}");
+
+                // Unit arrival tangent u = normalize(tip - ctrl).
+                let tx = tip[0] - ctrl[0];
+                let ty = tip[1] - ctrl[1];
+                let tlen = tx.hypot(ty);
+                assert!(tlen > 1.0, "degenerate arrival tangent for {curl:?} {w}x{h}");
+                let (ux, uy) = (tx / tlen, ty / tlen);
+
+                // Each barb vector from tip back along -u must form 28°..38° with -u (opposite sides).
+                let v1 = [b1[0] - tip[0], b1[1] - tip[1]];
+                let v2 = [b2[0] - tip[0], b2[1] - tip[1]];
+                let l1 = v1[0].hypot(v1[1]);
+                let l2 = v2[0].hypot(v2[1]);
+                assert!((4.5..=8.0).contains(&l1) && (4.5..=8.0).contains(&l2), "barb length out of bounds: {l1}, {l2}");
+
+                let cos1 = (v1[0] * -ux + v1[1] * -uy) / l1;
+                let cos2 = (v2[0] * -ux + v2[1] * -uy) / l2;
+                let deg1 = cos1.clamp(-1.0, 1.0).acos().to_degrees();
+                let deg2 = cos2.clamp(-1.0, 1.0).acos().to_degrees();
+                assert!((29.0..=38.0).contains(&deg1), "{curl:?} {w}x{h}: barb1 angle {deg1:.1}° off -tangent");
+                assert!((29.0..=38.0).contains(&deg2), "{curl:?} {w}x{h}: barb2 angle {deg2:.1}° off -tangent");
+
+                // Barbs must sit on opposite sides of the arrival tangent (opposite cross product sign).
+                let cross1 = ux * v1[1] - uy * v1[0];
+                let cross2 = ux * v2[1] - uy * v2[0];
+                assert!(cross1 * cross2 < 0.0, "{curl:?} {w}x{h}: barbs on same side of shaft!");
+            }
+        }
+    }
 }

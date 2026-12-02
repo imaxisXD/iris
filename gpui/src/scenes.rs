@@ -140,10 +140,16 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let scroll = gpui::ScrollHandle::new();
             crate::setup::live_window(&state, viewport, crate::setup::GARDEN_T + at, scale, &scroll).into_any_element()
         }
-        // Scrubbable Interface Craft Storyboard frame at any moment `--at <seconds>` (`--scene setup-story-0-hello --at 0.25`).
+        // Scrubbable Interface Craft Storyboard frame at any moment `--at <seconds>`
+        // (`--scene setup-story-0-hello --at 0.25`, `setup-story-1-allow-grant`, `setup-story-0-hello-hover`).
         _ if name.starts_with("setup-story-") => {
             let id = &name["setup-story-".len()..];
-            let mut state = crate::setup::states().into_iter().find(|s| s.id == id)?;
+            let base_id = match id {
+                "1-allow-grant" => "1-allow",
+                "0-hello-hover" => "0-hello",
+                other => other,
+            };
+            let mut state = crate::setup::states().into_iter().find(|s| s.id == base_id)?;
             state.live = Some(crate::setup::storyboard_scrub_live(id, at));
             let viewport = crate::settings::asked_size().unwrap_or((crate::setup::WIDTH, crate::settings::TITLE_BAR + crate::setup::HEIGHT));
             let scroll = gpui::ScrollHandle::new();
@@ -328,6 +334,11 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             }
             crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
         }
+        // Dev-only `/break-ui` panel & slip worst-case scenes (`panel-break-*`, `slip-break-*`).
+        #[cfg(feature = "tooling")]
+        _ if name.starts_with("panel-break-") => crate::panel_break::scene(&name["panel-break-".len()..], scale)?,
+        #[cfg(feature = "tooling")]
+        _ if name.starts_with("slip-break-") => crate::slip_break::scene(&name["slip-break-".len()..], scale)?,
         // Each first-time setup state whole (`setup-1-allow`, …), as tall as `--size` asks.
         _ if name.starts_with("setup-") => crate::setup::scene(&name["setup-".len()..], scale)?.into_any_element(),
         _ => return None,

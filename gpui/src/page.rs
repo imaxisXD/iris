@@ -5,8 +5,9 @@
 //! The letter's scene leans its letter and sways its flower, so it's printed whole as one
 //! picture (GPUI can't turn a box); the Rune copy's drawing, composed on the CPU.
 
-use gpui::{Div, ParentElement, Styled, div};
+use gpui::{AnyElement, Div, ElementId, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, div};
 use tiny_skia::Transform;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::garden;
 use crate::letters;
@@ -71,9 +72,9 @@ pub fn pen_arrow_right(w: f32, h: f32, weight: f32, seed: i64, scale: f32) -> Di
 /// `BackButton`: a pen arrow, "back" in brush and the esc key, on one centre line.
 fn back_button(scale: f32) -> Div {
     let back_h = line_box(24.0, BRUSH_LINE);
-    // The esc key at 85%: laid out smaller, as GPUI can't scale a box.
+    // The esc key at 85% of the current zoom: laid out smaller, as GPUI can't scale a box.
     let esc_label = crate::keys::key("esc");
-    let esc = with_zoom(0.85, || keycap(&esc_label, scale));
+    let esc = with_zoom(zoom() * 0.85, || keycap(&esc_label, scale));
     div().flex().flex_row().gap(z(6.0)).items_center().pl(z(6.0)).pr(z(2.0)).py(z(2.0))
         .child(pen_arrow(30.0, 16.0, 2.6, 3, scale))
         .child(div().relative().top(z(-3.0)).h(z(back_h)).child(t("back", brush(24.0), hue::I12)))
@@ -88,9 +89,220 @@ pub fn header(scale: f32) -> Div {
         .child(logo)
 }
 
-/// Text that wraps in `w` points.
+/// True when `g` is a CJK/ideographic grapheme that can wrap without surrounding spaces.
+fn is_cjk_grapheme(g: &str) -> bool {
+    let Some(c) = g.chars().next() else { return false };
+    let cp = c as u32;
+    (0x3040..=0x30FF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0x4E00..=0x9FFF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0x20000..=0x2FA1F).contains(&cp)
+}
+
+fn is_ws_grapheme(g: &str) -> bool {
+    !g.is_empty() && g.chars().all(char::is_whitespace)
+}
+
+fn measure_text(ts: Ts, s: &str) -> f32 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    if !ts.mono && ts.family == "Caveat Brush" {
+        brush_w(s, ts.size)
+    } else {
+        measured_w(ts, s)
+    }
+}
+
+fn truncate_line_with_ellipsis(line: &str, ts: Ts, max_w: f32) -> String {
+    let trimmed = line.trim_end().trim_end_matches('…').trim_end();
+    let cand = format!("{trimmed}…");
+    if measure_text(ts, &cand) <= max_w + 0.5 {
+        return cand;
+    }
+    let gs: Vec<&str> = trimmed.graphemes(true).collect();
+    for n in (1..gs.len()).rev() {
+        let prefix: String = gs[..n].concat();
+        let c = format!("{}…", prefix.trim_end());
+        if measure_text(ts, &c) <= max_w + 0.5 {
+            return c;
+        }
+    }
+    "…".to_string()
+}
+
+/// Wraps `s` into lines fitting `max_w` points in `ts` on grapheme boundaries so CJK, RTL Arabic,
+/// ZWJ emoji, and unbreakable URLs/paths wrap cleanly. When `max_lines` is set and text remains
+/// past the limit, clamps to `max_lines` with a guaranteed trailing `…` and `truncated = true`.
+pub(crate) fn wrap_text(s: &str, ts: Ts, max_w: f32, max_lines: Option<usize>) -> (Vec<String>, bool) {
+    let max_w = max_w.max(16.0);
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return (vec![], false);
+    }
+    let limit = max_lines.unwrap_or(usize::MAX);
+    if limit == 0 {
+        return (vec![], true);
+    }
+    let mut gs: Vec<&str> = Vec::new();
+    for g in trimmed.graphemes(true) {
+        if g == "\r\n" || g == "\r" || g == "\n" {
+            gs.push("\n");
+        } else if g == "\t" {
+            gs.push(" ");
+        } else {
+            gs.push(g);
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut truncated = false;
+
+    while start < gs.len() {
+        while start < gs.len() && (gs[start] == "\n" || is_ws_grapheme(gs[start])) {
+            start += 1;
+        }
+        if start >= gs.len() {
+            break;
+        }
+        if lines.len() >= limit {
+            truncated = true;
+            break;
+        }
+
+        let mut i = start;
+        let mut buf = String::new();
+        let mut last_break: Option<usize> = None;
+        let mut last_fit_end = start;
+
+        while i < gs.len() {
+            let g = gs[i];
+            if g == "\n" {
+                break;
+            }
+            let ws = is_ws_grapheme(g);
+            buf.push_str(g);
+            let check = if ws { buf.trim_end() } else { buf.as_str() };
+            if measure_text(ts, check) > max_w + 0.5 {
+                if i == start {
+                    last_fit_end = i + 1;
+                    i += 1;
+                }
+                break;
+            }
+            last_fit_end = i + 1;
+            let slash_break = g == "/" && gs.get(i + 1).copied() != Some("/");
+            let hyphen_break = g == "-"
+                && i > start
+                && !is_ws_grapheme(gs[i - 1])
+                && gs.get(i + 1).is_some_and(|n| !is_ws_grapheme(n));
+            if ws || is_cjk_grapheme(g) || slash_break || hyphen_break {
+                last_break = Some(i + 1);
+            }
+            i += 1;
+        }
+
+        let end = if i >= gs.len() || gs[i] == "\n" {
+            i
+        } else if let Some(b) = last_break.filter(|&b| b > start) {
+            b
+        } else {
+            last_fit_end.max(start + 1)
+        };
+
+        let line: String = gs[start..end].concat().trim_end().to_string();
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        start = if end < gs.len() && gs[end] == "\n" { end + 1 } else { end };
+    }
+
+    if truncated && let Some(last) = lines.last_mut() {
+        *last = truncate_line_with_ellipsis(last, ts, max_w);
+    }
+    (lines, truncated)
+}
+
+/// Text that wraps in `w` points on grapheme boundaries (handling CJK, RTL, ZWJ emoji, and
+/// unbreakable URLs/paths cleanly).
 pub fn para(s: impl Into<String>, ts: Ts, c: Rgb8, w: f32) -> Div {
-    styled(ts, c).whitespace_normal().w(z(w)).child(s.into())
+    let s = s.into();
+    let (lines, _) = wrap_text(&s, ts, w, None);
+    let mut box_ = div().flex().flex_col().w(z(w.max(16.0))).overflow_hidden();
+    for line in lines {
+        box_ = box_.child(styled(ts, c).child(line));
+    }
+    box_
+}
+
+/// Wrapped text clamped to `max_lines` with a guaranteed trailing `…` and warm-paper hover tooltip
+/// when truncated. Returns `None` for blank/whitespace-only strings.
+fn para_clamped(id: impl Into<ElementId>, s: &str, ts: Ts, c: Rgb8, w: f32, max_lines: usize) -> Option<AnyElement> {
+    let full = s.trim();
+    if full.is_empty() {
+        return None;
+    }
+    let (lines, truncated) = wrap_text(full, ts, w, Some(max_lines));
+    let mut box_ = div().flex().flex_col().w(z(w.max(16.0))).overflow_hidden();
+    for line in lines {
+        box_ = box_.child(styled(ts, c).child(line));
+    }
+    if truncated {
+        let tip = full.to_string();
+        Some(box_.id(id).tooltip(move |_, cx| tooltip_view(tip.clone(), cx)).into_any_element())
+    } else {
+        Some(box_.into_any_element())
+    }
+}
+
+/// Fits a page title inside `max_w` points: keeps normal short titles at exact `26 pt`, steps down
+/// Caveat Brush (`26 → 22 → 19 pt`) or wraps cleanly to at most 2 lines with trailing `…` if still over.
+pub(crate) fn fit_title(title: &str, max_w: f32) -> (f32, Vec<String>, bool) {
+    let clean = title.trim();
+    if clean.is_empty() {
+        return (26.0, vec![], false);
+    }
+    let max_w = max_w.max(48.0);
+    let has_nl = clean.contains('\n') || clean.contains('\r');
+    if !has_nl {
+        for size in [26.0f32, 22.0, 19.0] {
+            if brush_w(clean, size) <= max_w + 0.5 {
+                return (size, vec![clean.to_string()], false);
+            }
+        }
+    }
+    let (lines_22, trunc_22) = wrap_text(clean, brush(22.0), max_w, Some(2));
+    if !trunc_22 && !lines_22.is_empty() {
+        return (22.0, lines_22, false);
+    }
+    let (lines_19, trunc_19) = wrap_text(clean, brush(19.0), max_w, Some(2));
+    (19.0, lines_19, trunc_19)
+}
+
+/// Non-empty trimmed change entries from `p.changes`.
+fn clean_changes(lines: &[String]) -> Vec<&str> {
+    lines.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Resolves the page's action button `(title, primary)` honoring explicit `p.button` over the
+/// default `"Update & reopen"` when changes are present.
+fn page_button_spec(p: &Page, has_changes: bool) -> Option<(&'static str, bool)> {
+    let title = if has_changes {
+        p.button.unwrap_or("Update & reopen")
+    } else {
+        p.button?
+    };
+    let primary = title != "Try again" && title != "Cancel";
+    Some((title, primary))
+}
+
+/// True when `p` renders a visible action button (`"page-action"`).
+pub fn has_action_button(p: &Page) -> bool {
+    let has_changes = !clean_changes(&p.changes).is_empty();
+    page_button_spec(p, has_changes).is_some()
 }
 
 /// What a press on the page's button does (`"page-action"`), when the slip is live.
@@ -104,24 +316,69 @@ pub fn view_live(p: &Page, press: Press, scale: f32) -> Div {
     view_live_w(p, press, crate::slip::WIDTH, scale)
 }
 
+/// How many lines the page's lead may take beside the letter before it ends in `…`: every message
+/// Iris writes there (the longest, a 120-character failure, wraps to 10 in the 130 pt column) shows
+/// whole; only a runaway one is cut.
+pub(crate) const LEAD_MAX_LINES: usize = 12;
+
+/// How far a title may run past the text column beside the letter: across the 8 pt gap and the
+/// sliver of clear paper before the envelope's ink, never onto it. "Iris 0.9.0 is out",
+/// "Update needed" and "Couldn't check" keep their 26 pt there.
+pub(crate) const TITLE_SPILL: f32 = 10.0;
+
+/// The width a page title may take. The letter art sits at the bottom of the row; once the lead
+/// below the title is as tall as the art (6 pt gap + its lines ≥ the art's 76 pt), the art is
+/// wholly below the title and the title may run the slip's full inner width, as it always did.
+/// Otherwise it stops `TITLE_SPILL` past the text column, short of the art.
+pub(crate) fn title_room(text_col_w: f32, inner: f32, lead_lines: usize) -> f32 {
+    if 6.0 + lead_lines as f32 * body().line >= SIZE.1 { inner } else { text_col_w + TITLE_SPILL }
+}
+
 pub fn view_live_w(p: &Page, press: Press, slip_w: f32, scale: f32) -> Div {
-    use gpui::{InteractiveElement, IntoElement, StatefulInteractiveElement};
-    let inner = slip_w - 32.0;
+    let inner = (slip_w - 32.0).max(160.0);
     let art_w = 116.0;
-    let words = div().flex().flex_col().gap(z(6.0)).w(z(inner - art_w - 8.0))
-        .child(t(p.title.clone(), brush(26.0), if p.warning { hue::RED_TEXT } else { hue::I12 }))
-        .child(para(p.lead.clone(), body(), hue::I11, inner - art_w - 8.0));
+    let text_col_w = (inner - art_w - 8.0).max(80.0);
+    let title_color = if p.warning { hue::RED_TEXT } else { hue::I12 };
+    let mut words = div().flex().flex_col().flex_none().gap(z(6.0)).w(z(text_col_w));
+    let lead_lines = if p.lead.trim().is_empty() { 0 } else { wrap_text(p.lead.trim(), body(), text_col_w, Some(LEAD_MAX_LINES)).0.len() };
+    let title_w = title_room(text_col_w, inner, lead_lines);
+    let (title_size, title_lines, title_truncated) = fit_title(&p.title, title_w);
+    if !title_lines.is_empty() {
+        let cave_ok = raster::has_all_glyphs(CAVEAT, &p.title);
+        let title_ts = if title_lines.len() > 1 && cave_ok {
+            brush(title_size).line(line_box(title_size, BRUSH_LINE) - 2.0)
+        } else {
+            brush(title_size)
+        };
+        if title_lines.len() == 1 && !title_truncated {
+            words = words.child(t(title_lines.into_iter().next().unwrap(), title_ts, title_color));
+        } else {
+            let mut title_box = div().flex().flex_col().w(z(title_w)).overflow_hidden();
+            for line in title_lines {
+                title_box = title_box.child(t(line, title_ts, title_color));
+            }
+            if title_truncated {
+                let full = p.title.trim().to_string();
+                words = words.child(title_box.id("page-title").tooltip(move |_, cx| tooltip_view(full.clone(), cx)));
+            } else {
+                words = words.child(title_box);
+            }
+        }
+    }
+    if let Some(lead_el) = para_clamped("page-lead", &p.lead, body(), hue::I11, text_col_w, LEAD_MAX_LINES) {
+        words = words.child(lead_el);
+    }
     // Live, the letter plays from the update check's clocks; else its settled moment.
     let live = crate::interact::get().filter(|l| l.view.is_some());
     let moment = live.as_ref().and_then(|l| PHASE.with(|ph| ph.borrow().as_ref().and_then(|ph| Moment::of(ph, l.reduce_motion))));
     let art = match (&live, &moment) {
         (Some(l), Some(m)) => compact_scene(&p.outcome, l, m, scale),
-        _ => div().child(printed(SIZE.0, SIZE.1, &scene(&p.outcome, scale))),
+        _ => div().flex_none().child(printed(SIZE.0, SIZE.1, &scene(&p.outcome, scale))),
     };
     let top = div().flex().flex_row().items_end().gap(z(8.0)).child(words).child(art);
     let mut v = div().flex().flex_col().gap(z(10.0)).px(z(16.0)).pt(z(14.0)).pb(z(10.0)).child(top);
     // The answer's button: the shared kit's (hover, press), the slip hearing the press.
-    let button = |title: &'static str, primary: bool| -> gpui::AnyElement {
+    let button = |title: &'static str, primary: bool| -> AnyElement {
         use crate::controls::{self, Button};
         let b = if primary { Button::primary(title) } else { Button::secondary(title) }.compact().id(format!("page-{title}"));
         let (el, _) = controls::button(&b, scale, crate::interact::act(|_, _| {}));
@@ -131,24 +388,38 @@ pub fn view_live_w(p: &Page, press: Press, slip_w: f32, scale: f32) -> Div {
             None => wrap.into_any_element(),
         }
     };
-    if !p.changes.is_empty() {
-        v = v.child(changes(&p.changes, inner).child(div().pt(z(2.0)).child(button("Update & reopen", true))));
-    } else if let Some(title) = p.button {
-        v = v.child(div().flex().flex_row().child(button(title, title != "Try again")));
+    let items = clean_changes(&p.changes);
+    let btn_spec = page_button_spec(p, !items.is_empty());
+    if !items.is_empty() {
+        let mut block = changes(&items, inner);
+        if let Some((title, primary)) = btn_spec {
+            block = block.child(div().flex().flex_row().pt(z(2.0)).child(button(title, primary)));
+        }
+        v = v.child(block);
+    } else if let Some((title, primary)) = btn_spec {
+        v = v.child(div().flex().flex_row().child(button(title, primary)));
     }
     v
 }
 
 /// `UpdateChanges`: each change ticked off in pink, what happens next, and the button.
-fn changes(lines: &[String], w: f32) -> Div {
+fn changes(lines: &[&str], w: f32) -> Div {
     let mut list = div().flex().flex_col().gap(z(8.0));
-    for line in lines.iter().take(5) {
+    let item_w = (w - 20.0).max(40.0);
+    // The tick's foot on the first line's baseline.
+    let base = 12.5 * 1.0 + (line_box(12.5, MONO_LINE) - 12.5 * MONO_LINE) / 2.0;
+    for (idx, line) in lines.iter().take(5).enumerate() {
         let tick = drawn(12.0, 9.0, pen::hand_tick(12.0, 9.0), Some(1.8), col(ink::PINK_TEXT));
-        // The tick's foot on the first line's baseline.
-        let base = 12.5 * 1.0 + (line_box(12.5, MONO_LINE) - 12.5 * MONO_LINE) / 2.0;
-        list = list.child(div().flex().flex_row().gap(z(8.0)).items_start()
-            .child(sized(12.0, 9.0).mt(z(base - 9.0)).child(at(tick, 0.0, 0.0)))
-            .child(para(line.clone(), body(), hue::I11, w - 20.0).line_clamp(2)));
+        let id = SharedString::from(format!("page-change-{idx}"));
+        if let Some(item_el) = para_clamped(id, line, body(), hue::I11, item_w, 2) {
+            list = list.child(div().flex().flex_row().gap(z(8.0)).items_start()
+                .child(sized(12.0, 9.0).mt(z(base - 9.0)).child(at(tick, 0.0, 0.0)))
+                .child(item_el));
+        }
+    }
+    let extra = lines.len().saturating_sub(5);
+    if extra > 0 {
+        list = list.child(div().pl(z(20.0)).child(t(format!("+{extra} more"), caption(), hue::I10)));
     }
     div().flex().flex_col().gap(z(10.0))
         .child(list)
@@ -334,6 +605,19 @@ fn half_outline(sh: &mut Sheet, at: Transform, seed: i64) {
     sh.stroke_at(&pen::hand_rect(seed + 9, 0.35, 2.5, false, 0.0, 0.0, w, h / 2.0).skia().unwrap(), at.pre_translate(0.0, 0.0), 1.1, hue::I12);
 }
 
+/// Formats and sizes `Outcome::Changes(n)` so it always fits inside the `58×21` letter bottom
+/// half (`LETTER.0 - 12.0` = 46 pt) with padding; `0..=99` stays verbatim at exact `17.0 pt`.
+pub(crate) fn letter_count_fit(n: usize) -> (String, f32) {
+    let s = if n > 99 { "99+".to_string() } else { n.to_string() };
+    let max_w = LETTER.0 - 12.0;
+    for size in [17.0f32, 15.0, 13.0, 11.0] {
+        if brush_box(&s, size).1 <= max_w {
+            return (s, size);
+        }
+    }
+    (s, 11.0)
+}
+
 /// The bottom half, drawn through `bottom` (its own top left): the answer, the tick when
 /// `with_tick` (the live scene draws it in itself).
 fn letter_bottom(sh: &mut Sheet, bottom: Transform, outcome: &Outcome, scale: f32, with_tick: bool) {
@@ -342,10 +626,10 @@ fn letter_bottom(sh: &mut Sheet, bottom: Transform, outcome: &Outcome, scale: f3
     half_sheet(sh, bottom, 61, scale);
     match outcome {
         Outcome::Changes(n) => {
-            let s = n.to_string();
-            let (lead, bw) = brush_box(&s, 17.0);
-            let lh = line_box(17.0, BRUSH_LINE);
-            if let Some(p) = raster::text_path(CAVEAT, 17.0, &s, (w - bw) / 2.0 + lead, (half - lh) / 2.0 + 17.0 * BRUSH_ASCENT + (lh - 17.0 * 1.26) / 2.0, 0.0) {
+            let (s, size) = letter_count_fit(*n);
+            let (lead, bw) = brush_box(&s, size);
+            let lh = line_box(size, BRUSH_LINE);
+            if let Some(p) = raster::text_path(CAVEAT, size, &s, (w - bw) / 2.0 + lead, (half - lh) / 2.0 + size * BRUSH_ASCENT + (lh - size * 1.26) / 2.0, 0.0) {
                 sh.fill_at(&p, bottom, ink::PINK_TEXT, 1.0);
             }
         }
@@ -870,4 +1154,220 @@ fn compact_scene(outcome: &Outcome, live: &crate::interact::Live, m: &Moment, sc
     let ring = move |sh: &mut Sheet, at_: Transform, drawn: f64, q: f64| crate::pages::updates::ring_drawn(sh, at_.pre_translate(COMPACT.letter_at.0 as f32 + 6.0 - 14.0, COMPACT.letter_at.1 as f32 - 4.0 - 14.0), 28.0, drawn, q, scale);
     let art = Art { key, sky: &sky_, bottom: &bottom, top: &top, tick, ring: &ring };
     scene_element(&COMPACT, m, &art, live, scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_fit_keeps_short_titles_at_26pt_and_constrains_long_and_multiscript() {
+        let col_w = 130.0;
+        for short in ["Up to date", "Updates", "Iris 0.9.1", "2 new changes"] {
+            let (sz, lines, trunc) = fit_title(short, col_w);
+            assert_eq!(sz, 26.0, "short title {short:?} should keep 26pt (brush_w={})", brush_w(short, 26.0));
+            assert_eq!(lines, vec![short]);
+            assert!(!trunc);
+        }
+
+        for long in [
+            "Update required",
+            "Couldn't check",
+            "Iris 0.12.0-rc.4",
+            "1284 new changes",
+            "Update to Iris 0.12.0-rc.4",
+            "Update required — v0.12.0-rc.4",
+            "发现新版本 Đặng Thị",
+            "👩🏽‍💻 تحديث إيريس",
+        ] {
+            let (sz, lines, _trunc) = fit_title(long, col_w);
+            assert!(!lines.is_empty() && lines.len() <= 2, "{long:?} produced {} lines", lines.len());
+            assert!(sz <= 26.0 && sz >= 19.0);
+            for line in &lines {
+                assert!(
+                    brush_w(line, sz) <= col_w + 1.0,
+                    "title {long:?} line {line:?} at {sz}pt measured {:.1} > {col_w}",
+                    brush_w(line, sz)
+                );
+            }
+        }
+
+        let huge = "Update required immediately for enterprise security compliance release v0.12.0-rc.4-hotfix.99";
+        let (sz, lines, trunc) = fit_title(huge, col_w);
+        assert_eq!(sz, 19.0);
+        assert_eq!(lines.len(), 2);
+        assert!(trunc);
+        assert!(lines[1].ends_with('…'), "truncated title should end with ellipsis: {:?}", lines);
+
+        let (_, empty_lines, empty_trunc) = fit_title("   \n\t ", col_w);
+        assert!(empty_lines.is_empty() && !empty_trunc);
+    }
+
+    /// What Iris really writes on the page (updater.rs's titles and leads, both platforms' words),
+    /// at the default slip's column: every title keeps its 26 pt on one line, every lead shows whole.
+    #[test]
+    fn real_update_pages_show_whole() {
+        let inner = crate::slip::WIDTH - 32.0;
+        let col_w = inner - 116.0 - 8.0;
+        let failure: String = "The download from GitHub stopped halfway because the connection dropped; check your network and try again in a minute.".chars().take(120).collect::<String>();
+        for lead in [
+            "You have the latest Iris.",
+            "Ready to install.",
+            "Ready to install. Your settings stay.",
+            "Download it, then replace Iris in Applications. Your settings stay.",
+            "Download it and run the installer. Your settings stay.",
+            "This copy of Iris wasn't installed from its project folder, so it can't update itself.",
+            "Iris doesn't know where to get updates yet: its project folder isn't linked to GitHub.",
+            failure.as_str(),
+        ] {
+            let (lines, trunc) = wrap_text(lead, body(), col_w, Some(LEAD_MAX_LINES));
+            assert!(!trunc, "{lead:?} cut at {} lines: {lines:?}", lines.len());
+        }
+        let lines = |lead: &str| wrap_text(lead, body(), col_w, Some(LEAD_MAX_LINES)).0.len();
+        for (title, lead) in [
+            ("Up to date", "You have the latest Iris."),
+            ("1 new change", "Ready to install."),
+            ("Update needed", "Ready to install."),
+            ("Iris 0.9.0 is out", "Ready to install. Your settings stay."),
+            ("Iris 0.10.1 is out", "Download it, then replace Iris in Applications. Your settings stay."),
+            ("Can't update", "This copy of Iris wasn't installed from its project folder, so it can't update itself."),
+            ("Couldn't check", "The network is offline."),
+            ("Couldn't update", failure.as_str()),
+        ] {
+            let (sz, out, trunc) = fit_title(title, title_room(col_w, inner, lines(lead)));
+            assert_eq!((sz, out.len(), trunc), (26.0, 1, false), "{title:?} measured {:.1} at 26 pt", brush_w(title, 26.0));
+        }
+        // Beside the letter, a wider title steps down rather than run onto the envelope.
+        let room = title_room(col_w, inner, lines("Ready to install."));
+        let (sz, out, trunc) = fit_title("99 new changes", room);
+        assert!(sz < 26.0 && out.len() == 1 && !trunc && brush_w("99 new changes", sz) <= room);
+        // A short lead leaves the art beside the title: the title stops short of it.
+        assert_eq!(title_room(col_w, inner, 1), col_w + TITLE_SPILL);
+        assert_eq!(title_room(col_w, inner, 5), inner);
+    }
+
+    #[test]
+    fn letter_count_fit_keeps_small_counts_and_clamps_huge() {
+        let max_w = LETTER.0 - 12.0;
+        for n in [0usize, 1, 2, 9, 42, 99] {
+            let (s, sz) = letter_count_fit(n);
+            assert_eq!(s, n.to_string());
+            assert_eq!(sz, 17.0);
+            assert!(brush_box(&s, sz).1 <= max_w, "count {n} width {:.1} > {max_w}", brush_box(&s, sz).1);
+        }
+        for n in [100usize, 1284, 99999, usize::MAX] {
+            let (s, sz) = letter_count_fit(n);
+            assert_eq!(s, "99+");
+            assert!(brush_box(&s, sz).1 <= max_w, "count {n} ('{s}' @ {sz}pt) width {:.1} > {max_w}", brush_box(&s, sz).1);
+        }
+    }
+
+    #[test]
+    fn changes_filtering_and_button_precedence() {
+        let raw = vec![
+            "".to_string(),
+            "   ".to_string(),
+            "  First real change  ".to_string(),
+            "\n\t".to_string(),
+            "Second".to_string(),
+            "Third".to_string(),
+            "Fourth".to_string(),
+            "Fifth".to_string(),
+            "Sixth".to_string(),
+            "Seventh".to_string(),
+        ];
+        let clean = clean_changes(&raw);
+        assert_eq!(clean.len(), 7);
+        assert_eq!(clean[0], "First real change");
+        assert_eq!(clean.len().saturating_sub(5), 2);
+
+        // Blank-only changes must not trigger orphan button or ticks.
+        let blank_only = Page {
+            title: "Updates".into(),
+            lead: "".into(),
+            outcome: Outcome::Looking,
+            changes: vec!["".into(), "   ".into()],
+            button: None,
+            warning: false,
+        };
+        assert!(!has_action_button(&blank_only));
+
+        // Explicit button overrides default "Update & reopen" even when changes are non-empty.
+        let cancel_with_changes = Page {
+            title: "Updating".into(),
+            lead: "Downloading…".into(),
+            outcome: Outcome::Changes(3),
+            changes: vec!["Item 1".into()],
+            button: Some("Cancel"),
+            warning: false,
+        };
+        assert_eq!(page_button_spec(&cancel_with_changes, true), Some(("Cancel", false)));
+        assert!(has_action_button(&cancel_with_changes));
+
+        let dl_with_changes = Page { button: Some("Download"), ..cancel_with_changes.clone() };
+        assert_eq!(page_button_spec(&dl_with_changes, true), Some(("Download", true)));
+
+        let default_with_changes = Page { button: None, ..cancel_with_changes.clone() };
+        assert_eq!(page_button_spec(&default_with_changes, true), Some(("Update & reopen", true)));
+
+        let retry_only = Page { changes: vec![], button: Some("Try again"), ..cancel_with_changes };
+        assert_eq!(page_button_spec(&retry_only, false), Some(("Try again", false)));
+    }
+
+    #[test]
+    fn wrap_text_handles_urls_cjk_rtl_zwj_and_newlines() {
+        let w = 130.0;
+        // 1. Long unbreakable URL + path clamps to 4 lines with trailing ellipsis.
+        let url = "Visit https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&mode=review for details";
+        let (lines, trunc) = wrap_text(url, body(), w, Some(4));
+        assert_eq!(lines.len(), 4);
+        assert!(trunc);
+        assert!(lines[3].ends_with('…'));
+        for l in &lines {
+            assert!(measured_w(body(), l) <= w + 1.0, "URL line {l:?} width {:.1} > {w}", measured_w(body(), l));
+        }
+
+        // 2. Explicit newlines clamp strictly to 2 lines with ellipsis.
+        let multi = "Line one: improved paste reliability\nLine two: fixed clipboard restore\nLine three: extra detail";
+        let (lines, trunc) = wrap_text(multi, body(), 234.0, Some(2));
+        assert_eq!(lines.len(), 2, "expected 2 lines, got {:?}", lines);
+        assert!(trunc);
+        assert!(lines[1].ends_with('…'));
+
+        // 3. CJK without spaces wraps cleanly inside narrow width (both fitting and clamping).
+        let cjk_fit = "王秀英请更新到最新版本以修复剪贴板问题";
+        let (lines, trunc) = wrap_text(cjk_fit, body(), w, Some(4));
+        assert!(lines.len() >= 2 && lines.len() <= 4 && !trunc, "fitting CJK: {:?}", lines);
+        for l in &lines {
+            assert!(measured_w(body(), l) <= w + 1.0, "CJK line {l:?} width {:.1} > {w}", measured_w(body(), l));
+        }
+        let cjk_long = "王秀英请更新到最新版本以修复剪贴板和长段落自动换行与标点对齐以及多语言排版溢出问题请立即安装更新以确保稳定运行";
+        let (lines, trunc) = wrap_text(cjk_long, body(), w, Some(4));
+        assert_eq!(lines.len(), 4);
+        assert!(trunc);
+        assert!(lines[3].ends_with('…'));
+        for l in &lines {
+            assert!(measured_w(body(), l) <= w + 1.0, "CJK long line {l:?} width {:.1} > {w}", measured_w(body(), l));
+        }
+
+        // 4. RTL Arabic preserves logical top-to-bottom order and keeps start under clamping.
+        let rtl = "مرحباً نور الهدى عبد الرحمن يتوفر إصدار جديد جاهز للتثبيت مع تحسينات للأداء";
+        let (lines, trunc) = wrap_text(rtl, body(), w, Some(2));
+        assert_eq!(lines.len(), 2);
+        assert!(trunc);
+        assert!(lines[0].starts_with("مرحباً"), "RTL line 1 should start with first logical word: {:?}", lines);
+        assert!(lines[1].ends_with('…'));
+
+        // 5. ZWJ emoji sequence is never broken mid-cluster.
+        let zwj = "👩🏽‍💻 Priya & 🦊 Fox: grapheme-safe truncation prevents broken emoji sequences in long release notes";
+        let (lines, trunc) = wrap_text(zwj, body(), 180.0, Some(2));
+        assert_eq!(lines.len(), 2);
+        assert!(trunc);
+        assert!(lines[0].contains("👩🏽‍💻"), "ZWJ emoji should stay intact: {:?}", lines);
+        assert!(lines[1].ends_with('…'));
+
+        // 6. Blank/whitespace-only string yields empty lines without truncation.
+        let (blank, btrunc) = wrap_text("   \n\t  ", body(), w, Some(4));
+        assert!(blank.is_empty() && !btrunc);
+    }
 }

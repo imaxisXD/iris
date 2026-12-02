@@ -60,34 +60,69 @@ fn placeholder_len(c: &[char]) -> Option<usize> {
 }
 
 /// `WordDiff.diff`: the longest common run of words, a lone space between two changes folded
-/// into the change, removals before additions, neighbours merged.
+/// into the change, removals before additions, neighbours merged. Strips unchanged prefix/suffix
+/// and caps DP table cells (matching Swift's `WordDiff.maxDPTableCells`) so long drafts stay fast.
 pub fn diff(old: &str, new: &str) -> Vec<Seg> {
+    const MAX_DP_CELLS: usize = 4_000_000;
+    if old == new {
+        return if old.is_empty() { vec![] } else { vec![Seg::Same(old.into())] };
+    }
     let a = tokenize(old);
     let b = tokenize(new);
-    let (n, m) = (a.len(), b.len());
-    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if a[i] == b[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
-        }
+    let min_len = a.len().min(b.len());
+    let mut prefix = 0;
+    while prefix < min_len && a[prefix] == b[prefix] {
+        prefix += 1;
     }
-    let mut raw = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            raw.push(Seg::Same(a[i].clone()));
-            i += 1;
-            j += 1;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            raw.push(Seg::Removed(a[i].clone()));
-            i += 1;
-        } else {
-            raw.push(Seg::Added(b[j].clone()));
-            j += 1;
-        }
+    let mut suffix = 0;
+    while suffix < (min_len - prefix) && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
     }
-    raw.extend(a[i..].iter().map(|s| Seg::Removed(s.clone())));
-    raw.extend(b[j..].iter().map(|s| Seg::Added(s.clone())));
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+    let (n, m) = (a_mid.len(), b_mid.len());
+
+    let mut raw = Vec::with_capacity(a.len() + b.len());
+    raw.extend(a[..prefix].iter().map(|s| Seg::Same(s.clone())));
+    if n == 0 {
+        raw.extend(b_mid.iter().map(|s| Seg::Added(s.clone())));
+    } else if m == 0 {
+        raw.extend(a_mid.iter().map(|s| Seg::Removed(s.clone())));
+    } else if (n + 1) > MAX_DP_CELLS / (m + 1) {
+        raw.extend(a_mid.iter().map(|s| Seg::Removed(s.clone())));
+        raw.extend(b_mid.iter().map(|s| Seg::Added(s.clone())));
+    } else {
+        let stride = m + 1;
+        let mut lcs = vec![0u32; (n + 1) * stride];
+        for i in (0..n).rev() {
+            let row = i * stride;
+            let next = row + stride;
+            for j in (0..m).rev() {
+                lcs[row + j] = if a_mid[i] == b_mid[j] {
+                    lcs[next + j + 1] + 1
+                } else {
+                    lcs[next + j].max(lcs[row + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if a_mid[i] == b_mid[j] {
+                raw.push(Seg::Same(a_mid[i].clone()));
+                i += 1;
+                j += 1;
+            } else if lcs[(i + 1) * stride + j] >= lcs[i * stride + j + 1] {
+                raw.push(Seg::Removed(a_mid[i].clone()));
+                i += 1;
+            } else {
+                raw.push(Seg::Added(b_mid[j].clone()));
+                j += 1;
+            }
+        }
+        raw.extend(a_mid[i..].iter().map(|s| Seg::Removed(s.clone())));
+        raw.extend(b_mid[j..].iter().map(|s| Seg::Added(s.clone())));
+    }
+    raw.extend(a[a.len() - suffix..].iter().map(|s| Seg::Same(s.clone())));
     merge(absorbing_spaces(raw))
 }
 
@@ -274,12 +309,17 @@ impl Panel {
                 (action, a.fix && a.verdict == Some(Verdict::Unchanged), Some(a))
             }
         };
-        let app = match (action, &self.app_name) {
-            (Action::Replace, Some(n)) => Some(AppLabel::PastesInto(n.clone())),
-            (Action::Done, Some(n)) => Some(AppLabel::NothingToChange(n.clone())),
+        let app_name = self.app_name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        let app = match (action, app_name) {
+            (Action::Replace, Some(n)) => Some(AppLabel::PastesInto(n.to_string())),
+            (Action::Done, Some(n)) => Some(AppLabel::NothingToChange(n.to_string())),
             _ => None,
         };
-        let tones = TONES.len();
+        let tones = if self.tones.is_empty() {
+            TONES.len()
+        } else {
+            self.tones.iter().filter(|t| !t.trim().is_empty()).count().max(1)
+        };
         let note = if self.copied {
             Note::Copied
         } else if let Some(r) = &self.retry_note {
@@ -424,5 +464,28 @@ mod tests {
         assert_eq!((f.note, f.action, f.app), (Note::Problem("too short. give me a sentence".into()), Action::None, None));
         assert_eq!(s[5].panel.footer().note, Note::BigRewrite);
         assert_eq!(s[4].panel.footer().action, Action::Copy);
+    }
+
+    #[test]
+    fn single_tone_hides_next_tone_and_blank_app_hides_tape() {
+        let mut p = states()[1].panel.clone();
+        p.tones = vec!["Fix".into()];
+        p.app_name = Some("   ".into());
+        let f = p.footer();
+        assert_eq!(f.note, Note::Keys { next_tone: false, try_again: true });
+        assert_eq!(f.app, None);
+
+        p.phase = Phase::Failed(TIMED_OUT);
+        assert!(!p.footer().next_tone);
+    }
+
+    #[test]
+    fn diff_handles_huge_inputs_without_blowing_up() {
+        // 3,000 differing punctuation tokens each -> would exceed MAX_DP_CELLS (9M > 4M) and use fallback.
+        let a = "a,".repeat(1500);
+        let b = "b;".repeat(1500);
+        let segs = diff(&a, &b);
+        assert!(!segs.is_empty());
+        assert_eq!(diff("same", "same"), vec![Seg::Same("same".into())]);
     }
 }

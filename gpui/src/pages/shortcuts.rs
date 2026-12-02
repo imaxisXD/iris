@@ -5,7 +5,7 @@
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui::{Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, div};
+use gpui::{Div, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, div};
 
 use crate::controls::{self as c, Button};
 use crate::hotkey::{Action, RecorderSignal};
@@ -115,6 +115,7 @@ impl BenchState {
                 wilted: self.flower_snap_replaced.then_some(1000.0 + (t - 0.15).max(0.0)),
                 full: false,
                 replaced: true,
+                bloom_open: None,
             };
         }
         let elapsed = if reduce_motion {
@@ -133,6 +134,7 @@ impl BenchState {
             wilted,
             full: false,
             replaced: true,
+            bloom_open: None,
         }
     }
 }
@@ -1416,41 +1418,24 @@ pub fn labeled_w(key: &str, symbol: Option<&str>) -> f32 {
     if lone_letter(key, symbol) { 30.0 } else { (14.0 + key.chars().count() as f32 * 6.6).max(40.0) }
 }
 
-const SYSTEM_LINE: f32 = 1.193;
-
-fn symbol(sym: &str) -> Div {
-    let family = if cfg!(target_os = "windows") { "Segoe UI Symbol" } else { ".SystemUIFont" };
-    div().flex_none().font_family(family).font_weight(FontWeight::SEMIBOLD).text_size(z(12.0))
-        .line_height(z((12.0f32 * SYSTEM_LINE).ceil())).text_color(col(hue::I12)).whitespace_nowrap().child(sym.to_string())
-}
-
-/// `Keycap(size: .labeled)`: printed like a Mac key, the symbol small at the top right and the
-/// word along the bottom; a lone letter sits large in the middle.
+/// `Keycap(size: .labeled)`, 32 pt: the symbol small at the top left and the word along the
+/// bottom; a lone letter sits large in the middle (`keycap::keycap`). Pink when it's set.
 pub fn labeled_keycap(key: &str, sym: Option<&str>, seed: i64, printed: bool, scale: f32) -> Div {
     labeled_keycap_face(key, sym, seed, if printed { KeyFace::Pink } else { KeyFace::Crema }, scale)
 }
 
+/// A bare labeled key (nothing printed): waiting, crossed out or off (the components sheet).
+pub fn bare_keycap(key: &str, sym: Option<&str>, seed: i64, scale: f32) -> Div {
+    labeled_keycap_face(key, sym, seed, KeyFace::Paper, scale)
+}
+
 fn labeled_keycap_face(key: &str, sym: Option<&str>, seed: i64, face: KeyFace, scale: f32) -> Div {
-    let w = labeled_w(key, sym);
-    let h = 32.0;
-    let mut cap = sized(w, h)
-        .child(at(hand_fill(seed + 9, 0.3, w, h, drop(0.22)), 0.0, 1.0));
-    cap = match face {
-        KeyFace::Pink => cap.child(at(hand_printed(seed + 3, 0.45, w, h, ink::PINK, seed + 3, scale), -1.8, -1.6)),
-        KeyFace::Crema => cap.child(at(hand_printed(seed + 3, 0.45, w, h, ink::CREMA, seed + 3, scale), -0.8, -0.5)),
-        KeyFace::Paper => cap.child(at(hand_fill(seed + 3, 0.45, w, h, col(ink::PAPER)), 0.0, 0.0)),
+    use crate::keycap::{Face, Label};
+    let face = match face {
+        KeyFace::Pink => Face::Chosen,
+        KeyFace::Crema => Face::Rest,
+        KeyFace::Paper => Face::Bare,
     };
-    cap = cap.child(at(hand_outline(seed, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0));
-    if let Some(sy) = sym {
-        cap = cap.child(at(row().w(z(w - 5.0)).justify_end().child(symbol(sy)), 0.0, 3.0));
-    }
-    if lone_letter(key, sym) {
-        let size = 13.0;
-        let lh = size * MONO_LINE;
-        cap = cap.child(at(row().w(z(w)).justify_center().child(t(key, martian(size, 560), hue::I12)), 0.0, (h - 1.0 - lh) / 2.0));
-    } else {
-        let size = 9.5;
-        cap = cap.child(at(t(key, martian(size, 560), hue::I12), 5.0, h - 4.0 - size * MONO_LINE));
-    }
-    cap
+    let label = if lone_letter(key, sym) { Label::Centre(key) } else { Label::Key(sym, key) };
+    crate::keycap::keycap(label, labeled_w(key, sym), 32.0, face, 0.0, seed, scale)
 }
