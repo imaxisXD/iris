@@ -42,7 +42,7 @@ pub fn content(_v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     };
     let story = column().w(z(w)).gap(z(8.0))
         .child(div().flex_none().py(z(4.0)).child(meadow_box))
-        .child(column().w(z(w)).gap(z(14.0)).pt(z(10.0)).pb(z(6.0)).child(makers_note(w, s)).child(signature(w, s)));
+        .child(column().w(z(w)).gap(z(14.0)).pt(z(10.0)).pb(z(6.0)).child(makers_note(w, s)).child(signature(w, s)).child(colophon(w)));
     let rows = column().w(z(w)).gap(z(12.0))
         .child(fact(Icon::Words, "Free and open source", "MIT licence. Anyone can read how Iris works or suggest a change.", Some("The code"), w, s))
         .child(hairline(941, w))
@@ -50,7 +50,7 @@ pub fn content(_v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         .child(hairline(942, w))
         .child(fact(Icon::About, "Other work", "Abhishek's other projects, all on GitHub.", Some("More by Abhishek"), w, s))
         .child(hairline(943, w))
-        .child(fact(Icon::Updates, "This copy", &crate::words::ws(format!("Iris dev with Gemma 4 & Qwen 3.5, on macOS {}.", mac_os())), None, w, s));
+        .child(fact(Icon::Updates, "This copy", &crate::words::ws(format!("{} with Gemma 4 & Qwen 3.5, on macOS {}.", this_iris(), mac_os())), None, w, s));
     // Both sections in one stack: the page puts 30 between what it's given, About has 34.
     vec![column().w(z(w)).gap(z(34.0))
         .child(section(Some(1), "Where Iris comes from", None, None, Some(story), w, s))
@@ -72,7 +72,7 @@ pub const REPO: &str = "https://github.com/imaxisXD/iris";
 /// `ProblemReport.url`: a new GitHub issue with the questions to answer and this copy's
 /// versions filled in.
 pub fn problem_report_url() -> String {
-    let body = crate::words::ws(format!("**What happened?**\n\n\n**What did you expect?**\n\n\n**How can I make it happen again?**\n1.\n\n---\nIris dev · macOS {}", mac_os()));
+    let body = crate::words::ws(format!("**What happened?**\n\n\n**What did you expect?**\n\n\n**How can I make it happen again?**\n1.\n\n---\n{} · macOS {}", this_iris(), mac_os()));
     let mut q = String::new();
     for b in body.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { q.push(b as char) } else { q.push_str(&format!("%{b:02X}")) }
@@ -140,6 +140,21 @@ fn signature(w: f32, s: f32) -> gpui::Stateful<Div> {
     let total = made + 8.0 + sw;
     row().w(z(w)).child(row().ml(z((w - total) / 2.0)).gap(z(8.0)).items_center().child(t("made by", caption(), hue::I10)).child(strip))
         .id("settings-signature").aria_label("Iris is made by Abhishek.")
+}
+
+use crate::updater::this_iris;
+
+/// The version this Mac has, set like a zine's colophon under the signature: one faint caption
+/// line, centred, with the issue's name from the changelog ("Iris 0.9.2 · Fits the page"). Quiet
+/// on purpose: it's there when someone looks for it, never a heading or a badge.
+fn colophon(w: f32) -> gpui::Stateful<Div> {
+    let text = match crate::pages::updates::installed_issue_title() {
+        Some(title) => format!("{} · {title}", this_iris()),
+        None => this_iris(),
+    };
+    let tw = mono_w(&text, 11.0, 0.0);
+    row().w(z(w)).child(div().ml(z(((w - tw) / 2.0).max(0.0))).child(t(text.clone(), caption(), hue::I9)))
+        .id("settings-colophon").aria_label(format!("You have {text}."))
 }
 
 // MARK: - The maker's note (`MakersNote`)

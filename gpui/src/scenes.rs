@@ -69,11 +69,11 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 .child(crate::update_gate::gate_card(&model, None, scale))
                 .into_any_element()
         }
-        // Menu bar slip showing a quiet Soft update (`Get Iris 0.9.0…`) or Hard update header.
+        // Menu bar slip showing a quiet Soft update (`Get the new Iris…`) or Hard update header.
         "slip-update-soft" => {
             let st = Slip {
                 engine: Engine::Ready,
-                groups: slip::rows_with_update(false, true, true, Some("Get Iris 0.9.0…")),
+                groups: slip::rows_with_update(false, true, true, Some("Get the new Iris…")),
                 highlighted: Some("update"),
                 busy: vec![],
                 setup_line: None,
@@ -90,12 +90,12 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         "slip-update-hard" => {
             let st = Slip {
                 engine: Engine::Ready,
-                groups: slip::rows_with_update(false, true, true, Some("Update to 0.9.0…")),
+                groups: slip::rows_with_update(false, true, true, Some("Update Iris…")),
                 highlighted: Some("update"),
                 busy: vec![],
                 setup_line: None,
                 setup_garden: None,
-                update_line: Some("Iris 0.9.0 fixes an issue with this copy.".into()),
+                update_line: Some("A new Iris fixes an issue. Update when you can.".into()),
                 problem_line: None,
                 updating: None,
                 page: None,

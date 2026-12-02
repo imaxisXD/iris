@@ -304,10 +304,10 @@ pub fn reconcile_on_startup() -> StartupReport {
                 }
                 Some(r) if r.stage == "inno" => {
                     let code = r.exit_code.map_or_else(|| "unknown".into(), |c| c.to_string());
-                    format!("The installer didn't finish (code {code}). Try again, or download Iris {target} yourself.")
+                    format!("The installer didn't finish (code {code}). Try again, or download the new Iris yourself.")
                 }
                 Some(r) if r.error.is_some() => r.error.unwrap(),
-                _ => format!("Iris {target} didn't finish installing, so you're still on {current}. Try again or download it yourself."),
+                _ => "The update didn't finish installing, so nothing changed. Try again or download it yourself.".to_string(),
             };
             state.last_install_error = Some(detail.clone());
             report.failed_message = Some(detail);
@@ -850,7 +850,7 @@ fn find_verified_mac_app(unpacked: &Path, target: &str, current: &Path) -> Resul
     if let Some(min_os) = plist_value(new, "LSMinimumSystemVersion")
         && !update_policy::meets_min_os(update_feed::current_os_version(), Some(&min_os))
     {
-        return Err(format!("Iris {target} needs macOS {min_os} or later, so nothing changed."));
+        return Err(format!("The new Iris needs macOS {min_os} or later, so nothing changed."));
     }
     let new_s = new.to_str().unwrap_or_default();
     run_cmd("/usr/bin/codesign", &["--verify", "--deep", "--strict", new_s]).map_err(|_| BROKEN.to_string())?;

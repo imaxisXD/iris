@@ -309,7 +309,7 @@ pub fn fetch(
         return Err(BROKEN.into());
     }
     if !crate::update_policy::is_newer_strict(&version, installed) {
-        return Err(format!("The download is Iris {version}, not newer than this one, so nothing changed."));
+        return Err("The download isn't newer than this Iris, so nothing changed.".to_string());
     }
 
     let ver_dir = root.join(format!("v-{version}"));

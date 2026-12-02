@@ -443,13 +443,13 @@ fn show_ambient_nudge(hard: bool, cx: &mut App) {
     }
     let v = verdict(cx);
     let (lead, detail) = match &v {
-        Verdict::Available { target, .. } => (
-            format!("iris {target} is out"),
+        Verdict::Available { .. } => (
+            "a new iris is out".into(),
             crate::words::w("Open the menu bar flower to update when you have a minute.").to_string(),
         ),
-        Verdict::Required { target, .. } | Verdict::Unsafe { target, .. } => (
+        Verdict::Required { .. } | Verdict::Unsafe { .. } => (
             "update needed".into(),
-            crate::words::ws(format!("Iris {target} fixes an issue. Open the menu bar flower to update.")),
+            crate::words::w("A new Iris fixes an issue. Open the menu bar flower to update.").to_string(),
         ),
         Verdict::Recalled { .. } => (
             "update needed".into(),

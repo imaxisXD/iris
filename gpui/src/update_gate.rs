@@ -179,13 +179,9 @@ pub struct GateActs {
 pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
     let inner = WIDTH - 44.0;
     let headline_ink = if m.is_unsafe || m.recalled { hue::RED_TEXT } else { hue::I12 };
-    let version_str = match &m.target {
-        Some(t) => format!("{}  →  {t}", m.installed),
-        None => format!("Iris {}", m.installed),
-    };
 
     // Header: warning mark (red brush ring "?" for unsafe/recalled; Updates riso sprout for required)
-    // + Caveat Brush title + subtle mono version range at top right.
+    // + Caveat Brush title. No version numbers: people need to know an update is ready, not its number.
     let mark = if m.is_unsafe || m.recalled {
         let q = brush(20.0);
         let qh = line_box(20.0, BRUSH_LINE);
@@ -213,8 +209,7 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
         .items_center()
         .child(mark)
         .child(title_box)
-        .child(grow())
-        .child(t(version_str, caption(), hue::I10));
+        .child(grow());
 
     let mut content = column()
         .w(z(WIDTH))
@@ -574,8 +569,8 @@ pub fn show(on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) {
 pub fn show_quick_fix_notice(cx: &mut App) {
     let v = crate::update_watch::verdict(cx);
     let msg = match v {
-        Verdict::Required { target, .. } | Verdict::Unsafe { target, .. } => {
-            Message::problem("update needed", &format!("Iris {target} fixes an issue. Open Iris to update."))
+        Verdict::Required { .. } | Verdict::Unsafe { .. } => {
+            Message::problem("update needed", "A new Iris fixes an issue. Open Iris to update.")
         }
         Verdict::Recalled { .. } => {
             Message::problem("update needed", "This copy of Iris has a known issue. A fix is on the way.")

@@ -12,6 +12,14 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.3 · Quiet notes
+date: 2026-12-02
+
+## Updates that just say they're ready
+When a new Iris is out, the menu bar, the update window, and the note by your text simply say a new Iris is ready, with no version numbers to puzzle over.
+
+- Settings › About now shows which Iris you have, quietly under the maker's name.
+
 # 0.9.2 · Fits the page
 date: 2026-12-02
 

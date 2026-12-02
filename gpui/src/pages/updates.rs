@@ -145,6 +145,13 @@ struct Issue {
     number: usize,
 }
 
+/// The name of the issue this copy of Iris is (`"Fits the page"`), from the changelog it ships
+/// with, for About's colophon. None for a version the changelog doesn't have.
+pub fn installed_issue_title() -> Option<String> {
+    let v = installed();
+    parse(SHIPPED).into_iter().find(|i| same(&i.version, &v)).map(|i| i.title)
+}
+
 /// `ReleaseVersion.parts`: the numbers, without a leading v or anything after a dash.
 fn version_parts(v: &str) -> Option<Vec<u64>> {
     let mut v = v.trim();
@@ -504,11 +511,11 @@ impl Check {
             return crate::updater::words(&st);
         }
         match self {
-            Check::Idle => (format!("Iris {}", installed()), crate::words::w("The version on this Mac.").to_string(), false),
+            Check::Idle => (crate::updater::this_iris(), crate::words::w("The version on this Mac.").to_string(), false),
             Check::Looking => ("Looking…".into(), "Looking for a new Iris…".into(), false),
             Check::UpToDate => ("Up to date".into(), "You have the latest Iris.".into(), false),
             Check::New => ("2 new changes".into(), "Ready to install.".into(), false),
-            Check::Release => ("Iris 0.2.0 is out".into(), "Download it, then replace Iris in Applications. Your settings stay.".into(), false),
+            Check::Release => ("A new Iris is out".into(), "Download it, then replace Iris in Applications. Your settings stay.".into(), false),
             Check::Required => ("Iris 0.9.0 is needed".into(), "This version can paste the wrong text in some chat apps. Updating takes about a minute.".into(), true),
             Check::Recalled => ("Update needed".into(), "This copy of Iris has a known issue. A fix is on the way.".into(), true),
             Check::Failed => ("Couldn't check".into(), "Couldn't reach GitHub. Check your connection and try again.".into(), true),
@@ -556,10 +563,10 @@ fn your_copy(v: &Values, check: &Check, w: f32, s: f32) -> Div {
         let btn_w = cancel_btn.as_ref().map_or(0.0, |(_, bw)| *bw + 16.0);
         let words_w = (w - btn_w).max(120.0);
         let title = match ip {
-            crate::update_install::InstallPhase::Launching { target } => format!("Installing Iris {target}"),
-            crate::update_install::InstallPhase::WaitingSafeToQuit { target, .. } => format!("Ready for Iris {target}"),
-            crate::update_install::InstallPhase::Downloading { target, .. }
-            | crate::update_install::InstallPhase::Verifying { target, .. } => format!("Getting Iris {target}"),
+            crate::update_install::InstallPhase::Launching { .. } => "Installing the new Iris".to_string(),
+            crate::update_install::InstallPhase::WaitingSafeToQuit { .. } => "The new Iris is ready".to_string(),
+            crate::update_install::InstallPhase::Downloading { .. }
+            | crate::update_install::InstallPhase::Verifying { .. } => "Getting the new Iris".to_string(),
             _ => "Updating Iris".into(),
         };
         let caption_text = ip.progress_caption().unwrap_or_else(|| "Downloading Iris…".into());

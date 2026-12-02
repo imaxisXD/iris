@@ -120,6 +120,13 @@ pub fn version() -> String {
     }
 }
 
+/// This copy as people read it: "Iris 0.9.2", or "A test copy of Iris" for a build with no
+/// version (never the code word "dev"). About's colophon and Settings › Updates.
+pub fn this_iris() -> String {
+    let v = version();
+    if crate::update_policy::SemVer::parse(&v).is_some() { format!("Iris {v}") } else { "A test copy of Iris".into() }
+}
+
 /// The commit this copy was built from, short.
 pub fn commit() -> Option<String> {
     #[cfg(windows)]
@@ -404,9 +411,9 @@ pub fn words(status: &Status) -> (String, String, bool) {
     match status {
         Status::UpToDate => ("Up to date".into(), "You have the latest Iris.".into(), false),
         Status::Behind(n, _) => (if *n == 1 { "1 new change".into() } else { format!("{n} new changes") }, "Ready to install.".into(), false),
-        Status::NewRelease(tag, _, Some(_)) => (format!("Iris {} is out", tag.trim_start_matches('v')), "Ready to install. Your settings stay.".into(), false),
-        Status::NewRelease(tag, _, None) => (format!("Iris {} is out", tag.trim_start_matches('v')), crate::words::w("Download it, then replace Iris in Applications. Your settings stay.").into(), false),
-        Status::RequiredRelease(tag, _, _, why) => (format!("Update to Iris {}", tag.trim_start_matches('v')), why.clone(), true),
+        Status::NewRelease(_, _, Some(_)) => ("A new Iris is out".into(), "Ready to install. Your settings stay.".into(), false),
+        Status::NewRelease(_, _, None) => ("A new Iris is out".into(), crate::words::w("Download it, then replace Iris in Applications. Your settings stay.").into(), false),
+        Status::RequiredRelease(_, _, _, why) => ("Update Iris".into(), why.clone(), true),
         Status::Recalled(why) => ("Update needed".into(), why.clone(), true),
         Status::NoCheckout => ("Can't update".into(), "This copy of Iris wasn't installed from its project folder, so it can't update itself.".into(), true),
         Status::NoRemote => ("Can't update".into(), "Iris doesn't know where to get updates yet: its project folder isn't linked to GitHub.".into(), true),

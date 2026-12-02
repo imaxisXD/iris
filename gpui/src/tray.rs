@@ -457,8 +457,8 @@ fn tooltip(cx: &App) -> String {
         Some(crate::brain::Engine::Failed(_)) => "the model needs a look",
         _ => "resting",
     };
-    if let crate::update_policy::Verdict::Available { target, .. } = verdict {
-        return format!("Iris: {state} · {target} is out");
+    if let crate::update_policy::Verdict::Available { .. } = verdict {
+        return format!("Iris: {state} · a new version is out");
     }
     format!("Iris: {state}")
 }

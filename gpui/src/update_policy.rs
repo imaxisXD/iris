@@ -618,19 +618,19 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
 
     match i.verdict {
         Verdict::Unknown | Verdict::UpToDate => Posture::quiet(),
-        Verdict::Available { target, .. } => Posture {
+        Verdict::Available { .. } => Posture {
             ambient: if nudge_due(i.last_soft_nudge_epoch, i.now_epoch, SOFT_NUDGE_COOLDOWN_SECS) {
                 Ambient::SoftNudge
             } else {
                 Ambient::Passive
             },
             restore_hidden_flower: false,
-            slip_command: Some(format!("Get Iris {target}…")),
+            slip_command: Some("Get the new Iris…".into()),
             slip_header_line: None,
             gate: GatePolicy::None,
             should_stage: false,
         },
-        Verdict::Required { target, .. } => {
+        Verdict::Required { .. } => {
             let ambient = if nudge_due(i.last_hard_nudge_epoch, i.now_epoch, HARD_NUDGE_COOLDOWN_SECS) {
                 Ambient::HardNudge
             } else {
@@ -657,13 +657,13 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
             Posture {
                 ambient,
                 restore_hidden_flower: true,
-                slip_command: Some(format!("Update to {target}…")),
-                slip_header_line: Some(format!("Iris {target} fixes an issue. Update when you can.")),
+                slip_command: Some("Update Iris…".into()),
+                slip_header_line: Some("A new Iris fixes an issue. Update when you can.".into()),
                 gate,
                 should_stage,
             }
         }
-        Verdict::Unsafe { target, .. } => {
+        Verdict::Unsafe { .. } => {
             let ambient = if nudge_due(i.last_hard_nudge_epoch, i.now_epoch, HARD_NUDGE_COOLDOWN_SECS) {
                 Ambient::HardNudge
             } else {
@@ -673,8 +673,8 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
             Posture {
                 ambient,
                 restore_hidden_flower: true,
-                slip_command: Some(format!("Update to {target}…")),
-                slip_header_line: Some(format!("Iris {target} is required before checking text.")),
+                slip_command: Some("Update Iris…".into()),
+                slip_header_line: Some("Iris needs this update before it checks text again.".into()),
                 // Unsafe never offers "Use anyway" for checking/pasting; Settings/Updates/Quit still work.
                 gate: GatePolicy::Block { allow_bypass: false, bypass_reason: None },
                 should_stage,
@@ -902,7 +902,7 @@ mod tests {
         assert_eq!(p.gate, GatePolicy::Block { allow_bypass: false, bypass_reason: None });
         assert!(p.should_stage);
         assert!(p.restore_hidden_flower);
-        assert_eq!(p.slip_command.as_deref(), Some("Update to 0.8.1…"));
+        assert_eq!(p.slip_command.as_deref(), Some("Update Iris…"));
 
         // Offline without staged fix -> bypass allowed (plane rule!).
         let offline = PostureInput { online_known_offline: true, ..base.clone() };

@@ -203,7 +203,7 @@ pub fn rows(shortcut_taken: bool, setup_complete: bool, model_ready: bool) -> Ve
     rows_with_update(shortcut_taken, setup_complete, model_ready, None)
 }
 
-/// `SlipRows.build` with an optional morphed Updates command title (e.g. `"Get Iris 0.9.0…"`).
+/// `SlipRows.build` with an optional morphed Updates command title (e.g. `"Get the new Iris…"`).
 /// Respects DESIGN.md Rule 2: rows are commands, never status notes.
 pub fn rows_with_update(shortcut_taken: bool, setup_complete: bool, model_ready: bool, update_label: Option<&str>) -> Vec<Vec<Command>> {
     use std::borrow::Cow;
@@ -1269,7 +1269,7 @@ mod tests {
         set_max_width(MAX_WIDTH);
 
         // Default macOS & Windows rows stay at exact WIDTH (286 pt) for zero regression.
-        let mac = sample_slip(rows_with_update(false, true, true, Some("Get Iris 0.9.0…")));
+        let mac = sample_slip(rows_with_update(false, true, true, Some("Get the new Iris…")));
         assert_eq!(width_for(&mac), WIDTH);
 
         let win_default = sample_slip(vec![vec![
@@ -1360,8 +1360,8 @@ mod tests {
         let (setup_lines, setup_cut) = wrap_detail_lines("Step 2 of 3: get the model.", w, ts, MAX_DETAIL_LINES);
         assert!(!setup_cut && setup_lines == vec!["Step 2 of 3: get the model."]);
 
-        let (hard_lines, hard_cut) = wrap_detail_lines("Iris 0.9.0 fixes an issue with this copy.", w, ts, MAX_DETAIL_LINES);
-        assert!(!hard_cut && hard_lines == vec!["Iris 0.9.0 fixes an issue with this", "copy."]);
+        let (hard_lines, hard_cut) = wrap_detail_lines("A new Iris fixes an issue. Update when you can.", w, ts, MAX_DETAIL_LINES);
+        assert!(!hard_cut && hard_lines.len() <= 2 && hard_lines.join(" ") == "A new Iris fixes an issue. Update when you can.", "{hard_lines:?}");
 
         // Blank / whitespace-only status details are filtered out cleanly.
         let mut s = sample_slip(vec![]);
