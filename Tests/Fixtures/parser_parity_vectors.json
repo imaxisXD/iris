@@ -1,0 +1,212 @@
+[
+  {
+    "src": "Hi Sneha, wanted to give you some feedbacks on yesterday's presentation to Meridian.\n\nThe content was solid and your numbers was accurate. I could see you had prepared well. But two things did not went well. First, you spent almost 20 minutes on the background slides, so there was no time left for the demo. Second, when Mr. Okafor asked about the delivery timeline you only said \"maybe by June\", which did not sound confident.\n\nNext time please reherse with a timer and keep the timeline answers ready. I am happy to sit with you before the next client call if you want.",
+    "marked": true,
+    "raw": "§1 Hi Sneha, wanted to give you some feedback on yesterday's presentation to Meridian.\n§2 The content was solid and your numbers were accurate.\n§4 But two things did not go well.\n§7 Next time please rehearse with a timer and keep the timeline answers ready.",
+    "expected": "Hi Sneha, wanted to give you some feedback on yesterday's presentation to Meridian.\n\nThe content was solid and your numbers were accurate. I could see you had prepared well. But two things did not go well. First, you spent almost 20 minutes on the background slides, so there was no time left for the demo. Second, when Mr. Okafor asked about the delivery timeline you only said \"maybe by June\", which did not sound confident.\n\nNext time please rehearse with a timer and keep the timeline answers ready. I am happy to sit with you before the next client call if you want.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Hi team, booth update for the Nairobi expo {{1}}\n\nWe got stand C14, right next to the main entrance. Setup is on Tuesday from 2 pm, and we needs at least three people to carry the display panels. The brochures and the 400 tote bags are arriving at the venue directly.\n\nWanjiru is bringing the banner, I am bringing the two tablets and chargers. Still missing: someone to cover the booth on thursday afternoon between 1 and 3. If your free pls reply here by tomorow.",
+    "marked": true,
+    "raw": "§3 Setup is on Tuesday from 2 pm, and we need at least three people to carry the display panels.\n§6 Still missing: someone to cover the booth on Thursday afternoon between 1 and 3.\n§7 If you're free pls reply here by tomorrow.",
+    "expected": "Hi team, booth update for the Nairobi expo {{1}}\n\nWe got stand C14, right next to the main entrance. Setup is on Tuesday from 2 pm, and we need at least three people to carry the display panels. The brochures and the 400 tote bags are arriving at the venue directly.\n\nWanjiru is bringing the banner, I am bringing the two tablets and chargers. Still missing: someone to cover the booth on Thursday afternoon between 1 and 3. If you're free pls reply here by tomorrow.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Hi Gustavo,\n\nNot going to sugarcoat it, the uniform order is a mess:\n- ordered 60 shirts, recieved 45\n- 20 of those are in the wrong size\n- logo printed crooked on atleast 8\n\nOur store opening is on the 3rd and I'm not putting staff in these. I need the full corrected order here by the 30th, or a refund. Send the tracking details to {{1}} once its shipped.",
+    "marked": true,
+    "raw": "§3 - ordered 60 shirts, received 45\n§5 - logo printed crooked on at least 8\n§8 Send the tracking details to {{1}} once it's shipped.",
+    "expected": "Hi Gustavo,\n\nNot going to sugarcoat it, the uniform order is a mess:\n- ordered 60 shirts, received 45\n- 20 of those are in the wrong size\n- logo printed crooked on at least 8\n\nOur store opening is on the 3rd and I'm not putting staff in these. I need the full corrected order here by the 30th, or a refund. Send the tracking details to {{1}} once it's shipped.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Hi Sneha, I wanted to give you some feedback on yesterday's presentatoon to Meridian.\n\nThe content was solid and your numbers were accurate. It was clear to me that you had prepared well. However, two thhings did not go well. First, you spent almost 20 minutes on the background slides, which left no time for the demo. Second, when Mr. Okafor asked about the delivery timeline, you only said \"maybe by June\", which did not sound confident.\n\nNext time, please rehearse with a timer and have the timeline answers ready. I am happy to sit with you before the next client call if you would like.",
+    "marked": true,
+    "raw": "§1 Hi Sneha, I wanted to give you some feedback on yesterday's presentation to Meridian.\n§4 However, two things did not go well.",
+    "expected": "Hi Sneha, I wanted to give you some feedback on yesterday's presentation to Meridian.\n\nThe content was solid and your numbers were accurate. It was clear to me that you had prepared well. However, two things did not go well. First, you spent almost 20 minutes on the background slides, which left no time for the demo. Second, when Mr. Okafor asked about the delivery timeline, you only said \"maybe by June\", which did not sound confident.\n\nNext time, please rehearse with a timer and have the timeline answers ready. I am happy to sit with you before the next client call if you would like.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Let's finalise the Goa plan, before it becomes one more plan that never left the group chat:\n- nigght bus on the 14th, at 9 from Swargate\n- hostel in Anjuna, 3 nights\n- we'll rent scooters there itself\nFarhan, you talk to the hpstel guy, I'll send the advance. And everyone make sure to carry your ID, Nikhil forgot his last time.",
+    "marked": true,
+    "raw": "§2 - night bus on the 14th, at 9 from Swargate\n§5 Farhan, you talk to the hostel guy, I'll send the advance.",
+    "expected": "Let's finalise the Goa plan, before it becomes one more plan that never left the group chat:\n- night bus on the 14th, at 9 from Swargate\n- hostel in Anjuna, 3 nights\n- we'll rent scooters there itself\nFarhan, you talk to the hostel guy, I'll send the advance. And everyone make sure to carry your ID, Nikhil forgot his last time.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Let's finalise the Goa plan:\n- Night bus on the 14th, at 9 from Swargate\n- Hostel in Anjuna, 3 nights\n- We'll rent scopters there\nFarhan, talk to the hostel guy, ill send the advance. Everyone carry your ID, Nikhil forgot his last time.",
+    "marked": true,
+    "raw": "§4 - We'll rent scooters there\n§5 Farhan, talk to the hostel guy, I'll send the advance.",
+    "expected": "Let's finalise the Goa plan:\n- Night bus on the 14th, at 9 from Swargate\n- Hostel in Anjuna, 3 nights\n- We'll rent scooters there\nFarhan, talk to the hostel guy, I'll send the advance. Everyone carry your ID, Nikhil forgot his last time.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Hi Sneha, thanks for presenting to Meridian yesterday. I wanted to share some feedback on it.\n\nThe content was solid and your numbers were accurate, and I could see you'd prepared well. Two things didn't go well, though. First, you spent almost 20 minutes on the background slides, so there was no time left for the demo. Second, when Mr. Okafor asked about the delivery timeline, you only said \"maybbe by June\", which didn't sound confident.\n\nNext time, please rehearse with a timer and keep the timeline answers ready. I'm happy to sit with you before the next client call if you want.",
+    "marked": true,
+    "raw": "§6 Second, when Mr. Okafor asked about the delivery timeline, you only said \"maybe by June\", which didn't sound confident.",
+    "expected": "Hi Sneha, thanks for presenting to Meridian yesterday. I wanted to share some feedback on it.\n\nThe content was solid and your numbers were accurate, and I could see you'd prepared well. Two things didn't go well, though. First, you spent almost 20 minutes on the background slides, so there was no time left for the demo. Second, when Mr. Okafor asked about the delivery timeline, you only said \"maybe by June\", which didn't sound confident.\n\nNext time, please rehearse with a timer and keep the timeline answers ready. I'm happy to sit with you before the next client call if you want.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Nikhil, I need you to take over the arrangements for the Hartmann team's visit on 14th and 15th. The following needs to be done:\n\n1. Book 5 rooms at the Lemon Tree near the office, with check-in on the night of the 13th.\n2. Arrange a cab for the airport pickup, as their flight lands at 9.40 pm.\n3. Block the big conference room for both days and inform admin about lunch for 12 people.\n4. Share the final agenda with Claudia by Thursday. She has been asking for it since last week.\n\nIf any budget approval is required, come to me directly. Please do not leave this until the last day.",
+    "marked": true,
+    "raw": "✓",
+    "expected": "Nikhil, I need you to take over the arrangements for the Hartmann team's visit on 14th and 15th. The following needs to be done:\n\n1. Book 5 rooms at the Lemon Tree near the office, with check-in on the night of the 13th.\n2. Arrange a cab for the airport pickup, as their flight lands at 9.40 pm.\n3. Block the big conference room for both days and inform admin about lunch for 12 people.\n4. Share the final agenda with Claudia by Thursday. She has been asking for it since last week.\n\nIf any budget approval is required, come to me directly. Please do not leave this until the last day.",
+    "status": "clean"
+  },
+  {
+    "src": "Nikhil, I need you to take over the arrangements for the Hartmann team visit on 14th and 15th. Please don't wait till the last day, and come to me directly if any budget approval is required.\n\nWhat needs to be done:\n- Rooms: book 5 rooms at the Lemon Tree near the office, with check-in on 13th night.\n- Airport pickup: arrange a cab. Their flight lands at 9.40 pm.\n- Conference room: block the big one for both days.\n- Lunch: inform admin about lunch for 12 people.\n- Agenda: share the final agenda with Claudia by Thursday. She has been asking since last week.",
+    "marked": true,
+    "raw": "✓",
+    "expected": "Nikhil, I need you to take over the arrangements for the Hartmann team visit on 14th and 15th. Please don't wait till the last day, and come to me directly if any budget approval is required.\n\nWhat needs to be done:\n- Rooms: book 5 rooms at the Lemon Tree near the office, with check-in on 13th night.\n- Airport pickup: arrange a cab. Their flight lands at 9.40 pm.\n- Conference room: block the big one for both days.\n- Lunch: inform admin about lunch for 12 people.\n- Agenda: share the final agenda with Claudia by Thursday. She has been asking since last week.",
+    "status": "clean"
+  },
+  {
+    "src": "Hi team, booth update for the Nairobi expo {{1}} We are still missing someone to cover the booth on Thursday afternoon between 1 and 3. If you're free, please reply here by tomorrow.\n\nThe rest of the update:\n- We got stand C14, riight next to the main entrance.\n- Setup is on Tuesday from 2 pm. We need at least three people to carry the display panels.\n- The brochures and the 400 tote bags are arriving at the venue directly.\n- Wanjiru is bringing the banner. I am bringing the two tablets and chargers.",
+    "marked": true,
+    "raw": "§4 - We got stand C14, right next to the main entrance.",
+    "expected": "Hi team, booth update for the Nairobi expo {{1}} We are still missing someone to cover the booth on Thursday afternoon between 1 and 3. If you're free, please reply here by tomorrow.\n\nThe rest of the update:\n- We got stand C14, right next to the main entrance.\n- Setup is on Tuesday from 2 pm. We need at least three people to carry the display panels.\n- The brochures and the 400 tote bags are arriving at the venue directly.\n- Wanjiru is bringing the banner. I am bringing the two tablets and chargers.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Hi team, Nairobi expo booth update {{1}}\n\nWe got stand C14, right next to the main entrance. Setup is Tuesday from 2 pm, and we need at least three people to carry the display panels. The brochures and 400 tote bags are arriving at the vennue directly.\n\nWanjiru is bringing the banner, I am bringing the two tablets and chargers. Still missing: someone to cover the booth Thursday afternoon between 1 and 3. If you're free pls reply here by tomorrow.",
+    "marked": true,
+    "raw": "✓",
+    "expected": "Hi team, Nairobi expo booth update {{1}}\n\nWe got stand C14, right next to the main entrance. Setup is Tuesday from 2 pm, and we need at least three people to carry the display panels. The brochures and 400 tote bags are arriving at the vennue directly.\n\nWanjiru is bringing the banner, I am bringing the two tablets and chargers. Still missing: someone to cover the booth Thursday afternoon between 1 and 3. If you're free pls reply here by tomorrow.",
+    "status": "clean"
+  },
+  {
+    "src": "Hi Gustavo,\n\nI'm going to be honest with you, the uniform order is a mess:\n- We ordered 60 shirts and got 45\n- 20 of those are in the wrong size\n- The logo's printed crooked on at least 8\n\nOur store opening is on the 3rd, and I'm not putting staff in these. I need the full corrected order here by the 30th, or a refund. Please send the tracking detaiils to {{1}} once it's shipped. Thanks for your help with this.",
+    "marked": true,
+    "raw": "§8 Please send the tracking details to {{1}} once it's shipped.",
+    "expected": "Hi Gustavo,\n\nI'm going to be honest with you, the uniform order is a mess:\n- We ordered 60 shirts and got 45\n- 20 of those are in the wrong size\n- The logo's printed crooked on at least 8\n\nOur store opening is on the 3rd, and I'm not putting staff in these. I need the full corrected order here by the 30th, or a refund. Please send the tracking details to {{1}} once it's shipped. Thanks for your help with this.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Dear Payroll Team,\nMy October salary was credited today but the amount is less by Rs 4,200 compared to last month. I checked the payslip and there is one deduction named \"Other Recovery\" which I do not understand. I have not taken any advance or loan from the company.\nCan you explain what this deduction is for If it is a mistake please correct it in this month only. You can reach me on {{1}} also.",
+    "marked": true,
+    "raw": "✓",
+    "expected": "Dear Payroll Team,\nMy October salary was credited today but the amount is less by Rs 4,200 compared to last month. I checked the payslip and there is one deduction named \"Other Recovery\" which I do not understand. I have not taken any advance or loan from the company.\nCan you explain what this deduction is for If it is a mistake please correct it in this month only. You can reach me on {{1}} also.",
+    "status": "clean"
+  },
+  {
+    "src": "Dear Payroll Team,\nCan you explain what the deduction named \"Other Recovery\" on my October payslip is for? I checked the payslip and I do not understand it.\n- My October salary was credited today, but the amount is Rs 4,200 less than last month.\n- I have not taken any advance or loan from the company.\nIf it is a mistake, please cortect it in this month only. You can also reach me on {{1}}.",
+    "marked": true,
+    "raw": "§6 If it is a mistake, please correct it in this month only.",
+    "expected": "Dear Payroll Team,\nCan you explain what the deduction named \"Other Recovery\" on my October payslip is for? I checked the payslip and I do not understand it.\n- My October salary was credited today, but the amount is Rs 4,200 less than last month.\n- I have not taken any advance or loan from the company.\nIf it is a mistake, please correct it in this month only. You can also reach me on {{1}}.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Hi Gustavo,\n\nI will be direct: the uniform order has serious problems.\n- We ordered 60 shirts and received 45.\n- 20 of those are in the wrong size.\n- The logo is printed crooked on at least 8.\n\nOur store opening is on the 3rd, and I will not put staff in these. I need the full corrected order here by the 30th, or a refund. Please send the tracking details to {{1}} once it has shipped.",
+    "marked": true,
+    "raw": "✓",
+    "expected": "Hi Gustavo,\n\nI will be direct: the uniform order has serious problems.\n- We ordered 60 shirts and received 45.\n- 20 of those are in the wrong size.\n- The logo is printed crooked on at least 8.\n\nOur store opening is on the 3rd, and I will not put staff in these. I need the full corrected order here by the 30th, or a refund. Please send the tracking details to {{1}} once it has shipped.",
+    "status": "clean"
+  },
+  {
+    "src": "Hi Gustavo,\n\nI will be direct: the uniform order has serious problems.\n- We ordered 60 shirts and received 45.\n- 20 of those are in the wrong size.\n- The logo is printed crooked on at least 8.\n\nOur store opening is on the 3rd, and I will not put staff in these. I need the full cprrected order here by the 30th, or a refund. Please send the tracking details to {{1}} once it has shipped.",
+    "marked": true,
+    "raw": "§7 I need the full corrected order here by the 30th, or a refund.",
+    "expected": "Hi Gustavo,\n\nI will be direct: the uniform order has serious problems.\n- We ordered 60 shirts and received 45.\n- 20 of those are in the wrong size.\n- The logo is printed crooked on at least 8.\n\nOur store opening is on the 3rd, and I will not put staff in these. I need the full corrected order here by the 30th, or a refund. Please send the tracking details to {{1}} once it has shipped.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Hi Mr. Wijaya,\n\nI sent you the proposal on 3rd April and have followed up twice since, but I have not received a reply so far. I understand you must have a lot on your plate. However, our offer of a 10% early-bird discount is valid only until 30th April, and I cannot hold the price after that. Could you please give me at least a yes or no by this Friday?\n\nRegards,\nAnita",
+    "marked": true,
+    "raw": "✓",
+    "expected": "Hi Mr. Wijaya,\n\nI sent you the proposal on 3rd April and have followed up twice since, but I have not received a reply so far. I understand you must have a lot on your plate. However, our offer of a 10% early-bird discount is valid only until 30th April, and I cannot hold the price after that. Could you please give me at least a yes or no by this Friday?\n\nRegards,\nAnita",
+    "status": "clean"
+  },
+  {
+    "src": "Dear Payroll Team,\nMy October salary, credited today, is Rs 4,200 less than last month. The payslip shows an \"Other Recovery\" deduction I don't understand. I have not taken any advance or loan from the company.\nCan you explain what it is for If it is a mistake, plesse correct it this month only. You can also reach me on {{1}}.",
+    "marked": true,
+    "raw": "§5 Can you explain what it is for? If it is a mistake, please correct it this month only.",
+    "expected": "Dear Payroll Team,\nMy October salary, credited today, is Rs 4,200 less than last month. The payslip shows an \"Other Recovery\" deduction I don't understand. I have not taken any advance or loan from the company.\nCan you explain what it is for? If it is a mistake, please correct it this month only. You can also reach me on {{1}}.",
+    "status": "partial_edit"
+  },
+  {
+    "src": "Hi Carla, can you come 1 hour earlier tomorrow We are only 2 at reception because Joana has a doctor's appointment.",
+    "marked": false,
+    "raw": "Hi Carla, can you come 1 hour earlier tomorrow? We are only 2 at reception because Joana has a doctor's appointment.",
+    "expected": "Hi Carla, can you come 1 hour earlier tomorrow? We are only 2 at reception because Joana has a doctor's appointment.",
+    "status": "single_edit"
+  },
+  {
+    "src": "Hey, is anybody free to sit in on the vendor demo at 3 It's only 30 mins, and I can't be in two rooms at once.",
+    "marked": false,
+    "raw": "Hey, is anybody free to sit in on the vendor demo at 3? It's only 30 mins, and I can't be in two rooms at once.",
+    "expected": "Hey, is anybody free to sit in on the vendor demo at 3? It's only 30 mins, and I can't be in two rooms at once.",
+    "status": "single_edit"
+  },
+  {
+    "src": "i have been trying since half an hour to merge two cells in this sheet, can someone advice how its done",
+    "marked": false,
+    "raw": "I have been trying for half an hour to merge two cells in this sheet, can someone advise how it's done?",
+    "expected": "I have been trying for half an hour to merge two cells in this sheet, can someone advise how it's done?",
+    "status": "single_edit"
+  },
+  {
+    "src": "Anybody free to sit in on the vendor demo at 3 It's only 30 mins and I can't be in two rooms at once.",
+    "marked": false,
+    "raw": "Anybody free to sit in on the vendor demo at 3? It's only 30 mins and I can't be in two rooms at once.",
+    "expected": "Anybody free to sit in on the vendor demo at 3? It's only 30 mins and I can't be in two rooms at once.",
+    "status": "single_edit"
+  },
+  {
+    "src": "Just a heads-up: we've been waiting for the bank statement for 3 days, so closing is bllocked.",
+    "marked": false,
+    "raw": "Just a heads-up: we've been waiting for the bank statement for 3 days, so closing is blocked.",
+    "expected": "Just a heads-up: we've been waiting for the bank statement for 3 days, so closing is blocked.",
+    "status": "single_edit"
+  },
+  {
+    "src": "You are coming for Onam Sadya on Sunday na Latha aunty is asking how many people to count.",
+    "marked": false,
+    "raw": "✓",
+    "expected": "You are coming for Onam Sadya on Sunday na Latha aunty is asking how many people to count.",
+    "status": "clean"
+  },
+  {
+    "src": "Yaar, the catrrer has still not confirmed the menu, and the function is on Saturday.",
+    "marked": false,
+    "raw": "Yaar, the caterer has still not confirmed the menu, and the function is on Saturday.",
+    "expected": "Yaar, the caterer has still not confirmed the menu, and the function is on Saturday.",
+    "status": "single_edit"
+  },
+  {
+    "src": "yaar the caterer has still not confirmed the menu, and the function is on Saturday",
+    "marked": false,
+    "raw": "✓",
+    "expected": "yaar the caterer has still not confirmed the menu, and the function is on Saturday",
+    "status": "clean"
+  },
+  {
+    "src": "Yaar, caterer still hasn't confirmed the menu, and the function is on Saturday.",
+    "marked": false,
+    "raw": "✓",
+    "expected": "Yaar, caterer still hasn't confirmed the menu, and the function is on Saturday.",
+    "status": "clean"
+  },
+  {
+    "src": "For your information, my mailbox is 98% full and I cannot receive attachments.",
+    "marked": false,
+    "raw": "✓",
+    "expected": "For your information, my mailbox is 98% full and I cannot receive attachments.",
+    "status": "clean"
+  },
+  {
+    "src": "who all are joining the retro today?",
+    "marked": false,
+    "raw": "who all are joining the retro today?",
+    "expected": "who all are joining the retro today?",
+    "status": "noop_edit"
+  },
+  {
+    "src": "who all are joining the retro today?",
+    "marked": false,
+    "raw": "who all are joining the retro today?",
+    "expected": "who all are joining the retro today?",
+    "status": "noop_edit"
+  }
+]

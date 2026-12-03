@@ -1,0 +1,1977 @@
+[
+  {
+    "input": "",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "   ",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "",
+        "trail": "   "
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "ok",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "ok",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Thanks for the update! I'll check it tonight.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Thanks for the update!",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I'll check it tonight.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Thanks for the update!\n§2 I'll check it tonight.\n</message>"
+  },
+  {
+    "input": "Hi team,\n\nPlease review this before 5 pm.\nThanks!",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi team,",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Please review this before 5 pm.",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "Thanks!",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi team,\n\n§2 Please review this before 5 pm.\n§3 Thanks!\n</message>"
+  },
+  {
+    "input": "Line one\r\nLine two\r\n\r\nLine three!",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Line one",
+        "trail": "\r\n"
+      },
+      {
+        "lead": "",
+        "core": "Line two",
+        "trail": "\r\n\r\n"
+      },
+      {
+        "lead": "",
+        "core": "Line three!",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Line one\n§2 Line two\n\n§3 Line three!\n</message>"
+  },
+  {
+    "input": "  - Monday: setup with IT\n  - Tuesday: design review\n  - Wednesday: launch",
+    "chunks": [
+      {
+        "lead": "  ",
+        "core": "- Monday: setup with IT",
+        "trail": "\n"
+      },
+      {
+        "lead": "  ",
+        "core": "- Tuesday: design review",
+        "trail": "\n"
+      },
+      {
+        "lead": "  ",
+        "core": "- Wednesday: launch",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 - Monday: setup with IT\n§2 - Tuesday: design review\n§3 - Wednesday: launch\n</message>"
+  },
+  {
+    "input": "Dr. Sharma said Rs. 590 is due by 5 pm. Please pay Mr. Verma today.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Dr. Sharma said Rs. 590 is due by 5 pm.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Please pay Mr. Verma today.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Dr. Sharma said Rs. 590 is due by 5 pm.\n§2 Please pay Mr. Verma today.\n</message>"
+  },
+  {
+    "input": "dr. nakamura confirmed e.g. the API and i.e. the SDK work. Check Pvt. Ltd. billing.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "dr. nakamura confirmed e.g. the API and i.e. the SDK work.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Check Pvt. Ltd. billing.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 dr. nakamura confirmed e.g. the API and i.e. the SDK work.\n§2 Check Pvt. Ltd. billing.\n</message>"
+  },
+  {
+    "input": "Wait... did you check that?! Yes!! I checked it already.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Wait... did you check that?!",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Yes!! I checked it already.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Wait... did you check that?!\n§2 Yes!! I checked it already.\n</message>"
+  },
+  {
+    "input": "Hi 🙏 thanks for sending {{1}}! Let me know when you're free.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi 🙏 thanks for sending {{1}}!",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Let me know when you're free.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi 🙏 thanks for sending {{1}}!\n§2 Let me know when you're free.\n</message>"
+  },
+  {
+    "input": "यह काम कल तक हो जाएगा। कृपया जांच लें।",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "यह काम कल तक हो जाएगा।",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "कृपया जांच लें।",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 यह काम कल तक हो जाएगा।\n§2 कृपया जांच लें।\n</message>"
+  },
+  {
+    "input": "Wait… really? Let's double check.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Wait… really?",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Let's double check.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Wait… really?\n§2 Let's double check.\n</message>"
+  },
+  {
+    "input": "J. R. R. Tolkien wrote a great book. You should read it.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "J. R. R. Tolkien wrote a great book.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "You should read it.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 J. R. R. Tolkien wrote a great book.\n§2 You should read it.\n</message>"
+  },
+  {
+    "input": "Check v2.1 and 3.5 GB limits. Then restart the server.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Check v2.1 and 3.5 GB limits.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Then restart the server.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Check v2.1 and 3.5 GB limits.\n§2 Then restart the server.\n</message>"
+  },
+  {
+    "input": "   Leading indent stays.   Trailing spaces stay too.   ",
+    "chunks": [
+      {
+        "lead": "   ",
+        "core": "Leading indent stays.",
+        "trail": "   "
+      },
+      {
+        "lead": "",
+        "core": "Trailing spaces stay too.",
+        "trail": "   "
+      }
+    ],
+    "marked": "<message>\n§1 Leading indent stays.\n§2 Trailing spaces stay too.\n</message>"
+  },
+  {
+    "input": "Short? Yes! This is a longer second sentence right here.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Short? Yes!",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "This is a longer second sentence right here.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Short? Yes!\n§2 This is a longer second sentence right here.\n</message>"
+  },
+  {
+    "input": "a. b. c. Too short to split alone. Now this sentence is long enough.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "a. b. c. Too short to split alone.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Now this sentence is long enough.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 a. b. c. Too short to split alone.\n§2 Now this sentence is long enough.\n</message>"
+  },
+  {
+    "input": "First sentence with \"quotes.\" Second sentence (in parens!) Third sentence.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "First sentence with \"quotes.\"",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Second sentence (in parens!)",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Third sentence.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 First sentence with \"quotes.\"\n§2 Second sentence (in parens!)\n§3 Third sentence.\n</message>"
+  },
+  {
+    "input": "Line 1\n\n\nLine 2 after triple newline.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Line 1",
+        "trail": "\n\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Line 2 after triple newline.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Line 1\n\n§2 Line 2 after triple newline.\n</message>"
+  },
+  {
+    "input": "Sentence number 1 is here. Sentence number 2 is here. Sentence number 3 is here. Sentence number 4 is here. Sentence number 5 is here. Sentence number 6 is here. Sentence number 7 is here. Sentence number 8 is here. Sentence number 9 is here. Sentence number 10 is here. Sentence number 11 is here. Sentence number 12 is here. Sentence number 13 is here. Sentence number 14 is here. Sentence number 15 is here. Sentence number 16 is here. Sentence number 17 is here. Sentence number 18 is here. Sentence number 19 is here. Sentence number 20 is here. Sentence number 21 is here. Sentence number 22 is here. Sentence number 23 is here. Sentence number 24 is here. Sentence number 25 is here.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Sentence number 1 is here. Sentence number 2 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 3 is here. Sentence number 4 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 5 is here. Sentence number 6 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 7 is here. Sentence number 8 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 9 is here. Sentence number 10 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 11 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 12 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 13 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 14 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 15 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 16 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 17 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 18 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 19 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 20 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 21 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 22 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 23 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 24 is here.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Sentence number 25 is here.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Sentence number 1 is here. Sentence number 2 is here.\n§2 Sentence number 3 is here. Sentence number 4 is here.\n§3 Sentence number 5 is here. Sentence number 6 is here.\n§4 Sentence number 7 is here. Sentence number 8 is here.\n§5 Sentence number 9 is here. Sentence number 10 is here.\n§6 Sentence number 11 is here.\n§7 Sentence number 12 is here.\n§8 Sentence number 13 is here.\n§9 Sentence number 14 is here.\n§10 Sentence number 15 is here.\n§11 Sentence number 16 is here.\n§12 Sentence number 17 is here.\n§13 Sentence number 18 is here.\n§14 Sentence number 19 is here.\n§15 Sentence number 20 is here.\n§16 Sentence number 21 is here.\n§17 Sentence number 22 is here.\n§18 Sentence number 23 is here.\n§19 Sentence number 24 is here.\n§20 Sentence number 25 is here.\n</message>"
+  },
+  {
+    "input": "who all are joining the retro today?",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "who all are joining the retro today?",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "I will be wfh tomorrow as the plumber is coming. Will be available on Slack the whole day, but I may be slow to respond between 2 and 3.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "I will be wfh tomorrow as the plumber is coming.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Will be available on Slack the whole day, but I may be slow to respond between 2 and 3.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 I will be wfh tomorrow as the plumber is coming.\n§2 Will be available on Slack the whole day, but I may be slow to respond between 2 and 3.\n</message>"
+  },
+  {
+    "input": "Hi Accounts team,\n\nPlease find attached the approval mail for refund of Rs 18,750 to Greenleaf Organics. The customer have been following up from two weeks and today they threatened to file a chargeback. Kindly do the needful on priority.\n\nThanks,\nRekha",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi Accounts team,",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Please find attached the approval mail for refund of Rs 18,750 to Greenleaf Organics.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "The customer have been following up from two weeks and today they threatened to file a chargeback.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Kindly do the needful on priority.",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Thanks,",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "Rekha",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi Accounts team,\n\n§2 Please find attached the approval mail for refund of Rs 18,750 to Greenleaf Organics.\n§3 The customer have been following up from two weeks and today they threatened to file a chargeback.\n§4 Kindly do the needful on priority.\n\n§5 Thanks,\n§6 Rekha\n</message>"
+  },
+  {
+    "input": "I checked and the code {{1}} was valid only till 31 October, thats why it did not worked on your order. I cannot add it back now, but I can give you a Rs 200 credit which you can use on next purchase.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "I checked and the code {{1}} was valid only till 31 October, thats why it did not worked on your order.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I cannot add it back now, but I can give you a Rs 200 credit which you can use on next purchase.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 I checked and the code {{1}} was valid only till 31 October, thats why it did not worked on your order.\n§2 I cannot add it back now, but I can give you a Rs 200 credit which you can use on next purchase.\n</message>"
+  },
+  {
+    "input": "thanks a lot for clearing the payment so fast 🙏",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "thanks a lot for clearing the payment so fast 🙏",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Whats the best price you can give for 1,000 pcs?",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Whats the best price you can give for 1,000 pcs?",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "We can waive the freight charges if the order value is above Rs 5,00,000. For smaller orders, freight will be charged as per actuals.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "We can waive the freight charges if the order value is above Rs 5,00,000.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "For smaller orders, freight will be charged as per actuals.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 We can waive the freight charges if the order value is above Rs 5,00,000.\n§2 For smaller orders, freight will be charged as per actuals.\n</message>"
+  },
+  {
+    "input": "You increased the price by 14% without any prior information. Our contract clearly say any revision need 60 days notice. We will pay as per old rate for this order.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "You increased the price by 14% without any prior information.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Our contract clearly say any revision need 60 days notice.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "We will pay as per old rate for this order.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 You increased the price by 14% without any prior information.\n§2 Our contract clearly say any revision need 60 days notice.\n§3 We will pay as per old rate for this order.\n</message>"
+  },
+  {
+    "input": "Hi Mr. Wijaya,\n\nI have sent you the proposal on 3rd April and followed up two times after that, but I did not get any reply till now. I understand you must be having many things on your plate. Still, our offer of 10% early-bird discount is valid only till 30th April. After that I cannot hold the price. Can you please tell me atleast a yes or no by this Friday?\n\nRegards,\nAnita",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi Mr. Wijaya,",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "I have sent you the proposal on 3rd April and followed up two times after that, but I did not get any reply till now.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I understand you must be having many things on your plate.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Still, our offer of 10% early-bird discount is valid only till 30th April.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "After that I cannot hold the price.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Can you please tell me atleast a yes or no by this Friday?",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Regards,",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "Anita",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi Mr. Wijaya,\n\n§2 I have sent you the proposal on 3rd April and followed up two times after that, but I did not get any reply till now.\n§3 I understand you must be having many things on your plate.\n§4 Still, our offer of 10% early-bird discount is valid only till 30th April.\n§5 After that I cannot hold the price.\n§6 Can you please tell me atleast a yes or no by this Friday?\n\n§7 Regards,\n§8 Anita\n</message>"
+  },
+  {
+    "input": "Dear Payroll Team,\nMy October salary is credited today but amount is less by Rs 4,200 compare to last month. I checked the payslip and there is one deduction named \"Other Recovery\" which I am not understanding. I have not took any advance or loan from company.\nCan you explain what is this deduction for? If it is mistake please correct it in this month only. You can reach me on {{1}} also.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Dear Payroll Team,",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "My October salary is credited today but amount is less by Rs 4,200 compare to last month.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I checked the payslip and there is one deduction named \"Other Recovery\" which I am not understanding.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I have not took any advance or loan from company.",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "Can you explain what is this deduction for?",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "If it is mistake please correct it in this month only.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "You can reach me on {{1}} also.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Dear Payroll Team,\n§2 My October salary is credited today but amount is less by Rs 4,200 compare to last month.\n§3 I checked the payslip and there is one deduction named \"Other Recovery\" which I am not understanding.\n§4 I have not took any advance or loan from company.\n§5 Can you explain what is this deduction for?\n§6 If it is mistake please correct it in this month only.\n§7 You can reach me on {{1}} also.\n</message>"
+  },
+  {
+    "input": "This laptop is 5 years old now and battery does not last even 30 minutes. IT guys has repaired it two times already, I don't think so one more repair will help. I am requesting for a replacement.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "This laptop is 5 years old now and battery does not last even 30 minutes.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "IT guys has repaired it two times already, I don't think so one more repair will help.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I am requesting for a replacement.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 This laptop is 5 years old now and battery does not last even 30 minutes.\n§2 IT guys has repaired it two times already, I don't think so one more repair will help.\n§3 I am requesting for a replacement.\n</message>"
+  },
+  {
+    "input": "fyi my mailbox is 98% full, can't receive attachments",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "fyi my mailbox is 98% full, can't receive attachments",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Hi Pooja, I know budgets are tight this quarter, but could I get a second monitor? I'm reviewing drawings side by side all day and the laptop screen is too small for it. Even a used one from the store room would do.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi Pooja, I know budgets are tight this quarter, but could I get a second monitor?",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I'm reviewing drawings side by side all day and the laptop screen is too small for it.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Even a used one from the store room would do.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi Pooja, I know budgets are tight this quarter, but could I get a second monitor?\n§2 I'm reviewing drawings side by side all day and the laptop screen is too small for it.\n§3 Even a used one from the store room would do.\n</message>"
+  },
+  {
+    "input": "Ganga room's HDMI cable is missing, anybody have seen?",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Ganga room's HDMI cable is missing, anybody have seen?",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "THANK YOU for the research summary Mei, super helpful!!",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "THANK YOU for the research summary Mei, super helpful!!",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "We are waiting for the bank statement since 3 days, so closing is blocked.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "We are waiting for the bank statement since 3 days, so closing is blocked.",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "The technician looked the conveyor motor and he says it is need new bearing. The part will come on Monday at earliest, so line 2 will stay stop until then.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "The technician looked the conveyor motor and he says it is need new bearing.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "The part will come on Monday at earliest, so line 2 will stay stop until then.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 The technician looked the conveyor motor and he says it is need new bearing.\n§2 The part will come on Monday at earliest, so line 2 will stay stop until then.\n</message>"
+  },
+  {
+    "input": "hi carla, tmrw we are in only 2 at reception bc joana have a doctor appointment. can u come 1 hour more early?",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "hi carla, tmrw we are in only 2 at reception bc joana have a doctor appointment.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "can u come 1 hour more early?",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 hi carla, tmrw we are in only 2 at reception bc joana have a doctor appointment.\n§2 can u come 1 hour more early?\n</message>"
+  },
+  {
+    "input": "Selin, did u finished the cycle count for aisle 7? I need the numbers before 4 pm bc the finance is asking.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Selin, did u finished the cycle count for aisle 7?",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I need the numbers before 4 pm bc the finance is asking.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Selin, did u finished the cycle count for aisle 7?\n§2 I need the numbers before 4 pm bc the finance is asking.\n</message>"
+  },
+  {
+    "input": "Nailed it. Client singed this morning 🎉",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Nailed it.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Client singed this morning 🎉",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Nailed it.\n§2 Client singed this morning 🎉\n</message>"
+  },
+  {
+    "input": "the printer's lost it's mind again lol",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "the printer's lost it's mind again lol",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Nikhil, I need you to take over the arrangements for the Hartmann team visit on 14th and 15th. Below things needs to be done:\n\n1. Book 5 rooms at the Lemon Tree near the office, check-in on 13th night.\n2. Arrange a cab for airport pickup as there flight lands at 9.40 pm.\n3. Block the big conference room for both days and inform to admin about lunch for 12 people.\n4. Share the final agenda with Claudia by Thursday. She is asking since last week.\n\nIf any budget approval is require, come to me directly. Please dont wait till the last day.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Nikhil, I need you to take over the arrangements for the Hartmann team visit on 14th and 15th.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Below things needs to be done:",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "1. Book 5 rooms at the Lemon Tree near the office, check-in on 13th night.",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "2. Arrange a cab for airport pickup as there flight lands at 9.40 pm.",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "3. Block the big conference room for both days and inform to admin about lunch for 12 people.",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "4. Share the final agenda with Claudia by Thursday.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "She is asking since last week.",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "If any budget approval is require, come to me directly.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Please dont wait till the last day.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Nikhil, I need you to take over the arrangements for the Hartmann team visit on 14th and 15th.\n§2 Below things needs to be done:\n\n§3 1. Book 5 rooms at the Lemon Tree near the office, check-in on 13th night.\n§4 2. Arrange a cab for airport pickup as there flight lands at 9.40 pm.\n§5 3. Block the big conference room for both days and inform to admin about lunch for 12 people.\n§6 4. Share the final agenda with Claudia by Thursday.\n§7 She is asking since last week.\n\n§8 If any budget approval is require, come to me directly.\n§9 Please dont wait till the last day.\n</message>"
+  },
+  {
+    "input": "Hi Sneha, wanted to give you some feedbacks on yesterday's presentation to Meridian.\n\nThe content was solid and your numbers was accurate. I could see you had prepared well. But two things did not went well. First, you spent almost 20 minutes on the background slides, so there was no time left for the demo. Second, when Mr. Okafor asked about the delivery timeline you only said \"maybe by June\", which did not sound confident.\n\nNext time please reherse with a timer and keep the timeline answers ready. I am happy to sit with you before the next client call if you want.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi Sneha, wanted to give you some feedbacks on yesterday's presentation to Meridian.",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "The content was solid and your numbers was accurate.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I could see you had prepared well.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "But two things did not went well.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "First, you spent almost 20 minutes on the background slides, so there was no time left for the demo.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Second, when Mr. Okafor asked about the delivery timeline you only said \"maybe by June\", which did not sound confident.",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Next time please reherse with a timer and keep the timeline answers ready.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I am happy to sit with you before the next client call if you want.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi Sneha, wanted to give you some feedbacks on yesterday's presentation to Meridian.\n\n§2 The content was solid and your numbers was accurate.\n§3 I could see you had prepared well.\n§4 But two things did not went well.\n§5 First, you spent almost 20 minutes on the background slides, so there was no time left for the demo.\n§6 Second, when Mr. Okafor asked about the delivery timeline you only said \"maybe by June\", which did not sound confident.\n\n§7 Next time please reherse with a timer and keep the timeline answers ready.\n§8 I am happy to sit with you before the next client call if you want.\n</message>"
+  },
+  {
+    "input": "Dear Admissions Team,\n\nI have applied for the MSc Data Science programme for the September intake and my application number is {{1}}. The portal is still showing that my transcripts is missing, but I have uploaded them on 4 January. Could you please check and confirm at {{2}} whether anything else are required from my side?\n\nSincerely,\nTahmid Rahman",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Dear Admissions Team,",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "I have applied for the MSc Data Science programme for the September intake and my application number is {{1}}.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "The portal is still showing that my transcripts is missing, but I have uploaded them on 4 January.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Could you please check and confirm at {{2}} whether anything else are required from my side?",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Sincerely,",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "Tahmid Rahman",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Dear Admissions Team,\n\n§2 I have applied for the MSc Data Science programme for the September intake and my application number is {{1}}.\n§3 The portal is still showing that my transcripts is missing, but I have uploaded them on 4 January.\n§4 Could you please check and confirm at {{2}} whether anything else are required from my side?\n\n§5 Sincerely,\n§6 Tahmid Rahman\n</message>"
+  },
+  {
+    "input": "I need the keys TODAY, not tomorrow.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "I need the keys TODAY, not tomorrow.",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "I know your busy today 🙏 Just sign the discharge form before you leave.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "I know your busy today 🙏 Just sign the discharge form before you leave.",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Line 4 is back up. We lost about 90 minutes and Dmitri is checking the belt now.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Line 4 is back up.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "We lost about 90 minutes and Dmitri is checking the belt now.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Line 4 is back up.\n§2 We lost about 90 minutes and Dmitri is checking the belt now.\n</message>"
+  },
+  {
+    "input": "Hi Gustavo,\n\nNot going to sugarcoat it, the uniform order is a mess:\n- ordered 60 shirts, recieved 45\n- 20 of those are in the wrong size\n- logo printed crooked on atleast 8\n\nOur store opening is on the 3rd and I'm not putting staff in these. I need the full corrected order here by the 30th, or a refund. Send the tracking details to {{1}} once its shipped.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi Gustavo,",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Not going to sugarcoat it, the uniform order is a mess:",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "- ordered 60 shirts, recieved 45",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "- 20 of those are in the wrong size",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "- logo printed crooked on atleast 8",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Our store opening is on the 3rd and I'm not putting staff in these.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I need the full corrected order here by the 30th, or a refund.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Send the tracking details to {{1}} once its shipped.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi Gustavo,\n\n§2 Not going to sugarcoat it, the uniform order is a mess:\n§3 - ordered 60 shirts, recieved 45\n§4 - 20 of those are in the wrong size\n§5 - logo printed crooked on atleast 8\n\n§6 Our store opening is on the 3rd and I'm not putting staff in these.\n§7 I need the full corrected order here by the 30th, or a refund.\n§8 Send the tracking details to {{1}} once its shipped.\n</message>"
+  },
+  {
+    "input": "lol did u read the reorg email. 900 words and i still have no idea who my manager is. apparantly we're now a pod inside a tribe inside a chapter, whatever that means. love that they announced it at 6pm on a friday too, real classy. anyway do u know if our standup is still happening monday or is that dead as well",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "lol did u read the reorg email.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "900 words and i still have no idea who my manager is.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "apparantly we're now a pod inside a tribe inside a chapter, whatever that means.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "love that they announced it at 6pm on a friday too, real classy.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "anyway do u know if our standup is still happening monday or is that dead as well",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 lol did u read the reorg email.\n§2 900 words and i still have no idea who my manager is.\n§3 apparantly we're now a pod inside a tribe inside a chapter, whatever that means.\n§4 love that they announced it at 6pm on a friday too, real classy.\n§5 anyway do u know if our standup is still happening monday or is that dead as well\n</message>"
+  },
+  {
+    "input": "the courier left Farids parcel at the wrong reception again",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "the courier left Farids parcel at the wrong reception again",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "can u move ayesha's interview to thursday",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "can u move ayesha's interview to thursday",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Thanks Katarzyna, badge is working now 🙏",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Thanks Katarzyna, badge is working now 🙏",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "the water dispenser on the 3rd floor is leaking since last week and the bucket under it is full again who do we call for this",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "the water dispenser on the 3rd floor is leaking since last week and the bucket under it is full again who do we call for this",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "The auditors list came in this morning. They want the access logs the vendor contracts and last years training records by friday, and Tomás says the logs alone will take 2 days.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "The auditors list came in this morning.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "They want the access logs the vendor contracts and last years training records by friday, and Tomás says the logs alone will take 2 days.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 The auditors list came in this morning.\n§2 They want the access logs the vendor contracts and last years training records by friday, and Tomás says the logs alone will take 2 days.\n</message>"
+  },
+  {
+    "input": "Hi Leilani, the carrier's portal shows 18 cartons but our packing list says 20. I checked with the warehouse and they are sure 20 went on the truck. Could you raise it with the carrier today itself? The tracking page is {{1}} and their desk is {{2}}. Thanks, I know it's a bad week for this.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi Leilani, the carrier's portal shows 18 cartons but our packing list says 20.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I checked with the warehouse and they are sure 20 went on the truck.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Could you raise it with the carrier today itself?",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "The tracking page is {{1}} and their desk is {{2}}.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Thanks, I know it's a bad week for this.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi Leilani, the carrier's portal shows 18 cartons but our packing list says 20.\n§2 I checked with the warehouse and they are sure 20 went on the truck.\n§3 Could you raise it with the carrier today itself?\n§4 The tracking page is {{1}} and their desk is {{2}}.\n§5 Thanks, I know it's a bad week for this.\n</message>"
+  },
+  {
+    "input": "Hey Thandi, watched your pitch rehearsal recording last night. The opening story about the bakery owner is great and I wouldn't touch it. Slides 6 to 9 felt a bit rushed to me, you covers three customer segments in under two minutes. I think the cost slide need a simpler chart, maybe just the two bars. Also the demo video is too quite, I could barely hear the voiceover on my laptop. Overall its really strong and I think the judges will rememeber it.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hey Thandi, watched your pitch rehearsal recording last night.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "The opening story about the bakery owner is great and I wouldn't touch it.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Slides 6 to 9 felt a bit rushed to me, you covers three customer segments in under two minutes.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I think the cost slide need a simpler chart, maybe just the two bars.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Also the demo video is too quite, I could barely hear the voiceover on my laptop.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Overall its really strong and I think the judges will rememeber it.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hey Thandi, watched your pitch rehearsal recording last night.\n§2 The opening story about the bakery owner is great and I wouldn't touch it.\n§3 Slides 6 to 9 felt a bit rushed to me, you covers three customer segments in under two minutes.\n§4 I think the cost slide need a simpler chart, maybe just the two bars.\n§5 Also the demo video is too quite, I could barely hear the voiceover on my laptop.\n§6 Overall its really strong and I think the judges will rememeber it.\n</message>"
+  },
+  {
+    "input": "hi Aroha, handing over the desk for tonight. room 412 complained about the noise from the bar twice, i moved them to 618 and gave a free breakfast. the airport shuttle for the Tanaka group is booked for 5:15 am, there are 9 of them with lots of luggage so pls call the driver by 5 to confirm the bigger van. the lift near the pool is out of order again and maintenance is coming tmrw morning. also mr delgados passport is in the safe he will collect it at checkout",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "hi Aroha, handing over the desk for tonight.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "room 412 complained about the noise from the bar twice, i moved them to 618 and gave a free breakfast.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "the airport shuttle for the Tanaka group is booked for 5:15 am, there are 9 of them with lots of luggage so pls call the driver by 5 to confirm the bigger van.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "the lift near the pool is out of order again and maintenance is coming tmrw morning.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "also mr delgados passport is in the safe he will collect it at checkout",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 hi Aroha, handing over the desk for tonight.\n§2 room 412 complained about the noise from the bar twice, i moved them to 618 and gave a free breakfast.\n§3 the airport shuttle for the Tanaka group is booked for 5:15 am, there are 9 of them with lots of luggage so pls call the driver by 5 to confirm the bigger van.\n§4 the lift near the pool is out of order again and maintenance is coming tmrw morning.\n§5 also mr delgados passport is in the safe he will collect it at checkout\n</message>"
+  },
+  {
+    "input": "Hi team, booth update for the Nairobi expo {{1}}\n\nWe got stand C14, right next to the main entrance. Setup is on Tuesday from 2 pm, and we needs at least three people to carry the display panels. The brochures and the 400 tote bags are arriving at the venue directly.\n\nWanjiru is bringing the banner, I am bringing the two tablets and chargers. Still missing: someone to cover the booth on thursday afternoon between 1 and 3. If your free pls reply here by tomorow.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi team, booth update for the Nairobi expo {{1}}",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "We got stand C14, right next to the main entrance.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Setup is on Tuesday from 2 pm, and we needs at least three people to carry the display panels.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "The brochures and the 400 tote bags are arriving at the venue directly.",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Wanjiru is bringing the banner, I am bringing the two tablets and chargers.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Still missing: someone to cover the booth on thursday afternoon between 1 and 3.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "If your free pls reply here by tomorow.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi team, booth update for the Nairobi expo {{1}}\n\n§2 We got stand C14, right next to the main entrance.\n§3 Setup is on Tuesday from 2 pm, and we needs at least three people to carry the display panels.\n§4 The brochures and the 400 tote bags are arriving at the venue directly.\n\n§5 Wanjiru is bringing the banner, I am bringing the two tablets and chargers.\n§6 Still missing: someone to cover the booth on thursday afternoon between 1 and 3.\n§7 If your free pls reply here by tomorow.\n</message>"
+  },
+  {
+    "input": "Kofi, your team is in Room 4 again but I booked it from 2 to 3 for the client workshop. This is the second time this week So can you please move to another room",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Kofi, your team is in Room 4 again but I booked it from 2 to 3 for the client workshop.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "This is the second time this week So can you please move to another room",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Kofi, your team is in Room 4 again but I booked it from 2 to 3 for the client workshop.\n§2 This is the second time this week So can you please move to another room\n</message>"
+  },
+  {
+    "input": "{{1}} you said arsenal would bottle it by march and hear you are in a scarf singing with everyone. you love it, admit it",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "{{1}} you said arsenal would bottle it by march and hear you are in a scarf singing with everyone.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "you love it, admit it",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 {{1}} you said arsenal would bottle it by march and hear you are in a scarf singing with everyone.\n§2 you love it, admit it\n</message>"
+  },
+  {
+    "input": "why do they dub korean films when subtitles exist ? half the acting is in the voice",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "why do they dub korean films when subtitles exist ?",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "half the acting is in the voice",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 why do they dub korean films when subtitles exist ?\n§2 half the acting is in the voice\n</message>"
+  },
+  {
+    "input": "Mrs Haddad called, she is to unwell to come in today. She wants too move her appointment to thursday at 11 if Dr Mensah is free",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Mrs Haddad called, she is to unwell to come in today.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "She wants too move her appointment to thursday at 11 if Dr Mensah is free",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Mrs Haddad called, she is to unwell to come in today.\n§2 She wants too move her appointment to thursday at 11 if Dr Mensah is free\n</message>"
+  },
+  {
+    "input": "yaar the caterer have still not confirmed the menu, and the function is on saturday",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "yaar the caterer have still not confirmed the menu, and the function is on saturday",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Arre, I forgot to tell you, the electrician is coming on Thursday.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Arre, I forgot to tell you, the electrician is coming on Thursday.",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Yaar, the movie was so good. We should watch the second part together.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Yaar, the movie was so good.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "We should watch the second part together.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Yaar, the movie was so good.\n§2 We should watch the second part together.\n</message>"
+  },
+  {
+    "input": "you are coming for onam sadya on sunday na? latha aunty is asking how many peoples to count",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "you are coming for onam sadya on sunday na?",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "latha aunty is asking how many peoples to count",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 you are coming for onam sadya on sunday na?\n§2 latha aunty is asking how many peoples to count\n</message>"
+  },
+  {
+    "input": "Dr. Okafor's 3 pm clinic is cancelled, pls inform his patients",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Dr. Okafor's 3 pm clinic is cancelled, pls inform his patients",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Anybody free to sit in on the vendor demo at 3? It's only 30 mins and I can't be in two rooms at once.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Anybody free to sit in on the vendor demo at 3?",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "It's only 30 mins and I can't be in two rooms at once.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Anybody free to sit in on the vendor demo at 3?\n§2 It's only 30 mins and I can't be in two rooms at once.\n</message>"
+  },
+  {
+    "input": "inform dr okafor that the 3 pm slot is taken, 4 pm is free",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "inform dr okafor that the 3 pm slot is taken, 4 pm is free",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "that green kurta is a slay, buy it before i do",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "that green kurta is a slay, buy it before i do",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "why does my hair behave only on days i stay home",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "why does my hair behave only on days i stay home",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Please stop forwarding my messages to the family group without asking me.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Please stop forwarding my messages to the family group without asking me.",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "pls dont open the autoclave before 2, the cycle is still runing",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "pls dont open the autoclave before 2, the cycle is still runing",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "The election page has went through 11 proofs today.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "The election page has went through 11 proofs today.",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Dr. Rao is unwell and wont be in today, pls reschedule her morning patients",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Dr. Rao is unwell and wont be in today, pls reschedule her morning patients",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "i have been trying since half an hour to merge two cells in this sheet, can someone advice how its done",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "i have been trying since half an hour to merge two cells in this sheet, can someone advice how its done",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "this suitecase is heavier then me, what all have u put in it",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "this suitecase is heavier then me, what all have u put in it",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "My phone battery dies at 40% these days. If I go quiet, that's why.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "My phone battery dies at 40% these days.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "If I go quiet, that's why.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 My phone battery dies at 40% these days.\n§2 If I go quiet, that's why.\n</message>"
+  },
+  {
+    "input": "Heads up, IT has changed the password rules from today. It now need 16 characters one symbol and one capital letter. You also cant reuse any of you're last ten passwords. I got locked out twice this morning while trying. If it happens to you, call the helpdesk on 4410.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Heads up, IT has changed the password rules from today.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "It now need 16 characters one symbol and one capital letter.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "You also cant reuse any of you're last ten passwords.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I got locked out twice this morning while trying.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "If it happens to you, call the helpdesk on 4410.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Heads up, IT has changed the password rules from today.\n§2 It now need 16 characters one symbol and one capital letter.\n§3 You also cant reuse any of you're last ten passwords.\n§4 I got locked out twice this morning while trying.\n§5 If it happens to you, call the helpdesk on 4410.\n</message>"
+  },
+  {
+    "input": "sir said the lab will remain close tomorrow, so the viva is shifted to friday",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "sir said the lab will remain close tomorrow, so the viva is shifted to friday",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "I applied for the bonafide certificate 3 weeks back and still it is under process.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "I applied for the bonafide certificate 3 weeks back and still it is under process.",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "did the plumber came today? the kitchen tap is still leaking",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "did the plumber came today?",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "the kitchen tap is still leaking",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 did the plumber came today?\n§2 the kitchen tap is still leaking\n</message>"
+  },
+  {
+    "input": "Good morning sir, Nikhil's mother called. He is having fever since last night and will not be able to come for the test today. She is asking if he can write it on monday. She will send the medical certificate also.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Good morning sir, Nikhil's mother called.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "He is having fever since last night and will not be able to come for the test today.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "She is asking if he can write it on monday.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "She will send the medical certificate also.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Good morning sir, Nikhil's mother called.\n§2 He is having fever since last night and will not be able to come for the test today.\n§3 She is asking if he can write it on monday.\n§4 She will send the medical certificate also.\n</message>"
+  },
+  {
+    "input": "Who is joining the retro today?",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Who is joining the retro today?",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Who's joining the retro today?",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Who's joining the retro today?",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "Hey, who all are joining the retro today?",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hey, who all are joining the retro today?",
+        "trail": ""
+      }
+    ],
+    "marked": null
+  },
+  {
+    "input": "I will be working from home tomorrow as the plumber is coming. I will be available on Slack the whole day. But I may be slow to respond between 2 and 3.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "I will be working from home tomorrow as the plumber is coming.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I will be available on Slack the whole day.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "But I may be slow to respond between 2 and 3.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 I will be working from home tomorrow as the plumber is coming.\n§2 I will be available on Slack the whole day.\n§3 But I may be slow to respond between 2 and 3.\n</message>"
+  },
+  {
+    "input": "WFH tomorrow as the plumber is coming. On Slack all day, but may be slow to respond between 2 and 3.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "WFH tomorrow as the plumber is coming.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "On Slack all day, but may be slow to respond between 2 and 3.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 WFH tomorrow as the plumber is coming.\n§2 On Slack all day, but may be slow to respond between 2 and 3.\n</message>"
+  },
+  {
+    "input": "Quick heads-up: I'll be working from home tomorrow since the plumber is coming. I'll be on Slack the whole day, but I may be slow to respond between 2 and 3.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Quick heads-up: I'll be working from home tomorrow since the plumber is coming.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I'll be on Slack the whole day, but I may be slow to respond between 2 and 3.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Quick heads-up: I'll be working from home tomorrow since the plumber is coming.\n§2 I'll be on Slack the whole day, but I may be slow to respond between 2 and 3.\n</message>"
+  },
+  {
+    "input": "I will be working from home tomorrow as the plumber is coming. I will be available on Slack the whole day, but I may be slow to respond between 2 and 3.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "I will be working from home tomorrow as the plumber is coming.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I will be available on Slack the whole day, but I may be slow to respond between 2 and 3.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 I will be working from home tomorrow as the plumber is coming.\n§2 I will be available on Slack the whole day, but I may be slow to respond between 2 and 3.\n</message>"
+  },
+  {
+    "input": "Hi Accounts team,\n\nPlease process the refund of Rs 18,750 to Greenleaf Organics on priority. The approval mail is attached.\n\nThe customer has been following up for two weeks, and today they threatened to file a chargeback.\n\nThanks,\nRekha",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi Accounts team,",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Please process the refund of Rs 18,750 to Greenleaf Organics on priority.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "The approval mail is attached.",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "The customer has been following up for two weeks, and today they threatened to file a chargeback.",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Thanks,",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "Rekha",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi Accounts team,\n\n§2 Please process the refund of Rs 18,750 to Greenleaf Organics on priority.\n§3 The approval mail is attached.\n\n§4 The customer has been following up for two weeks, and today they threatened to file a chargeback.\n\n§5 Thanks,\n§6 Rekha\n</message>"
+  },
+  {
+    "input": "Hi Accounts team,\n\nAttached is the approval mail for the Rs 18,750 refund to Greenleaf Organics. The customer has followed up for two weeks and today threatened to file a chargeback. Please do the needful on priority.\n\nThanks,\nRekha",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi Accounts team,",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Attached is the approval mail for the Rs 18,750 refund to Greenleaf Organics.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "The customer has followed up for two weeks and today threatened to file a chargeback.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Please do the needful on priority.",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Thanks,",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "Rekha",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi Accounts team,\n\n§2 Attached is the approval mail for the Rs 18,750 refund to Greenleaf Organics.\n§3 The customer has followed up for two weeks and today threatened to file a chargeback.\n§4 Please do the needful on priority.\n\n§5 Thanks,\n§6 Rekha\n</message>"
+  },
+  {
+    "input": "Hi Accounts team,\n\nPlease find attached the approval mail for the refund of Rs 18,750 to Greenleaf Organics. The customer has been following up for two weeks and today they threatened to file a chargeback. Kindly do the needful on priority.\n\nThanks,\nRekha",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi Accounts team,",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Please find attached the approval mail for the refund of Rs 18,750 to Greenleaf Organics.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "The customer has been following up for two weeks and today they threatened to file a chargeback.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Kindly do the needful on priority.",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Thanks,",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "Rekha",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi Accounts team,\n\n§2 Please find attached the approval mail for the refund of Rs 18,750 to Greenleaf Organics.\n§3 The customer has been following up for two weeks and today they threatened to file a chargeback.\n§4 Kindly do the needful on priority.\n\n§5 Thanks,\n§6 Rekha\n</message>"
+  },
+  {
+    "input": "Hi Accounts team,\n\nI've attached the approval mail for the refund of Rs 18,750 to Greenleaf Organics. The customer's been following up for two weeks, and today they threatened to file a chargeback. Please do the needful on priority, I'd really appreciate it.\n\nThanks,\nRekha",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi Accounts team,",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "I've attached the approval mail for the refund of Rs 18,750 to Greenleaf Organics.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "The customer's been following up for two weeks, and today they threatened to file a chargeback.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Please do the needful on priority, I'd really appreciate it.",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Thanks,",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "Rekha",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi Accounts team,\n\n§2 I've attached the approval mail for the refund of Rs 18,750 to Greenleaf Organics.\n§3 The customer's been following up for two weeks, and today they threatened to file a chargeback.\n§4 Please do the needful on priority, I'd really appreciate it.\n\n§5 Thanks,\n§6 Rekha\n</message>"
+  },
+  {
+    "input": "Hi Accounts team,\n\nI have attached the approval email for the refund of Rs 18,750 to Greenleaf Organics. The customer has been following up for two weeks, and today they threatened to file a chargeback. Please process this as a priority.\n\nThanks,\nRekha",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Hi Accounts team,",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "I have attached the approval email for the refund of Rs 18,750 to Greenleaf Organics.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "The customer has been following up for two weeks, and today they threatened to file a chargeback.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "Please process this as a priority.",
+        "trail": "\n\n"
+      },
+      {
+        "lead": "",
+        "core": "Thanks,",
+        "trail": "\n"
+      },
+      {
+        "lead": "",
+        "core": "Rekha",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Hi Accounts team,\n\n§2 I have attached the approval email for the refund of Rs 18,750 to Greenleaf Organics.\n§3 The customer has been following up for two weeks, and today they threatened to file a chargeback.\n§4 Please process this as a priority.\n\n§5 Thanks,\n§6 Rekha\n</message>"
+  },
+  {
+    "input": "I cannot add the code {{1}} back now, but I can give you a Rs 200 credit which you can use on your next purchase. I checked, and the code was valid only till 31 October. That is why it did not work on your order.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "I cannot add the code {{1}} back now, but I can give you a Rs 200 credit which you can use on your next purchase.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I checked, and the code was valid only till 31 October.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "That is why it did not work on your order.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 I cannot add the code {{1}} back now, but I can give you a Rs 200 credit which you can use on your next purchase.\n§2 I checked, and the code was valid only till 31 October.\n§3 That is why it did not work on your order.\n</message>"
+  },
+  {
+    "input": "I checked: the code {{1}} was valid only till 31 October, so it did not work on your order. I cannot add it back now, but I can give you a Rs 200 credit for your next purchase.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "I checked: the code {{1}} was valid only till 31 October, so it did not work on your order.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I cannot add it back now, but I can give you a Rs 200 credit for your next purchase.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 I checked: the code {{1}} was valid only till 31 October, so it did not work on your order.\n§2 I cannot add it back now, but I can give you a Rs 200 credit for your next purchase.\n</message>"
+  },
+  {
+    "input": "I checked and the code {{1}} was valid only till 31 October, that's why it did not work on your order. I cannot add it back now, but I can give you a Rs 200 credit which you can use on the next purchase.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "I checked and the code {{1}} was valid only till 31 October, that's why it did not work on your order.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I cannot add it back now, but I can give you a Rs 200 credit which you can use on the next purchase.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 I checked and the code {{1}} was valid only till 31 October, that's why it did not work on your order.\n§2 I cannot add it back now, but I can give you a Rs 200 credit which you can use on the next purchase.\n</message>"
+  },
+  {
+    "input": "Thanks for checking with us. I looked into it, and the code {{1}} was valid only till 31 October, which is why it didn't work on your order. I can't add it back now, but I can give you a Rs 200 credit that you can use on your next purchase.",
+    "chunks": [
+      {
+        "lead": "",
+        "core": "Thanks for checking with us.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I looked into it, and the code {{1}} was valid only till 31 October, which is why it didn't work on your order.",
+        "trail": " "
+      },
+      {
+        "lead": "",
+        "core": "I can't add it back now, but I can give you a Rs 200 credit that you can use on your next purchase.",
+        "trail": ""
+      }
+    ],
+    "marked": "<message>\n§1 Thanks for checking with us.\n§2 I looked into it, and the code {{1}} was valid only till 31 October, which is why it didn't work on your order.\n§3 I can't add it back now, but I can give you a Rs 200 credit that you can use on your next purchase.\n</message>"
+  }
+]

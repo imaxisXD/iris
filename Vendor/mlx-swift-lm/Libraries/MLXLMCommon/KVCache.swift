@@ -1812,7 +1812,30 @@ public class MambaCache: ArraysCache {
         var lengths: MLXArray?
     }
 
+    /// Iris: transient per-round stash captured on a multi-token verify pass (`S > 1`) so any
+    /// rejected tail can rewind by slicing `convState` and replaying only `gatedDeltaUpdate`.
+    private struct SpeculativeReplayStash {
+        var totalTokens: Int
+        let preConvState: MLXArray
+        let preRecState: MLXArray?
+        let qkv: MLXArray
+        let qNormed: MLXArray
+        let kNormed: MLXArray
+        let v: MLXArray
+        let a: MLXArray
+        let b: MLXArray
+        let aLog: MLXArray
+        let dtBias: MLXArray
+        let convKernelSize: Int
+        let mask: MLXArray?
+        let useKernel: Bool
+        let baseOffset: Int
+        let baseLeftPadding: MLXArray?
+        let baseLengths: MLXArray?
+    }
+
     private var speculativeCheckpoint: SpeculativeCheckpoint?
+    private var speculativeReplayStash: SpeculativeReplayStash?
 
     public init(leftPadding: [Int]? = nil) {
         super.init(size: 2, leftPadding: leftPadding)
@@ -1832,8 +1855,108 @@ public class MambaCache: ArraysCache {
             lengths: lengths.map { $0 - tokenCount })
     }
 
+    /// Iris: save pre-round recurrent state and strictly causal post-conv/norm inputs
+    /// (called before `advance(totalTokens)`) for arbitrary-depth speculative rewind.
+    package func saveSpeculativeReplayStash(
+        totalTokens: Int,
+        preConvState: MLXArray,
+        preRecState: MLXArray?,
+        qkv: MLXArray,
+        qNormed: MLXArray,
+        kNormed: MLXArray,
+        v: MLXArray,
+        a: MLXArray,
+        b: MLXArray,
+        aLog: MLXArray,
+        dtBias: MLXArray,
+        convKernelSize: Int,
+        mask: MLXArray?,
+        useKernel: Bool
+    ) {
+        guard totalTokens > 1 else {
+            speculativeReplayStash = nil
+            return
+        }
+        speculativeReplayStash = SpeculativeReplayStash(
+            totalTokens: totalTokens,
+            preConvState: preConvState,
+            preRecState: preRecState,
+            qkv: qkv,
+            qNormed: qNormed,
+            kNormed: kNormed,
+            v: v,
+            a: a,
+            b: b,
+            aLog: aLog,
+            dtBias: dtBias,
+            convKernelSize: convKernelSize,
+            mask: mask,
+            useKernel: useKernel,
+            baseOffset: offset,
+            baseLeftPadding: leftPadding,
+            baseLengths: lengths)
+    }
+
     package var hasSpeculativeCheckpoint: Bool {
         speculativeCheckpoint != nil
+    }
+
+    package var speculativeReplayMaxRewind: Int {
+        speculativeReplayStash?.totalTokens ?? 0
+    }
+
+    /// Iris: rewind the trailing `numTokens` of the last stashed multi-token pass by slicing
+    /// `convState` directly from `[preConvState, qkv]` and replaying only `gatedDeltaUpdate`
+    /// for the kept prefix `0 ..< (totalTokens - numTokens)`.
+    @discardableResult
+    package func rewindUsingReplayStash(numTokens: Int) -> Bool {
+        guard var stash = speculativeReplayStash, numTokens > 0, numTokens <= stash.totalTokens
+        else {
+            return false
+        }
+        let keep = stash.totalTokens - numTokens
+        let rewoundConv: MLXArray
+        let rewoundRec: MLXArray?
+        if keep == 0 {
+            rewoundConv = stash.preConvState
+            rewoundRec = stash.preRecState
+        } else {
+            if stash.convKernelSize > 1 {
+                let convInput = concatenated([stash.preConvState, stash.qkv], axis: 1)
+                rewoundConv = contiguous(
+                    convInput[0..., keep ..< (keep + stash.convKernelSize - 1), 0...])
+            } else {
+                rewoundConv = MLXArray.zeros(
+                    [stash.qkv.dim(0), 0, stash.qkv.dim(2)], dtype: stash.qkv.dtype)
+            }
+            let (_, nextRec) = gatedDeltaUpdate(
+                q: stash.qNormed[0..., ..<keep, 0..., 0...],
+                k: stash.kNormed[0..., ..<keep, 0..., 0...],
+                v: stash.v[0..., ..<keep, 0..., 0...],
+                a: stash.a[0..., ..<keep, 0...],
+                b: stash.b[0..., ..<keep, 0...],
+                aLog: stash.aLog,
+                dtBias: stash.dtBias,
+                state: stash.preRecState,
+                mask: stash.mask.map { $0[0..., ..<keep] },
+                useKernel: stash.useKernel)
+            rewoundRec = nextRec
+        }
+        cache = [rewoundConv, rewoundRec]
+        offset = stash.baseOffset
+        leftPadding = stash.baseLeftPadding.map { $0 - keep }
+        lengths = stash.baseLengths.map { $0 - keep }
+        if keep > 0 {
+            stash.totalTokens = keep
+            speculativeReplayStash = stash
+        } else {
+            speculativeReplayStash = nil
+        }
+        return true
+    }
+
+    package func discardSpeculativeReplayStash() {
+        speculativeReplayStash = nil
     }
 
     @discardableResult
@@ -1844,11 +1967,13 @@ public class MambaCache: ArraysCache {
         leftPadding = checkpoint.leftPadding
         lengths = checkpoint.lengths
         speculativeCheckpoint = nil
+        speculativeReplayStash = nil
         return true
     }
 
     package func discardSpeculativeCheckpoint() {
         speculativeCheckpoint = nil
+        speculativeReplayStash = nil
     }
 
     public override func copy() -> any KVCache {
@@ -2540,19 +2665,24 @@ public func trimPromptCache(_ cache: [KVCache], numTokens: Int) -> Int {
     return cache.first?.trim(count) ?? 0
 }
 
-/// Rewind a one-token speculative tail in a hybrid attention/recurrent cache.
-/// Attention entries trim normally; Mamba entries restore the checkpoint the
-/// model captured after the round's committed bonus token.
+/// Rewind a speculative tail in a hybrid attention/recurrent cache.
+/// Attention entries trim normally; Mamba entries replay their stashed causal
+/// GDN inputs for arbitrary depth `numTokens >= 1` (Iris), or restore a 1-token
+/// checkpoint when `numTokens == 1` and no replay stash is present.
 @discardableResult
 package func rewindSpeculativePromptCache(
     _ cache: [KVCache], numTokens: Int
 ) -> Int {
-    guard numTokens == 1,
+    guard numTokens > 0,
         cache.allSatisfy({ entry in
             if entry.isTrimmable {
                 return entry.offset >= numTokens
             }
-            return (entry as? MambaCache)?.hasSpeculativeCheckpoint == true
+            guard let mamba = entry as? MambaCache else { return false }
+            if mamba.speculativeReplayMaxRewind >= numTokens {
+                return true
+            }
+            return numTokens == 1 && mamba.hasSpeculativeCheckpoint
         })
     else { return 0 }
 
@@ -2561,10 +2691,18 @@ package func rewindSpeculativePromptCache(
             guard entry.trim(numTokens) == numTokens else {
                 preconditionFailure("Speculative cache validation and rewind diverged")
             }
-        } else {
-            guard (entry as? MambaCache)?.restoreSpeculativeCheckpoint() == true else {
-                preconditionFailure("Missing recurrent speculative checkpoint")
+        } else if let mamba = entry as? MambaCache {
+            if mamba.speculativeReplayMaxRewind >= numTokens {
+                guard mamba.rewindUsingReplayStash(numTokens: numTokens) else {
+                    preconditionFailure("Speculative replay stash validation and rewind diverged")
+                }
+            } else {
+                guard numTokens == 1, mamba.restoreSpeculativeCheckpoint() else {
+                    preconditionFailure("Missing recurrent speculative checkpoint")
+                }
             }
+        } else {
+            preconditionFailure("Unsupported non-trimmable cache entry in speculative rewind")
         }
     }
     return numTokens

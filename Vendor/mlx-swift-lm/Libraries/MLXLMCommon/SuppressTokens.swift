@@ -185,3 +185,57 @@ extension SuppressTokensSampler: GreedyTokenSampler {
     package var isGreedyArgMax: Bool { base is ArgMaxSampler }
     package var greedySuppressedTokenIds: [Int] { suppressor.suppressedIds }
 }
+
+/// Iris: Stateless per-token additive logit bias applied right before sampling across both
+/// single-token (`[1, V]`) and batched PLD verify (`[S, V]`) steps without disabling stateless
+/// greedy speculative decoding.
+public struct TokenLogitBias: @unchecked Sendable {
+    private let sortedEntries: [(id: Int, bias: Float)]
+    private let broadcastIndices: MLXArray
+    private let broadcastDeltas: MLXArray
+
+    public init?(entries: [(Int, Float)]) {
+        let valid = entries
+            .filter { $0.0 >= 0 && $0.0 <= Int(Int32.max) && $0.1.isFinite && $0.1 != 0 }
+            .sorted { $0.0 < $1.0 }
+        guard !valid.isEmpty else { return nil }
+        // Deduplicate duplicate token IDs by summing their additive biases.
+        var merged: [(id: Int, bias: Float)] = []
+        merged.reserveCapacity(valid.count)
+        for (id, bias) in valid {
+            if let last = merged.last, last.id == id {
+                merged[merged.count - 1].bias += bias
+            } else {
+                merged.append((id, bias))
+            }
+        }
+        merged.removeAll { !$0.bias.isFinite || $0.bias == 0 }
+        guard !merged.isEmpty else { return nil }
+        self.sortedEntries = merged
+        self.broadcastIndices = MLXArray(merged.map { UInt32($0.id) })[.newAxis, 0...]
+        self.broadcastDeltas = MLXArray(merged.map { $0.bias })[.newAxis, 0...]
+    }
+
+    public func apply(to logits: MLXArray) -> MLXArray {
+        let vocabSize = logits.dim(-1)
+        let batch = logits.dim(0)
+        if sortedEntries.last!.id < vocabSize {
+            let k = sortedEntries.count
+            let idx = batch == 1 ? broadcastIndices : broadcast(broadcastIndices, to: [batch, k])
+            let delta1 = broadcastDeltas.asType(logits.dtype)
+            let delta = batch == 1 ? delta1 : broadcast(delta1, to: [batch, k])
+            let current = takeAlong(logits, idx, axis: -1)
+            return putAlong(logits, idx, values: current + delta, axis: -1)
+        }
+        // Slow path: some IDs exceed this model's vocabulary — bias only the in-range subset.
+        let inRange = sortedEntries.prefix { $0.id < vocabSize }
+        guard !inRange.isEmpty else { return logits }
+        let k = inRange.count
+        let idx1 = MLXArray(inRange.map { UInt32($0.id) })[.newAxis, 0...]
+        let idx = batch == 1 ? idx1 : broadcast(idx1, to: [batch, k])
+        let delta1 = MLXArray(inRange.map { $0.bias })[.newAxis, 0...].asType(logits.dtype)
+        let delta = batch == 1 ? delta1 : broadcast(delta1, to: [batch, k])
+        let current = takeAlong(logits, idx, axis: -1)
+        return putAlong(logits, idx, values: current + delta, axis: -1)
+    }
+}

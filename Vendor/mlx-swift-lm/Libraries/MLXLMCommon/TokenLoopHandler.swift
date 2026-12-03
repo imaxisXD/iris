@@ -17,6 +17,22 @@ public enum TokenLoopDisposition: Sendable {
     }
 }
 
+/// Iris: optional capability for speculative iterators that already hold
+/// verified tokens in memory so a batching handler can flush an entire burst
+/// in a single detokenize/IPC step without delaying single-token steps.
+public protocol BufferedTokenIterator {
+    var hasBufferedTokens: Bool { get }
+}
+
+/// Iris: batched counterpart to ``TokenGeneration`` so speculative bursts
+/// decode and stream in one step instead of once per token.
+public enum TokenBatchGeneration: Sendable {
+    /// One or more generated token IDs ready together.
+    case tokens([Int])
+    /// Completion information summarizing token counts and performance metrics.
+    case info(GenerateCompletionInfo)
+}
+
 /// Converts generated tokens into stream events.
 ///
 /// Handlers run on the generation worker and may own non-Sendable decoding state.
@@ -51,6 +67,13 @@ public protocol TokenLoopHandler: SendableMetatype {
         emit: (sending Output) -> Bool
     ) -> TokenLoopDisposition
 
+    /// Called when the iterator has no more already-buffered tokens ready in memory.
+    /// Single-token iterators reach this boundary on every token; speculative iterators
+    /// reach it once per verified round.
+    mutating func onBatchBoundary(
+        emit: (sending Output) -> Bool
+    ) -> TokenLoopDisposition
+
     /// Called after the token loop finishes, before the info event.
     mutating func onGenerationEnd(
         emit: (sending Output) -> Bool
@@ -62,6 +85,9 @@ public protocol TokenLoopHandler: SendableMetatype {
 extension TokenLoopHandler {
     public var additionalStopTokenIDs: Set<Int> { [] }
     public var receivesStopTokens: Bool { false }
+    public mutating func onBatchBoundary(
+        emit: (sending Output) -> Bool
+    ) -> TokenLoopDisposition { .more }
 }
 
 /// Decodes response text and tool calls into ``Generation`` events.
@@ -224,5 +250,63 @@ public struct RawTokenLoopHandler: TokenLoopHandler {
 
     public func infoEvent(_ info: GenerateCompletionInfo) -> TokenGeneration {
         .info(info)
+    }
+}
+
+/// Iris: emits ready token bursts as ``TokenBatchGeneration`` events so
+/// speculative/PLD rounds decode once per burst instead of once per token.
+public struct BatchRawTokenLoopHandler: TokenLoopHandler {
+    public typealias Output = TokenBatchGeneration
+
+    public let additionalStopTokenIDs: Set<Int>
+    public let receivesStopTokens: Bool
+    private var pending: [Int] = []
+
+    public init(additionalStopTokenIDs: Set<Int> = [], receivesStopTokens: Bool = false) {
+        self.additionalStopTokenIDs = additionalStopTokenIDs
+        self.receivesStopTokens = receivesStopTokens
+    }
+
+    public mutating func onToken(
+        _ token: Int,
+        logProbabilities: DeferredTokenLogProbabilities?,
+        emit: (sending TokenBatchGeneration) -> Bool
+    ) -> TokenLoopDisposition {
+        pending.append(token)
+        return .more
+    }
+
+    public mutating func onBatchBoundary(
+        emit: (sending TokenBatchGeneration) -> Bool
+    ) -> TokenLoopDisposition {
+        flush(emit: emit)
+    }
+
+    public mutating func onStopToken(
+        _ token: Int,
+        logProbabilities: DeferredTokenLogProbabilities?,
+        emit: (sending TokenBatchGeneration) -> Bool
+    ) -> TokenLoopDisposition {
+        pending.append(token)
+        return flush(emit: emit)
+    }
+
+    public mutating func onGenerationEnd(
+        emit: (sending TokenBatchGeneration) -> Bool
+    ) -> TokenLoopDisposition {
+        flush(emit: emit)
+    }
+
+    public func infoEvent(_ info: GenerateCompletionInfo) -> TokenBatchGeneration {
+        .info(info)
+    }
+
+    private mutating func flush(
+        emit: (sending TokenBatchGeneration) -> Bool
+    ) -> TokenLoopDisposition {
+        guard !pending.isEmpty else { return .more }
+        let batch = pending
+        pending.removeAll(keepingCapacity: true)
+        return emit(.tokens(batch)) ? .more : .cancelled
     }
 }

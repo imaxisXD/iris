@@ -1,0 +1,529 @@
+// Iris: Drafter-less Prompt-Lookup Decoding (PLD) token iterator with hybrid
+// GDN/attention speculative rewind.
+
+import Foundation
+import MLX
+
+/// Iris: greedy Prompt-Lookup Decoding (PLD) iterator that proposes spans from
+/// the user's input tokens (`promptLookupTokens`) and verifies up to
+/// `promptLookupMaxDraft` tokens per batched forward pass, with zero drafter
+/// model calls.
+///
+/// For hybrid recurrent/attention models (e.g. Qwen 3.5), multi-token verify
+/// passes opt into ``speculativeReplayStashFlagKey`` so rejected tails rewind
+/// in place via `rewindSpeculativePromptCache` (attention KV trim + GDN-only
+/// `gatedDeltaUpdate` replay), while single-token fallback steps leave all
+/// speculative flags off so compiled decode segments run at full speed.
+public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+
+    var y: LMInput.Text
+    let mainModel: any LanguageModel
+
+    var mainState: LMOutput.State?
+    let mainCacheStorage: KVCacheStorage
+    var mainCache: [KVCache] { mainCacheStorage.cache }
+    var kvCachePlan: KVCachePlan { mainCacheStorage.plan }
+
+    var processor: LogitProcessor?
+    let tokenLogitBias: TokenLogitBias?
+    let skipFirstTokenId: Int?
+    let sampler: LogitSampler
+
+    public var tokenCount: Int { telemetry.emittedTokenCount }
+    public let maxTokens: Int?
+
+    private let promptLookupTokens: [Int]
+    private let promptLookupMaxDraft: Int
+    private let usesReplayStash: Bool
+    private var passthrough: Bool
+
+    private var emittedHistory = [Int]()
+    private var emittedHistoryCount = 0
+    private var lookupCursor = 0
+    private var lookupMissStreak = 0
+    private var lookupCooldown = 0
+    private var lookupLastAccepted = 0
+
+    private var pendingTokens = [Int]()
+    private var pendingIndex = 0
+    /// Number of pending tokens already committed into `mainCache`.
+    private var committedPendingTokenCount = 0
+
+    public var promptPrefillTime: TimeInterval = 0.0
+    private var telemetry = SpeculativeDecodingTelemetry()
+    public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
+        telemetry.roundCount > 0 ? telemetry : nil
+    }
+
+    public var evictedTokenCount: Int {
+        KVCacheTree.leaves(in: mainCache).map(\.cache.evictedTokenCount).max() ?? 0
+    }
+
+    public var reasoningTokenCount: Int? {
+        (processor as? any GenerationReasoningTokenCounting)?.generationReasoningTokenCount
+    }
+
+    public var state: LMOutput.State? {
+        guard var s = mainState else { return nil }
+        s[speculativeReplayStashFlagKey] = nil
+        return s.isEmpty ? nil : s
+    }
+
+    public private(set) var acceptedCount: Int = 0
+    public private(set) var proposedCount: Int = 0
+    public private(set) var passthroughReason: String?
+
+    public mutating func recordEmittedToken(_ token: Int) {
+        processor?.didEmit(token: token)
+    }
+
+    public mutating func discardGeneratedToken() {
+        telemetry.discardGeneratedToken()
+    }
+
+    public init(
+        input: LMInput,
+        mainModel: any LanguageModel,
+        mainCache: [KVCache]? = nil,
+        mainState: LMOutput.State? = nil,
+        parameters: GenerateParameters,
+        components: GenerationComponents = .init(),
+        promptLookupTokens: [Int],
+        promptLookupMaxDraft: Int = 31,
+        skipFirstTokenId: Int? = nil
+    ) throws {
+        let kvCachePlan = try parameters.kvCachePlan()
+        let storage = try kvCachePlan.validated(
+            KVCacheStorage(
+                mainCache ?? (try mainModel.newCache(parameters: parameters)), plan: kvCachePlan))
+        let cache = storage.cache
+
+        self.y = input.text
+        self.mainModel = mainModel
+        self.mainCacheStorage = storage
+        self.mainState = mainState
+        self.sampler = parameters.sampler()
+        try components.validate(parameters: parameters)
+        self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
+        self.tokenLogitBias = TokenLogitBias(entries: parameters.tokenLogitBiases)
+        self.skipFirstTokenId = skipFirstTokenId
+        self.maxTokens = parameters.maxTokens
+        self.promptLookupTokens = promptLookupTokens
+
+        let windowMaxBlock = MTPSpeculativeTokenIterator.maximumBlockSize(for: cache)
+        let cappedMaxDraft = Swift.max(0, Swift.min(promptLookupMaxDraft, windowMaxBlock - 1))
+        self.promptLookupMaxDraft = cappedMaxDraft
+
+        let supportsReplayStash =
+            ((mainModel as? any SpeculativeCacheRewindModel)?.supportsSpeculativeReplayStash
+                == true)
+            && cache.contains { $0 is MambaCache }
+            && cache.allSatisfy { $0.isTrimmable || $0 is MambaCache }
+        // Exclude rotating / sliding-window caches from raw prompt-cache trim: once a rotating
+        // layer wraps past `maxSize`, `maxTrimCount` becomes 0 and unstaged rollback cannot work.
+        let hasRotatingLeaf = KVCacheTree.leaves(in: cache).contains { leaf in
+            if case .rotating = leaf.kind { return true }
+            return false
+        }
+        let allTrimmable = !hasRotatingLeaf && cache.allSatisfy { $0.isTrimmable }
+        self.usesReplayStash = supportsReplayStash
+
+        let isGreedyStateless =
+            (self.sampler is ArgMaxSampler)
+            && (self.processor == nil || self.processor is SuppressTokensProcessor)
+        if isGreedyStateless && (supportsReplayStash || allTrimmable)
+            && cappedMaxDraft >= 2 && promptLookupTokens.count >= 2
+        {
+            self.passthrough = false
+        } else {
+            self.passthrough = true
+            self.passthroughReason = "PromptLookupTokenIterator falling back to single-token decode"
+        }
+
+        let prefillStart = Date.timeIntervalSinceReferenceDate
+        try prepare(input: input, prefill: parameters.prefill)
+        self.promptPrefillTime = Date.timeIntervalSinceReferenceDate - prefillStart
+    }
+
+    private mutating func prepare(input: LMInput, prefill: PrefillParameters) throws {
+        processor?.prompt(input.text.tokens)
+        prefill.prefix?(mainCacheStorage.processedTokenCount)
+        let inputLength = input.text.cacheSequenceLength
+
+        switch try mainModel.prepare(input, cache: mainCache, state: mainState, prefill: prefill) {
+        case .tokens(let tokens):
+            let remainingLength = tokens.cacheSequenceLength
+            precondition(
+                remainingLength <= inputLength,
+                "Main model prepare returned more tokens than it received")
+            mainCacheStorage.commitProcessedTokens(inputLength - remainingLength)
+            y = tokens
+            let result = mainModel.nextTokenLogits(
+                y[text: .newAxis], cache: mainCache, state: mainState)
+            mainCacheStorage.commitProcessedTokens(remainingLength)
+            var logits = result.logits[0..., -1, 0...]
+            logits = processor?.process(logits: logits) ?? logits
+            if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
+            let token = sampler.sample(logits: logits)
+            processor?.didSample(token: token)
+            y = .init(tokens: token)
+            mainState = result.state
+            let firstTok = token.item(Int.self)
+            pendingTokens.append(firstTok)
+            recordEmitted(firstTok)
+            let total = input.text.tokens.size
+            prefill.progress?(total, total)
+
+        case .logits(let prefillResult):
+            mainCacheStorage.commitProcessedTokens(inputLength)
+            var logits = prefillResult.logits[0..., -1, 0...]
+            logits = processor?.process(logits: logits) ?? logits
+            if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
+            let token = sampler.sample(logits: logits)
+            processor?.didSample(token: token)
+            y = .init(tokens: token)
+            mainState = prefillResult.state
+            let firstTok = token.item(Int.self)
+            pendingTokens.append(firstTok)
+            recordEmitted(firstTok)
+        }
+
+        try kvCachePlan.applyAndValidate(to: mainCacheStorage)
+    }
+
+    private mutating func singleTokenStep() -> Int? {
+        if let maxTokens, tokenCount >= maxTokens { return nil }
+        // Keep speculative flags off so single-token steps stay on Qwen's compiled decode segments.
+        mainState?[speculativeReplayStashFlagKey] = nil
+        let result = mainModel.nextTokenLogits(
+            y[text: .newAxis], cache: mainCache, state: mainState)
+        mainState = result.state
+        mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
+        var logits = result.logits[0..., -1, 0...]
+        logits = processor?.process(logits: logits) ?? logits
+        if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
+        let token = sampler.sample(logits: logits)
+        processor?.didSample(token: token)
+        eval(token)
+        let tokenInt = token.item(Int.self)
+        y = .init(tokens: token)
+        kvCachePlan.apply(to: mainCacheStorage)
+        recordEmitted(tokenInt)
+        lookupCursor = Swift.min(promptLookupTokens.count, lookupCursor + 1)
+        if lookupMissStreak > 0 {
+            lookupMissStreak = Swift.max(0, lookupMissStreak - 1)
+        }
+        return tokenInt
+    }
+
+    private mutating func runRound() {
+        discardSpeculativePromptCacheCheckpoints(mainCache)
+
+        let maxRemainingDraft: Int
+        if let maxTokens {
+            let remaining = maxTokens - tokenCount
+            guard remaining > 0 else { return }
+            maxRemainingDraft = remaining - 1
+            guard maxRemainingDraft >= 2 else {
+                if let tok = singleTokenStep() {
+                    pendingTokens.append(tok)
+                }
+                return
+            }
+        } else {
+            maxRemainingDraft = promptLookupMaxDraft
+        }
+
+        if lookupCooldown > 0 {
+            lookupCooldown -= 1
+            if let tok = singleTokenStep() {
+                pendingTokens.append(tok)
+            }
+            return
+        }
+
+        guard
+            let pld = proposeFromPrompt(
+                maxCount: Swift.min(promptLookupMaxDraft, maxRemainingDraft))
+        else {
+            if let tok = singleTokenStep() {
+                pendingTokens.append(tok)
+            }
+            return
+        }
+
+        let numDraft = pld.drafts.count
+        // Re-verify every non-Mamba cache layer can still trim `numDraft` tokens after adding
+        // `numDraft + 1` positions (guards against mid-stream rotation or maxKVSize eviction).
+        let canRewindRound = mainCache.allSatisfy { entry in
+            if entry is MambaCache {
+                return usesReplayStash
+            }
+            return entry.isTrimmable(after: numDraft + 1)
+        }
+        guard canRewindRound else {
+            passthrough = true
+            passthroughReason = "PromptLookupTokenIterator cache can no longer rewind"
+            if let tok = singleTokenStep() {
+                pendingTokens.append(tok)
+            }
+            return
+        }
+
+        let verifyTokens = concatenated([y.tokens, MLXArray(pld.drafts.map(Int32.init))])
+        let verifyInput = LMInput.Text(tokens: verifyTokens)
+        var verifyState = mainState ?? LMOutput.State()
+        if usesReplayStash {
+            verifyState[speculativeReplayStashFlagKey] = true
+        }
+        let mainResult = mainModel(
+            verifyInput[text: .newAxis], cache: mainCache, state: verifyState)
+        mainState = mainResult.state
+        mainState?[speculativeReplayStashFlagKey] = nil
+
+        var verifyLogits = mainResult.logits[0..., 0 ..< (numDraft + 1), 0...]
+            .reshaped([numDraft + 1, -1])
+        if let suppressor = processor as? SuppressTokensProcessor {
+            verifyLogits = suppressor.process(logits: verifyLogits)
+        }
+        if let tokenLogitBias {
+            verifyLogits = tokenLogitBias.apply(to: verifyLogits)
+        }
+        let sampledAll = argMax(verifyLogits, axis: -1)
+        eval(sampledAll)
+        let sampledList = sampledAll.asArray(Int.self)
+
+        var accepted = 0
+        var finalToken: MLXArray?
+        for i in 0 ..< numDraft {
+            let targetTokenValue = sampledList[i]
+            pendingTokens.append(targetTokenValue)
+            recordEmitted(targetTokenValue)
+            guard targetTokenValue == pld.drafts[i] else {
+                finalToken = sampledAll[i ..< (i + 1)]
+                break
+            }
+            accepted += 1
+        }
+        if finalToken == nil {
+            let bonusVal = sampledList[accepted]
+            pendingTokens.append(bonusVal)
+            recordEmitted(bonusVal)
+            finalToken = sampledAll[accepted ..< (accepted + 1)]
+        }
+
+        lookupLastAccepted = accepted
+        if accepted > 0 {
+            lookupCursor = pld.matchEnd + accepted + 1
+            lookupMissStreak = 0
+        } else {
+            lookupMissStreak += 1
+        }
+        // Short cooldown (2 single compiled steps) on typo clusters / heavy rewrites
+        // avoids back-to-back low-accept verify rounds while resuming quickly after a fix.
+        if accepted < 3 && accepted < numDraft {
+            lookupCooldown = 2
+        }
+
+        committedPendingTokenCount = accepted
+        proposedCount += numDraft
+        acceptedCount += accepted
+        telemetry.recordRound(
+            drafted: numDraft,
+            accepted: accepted,
+            targetVerified: numDraft + 1,
+            draftModelCalls: 0)
+
+        let rejected = numDraft - accepted
+        if rejected == 0 {
+            mainCacheStorage.commitProcessedTokens(verifyInput.cacheSequenceLength)
+        } else {
+            if usesReplayStash {
+                let rewound = rewindSpeculativePromptCache(mainCache, numTokens: rejected)
+                precondition(
+                    rewound == rejected,
+                    "Expected hybrid replay rewind of \(rejected), got \(rewound)")
+                // When nothing beyond the bonus token was committed (`accepted == 0`),
+                // `finalizeGeneration` can never need a second rewind; release the ~33 MB
+                // verify stash immediately so MLX can reclaim those buffers during asyncEval.
+                if committedPendingTokenCount == 0 {
+                    discardSpeculativePromptCacheCheckpoints(mainCache)
+                }
+                // Start the lightweight GDN-only replay on GPU while CPU detokenizes & streams.
+                let replayArrays = mainCache.compactMap { $0 as? MambaCache }.flatMap { $0.state }
+                if !replayArrays.isEmpty {
+                    asyncEval(replayArrays)
+                }
+            } else {
+                let trimmed = trimPromptCache(mainCache, numTokens: rejected)
+                precondition(
+                    trimmed == rejected,
+                    "Expected prompt cache trim of \(rejected), got \(trimmed)")
+            }
+            mainCacheStorage.commitProcessedTokens(accepted + 1)
+        }
+
+        kvCachePlan.apply(to: mainCacheStorage)
+        y = .init(tokens: finalToken!)
+    }
+
+    private mutating func recordEmitted(_ token: Int) {
+        emittedHistoryCount += 1
+        if emittedHistory.count == 4 {
+            emittedHistory.removeFirst()
+        }
+        emittedHistory.append(token)
+    }
+
+    private func proposeFromPrompt(maxCount: Int) -> (drafts: [Int], matchEnd: Int)? {
+        let src = promptLookupTokens
+        let srcCount = src.count
+        let histCount = emittedHistory.count
+        guard srcCount >= 2, emittedHistoryCount >= 1, histCount >= 1, maxCount >= 2 else {
+            return nil
+        }
+
+        // First round right after prefill: if token 0 matches near the start of the draft,
+        // verify the following verbatim span immediately — unless token 0 is a chunk prefix
+        // (`§`) where step 1 needs the chunk index digit before jumping straight to `§k`.
+        if emittedHistoryCount == 1 {
+            let t0 = emittedHistory[0]
+            if let skipFirstTokenId, t0 == skipFirstTokenId {
+                return nil
+            }
+            let searchEnd = srcCount < 25 ? 1 : Swift.min(6, srcCount - 1)
+            for i in 0 ..< searchEnd where src[i] == t0 {
+                let start = i + 1
+                let count = Swift.min(maxCount, srcCount - start)
+                if count >= 2 {
+                    return (Array(src[start ..< (start + count)]), start)
+                }
+            }
+            return nil
+        }
+
+        func findMatch(n: Int, from lo: Int, to hi: Int) -> Int? {
+            guard lo < hi else { return nil }
+            let lastTok = emittedHistory[histCount - 1]
+            let baseHist = histCount - n
+            var pos = lo
+            while pos < hi {
+                if src[pos - 1] == lastTok {
+                    var ok = true
+                    var k = 0
+                    while k < n - 1 {
+                        if src[pos - n + k] != emittedHistory[baseHist + k] {
+                            ok = false
+                            break
+                        }
+                        k += 1
+                    }
+                    if ok { return pos }
+                }
+                pos += 1
+            }
+            return nil
+        }
+
+        let minN = (lookupMissStreak == 0 && lookupLastAccepted >= 6) ? 2 : 3
+        let maxN = Swift.min(4, histCount)
+        let minAvail = 5
+        if maxN >= minN {
+            for n in stride(from: maxN, through: minN, by: -1) {
+                let forwardLo = Swift.max(n, Swift.min(lookupCursor, srcCount))
+                let localLo = Swift.max(n, lookupCursor - 8)
+                let localHi = Swift.min(srcCount, lookupCursor + 64)
+                // Search at/ahead of `lookupCursor` first so repeated phrases advance monotonically;
+                // restrict 2-gram lookups to the local window so unrelated bigrams don't misfire.
+                let matchPos =
+                    findMatch(n: n, from: forwardLo, to: localHi)
+                    ?? findMatch(n: n, from: localLo, to: forwardLo)
+                    ?? (n >= 3 ? findMatch(n: n, from: n, to: srcCount) : nil)
+                if let pos = matchPos {
+                    let avail = Swift.min(maxCount, srcCount - pos)
+                    if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {
+                        return (Array(src[pos ..< (pos + avail)]), pos)
+                    }
+                }
+            }
+        }
+
+        // 1-gram continuation right at the expected cursor immediately after a strong PLD hit
+        // so a single-token typo fix resumes full-speed PLD on the very next round.
+        if lookupMissStreak == 0, lookupLastAccepted >= 6, lookupCursor >= 1,
+            lookupCursor < srcCount
+        {
+            let lastTok = emittedHistory[histCount - 1]
+            let searchLo = Swift.max(1, lookupCursor - 2)
+            let searchHi = Swift.min(srcCount, lookupCursor + 4)
+            for pos in searchLo ..< searchHi where src[pos - 1] == lastTok {
+                let avail = Swift.min(maxCount, srcCount - pos)
+                if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {
+                    return (Array(src[pos ..< (pos + avail)]), pos)
+                }
+            }
+        }
+
+        return nil
+    }
+
+    public mutating func next() -> Int? {
+        if let maxTokens, tokenCount >= maxTokens {
+            return nil
+        }
+
+        if pendingIndex < pendingTokens.count {
+            let token = pendingTokens[pendingIndex]
+            pendingIndex += 1
+            telemetry.recordGeneratedToken()
+            return token
+        }
+
+        if passthrough {
+            if let token = singleTokenStep() {
+                telemetry.recordGeneratedToken()
+                return token
+            }
+            return nil
+        }
+
+        pendingTokens.removeAll(keepingCapacity: true)
+        pendingIndex = 0
+        committedPendingTokenCount = 0
+        autoreleasepool { runRound() }
+
+        guard pendingIndex < pendingTokens.count else { return nil }
+        let token = pendingTokens[pendingIndex]
+        pendingIndex += 1
+        telemetry.recordGeneratedToken()
+        return token
+    }
+}
+
+extension PromptLookupTokenIterator: GenerationFinalizingTokenIterator {
+    mutating func finalizeGeneration() {
+        defer {
+            processor?.finalizeGeneration()
+            discardSpeculativePromptCacheCheckpoints(mainCache)
+        }
+        let consumed = Swift.min(pendingIndex, committedPendingTokenCount)
+        let lookahead = committedPendingTokenCount - consumed
+        guard lookahead > 0 else { return }
+        if usesReplayStash {
+            _ = mainCacheStorage.rewindSpeculative(lookahead)
+        } else {
+            _ = mainCacheStorage.trim(lookahead)
+        }
+    }
+}
+
+extension PromptLookupTokenIterator: MTPStatsCollecting {
+    public var proposedDraftTokens: Int { proposedCount }
+    public var acceptedDraftTokens: Int { acceptedCount }
+}
+
+extension PromptLookupTokenIterator: BufferedTokenIterator {
+    public var hasBufferedTokens: Bool {
+        pendingIndex < pendingTokens.count
+    }
+}

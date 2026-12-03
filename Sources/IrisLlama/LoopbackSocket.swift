@@ -164,6 +164,31 @@ enum LoopbackClient {
         key: String,
         body: Data
     ) -> AsyncThrowingStream<String, Error> {
+        let events = streamEvents(port: port, path: path, key: key, body: body)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await event in events {
+                        if case .text(let piece) = event {
+                            continuation.yield(piece)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Streams OpenAI-compatible SSE deltas plus a `.truncated` marker when `finish_reason == "length"`.
+    static func streamEvents(
+        port: Int,
+        path: String,
+        key: String,
+        body: Data
+    ) -> AsyncThrowingStream<TextStreamEvent, Error> {
         let wire = LoopbackHTTPRequest.encode(
             method: "POST",
             path: path,
@@ -217,7 +242,7 @@ enum LoopbackClient {
                         let chunk = buf.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: n) }
                         let deltas = try parser.feed(chunk)
                         for text in deltas {
-                            continuation.yield(text)
+                            continuation.yield(.text(text))
                         }
                         if parser.isComplete { break }
                     }
@@ -228,7 +253,10 @@ enum LoopbackClient {
                     }
                     let tail = try parser.finish()
                     for text in tail {
-                        continuation.yield(text)
+                        continuation.yield(.text(text))
+                    }
+                    if parser.finishReason == "length" {
+                        continuation.yield(.truncated)
                     }
                     continuation.finish()
                 } catch LoopbackHTTPError.httpStatus(let code, let body) {

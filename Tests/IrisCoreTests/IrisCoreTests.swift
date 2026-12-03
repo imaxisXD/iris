@@ -598,26 +598,128 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
     }
 
     @Test func sizesServerForTightMidAndRoomyMachines() {
-        // 4 GB always stays on the leanest 1-slot / 64 MB profile, even if light mode is toggled off.
+        // 4 GB always stays on the leanest 1-slot / 64 MB / q8KV profile, even if light mode is toggled off.
         let fourOff = LlamaBudget.forMachine(memoryGB: 4, lightMode: false)
         let fourOn = LlamaBudget.forMachine(memoryGB: 4, lightMode: true)
-        #expect(fourOff == LlamaBudget(slots: 1, contextPerSlot: 6144, cacheRamMB: 64, noRepack: true))
+        #expect(fourOff == LlamaBudget(slots: 1, contextPerSlot: 6144, cacheRamMB: 64, noRepack: true, q8KV: true))
         #expect(fourOn == fourOff)
         #expect(fourOff.totalContext == 6144)
 
         // 8 GB gets 1 slot / 64 MB in light mode (default), or 2 slots / 128 MB with light mode off.
         #expect(LlamaBudget.forMachine(memoryGB: 8, lightMode: true)
-                == LlamaBudget(slots: 1, contextPerSlot: 6144, cacheRamMB: 64, noRepack: true))
+                == LlamaBudget(slots: 1, contextPerSlot: 6144, cacheRamMB: 64, noRepack: true, q8KV: true))
         #expect(LlamaBudget.forMachine(memoryGB: 8, lightMode: false)
-                == LlamaBudget(slots: 2, contextPerSlot: 6144, cacheRamMB: 128, noRepack: true))
+                == LlamaBudget(slots: 2, contextPerSlot: 6144, cacheRamMB: 128, noRepack: true, q8KV: true))
 
-        // 16 GB gets full 4 slots / 512 MB normally (repacked), or 2 slots / 128 MB (--no-repack) in light mode.
+        // 16 GB gets full 4 slots / 512 MB normally (repacked, f16 KV), or 2 slots / 128 MB (--no-repack, q8 KV) in light mode.
         #expect(LlamaBudget.forMachine(memoryGB: 16, lightMode: false)
-                == LlamaBudget(slots: 4, contextPerSlot: 6144, cacheRamMB: 512, noRepack: false))
+                == LlamaBudget(slots: 4, contextPerSlot: 6144, cacheRamMB: 512, noRepack: false, q8KV: false))
         #expect(LlamaBudget.forMachine(memoryGB: 16, lightMode: true)
-                == LlamaBudget(slots: 2, contextPerSlot: 6144, cacheRamMB: 128, noRepack: true))
+                == LlamaBudget(slots: 2, contextPerSlot: 6144, cacheRamMB: 128, noRepack: true, q8KV: true))
 
-        // 10 GB keeps --no-repack when light mode is off.
+        // 10 GB keeps --no-repack and q8KV when light mode is off (unless allowLightRepack).
         #expect(LlamaBudget.forMachine(memoryGB: 10, lightMode: false).noRepack)
+        #expect(LlamaBudget.forMachine(memoryGB: 10, lightMode: false).q8KV)
+
+        // Model-aware sizing + x86 light-repack (Tiny) decoupled from q8KV + monotonic across lightMode & RAM.
+        let tinyBytes: Int64 = 900_000_000
+        let fastBytes: Int64 = 1_600_000_000
+        let lighterBytes: Int64 = 2_900_000_000
+        let bestBytes: Int64 = 5_500_000_000
+        // Tiny on x86 7-8 GB (including iGPU UMA carveout) repacks while keeping q8KV enabled.
+        #expect(LlamaBudget.forMachine(memoryGB: 7, lightMode: true, modelBytes: tinyBytes, allowLightRepack: true, isARM64: false)
+                == LlamaBudget(slots: 2, contextPerSlot: 6144, cacheRamMB: 128, noRepack: false, q8KV: true))
+        #expect(LlamaBudget.forMachine(memoryGB: 8, lightMode: true, modelBytes: tinyBytes, allowLightRepack: true, isARM64: false)
+                == LlamaBudget(slots: 2, contextPerSlot: 6144, cacheRamMB: 128, noRepack: false, q8KV: true))
+        #expect(LlamaBudget.forMachine(memoryGB: 8, lightMode: false, modelBytes: tinyBytes, allowLightRepack: true, isARM64: false)
+                == LlamaBudget(slots: 2, contextPerSlot: 6144, cacheRamMB: 128, noRepack: false, q8KV: true))
+        #expect(LlamaBudget.forMachine(memoryGB: 10, lightMode: false, modelBytes: tinyBytes, allowLightRepack: true, isARM64: false)
+                == LlamaBudget(slots: 4, contextPerSlot: 6144, cacheRamMB: 512, noRepack: false, q8KV: true))
+        #expect(LlamaBudget.forMachine(memoryGB: 16, lightMode: true, modelBytes: tinyBytes, allowLightRepack: true, isARM64: false)
+                == LlamaBudget(slots: 2, contextPerSlot: 6144, cacheRamMB: 128, noRepack: false, q8KV: true))
+        // ARM64 keeps --no-repack across every tier.
+        #expect(LlamaBudget.forMachine(memoryGB: 8, lightMode: true, modelBytes: tinyBytes, allowLightRepack: true, isARM64: true)
+                == LlamaBudget(slots: 2, contextPerSlot: 6144, cacheRamMB: 128, noRepack: true, q8KV: true))
+        #expect(LlamaBudget.forMachine(memoryGB: 16, lightMode: false, modelBytes: fastBytes, allowLightRepack: false, isARM64: true)
+                == LlamaBudget(slots: 4, contextPerSlot: 6144, cacheRamMB: 512, noRepack: true, q8KV: false))
+        // Fast on 8 GB stays --no-repack with 2 slots / 128 MB / q8KV; Lighter & Best stay on 1 slot.
+        #expect(LlamaBudget.forMachine(memoryGB: 8, lightMode: true, modelBytes: fastBytes, allowLightRepack: false, isARM64: false)
+                == LlamaBudget(slots: 2, contextPerSlot: 6144, cacheRamMB: 128, noRepack: true, q8KV: true))
+        #expect(LlamaBudget.forMachine(memoryGB: 8, lightMode: true, modelBytes: lighterBytes)
+                == LlamaBudget(slots: 1, contextPerSlot: 6144, cacheRamMB: 64, noRepack: true, q8KV: true))
+        #expect(LlamaBudget.forMachine(memoryGB: 8, lightMode: true, modelBytes: bestBytes)
+                == LlamaBudget(slots: 1, contextPerSlot: 6144, cacheRamMB: 64, noRepack: true, q8KV: true))
+        #expect(LlamaBudget.forMachine(memoryGB: 4, lightMode: true, modelBytes: tinyBytes, allowLightRepack: true, isARM64: false)
+                == LlamaBudget(slots: 1, contextPerSlot: 6144, cacheRamMB: 64, noRepack: true, q8KV: true))
+        #expect(LlamaBudget.forMachine(memoryGB: 4, lightMode: false, modelBytes: tinyBytes, allowLightRepack: true, isARM64: false)
+                == LlamaBudget(slots: 1, contextPerSlot: 6144, cacheRamMB: 64, noRepack: true, q8KV: true))
+    }
+
+    @Test func tonesOverlapLanguageCheckWithGeneration() async throws {
+        // Generator starts and signals `isForeign` to finish; if `isForeign` ran serially before
+        // generation, `isForeign` would never receive the signal and the test would deadlock.
+        actor Gate {
+            var genStarted = false
+            var foreignFinished = false
+            var foreignAlreadyDoneWhenGenStarted = true
+            private var waiter: CheckedContinuation<Void, Never>?
+
+            func markGenStarted() {
+                genStarted = true
+                foreignAlreadyDoneWhenGenStarted = foreignFinished
+                waiter?.resume()
+                waiter = nil
+            }
+
+            func waitForGenStart() async {
+                if genStarted { return }
+                await withCheckedContinuation { continuation in
+                    if genStarted {
+                        continuation.resume()
+                    } else {
+                        waiter = continuation
+                    }
+                }
+            }
+
+            func markForeignFinished() { foreignFinished = true }
+        }
+        let gate = Gate()
+        struct ProbeGenerator: TextGenerator {
+            let onStart: @Sendable () async -> Void
+            func ensureReady() async throws {}
+            func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
+                AsyncThrowingStream { c in
+                    Task {
+                        await onStart()
+                        c.yield("Here is a clearer version.")
+                        c.finish()
+                    }
+                }
+            }
+        }
+        let gen = ProbeGenerator {
+            await gate.markGenStarted()
+        }
+        let rewriter = Rewriter(
+            generator: gen,
+            isForeign: { _ in
+                await gate.waitForGenStart()
+                await gate.markForeignFinished()
+                return true
+            },
+            promptStyle: .trained
+        )
+        let result = try await rewriter.perform(
+            "kal meeting hai yaar",
+            mode: Mode(id: "clearer", label: "Clearer", instruction: "Make it clearer."),
+            onPartial: { _ in }
+        )
+        let startedAfterForeign = await gate.foreignAlreadyDoneWhenGenStarted
+        #expect(!startedAfterForeign)
+        #expect(result.translated)
+        // Translations use a distinct "translate:" cache key prefix so Fix-only PLD stays off.
+        let txKey = Rewriter.cacheKey(for: Prompts.translateTurns(for: "x"), mode: .fix, translating: true)
+        #expect(txKey.hasPrefix("translate:"))
     }
 }

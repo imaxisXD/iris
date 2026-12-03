@@ -152,11 +152,24 @@ public enum Prompts {
     /// slow Mac. These are the exact words they were trained and judged with; change them
     /// and the training no longer matches.
     static let trainedFixSystem = "Proofread the message between <message> and </message>. Correct only clear mistakes in spelling, grammar, capitalization and punctuation. Change nothing else: keep the writer's words, style, short forms, emoji, numbers and line breaks. Copy placeholders like \(Protector.placeholder(1)) exactly once. If there are no mistakes, return the message exactly as it is. Reply with only the corrected message."
+    /// Unified v0.8.0 Hybrid Edit-only Fix system prompt (1 shared KV slot for 1-chunk, `>=2`-chunk
+    /// `§1..§n`, and unmarked plain-Fix fallback). Matches `train_c1_colab.py` verbatim.
+    public static let trainedEditFixSystem = "Proofread the message between <message> and </message>. Correct only clear mistakes in spelling, grammar, capitalization and punctuation. Change nothing else: keep the writer's words, style, short forms, emoji, numbers and line breaks. Copy placeholders like \(Protector.placeholder(1)) exactly once. If there are no mistakes, reply with only ✓. If the message has numbered parts starting with §1, reply only with the changed parts as \"§k corrected text\", one per line; otherwise reply with only the corrected message."
     static func trainedToneSystem(_ mode: Mode) -> String {
         "Rewrite the message in a \(mode.label.lowercased()) tone. \(mode.instruction)\nKeep every point of the draft and add nothing. Keep who does what, and keep questions as questions. Fix grammar and spelling. Copy placeholders like \(Protector.placeholder(1)) exactly once. No em dashes. Reply with only the rewritten message."
     }
 
-    public static func fixTurns(for text: String, hints: [SpellingHint] = [], style: PromptStyle = .taught) -> [PromptTurn] {
+    public static func fixTurns(
+        for text: String,
+        hints: [SpellingHint] = [],
+        style: PromptStyle = .taught,
+        editFix: Bool = false,
+        markedChunks: [FixChunk]? = nil
+    ) -> [PromptTurn] {
+        if editFix {
+            let userContent = markedChunks.map { FixChunker.formatMarkedInput($0) } ?? fixInput(text)
+            return [PromptTurn(.system, trainedEditFixSystem), PromptTurn(.user, userContent)]
+        }
         let short = style == .trained
         var turns = [PromptTurn(.system, short ? trainedFixSystem : fixSystem)]
         let hints = short ? [] : hints

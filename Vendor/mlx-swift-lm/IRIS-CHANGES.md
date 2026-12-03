@@ -59,6 +59,30 @@ stock model on 732 test drafts, at the same speed, with 1.6 to 1.9 GB less memor
   - Unwrapped `RotatingKVCache` entries write multi-token rounds in place (`AppendOnlyRoundStrategy`)
     instead of concatenating full KV history twice per layer on every speculative round.
 
+**Drafter-less Prompt-Lookup Decoding with GDN-only replay rewind & batched raw token streams**
+(marked `Iris:` across `Libraries/MLXLLM/Models/Qwen35.swift` and
+`Libraries/MLXLMCommon/{KVCache,MTPDrafterModel,PromptLookupTokenIterator,MTPSpeculativeTokenIterator,TokenLoopHandler,Evaluate}.swift`):
+
+- **Arbitrary-depth hybrid GDN/attention speculative rewind (`KVCache.swift`, `MTPDrafterModel.swift`, `Qwen35.swift`)**:
+  - `MambaCache` stores a transient side stash (`SpeculativeReplayStash`, never exposed in `state` or `copy()`)
+    captured only on multi-token verify passes opted in via `speculativeReplayStashFlagKey` (separate from
+    `mtpEmitFlagKey` so single-token fallback steps keep Qwen 3.5's 7 compiled `decodeStep` segments).
+  - `rewindSpeculativePromptCache` handles arbitrary rewind depths `numTokens >= 1`: full-attention layers trim
+    normally while `MambaCache` slices `convState` from `concat([preConvState, qkv])` and replays only
+    `gatedDeltaUpdate` over `[0 ..< keep]` from `preRecState`.
+- **Drafter-less Prompt-Lookup Decoding (`PromptLookupTokenIterator.swift`, `SuppressTokens.swift`, `Evaluate.swift`)**:
+  - Greedy PLD iterator proposing verbatim spans from the user's draft tokens (`promptLookupMaxDraft` up to 31),
+    reusing compiled single-token decode steps during cooldown/divergence, overlapping GPU GDN replay via `asyncEval`,
+    cleaning up lookahead on early EOS/cancel via `finalizeGeneration()`, and skipping round-1 `§1` drafting when
+    Token 0 matches `skipFirstTokenId` (`§`).
+  - `TokenLogitBias` (`GenerateParameters.tokenLogitBiases`) applies sparse additive per-token logit shifts across
+    both single-token (`TokenIterator`) and batched PLD verify (`PromptLookupTokenIterator`) passes while keeping
+    stateless greedy PLD active.
+- **Batched raw token emission (`TokenLoopHandler.swift`, `Evaluate.swift`, `MTPSpeculativeTokenIterator.swift`)**:
+  - `BufferedTokenIterator` + `BatchRawTokenLoopHandler` (`generateTokenBatchesTask`) flush each verified
+    speculative burst in a single `.tokens([Int])` event so downstream detokenizers decode once per burst instead of
+    once per token, with zero delay on single-token steps.
+
 ## Updating
 
 Copy the new upstream commit over `Libraries` and `Package.swift` (dropping the test targets

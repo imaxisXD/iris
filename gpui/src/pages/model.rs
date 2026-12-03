@@ -57,8 +57,8 @@ const MAC_CHOICES: [Choice; 6] = [
 
 const WIN_CHOICES: [Choice; 4] = [
     Choice { id: "best", name: "Best quality", best_for: "16 GB+ PCs", line: "Best in English and Hindi.", model_bytes: 4.58e9, download_bytes: 4.58e9, current: true },
-    Choice { id: "fast", name: "Fast", best_for: "8 GB+ PCs", line: "Quick, light, and strong in English.", model_bytes: 1.25e9, download_bytes: 1.25e9, current: true },
-    Choice { id: "tiny", name: "Tiny", best_for: "4 GB PCs", line: "Smallest download and fastest replies.", model_bytes: 5.05e8, download_bytes: 5.05e8, current: true },
+    Choice { id: "fast", name: "Fast", best_for: "8 GB+ PCs", line: "Quick, light, and strong in English.", model_bytes: 1.21e9, download_bytes: 1.21e9, current: true },
+    Choice { id: "tiny", name: "Tiny", best_for: "4 GB PCs", line: "Smallest download and fastest replies.", model_bytes: 4.71e8, download_bytes: 4.71e8, current: true },
     Choice { id: "lighter", name: "Earlier lighter model", best_for: "Earlier 8 GB PC model", line: "Replaced by Fast, which is smaller and quicker.", model_bytes: 2.81e9, download_bytes: 2.81e9, current: false },
 ];
 
@@ -1019,7 +1019,7 @@ mod tests {
         let look = live_state(BrainEngine::Idle, "tiny", &[]);
         assert!(look.needs_download());
         assert_eq!(look.title(), "Not downloaded");
-        assert_eq!(look.action().as_deref(), Some(if crate::keys::is_mac() { "Download (444 MB)" } else { "Download (505 MB)" }));
+        assert_eq!(look.action().as_deref(), Some(if crate::keys::is_mac() { "Download (444 MB)" } else { "Download (471 MB)" }));
         assert!(!look.detail().contains("loads on your first check"));
     }
 

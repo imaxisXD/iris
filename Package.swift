@@ -58,7 +58,15 @@ let package = Package(
             linkerSettings: [.linkedFramework("Carbon")]
         ),
 
-        .testTarget(name: "IrisCoreTests", dependencies: ["IrisCore", "IrisSpelling", "IrisEngine"]),
+        .testTarget(
+            name: "IrisCoreTests",
+            dependencies: [
+                "IrisCore", "IrisSpelling", "IrisEngine",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXLLM", package: "mlx-swift-lm"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+            ]
+        ),
     ] + (hasEval ? [.executableTarget(name: "IrisEval", dependencies: ["IrisCore", "IrisEngine", "IrisSpelling"])] : []),
     swiftLanguageModes: [.v5]
 )

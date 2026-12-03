@@ -92,6 +92,24 @@ import MLX
         }
     }
 
+    @Test func v08QwenModelsUseCalibratedHybridEditProtocol() {
+        #expect(ModelChoice.fast.fixProtocol == .hybridEdit(.qwen35Fast))
+        #expect(ModelChoice.tiny.fixProtocol == .hybridEdit(.qwen35Tiny))
+        for gemma in [ModelChoice.best, .lighter, .e4b, .e2b] {
+            #expect(gemma.fixProtocol == .plain)
+        }
+        #expect(EditFixConfig.qwen35Fast.deltaSingle == 5.0)
+        #expect(EditFixConfig.qwen35Fast.deltaMulti == 4.0)
+        #expect(EditFixConfig.qwen35Tiny.deltaSingle == 4.0)
+        #expect(EditFixConfig.qwen35Tiny.deltaMulti == 2.5)
+        for cfg in [EditFixConfig.qwen35Fast, EditFixConfig.qwen35Tiny] {
+            #expect(cfg.checkTokenId == 169361)
+            #expect(cfg.sectionTokenId == 17317)
+            #expect(cfg.checkAliasTokenIds == [50615, 55242, 71723, 169286, 189551])
+            #expect(cfg.sectionAliasTokenIds == [16137, 62159, 78335, 93441, 241244])
+        }
+    }
+
     @Test func prefixStoreClearPreventsStaleResurrection() {
         let store = PrefixStore(capacity: 4)
         let genBeforeClear = store.currentGeneration()

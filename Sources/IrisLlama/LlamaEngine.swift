@@ -16,6 +16,9 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+#if os(Windows)
+import WinSDK
+#endif
 import IrisCore
 
 // MARK: - The models
@@ -41,8 +44,8 @@ public enum LlamaModel: String, CaseIterable, Sendable {
     var fileName: String {
         switch self {
         case .best: "iris-gemma-4-e4b-it-Q4_K_M.gguf"
-        case .fast: "iris-qwen-3.5-2b-Q4_K_S.gguf"
-        case .tiny: "iris-qwen-3.5-0.8b-Q4_K_S.gguf"
+        case .fast: "iris-qwen-3.5-2b-v0.8-Q4_K_S.gguf"
+        case .tiny: "iris-qwen-3.5-0.8b-v0.8-Q4_K_S.gguf"
         case .lighter: "iris-gemma-4-e2b-it-Q4_K_M.gguf"
         }
     }
@@ -51,8 +54,8 @@ public enum LlamaModel: String, CaseIterable, Sendable {
     public var downloadBytes: Int64 {
         switch self {
         case .best: 4_575_609_696
-        case .fast: 1_246_309_152
-        case .tiny: 505_253_760
+        case .fast: 1_212_055_424
+        case .tiny: 471_482_240
         case .lighter: 2_810_565_568
         }
     }
@@ -68,12 +71,25 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         }
     }
 
+    /// Tiny's x86 weight repack costs only ~250 MB extra private RAM (with Q5_K token_embd kept
+    /// mmap-backed) for +65-74% faster prefill; larger models stay `--no-repack` below 12 GB.
+    var allowLightRepack: Bool { self == .tiny }
+
+    /// Fix wire protocol: `.hybridEdit` for v0.8.0 Qwen 3.5 `Fast` and `Tiny`; `.plain` for Gemma.
+    public var fixProtocol: FixProtocol {
+        switch self {
+        case .fast: .hybridEdit(.qwen35Fast)
+        case .tiny: .hybridEdit(.qwen35Tiny)
+        case .best, .lighter: .plain
+        }
+    }
+
     /// The file's SHA-256, as Hugging Face lists it: a download that doesn't match is thrown away.
     var sha256: String {
         switch self {
         case .best: "467320c9e7dc9fd5a2935a90ac4cd433d90d6f3b6b057044de9b303afee0c54d"
-        case .fast: "4f7767e23a5f4330ecd4516ba5eeeb24886ba4c8edd3d4ecabbf9e165fa55023"
-        case .tiny: "8c03c83ea019e6f4a9493669287f36633f6b4497a9d7c643f9c2d80043b60596"
+        case .fast: "84937207d9ef6bbd7b2efeb156a41bf693f163e5e08720c089cce30b93a09871"
+        case .tiny: "23c7dc52baaf59bf4cf4edba469416787be68b87bbba6f57dacec91fd6fdcc43"
         case .lighter: "729a89ccf950f17cdf85daef79cd8d474ccad52ac049ef37da51e5b21ee93bdd"
         }
     }
@@ -85,7 +101,34 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         return String(format: "%.1f GB", Double(downloadBytes) / 1_000_000_000)
     }
 
-    var url: URL { URL(string: "https://huggingface.co/\(repo)/resolve/main/\(fileName)")! }
+    /// Superseded filenames from earlier Iris releases, pruned automatically after a new pin
+    /// passes hash verification (or when deleting this model) so upgraders don't strand ~1.75 GB.
+    var legacyFileNames: [String] {
+        switch self {
+        case .fast: fileName == "iris-qwen-3.5-2b-Q4_K_S.gguf" ? [] : ["iris-qwen-3.5-2b-Q4_K_S.gguf"]
+        case .tiny: fileName == "iris-qwen-3.5-0.8b-Q4_K_S.gguf" ? [] : ["iris-qwen-3.5-0.8b-Q4_K_S.gguf"]
+        case .best, .lighter: []
+        }
+    }
+
+    func pruneLegacyFiles() {
+        let fm = FileManager.default
+        for oldName in legacyFileNames {
+            let oldURL = LlamaEngine.modelsDirectory.appendingPathComponent(oldName)
+            try? fm.removeItem(at: oldURL)
+            try? fm.removeItem(at: oldURL.appendingPathExtension("part"))
+        }
+    }
+
+    var revision: String {
+        switch self {
+        case .fast: "674d47356ed3b4ffef1a9ee6b4649f2f5532893a"
+        case .tiny: "1a7b74dbdf1c397c27809f4e83511d3f348cbfca"
+        case .best, .lighter: "main"
+        }
+    }
+
+    var url: URL { URL(string: "https://huggingface.co/\(repo)/resolve/\(revision)/\(fileName)")! }
 
     public var file: URL { LlamaEngine.modelsDirectory.appendingPathComponent(fileName) }
 
@@ -177,8 +220,44 @@ public actor LlamaEngine {
 
     public var preferredModel: LlamaModel { preferred }
 
+    /// Host CPU architecture: Windows on ARM running an x64 binary under Prism emulation sets
+    /// `PROCESSOR_ARCHITECTURE=AMD64` for app-compat, so query `IsWow64Process2` for the true
+    /// native machine (`IMAGE_FILE_MACHINE_ARM64 == 0xAA64`) with env-var fallback.
+    static var isHostARM64: Bool {
+        #if arch(arm64)
+        return true
+        #else
+        #if os(Windows)
+        if let kernel32 = GetModuleHandleA("kernel32.dll"),
+           let sym = GetProcAddress(kernel32, "IsWow64Process2")
+        {
+            typealias Fn = @convention(c) (HANDLE?, UnsafeMutablePointer<USHORT>?, UnsafeMutablePointer<USHORT>?) -> Int32
+            let fn = unsafeBitCast(sym, to: Fn.self)
+            var processMachine: USHORT = 0
+            var nativeMachine: USHORT = 0
+            if fn(GetCurrentProcess(), &processMachine, &nativeMachine) != 0 {
+                return nativeMachine == 0xAA64
+            }
+        }
+        #endif
+        let env = ProcessInfo.processInfo.environment
+        let arch = (env["PROCESSOR_ARCHITEW6432"] ?? env["PROCESSOR_ARCHITECTURE"] ?? "").uppercased()
+        return arch == "ARM64"
+        #endif
+    }
+
+    private func budget(for model: LlamaModel) -> LlamaBudget {
+        LlamaBudget.forMachine(
+            memoryGB: LlamaModel.memoryGB,
+            lightMode: lightMode,
+            modelBytes: model.modelBytes,
+            allowLightRepack: model.allowLightRepack,
+            isARM64: Self.isHostARM64
+        )
+    }
+
     private var currentBudget: LlamaBudget {
-        LlamaBudget.forMachine(memoryGB: LlamaModel.memoryGB, lightMode: lightMode)
+        budget(for: preferred)
     }
 
     public func setPreferred(_ model: LlamaModel) async {
@@ -233,7 +312,7 @@ public actor LlamaEngine {
             // A download that finished as it was cancelled doesn't say "loading" after `unload`.
             try Task.checkCancellation()
             set(.loading)
-            let started = try await Server.start(model: model, budget: currentBudget)
+            let started = try await Server.start(model: model, budget: budget(for: model))
             if Task.isCancelled {
                 started.stop()
                 throw CancellationError()
@@ -287,6 +366,7 @@ public actor LlamaEngine {
         let fm = FileManager.default
         try? fm.removeItem(at: model.file)
         try? fm.removeItem(at: model.file.appendingPathExtension("part"))
+        model.pruneLegacyFiles()
         let slotsRoot = Self.modelsDirectory.appendingPathComponent("slots")
         if let dirs = try? fm.contentsOfDirectory(at: slotsRoot, includingPropertiesForKeys: nil) {
             let prefix = "\(model.rawValue)-"
@@ -377,16 +457,52 @@ public struct LlamaGenerator: TextGenerator {
     }
 
     public func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
+        let events = stream(turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey, logitBiases: [], sectionTokenId: nil)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await event in events {
+                        if case .text(let piece) = event {
+                            continuation.yield(piece)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    public func stream(
+        _ turns: [PromptTurn],
+        temperature: Float,
+        maxTokens: Int,
+        cacheKey: String?,
+        logitBiases: [(Int, Float)],
+        sectionTokenId: Int?
+    ) -> AsyncThrowingStream<TextStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     let server = try await LlamaEngine.shared.ready()
+                    // Guard symmetrically against a mid-flight model switch cross-wiring
+                    // plain Fix (`fix:`) and Hybrid Edit-only Fix (`fix-v2:`).
+                    if cacheKey?.hasPrefix("fix-v2:") == true, server.model.fixProtocol == .plain {
+                        throw CancellationError()
+                    }
+                    if cacheKey?.hasPrefix("fix:") == true, server.model.fixProtocol != .plain {
+                        throw CancellationError()
+                    }
                     var slot = -1
                     if let cacheKey { slot = await LlamaEngine.shared.slots.slot(for: cacheKey, server: server).0 }
                     await LlamaEngine.shared.slots.begin()
                     defer { Task { await LlamaEngine.shared.slots.end() } }
-                    for try await piece in server.chat(turns, temperature: temperature, maxTokens: maxTokens, slot: slot) {
-                        continuation.yield(piece)
+                    for try await event in server.chatEvents(
+                        turns, temperature: temperature, maxTokens: maxTokens, slot: slot, logitBiases: logitBiases
+                    ) {
+                        continuation.yield(event)
                     }
                     continuation.finish()
                     if let cacheKey, await !LlamaEngine.shared.slots.isSaved(cacheKey) {
@@ -412,6 +528,7 @@ actor SlotMap {
     private var directory: URL?
 
     private let maxSavedFiles = 20
+    private let maxSavedBytes: Int64 = 500 * 1024 * 1024
 
     func reset(for server: Server) async {
         count = server.budget.slots
@@ -425,16 +542,27 @@ actor SlotMap {
     }
 
     private func pruneSaved() {
-        guard saved.count > maxSavedFiles, let directory else { return }
+        guard !saved.isEmpty, let directory else { return }
         let fm = FileManager.default
-        let files = saved.compactMap { name -> (String, URL, Date)? in
+        let files = saved.compactMap { name -> (String, URL, Date, Int64)? in
             let url = directory.appendingPathComponent(name)
-            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            return (name, url, modified)
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let modified = values?.contentModificationDate ?? .distantPast
+            let bytes = Int64(values?.fileSize ?? 0)
+            return (name, url, modified, bytes)
         }.sorted { $0.2 > $1.2 }
-        for (name, url, _) in files.dropFirst(maxSavedFiles) {
-            try? fm.removeItem(at: url)
-            saved.remove(name)
+        var keptCount = 0
+        var keptBytes: Int64 = 0
+        for (name, url, _, bytes) in files {
+            let withinCount = keptCount < maxSavedFiles
+            let withinBytes = keptCount == 0 || keptBytes + bytes <= maxSavedBytes
+            if withinCount && withinBytes {
+                keptCount += 1
+                keptBytes += bytes
+            } else {
+                try? fm.removeItem(at: url)
+                saved.remove(name)
+            }
         }
     }
 
@@ -460,8 +588,20 @@ actor SlotMap {
         slotOf[key] = slot
         order.append(key)
         let file = Self.fileName(key)
-        if saved.contains(file), await server.slotAction("restore", slot: slot, file: file) {
-            return (slot, true)
+        if saved.contains(file) {
+            if await server.slotAction("restore", slot: slot, file: file) {
+                // Touch mtime on restore so `pruneSaved()` evicts truly LRU tones rather than
+                // oldest-created files like `fix.bin`.
+                if let url = directory?.appendingPathComponent(file) {
+                    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+                }
+                return (slot, true)
+            }
+            // Self-heal incompatible or corrupted saved slot files so `saveLater` regenerates them.
+            saved.remove(file)
+            if let url = directory?.appendingPathComponent(file) {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
         return (slot, false)
     }
@@ -491,13 +631,15 @@ actor SlotMap {
 
 /// One running llama-server: its process, port and key.
 final class Server: @unchecked Sendable {
+    let model: LlamaModel
     let process: Process
     let port: Int
     let key: String
     let slotDirectory: URL
     let budget: LlamaBudget
 
-    private init(process: Process, port: Int, key: String, slotDirectory: URL, budget: LlamaBudget) {
+    private init(model: LlamaModel, process: Process, port: Int, key: String, slotDirectory: URL, budget: LlamaBudget) {
+        self.model = model
         self.process = process
         self.port = port
         self.key = key
@@ -508,10 +650,13 @@ final class Server: @unchecked Sendable {
     static func start(model: LlamaModel, budget: LlamaBudget) async throws -> Server {
         guard let binary = LlamaEngine.serverBinary else { throw LlamaError.noServer("llama-server not found") }
         let key = (0..<4).map { _ in String(UInt64.random(in: 0...UInt64.max), radix: 36) }.joined()
-        // Saved prompts belong to this model file and this llama.cpp: an update starts afresh.
+        // Saved prompts belong to this model file, KV cache type, and llama.cpp build: any change
+        // starts afresh and prunes the old directory cleanly.
+        let useQ8KV = budget.q8KV && (model == .fast || model == .tiny)
+        let kvTag = useQ8KV ? "q8kv" : "f16kv"
         let build = (try? FileManager.default.attributesOfItem(atPath: binary.path)[.size] as? NSNumber)?.stringValue ?? "0"
         let slotsRoot = LlamaEngine.modelsDirectory.appendingPathComponent("slots")
-        let dirName = "\(model.rawValue)-\(model.downloadBytes)-\(build)"
+        let dirName = "\(model.rawValue)-\(model.downloadBytes)-\(kvTag)-\(build)"
         let slotDirectory = slotsRoot.appendingPathComponent(dirName)
         let fm = FileManager.default
         try? fm.createDirectory(at: slotDirectory, withIntermediateDirectories: true)
@@ -538,18 +683,18 @@ final class Server: @unchecked Sendable {
             if env["IRIS_LLAMA_GPU_LAYERS"] == nil { args += ["-dev", "none"] }
             #endif
             // Below 12 GB (or in light mode), weights aren't repacked in RAM, and Qwen 3.5 models
-            // quantize their attention KV cache to Q8_0 for lower RAM and faster CPU decode.
+            // quantize their 6 attention layers' KV cache to Q8_0 (pending B2 x86 A/B for >= 12 GB).
             if budget.noRepack {
                 args.append("--no-repack")
-                if model == .fast || model == .tiny {
-                    args += ["-ctk", "q8_0", "-ctv", "q8_0"]
-                }
+            }
+            if useQ8KV {
+                args += ["-ctk", "q8_0", "-ctv", "q8_0"]
             }
             p.arguments = args
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
             try p.run()
-            let server = Server(process: p, port: port, key: key, slotDirectory: slotDirectory, budget: budget)
+            let server = Server(model: model, process: p, port: port, key: key, slotDirectory: slotDirectory, budget: budget)
             // Loading a model file takes about a second from disk; give it up to two minutes (by
             // the clock: a check that gets no answer takes its own two seconds). Terminate and reap
             // `p` if startup is cancelled so no multi-GB `llama-server` process is leaked.
@@ -609,7 +754,36 @@ final class Server: @unchecked Sendable {
     }
 
     /// Streams the answer's text, piece by piece, from llama-server's server-sent events.
-    func chat(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, slot: Int) -> AsyncThrowingStream<String, Error> {
+    func chat(
+        _ turns: [PromptTurn],
+        temperature: Float,
+        maxTokens: Int,
+        slot: Int,
+        logitBiases: [(Int, Float)] = []
+    ) -> AsyncThrowingStream<String, Error> {
+        let payload = Self.chatPayload(turns, temperature: temperature, maxTokens: maxTokens, slot: slot, logitBiases: logitBiases)
+        return LoopbackClient.stream(port: port, path: "/v1/chat/completions", key: key, body: payload)
+    }
+
+    /// Streams text deltas plus a `.truncated` event when llama-server stops on `finish_reason == "length"`.
+    func chatEvents(
+        _ turns: [PromptTurn],
+        temperature: Float,
+        maxTokens: Int,
+        slot: Int,
+        logitBiases: [(Int, Float)] = []
+    ) -> AsyncThrowingStream<TextStreamEvent, Error> {
+        let payload = Self.chatPayload(turns, temperature: temperature, maxTokens: maxTokens, slot: slot, logitBiases: logitBiases)
+        return LoopbackClient.streamEvents(port: port, path: "/v1/chat/completions", key: key, body: payload)
+    }
+
+    private static func chatPayload(
+        _ turns: [PromptTurn],
+        temperature: Float,
+        maxTokens: Int,
+        slot: Int,
+        logitBiases: [(Int, Float)]
+    ) -> Data {
         var body: [String: Any] = [
             "messages": turns.map { ["role": $0.role.rawValue, "content": $0.content] },
             "stream": true, "temperature": temperature, "top_p": temperature == 0 ? 1.0 : 0.95,
@@ -617,8 +791,11 @@ final class Server: @unchecked Sendable {
             "chat_template_kwargs": ["enable_thinking": false],
         ]
         if slot >= 0 { body["id_slot"] = slot }
-        let payload = (try? JSONSerialization.data(withJSONObject: body)) ?? Data("{}".utf8)
-        return LoopbackClient.stream(port: port, path: "/v1/chat/completions", key: key, body: payload)
+        let finiteBiases = logitBiases.filter { $0.0 >= 0 && $0.1.isFinite && $0.1 != 0 }
+        if !finiteBiases.isEmpty {
+            body["logit_bias"] = finiteBiases.map { [$0.0, Double($0.1)] as [Any] }
+        }
+        return (try? JSONSerialization.data(withJSONObject: body)) ?? Data("{}".utf8)
     }
 }
 
@@ -662,6 +839,7 @@ final class Download: NSObject, URLSessionDownloadDelegate, @unchecked Sendable 
             throw LlamaError.badDownload
         }
         try checkHash(model)
+        model.pruneLegacyFiles()
     }
 
     /// Windows' own curl.exe (in every Windows 10 since 1803), or the Mac's. Swift's networking
@@ -733,6 +911,7 @@ final class Download: NSObject, URLSessionDownloadDelegate, @unchecked Sendable 
             throw LlamaError.badDownload
         }
         try checkHash(model)
+        model.pruneLegacyFiles()
     }
 
     /// The whole file's SHA-256 against the one Hugging Face lists, with the system's own tool

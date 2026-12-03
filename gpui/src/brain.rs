@@ -498,8 +498,10 @@ pub fn check(text: &str, mode: &Mode, retry: bool, on: impl FnMut(Event, &mut Ap
     #[allow(unused_mut)]
     let mut req = json!({"op": "check", "id": id, "text": text, "mode": mode.json(), "retry": retry,
                 "glossary": s.glossary, "styleRules": s.style_rules});
-    // Windows: the language check and the words Windows' dictionaries don't know, worked out here
-    // (the Mac's brain asks the Mac's own; on Windows the brain has neither).
+    // Windows: the language check is worked out here (the Mac's brain asks the Mac's own; on
+    // Windows the brain has no OS spell checker). Trained Windows models never consume spelling
+    // hints, so skip `ISpellChecker::Suggest` and only open COM dictionaries when Hinglish
+    // density actually requires them.
     #[cfg(windows)]
     windows_language(&mut req, text);
     if !send(req) {
@@ -522,12 +524,8 @@ fn windows_language(req: &mut Value, text: &str) {
     thread_local! {
         static DICT: crate::spelling_win::Dictionaries = crate::spelling_win::Dictionaries::open();
     }
-    DICT.with(|d| {
-        req["looksForeign"] = json!(crate::spelling_win::looks_foreign(text, d));
-        let words: Vec<Value> = d.misspelled(text).into_iter()
-            .map(|(word, start, guesses)| json!({"word": word, "start": start, "guesses": guesses})).collect();
-        req["misspelled"] = json!(words);
-    });
+    let foreign = crate::spelling_win::looks_foreign_lazy(text, |check| DICT.with(|d| check(d)));
+    req["looksForeign"] = json!(foreign);
 }
 
 /// Stops a check; its callback hears nothing more.

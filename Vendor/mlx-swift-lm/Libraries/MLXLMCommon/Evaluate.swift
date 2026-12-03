@@ -242,6 +242,10 @@ public struct GenerateParameters: Sendable {
     /// Recovery and validation rules for generated tool calls.
     public var toolCallPolicy: ToolCallPolicy
 
+    /// Iris: Sparse additive per-token logit biases `[(tokenId, delta)]` applied on every step
+    /// right before sampling (compatible with stateless greedy PLD).
+    public var tokenLogitBiases: [(Int, Float)] = []
+
     public init(
         maxTokens: Int? = nil,
         maxKVSize: Int? = nil,
@@ -263,7 +267,8 @@ public struct GenerateParameters: Sendable {
         frequencyContextSize: Int = 20,
         prefill: PrefillParameters = .init(),
         seed: UInt64? = nil,
-        toolCallPolicy: ToolCallPolicy = .init()
+        toolCallPolicy: ToolCallPolicy = .init(),
+        tokenLogitBiases: [(Int, Float)] = []
     ) {
         self.maxTokens = maxTokens
         self.maxKVSize = maxKVSize
@@ -273,6 +278,7 @@ public struct GenerateParameters: Sendable {
         self.quantizedKVStart = quantizedKVStart
         self.kvScheme = kvScheme
         self.temperature = temperature
+        self.tokenLogitBiases = tokenLogitBiases
         self.topP = topP
         self.topK = topK
         self.minP = minP
@@ -911,6 +917,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         set { cacheStorage.replace(with: newValue) }
     }
     var processor: LogitProcessor?
+    let tokenLogitBias: TokenLogitBias?
     let sampler: LogitSampler
     let logProbabilityTopK: Int?
     private var deferredLogProbabilities: DeferredTokenLogProbabilities?
@@ -1001,6 +1008,7 @@ public struct TokenIterator: TokenIteratorProtocol {
 
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: model)
+        self.tokenLogitBias = TokenLogitBias(entries: parameters.tokenLogitBiases)
         self.sampler = parameters.sampler()
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
         self.maxTokens = parameters.maxTokens
@@ -1036,6 +1044,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             try cache ?? model.newCache(parameters: nil), plan: .disabled)
 
         self.processor = processor
+        self.tokenLogitBias = nil
         self.sampler = sampler
         self.logProbabilityTopK = nil
         self.maxTokens = maxTokens
@@ -1104,6 +1113,9 @@ public struct TokenIterator: TokenIteratorProtocol {
         // process the logits (one hot array of possible tokens)
         var logits = logits[0..., -1, 0...]
         logits = processor?.process(logits: logits) ?? logits
+        if let tokenLogitBias {
+            logits = tokenLogitBias.apply(to: logits)
+        }
 
         // Filtered sampling already normalizes logits, so reuse that distribution.
         let y: MLXArray
@@ -2662,6 +2674,100 @@ public func generateTokensTask(
     )
 }
 
+/// Iris: batched raw-token generation with MTP + hybrid PLD.
+public func generateTokenBatchesTask(
+    input: LMInput,
+    cache: [KVCache]? = nil,
+    parameters: GenerateParameters,
+    context: ModelContext,
+    mtpDrafter: any MTPDrafterModel,
+    blockSize: Int = 4,
+    components: GenerationComponents = .init(),
+    wiredMemoryTicket: WiredMemoryTicket? = nil,
+    promptLookupTokens: [Int]? = nil,
+    promptLookupMaxDraft: Int = 16
+) throws -> (AsyncStream<TokenBatchGeneration>, Task<Void, Never>) {
+    let iterator = try MTPSpeculativeTokenIterator(
+        input: input,
+        mainModel: context.model,
+        drafter: mtpDrafter,
+        mainCache: cache,
+        parameters: parameters,
+        blockSize: blockSize,
+        components: components,
+        promptLookupTokens: promptLookupTokens,
+        promptLookupMaxDraft: promptLookupMaxDraft
+    )
+    return generateLoopTask(
+        promptTokenCount: input.text.tokens.size,
+        modelConfiguration: context.configuration,
+        tokenizer: context.tokenizer,
+        iterator: iterator,
+        wiredMemoryTicket: wiredMemoryTicket,
+        handler: BatchRawTokenLoopHandler()
+    )
+}
+
+/// Iris: batched raw-token generation with drafter-less Prompt-Lookup Decoding (PLD)
+/// and hybrid GDN/attention replay rewind.
+public func generateTokenBatchesTask(
+    input: LMInput,
+    cache: [KVCache]? = nil,
+    state: LMOutput.State? = nil,
+    parameters: GenerateParameters,
+    context: ModelContext,
+    components: GenerationComponents = .init(),
+    wiredMemoryTicket: WiredMemoryTicket? = nil,
+    promptLookupTokens: [Int],
+    promptLookupMaxDraft: Int = 31,
+    promptLookupSkipFirstTokenId: Int? = nil
+) throws -> (AsyncStream<TokenBatchGeneration>, Task<Void, Never>) {
+    let iterator = try PromptLookupTokenIterator(
+        input: input,
+        mainModel: context.model,
+        mainCache: cache,
+        mainState: state,
+        parameters: parameters,
+        components: components,
+        promptLookupTokens: promptLookupTokens,
+        promptLookupMaxDraft: promptLookupMaxDraft,
+        skipFirstTokenId: promptLookupSkipFirstTokenId
+    )
+    return generateLoopTask(
+        promptTokenCount: input.text.tokens.size,
+        modelConfiguration: context.configuration,
+        tokenizer: context.tokenizer,
+        iterator: iterator,
+        wiredMemoryTicket: wiredMemoryTicket,
+        handler: BatchRawTokenLoopHandler()
+    )
+}
+
+/// Iris: batched raw-token generation using the standard single-token iterator.
+public func generateTokenBatchesTask(
+    input: LMInput,
+    cache: [KVCache]? = nil,
+    state: LMOutput.State? = nil,
+    parameters: GenerateParameters,
+    context: ModelContext,
+    includeStopToken: Bool = false,
+    components: GenerationComponents = .init(),
+    wiredMemoryTicket: WiredMemoryTicket? = nil
+) throws -> (AsyncStream<TokenBatchGeneration>, Task<Void, Never>) {
+    let iterator = try TokenIterator(
+        input: input, model: context.model, cache: cache, state: state,
+        parameters: parameters, components: components)
+    return generateLoopTask(
+        promptTokenCount: input.text.tokens.size,
+        modelConfiguration: context.configuration,
+        tokenizer: context.tokenizer,
+        iterator: iterator,
+        wiredMemoryTicket: wiredMemoryTicket,
+        includeStopToken: includeStopToken,
+        handler: BatchRawTokenLoopHandler()
+    )
+}
+
 /// Generates raw token IDs asynchronously and returns the stream plus a `Task`.
 ///
 /// Prefer this overload if you want to be able to observe when the underlying generation work is finished
@@ -2940,6 +3046,20 @@ private func generateLoopTask<
                 case .cancelled:
                     stopReason = .cancelled
                     break tokenLoop
+                }
+                let hasMoreBuffered =
+                    (iterator as? any BufferedTokenIterator)?.hasBufferedTokens ?? false
+                if !hasMoreBuffered {
+                    switch handler.onBatchBoundary(emit: emit) {
+                    case .more:
+                        break
+                    case .stop:
+                        stopReason = .stop
+                        break tokenLoop
+                    case .cancelled:
+                        stopReason = .cancelled
+                        break tokenLoop
+                    }
                 }
             }
 

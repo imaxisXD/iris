@@ -345,18 +345,50 @@ final class Qwen35GatedDeltaNet: Module {
         )
     }
 
+    /// Iris: causal post-conv/norm tensors stashed on a multi-token speculative verify pass
+    /// (`S > 1`) so rejected tails can rewind by replaying only `gatedDeltaUpdate`.
+    struct ReplayInputs {
+        let qkv: MLXArray
+        let qNormed: MLXArray
+        let kNormed: MLXArray
+        let v: MLXArray
+        let a: MLXArray
+        let b: MLXArray
+    }
+
     func callAsFunction(
         _ inputs: MLXArray,
         mask: MLXArray? = nil,
         cache: MambaCache? = nil,
-        checkpointAfter: Int? = nil
+        checkpointAfter: Int? = nil,
+        stashReplay: Bool = false
     ) -> MLXArray {
         let convState =
             cache?[0] ?? zeroStates(batch: inputs.dim(0), dtype: inputs.dtype).conv
-        let (out, newConvState, newRecState, checkpoint) = forward(
-            inputs, convState: convState, recState: cache?[1], mask: mask,
-            checkpointAfter: checkpointAfter)
+        let preRecState = cache?[1]
+        let (out, newConvState, newRecState, checkpoint, replayInputs) = forward(
+            inputs, convState: convState, recState: preRecState, mask: mask,
+            checkpointAfter: checkpointAfter, stashReplay: stashReplay)
         if let cache {
+            if let replayInputs {
+                cache.saveSpeculativeReplayStash(
+                    totalTokens: inputs.dim(1),
+                    preConvState: convState,
+                    preRecState: preRecState,
+                    qkv: replayInputs.qkv,
+                    qNormed: replayInputs.qNormed,
+                    kNormed: replayInputs.kNormed,
+                    v: replayInputs.v,
+                    a: replayInputs.a,
+                    b: replayInputs.b,
+                    aLog: aLog,
+                    dtBias: dtBias,
+                    convKernelSize: convKernelSize,
+                    mask: mask,
+                    useKernel: !training)
+            } else {
+                cache.discardSpeculativeReplayStash()
+            }
             cache[0] = newConvState
             cache[1] = newRecState
             if let checkpoint, let checkpointAfter {
@@ -387,12 +419,14 @@ final class Qwen35GatedDeltaNet: Module {
         convState: MLXArray,
         recState: MLXArray?,
         mask: MLXArray?,
-        checkpointAfter: Int? = nil
+        checkpointAfter: Int? = nil,
+        stashReplay: Bool = false
     ) -> (
         output: MLXArray,
         convState: MLXArray,
         recurrentState: MLXArray,
-        checkpoint: (conv: MLXArray, recurrent: MLXArray)?
+        checkpoint: (conv: MLXArray, recurrent: MLXArray)?,
+        replayInputs: ReplayInputs?
     ) {
         let B = x.dim(0)
         let S = x.dim(1)
@@ -484,8 +518,16 @@ final class Qwen35GatedDeltaNet: Module {
             checkpoint = nil
         }
 
+        let replayInputs: ReplayInputs? =
+            (stashReplay && S > 1)
+            ? ReplayInputs(
+                qkv: qkv, qNormed: qNormed, kNormed: kNormed, v: v, a: a, b: b)
+            : nil
+
         let gated = norm(out, gate: z)
-        return (outProj(gated.reshaped(B, S, -1)), newConvState, newRecState, checkpoint)
+        return (
+            outProj(gated.reshaped(B, S, -1)), newConvState, newRecState, checkpoint, replayInputs
+        )
     }
 
     /// The S == 1 depthwise conv as elementwise multiply-adds, so `compile`
@@ -749,7 +791,8 @@ final class Qwen35DecoderLayer: Module {
         ssmMask: MLXArray?,
         cache: KVCache?,
         positionOffset: Int? = nil,
-        checkpointAfter: Int? = nil
+        checkpointAfter: Int? = nil,
+        stashReplay: Bool = false
     ) -> MLXArray {
         // Single-token unmasked decode runs the layer as one traced function
         // (two for full attention, split at the KV write). Everything else
@@ -767,7 +810,7 @@ final class Qwen35DecoderLayer: Module {
         if isLinear {
             r = linearAttn!(
                 inputLayerNorm(x), mask: ssmMask, cache: cache as? MambaCache,
-                checkpointAfter: checkpointAfter)
+                checkpointAfter: checkpointAfter, stashReplay: stashReplay)
         } else {
             r = selfAttn!(
                 inputLayerNorm(x), mask: attentionMask, cache: cache,
@@ -852,7 +895,7 @@ final class Qwen35DecoderLayer: Module {
     func linearLayerBody(x: MLXArray, convState: MLXArray, recState: MLXArray) -> (
         MLXArray, MLXArray, MLXArray
     ) {
-        let (r, newConvState, newRecState, _) = linearAttn!.forward(
+        let (r, newConvState, newRecState, _, _) = linearAttn!.forward(
             inputLayerNorm(x), convState: convState, recState: recState, mask: nil)
         let h = x + r
         return (h + mlpForward(postAttentionLayerNorm(h)), newConvState, newRecState)
@@ -944,7 +987,8 @@ public class Qwen35TextModelInner: Module {
         _ inputs: MLXArray,
         cache: [KVCache?]? = nil,
         applyFinalNorm: Bool,
-        checkpointAfter: Int? = nil
+        checkpointAfter: Int? = nil,
+        stashReplay: Bool = false
     ) -> MLXArray {
         if applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
             let step = decodeStep(inputs, caches)
@@ -974,7 +1018,7 @@ public class Qwen35TextModelInner: Module {
                 ? MLXFast.ScaledDotProductAttentionMaskMode.none : faMask
             hiddenStates = layer(
                 hiddenStates, attentionMask: attnMask, ssmMask: mask, cache: cacheArray?[i],
-                checkpointAfter: checkpointAfter)
+                checkpointAfter: checkpointAfter, stashReplay: stashReplay)
         }
 
         return applyFinalNorm ? norm(hiddenStates) : hiddenStates
@@ -1154,12 +1198,18 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?, lastTokenOnly: Bool
     ) -> LMOutput {
         let emitDrafterState = state?[mtpEmitFlagKey] ?? false
+        let stashReplay = state?[speculativeReplayStashFlagKey] ?? false
         let hiddenStates: MLXArray
         if emitDrafterState {
             let hidden = model.forward(
                 input.tokens, cache: cache, applyFinalNorm: false,
-                checkpointAfter: state?[mtpCacheCheckpointIndexKey])
+                checkpointAfter: state?[mtpCacheCheckpointIndexKey],
+                stashReplay: stashReplay)
             hiddenStates = model.norm(hidden)
+        } else if stashReplay {
+            hiddenStates = model.forward(
+                input.tokens, cache: cache, applyFinalNorm: true,
+                stashReplay: true)
         } else {
             hiddenStates = model(input.tokens, cache: cache)
         }
@@ -1293,6 +1343,7 @@ extension Qwen35TextModel: LoRAModel {
 
 extension Qwen35TextModel: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
+    public var supportsSpeculativeReplayStash: Bool { true }
 }
 
 // MARK: - Top-level Model
@@ -1362,6 +1413,7 @@ extension Qwen35Model: LoRAModel {
 
 extension Qwen35Model: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
+    public var supportsSpeculativeReplayStash: Bool { true }
 }
 
 // MARK: - Chat conventions

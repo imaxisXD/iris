@@ -470,8 +470,8 @@ const MODELS: [Model; 3] = [
 
 const WINDOWS_MODELS: [Model; 3] = [
     Model { id: "best", name: "Best quality", best_for: "16 GB+ PCs", model_bytes: 4.58e9, download_bytes: 4.58e9 },
-    Model { id: "fast", name: "Fast", best_for: "8 GB+ PCs", model_bytes: 1.25e9, download_bytes: 1.25e9 },
-    Model { id: "tiny", name: "Tiny", best_for: "4 GB PCs", model_bytes: 5.05e8, download_bytes: 5.05e8 },
+    Model { id: "fast", name: "Fast", best_for: "8 GB+ PCs", model_bytes: 1.21e9, download_bytes: 1.21e9 },
+    Model { id: "tiny", name: "Tiny", best_for: "4 GB PCs", model_bytes: 4.71e8, download_bytes: 4.71e8 },
 ];
 
 fn models() -> &'static [Model; 3] {

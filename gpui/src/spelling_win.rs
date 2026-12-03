@@ -5,9 +5,9 @@
 //! The Mac computes these in the brain (NSSpellChecker, NLLanguageRecognizer); on Windows the
 //! app does, and sends them with each check (`brain::check`).
 
-use windows::core::{HSTRING, PWSTR};
+use windows::core::HSTRING;
 use windows::Win32::Globalization::{ISpellChecker, ISpellCheckerFactory, SpellCheckerFactory};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 
 pub struct Dictionaries {
     american: Option<ISpellChecker>,
@@ -68,73 +68,76 @@ impl Dictionaries {
         let checkers: Vec<&ISpellChecker> = [&self.american, &self.british].into_iter().flatten().collect();
         checkers.is_empty() || checkers.iter().any(|c| Self::flags(c, word).is_empty())
     }
+}
 
-    /// The words the American dictionary flags (and the British one doesn't know either), with
-    /// where each starts (in UTF-16 units, as Swift's String.utf16 counts) and its guesses.
-    pub fn misspelled(&self, text: &str) -> Vec<(String, usize, Vec<String>)> {
-        let Some(us) = self.american.as_ref().or(self.british.as_ref()) else { return vec![] };
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let mut out = vec![];
-        for (start, len) in Self::flags(us, text) {
-            let Some(slice) = utf16.get(start..start + len) else { continue };
-            let word = String::from_utf16_lossy(slice);
-            if self.knows(&word) {
-                continue;
-            }
-            let guesses = self.guesses(&word);
-            out.push((word, start, guesses));
-        }
-        out
+/// Fast non-COM pre-check for `looks_foreign`: returns `Ok(true)` for non-Latin scripts,
+/// `Ok(false)` when too short or when Hinglish density is below the minimum threshold (0.08),
+/// or `Err((words, hinglish))` only when English dictionaries are needed to decide.
+fn precheck_foreign(text: &str) -> Result<bool, (Vec<String>, f64)> {
+    let letters: Vec<char> = text.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.len() < 8 {
+        return Ok(false);
     }
+    let latin = letters.iter().filter(|c| (**c as u32) < 0x250).count();
+    if (latin as f64) / (letters.len() as f64) < 0.6 {
+        return Ok(true);
+    }
+    let words: Vec<String> = text.split(|c: char| !c.is_alphabetic() && c != '\'' && c != '\u{2019}')
+        .filter(|w| w.chars().count() > 1 && !w.chars().next().is_some_and(char::is_uppercase))
+        .map(|w| w.replace('\u{2019}', "'"))
+        .collect();
+    if words.len() < 4 {
+        return Ok(false);
+    }
+    let hinglish = words.iter().filter(|w| {
+        let lower = w.to_lowercase();
+        HINGLISH.binary_search(&lower.as_str()).is_ok()
+    }).count() as f64 / words.len() as f64;
+    // Neither threshold in `finish_foreign` can be met when hinglish < 0.08; skip all
+    // per-word COM dictionary calls on plain English drafts.
+    if hinglish < 0.08 {
+        return Ok(false);
+    }
+    Err((words, hinglish))
+}
 
-    /// Up to three guesses, the British dictionary's first (as the Mac asks).
-    fn guesses(&self, word: &str) -> Vec<String> {
-        let Some(c) = self.british.as_ref().or(self.american.as_ref()) else { return vec![] };
-        let mut out = vec![];
-        unsafe {
-            let Ok(list) = c.Suggest(&HSTRING::from(word)) else { return out };
-            while out.len() < 3 {
-                let mut item = [PWSTR::null()];
-                let mut got = 0u32;
-                if list.Next(&mut item, Some(&mut got)).is_err() || got == 0 {
-                    break;
-                }
-                if let Ok(s) = item[0].to_string() {
-                    out.push(s);
-                }
-                CoTaskMemFree(Some(item[0].0 as _));
-            }
-        }
-        out
+fn finish_foreign(words: &[String], hinglish: f64, dict: &Dictionaries) -> bool {
+    if !dict.available() {
+        return false;
     }
+    // Deduplicate COM dictionary queries on repeated words while counting all word occurrences.
+    let mut cache = std::collections::HashMap::<&str, bool>::with_capacity(words.len());
+    let unknown = words.iter().filter(|w| {
+        let known = *cache.entry(w.as_str()).or_insert_with(|| dict.knows(w));
+        !known
+    }).count() as f64 / words.len() as f64;
+    // Tuned on 3,214 drafts against the Mac's own answers: 99.7% the same. Of the 11 others, six
+    // are the Mac's misses (Hinglish it took for English, "fyi im wfh tmrw" taken for Hindi);
+    // five are Windows', mostly English with a Hinglish word or two ("accha, so the demo is at
+    // 3 tomorrow na?").
+    (hinglish >= 0.2 && unknown >= 0.25) || (hinglish >= 0.08 && unknown >= 0.5)
 }
 
 /// `LanguageCheck.looksNonEnglish` for Windows, without the Mac's language recognizer: a
 /// non-Latin script, or (romanized Hindi) enough Hinglish words and words no English dictionary
 /// knows. The thresholds are tuned against the Mac's own answers.
 pub fn looks_foreign(text: &str, dict: &Dictionaries) -> bool {
-    let letters: Vec<char> = text.chars().filter(|c| c.is_alphabetic()).collect();
-    if letters.len() < 8 {
-        return false;
+    match precheck_foreign(text) {
+        Ok(result) => result,
+        Err((words, hinglish)) => finish_foreign(&words, hinglish, dict),
     }
-    let latin = letters.iter().filter(|c| (**c as u32) < 0x250).count();
-    if (latin as f64) / (letters.len() as f64) < 0.6 {
-        return true;
+}
+
+/// Like `looks_foreign`, but invokes `with_dict` only when Hinglish density is >= 0.08 so plain
+/// English and non-Latin drafts never pay COM / `ISpellChecker` initialization or lookup costs.
+pub fn looks_foreign_lazy<F>(text: &str, with_dict: F) -> bool
+where
+    F: FnOnce(&dyn Fn(&Dictionaries) -> bool) -> bool,
+{
+    match precheck_foreign(text) {
+        Ok(result) => result,
+        Err((words, hinglish)) => with_dict(&|dict| finish_foreign(&words, hinglish, dict)),
     }
-    let words: Vec<String> = text.split(|c: char| !c.is_alphabetic() && c != '\'')
-        .filter(|w| w.chars().count() > 1 && !w.chars().next().is_some_and(char::is_uppercase))
-        .map(str::to_string).collect();
-    if words.len() < 4 || !dict.available() {
-        return false;
-    }
-    let n = words.len() as f64;
-    let hinglish = words.iter().filter(|w| HINGLISH.contains(&w.to_lowercase().as_str())).count() as f64 / n;
-    let unknown = words.iter().filter(|w| !dict.knows(w)).count() as f64 / n;
-    // Tuned on 3,214 drafts against the Mac's own answers: 99.7% the same. Of the 11 others, six
-    // are the Mac's misses (Hinglish it took for English, "fyi im wfh tmrw" taken for Hindi);
-    // five are Windows', mostly English with a Hinglish word or two ("accha, so the demo is at
-    // 3 tomorrow na?").
-    (hinglish >= 0.2 && unknown >= 0.25) || (hinglish >= 0.08 && unknown >= 0.5)
 }
 
 /// Words of romanized Hindi that are never English words, the ones a Hinglish draft can't do
@@ -158,3 +161,37 @@ pub const HINGLISH: &[&str] = &[
     "thoda", "tk", "toh", "tu", "tujhe", "tum", "tumhara", "tumhe", "tumko", "unka", "unki", "unko", "usko",
     "utna", "voh", "wala", "wale", "wali", "wapas", "waqt", "wo", "woh", "ya", "yaar", "ye", "yeh", "zyada",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precheck_skips_com_for_english_short_and_non_latin() {
+        assert_eq!(precheck_foreign("hi there"), Ok(false));
+        assert_eq!(
+            precheck_foreign("Please send the updated deck before Friday afternoon."),
+            Ok(false)
+        );
+        assert_eq!(precheck_foreign("कल सुबह मीटिंग का समय बदल गया है।"), Ok(true));
+        assert!(
+            precheck_foreign("kal subah meeting ka time badal gaya hai yaar").is_err(),
+            "Hinglish with density >= 0.08 must defer to dictionary check"
+        );
+        // Single stray Hinglish token in a long English paragraph stays below 0.08 -> no COM.
+        assert_eq!(
+            precheck_foreign(
+                "Please review the quarterly roadmap document and share comments with engineering product design legal finance operations marketing yaar"
+            ),
+            Ok(false)
+        );
+        // Curly apostrophes from Word/Teams/Outlook stay intact and normalize to ASCII `'`.
+        let Err((words, _)) = precheck_foreign("yaar didn\u{2019}t isn\u{2019}t working bhai") else {
+            panic!("expected dictionary defer");
+        };
+        assert!(words.iter().any(|w| w == "didn't"));
+        assert!(words.iter().any(|w| w == "isn't"));
+        // HINGLISH must stay sorted for binary_search.
+        assert!(HINGLISH.windows(2).all(|w| w[0] < w[1]));
+    }
+}

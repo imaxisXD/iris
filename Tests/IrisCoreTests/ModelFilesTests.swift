@@ -44,5 +44,37 @@ import Testing
     @Test func noFolderIsNotOnDisk() {
         #expect(!ModelFiles.complete(in: URL(fileURLWithPath: "/nonexistent/models--x")))
     }
+
+    @Test func revisionCheckIgnoresStaleSnapshotsAndPrunesSupersededBlobs() throws {
+        let r = try repo() // creates snapshots/abc
+        try link(r, "model.safetensors", bytes: 100)
+        // Old revision `abc` is complete, but pinned new revision `def` is NOT on disk yet!
+        #expect(ModelFiles.complete(in: r, revision: "abc"))
+        #expect(!ModelFiles.complete(in: r, revision: "def"))
+
+        // Pruning while `def` is absent must NOT touch `abc`.
+        ModelFiles.pruneSupersededSnapshots(in: r, keeping: "def")
+        #expect(ModelFiles.complete(in: r, revision: "abc"))
+
+        // Now install new revision `def` referencing a new blob + a shared tokenizer blob.
+        let fm = FileManager.default
+        let newSnap = r.appendingPathComponent("snapshots/def")
+        try fm.createDirectory(at: newSnap, withIntermediateDirectories: true)
+        let newBlob = r.appendingPathComponent("blobs/new-weights-blob")
+        try Data(repeating: 2, count: 200).write(to: newBlob)
+        try fm.createSymbolicLink(at: newSnap.appendingPathComponent("model.safetensors"), withDestinationURL: newBlob)
+        // Leave an active `.incomplete` file to prove pruning skips it safely.
+        let activePartial = r.appendingPathComponent("blobs/other.incomplete")
+        try Data(repeating: 3, count: 16).write(to: activePartial)
+
+        #expect(ModelFiles.complete(in: r, revision: "def"))
+        ModelFiles.pruneSupersededSnapshots(in: r, keeping: "def")
+
+        #expect(!fm.fileExists(atPath: r.appendingPathComponent("snapshots/abc").path))
+        #expect(!fm.fileExists(atPath: r.appendingPathComponent("blobs/model.safetensors-blob").path))
+        #expect(fm.fileExists(atPath: newBlob.path))
+        #expect(fm.fileExists(atPath: activePartial.path))
+        #expect(ModelFiles.complete(in: r, revision: "def"))
+    }
 }
 

@@ -1,0 +1,683 @@
+import Foundation
+
+/// Per-model configuration for Hybrid Edit-only Fix (`✓` clean sentinel + `§k` chunk edits).
+///
+/// Calibration constants (`deltaSingle`, `deltaMulti`) and tokenizer IDs are model-specific
+/// and populated from held-out two-axis calibration on the shipped quantized artifacts.
+public struct EditFixConfig: Equatable, Sendable {
+    /// Single-token ID for `"✓"` (`169361` on Qwen 3.5).
+    public let checkTokenId: Int
+    /// Single-token ID for `"§"` (`17317` on Qwen 3.5).
+    public let sectionTokenId: Int
+    /// Every other vocab token containing `✓`, `✔`, or `✅` (e.g. `" ✓"` `50615`), always hard-banned
+    /// so a penalized `✓` cannot slip through a whitespace/emoji alias.
+    public let checkAliasTokenIds: [Int]
+    /// Every other vocab token containing `§` (e.g. `" §"` `16137` on Qwen 3.5), hard-banned whenever
+    /// `suppressSection` is enabled (unmarked 1-chunk, `>20`-chunk, and Attempt-2 fallback).
+    public let sectionAliasTokenIds: [Int]
+    /// Signed greedy margin applied as `logit_bias[✓] = -deltaSingle` on 1-chunk Fix drafts.
+    public let deltaSingle: Float
+    /// Signed greedy margin applied as `logit_bias[✓] = -deltaMulti` on `>=2`-chunk Fix drafts.
+    public let deltaMulti: Float
+
+    public init(
+        checkTokenId: Int,
+        sectionTokenId: Int,
+        checkAliasTokenIds: [Int],
+        sectionAliasTokenIds: [Int] = [],
+        deltaSingle: Float,
+        deltaMulti: Float
+    ) {
+        self.checkTokenId = checkTokenId
+        self.sectionTokenId = sectionTokenId
+        self.checkAliasTokenIds = checkAliasTokenIds
+        self.sectionAliasTokenIds = sectionAliasTokenIds
+        self.deltaSingle = deltaSingle
+        self.deltaMulti = deltaMulti
+    }
+
+    /// Logit biases applied on every decode step for a Fix attempt.
+    /// - `suppressCheck`: hard-bans `✓` (used on user Retry and Attempt-2 fallback).
+    /// - `suppressSection`: hard-bans `§` and all `sectionAliasTokenIds` (used on unmarked Fix
+    ///   attempts and Attempt-2 fallback).
+    public func logitBiases(
+        marked: Bool,
+        suppressCheck: Bool = false,
+        suppressSection: Bool = false
+    ) -> [(Int, Float)] {
+        var biases: [(Int, Float)] = []
+        biases.reserveCapacity(checkAliasTokenIds.count + sectionAliasTokenIds.count + 2)
+        let checkBias: Float = suppressCheck ? -100.0 : -(marked ? deltaMulti : deltaSingle)
+        if checkBias != 0 {
+            biases.append((checkTokenId, checkBias))
+        }
+        for alias in checkAliasTokenIds {
+            biases.append((alias, -100.0))
+        }
+        if suppressSection {
+            biases.append((sectionTokenId, -100.0))
+            for alias in sectionAliasTokenIds {
+                biases.append((alias, -100.0))
+            }
+        }
+        return biases
+    }
+
+    /// Calibrated v0.8.0 Qwen 3.5 2B (`Fast`) Edit-only Fix configuration (Q6_K GGUF & 4-bit MLX).
+    /// Held-out calibration: `0/178` (0.0%) false-clean across single+multi; 5 check + 5 section aliases banned.
+    public static let qwen35Fast = EditFixConfig(
+        checkTokenId: 169361,
+        sectionTokenId: 17317,
+        checkAliasTokenIds: [50615, 55242, 71723, 169286, 189551],
+        sectionAliasTokenIds: [16137, 62159, 78335, 93441, 241244],
+        deltaSingle: 5.0,
+        deltaMulti: 4.0
+    )
+
+    /// Calibrated v0.8.0 Qwen 3.5 0.8B (`Tiny`) Edit-only Fix configuration (Q5_K GGUF & 4-bit MLX).
+    /// Held-out calibration: `0/85` (0.0%) single-chunk false-clean, `0.0-1.1%` multi-chunk false-clean.
+    public static let qwen35Tiny = EditFixConfig(
+        checkTokenId: 169361,
+        sectionTokenId: 17317,
+        checkAliasTokenIds: [50615, 55242, 71723, 169286, 189551],
+        sectionAliasTokenIds: [16137, 62159, 78335, 93441, 241244],
+        deltaSingle: 4.0,
+        deltaMulti: 2.5
+    )
+}
+
+/// Which Fix wire protocol a model understands. v0.7.0 models and Gemma (`Best`/`Lighter`) use
+/// `.plain`; v0.8.0 Qwen `Tiny` and `Fast` opt into `.hybridEdit`.
+public enum FixProtocol: Equatable, Sendable {
+    case plain
+    case hybridEdit(EditFixConfig)
+
+    public var editConfig: EditFixConfig? {
+        if case .hybridEdit(let cfg) = self { return cfg }
+        return nil
+    }
+}
+
+/// One lossless span of a draft: `chunks.map { $0.lead + $0.core + $0.trail }.joined() == original`.
+/// `core` never starts or ends with ASCII space/tab and never contains `\r` or `\n`.
+public struct FixChunk: Equatable, Sendable {
+    public let lead: String
+    public let core: String
+    public let trail: String
+
+    public init(lead: String, core: String, trail: String) {
+        self.lead = lead
+        self.core = core
+        self.trail = trail
+    }
+}
+
+/// Deterministic lossless sentence/line chunker matching Python `build_c1_dataset.split_chunks_v2`
+/// byte-for-byte across macOS and Windows (verified by 100 shared golden fixtures).
+public enum FixChunker {
+    public static let maxChunks = 20
+    public static let minChunkScalars = 8
+
+    private static let abbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "shri", "smt",
+        "vs", "etc", "st", "rd", "no", "rs", "pvt", "ltd", "inc",
+        "dept", "ext", "approx", "e.g", "i.e",
+    ]
+
+    fileprivate static func isTerminator(_ u: UnicodeScalar) -> Bool {
+        switch u.value {
+        case 0x002E, // .
+             0x0021, // !
+             0x003F, // ?
+             0x0964, // । Devanagari danda
+             0x0965, // ॥ Devanagari double danda
+             0x2026: // … ellipsis
+            return true
+        default:
+            return false
+        }
+    }
+
+    fileprivate static func isCloser(_ u: UnicodeScalar) -> Bool {
+        switch u.value {
+        case 0x0022, // "
+             0x0027, // '
+             0x0029, // )
+             0x005D, // ]
+             0x007D, // }
+             0x201D, // ”
+             0x2019: // ’
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isASCIIAlpha(_ u: UnicodeScalar) -> Bool {
+        (u.value >= 65 && u.value <= 90) || (u.value >= 97 && u.value <= 122)
+    }
+
+    private static func isSpaceOrTab(_ u: UnicodeScalar) -> Bool {
+        u.value == 0x20 || u.value == 0x09
+    }
+
+    private static func stringFromScalars(_ scalars: [UnicodeScalar], _ range: Range<Int>) -> String {
+        var view = String.UnicodeScalarView()
+        view.reserveCapacity(range.count)
+        for idx in range { view.append(scalars[idx]) }
+        return String(view)
+    }
+
+    private static func trimmedScalarCount(_ scalars: [UnicodeScalar], _ range: Range<Int>) -> Int {
+        var lo = range.lowerBound
+        var hi = range.upperBound
+        while lo < hi && isSpaceOrTab(scalars[lo]) { lo += 1 }
+        while hi > lo && isSpaceOrTab(scalars[hi - 1]) { hi -= 1 }
+        return hi - lo
+    }
+
+    public static func split(_ text: String, maxChunks: Int = Self.maxChunks) -> [FixChunk] {
+        let scalars = Array(text.unicodeScalars)
+        guard !scalars.isEmpty else { return [FixChunk(lead: "", core: "", trail: "")] }
+
+        // 1) Split into physical lines keeping exact \r\n or \n endings.
+        var lines: [(body: Range<Int>, nl: Range<Int>)] = []
+        var pos = 0
+        let n = scalars.count
+        while pos < n {
+            let bodyStart = pos
+            while pos < n && scalars[pos].value != 0x0D && scalars[pos].value != 0x0A {
+                pos += 1
+            }
+            let bodyEnd = pos
+            let nlStart = pos
+            if pos < n {
+                if scalars[pos].value == 0x0D && pos + 1 < n && scalars[pos + 1].value == 0x0A {
+                    pos += 2
+                } else {
+                    pos += 1
+                }
+            }
+            lines.append((bodyStart..<bodyEnd, nlStart..<pos))
+        }
+
+        // 2) Within each line, split at sentence boundaries.
+        var raw: [(body: String, sep: String)] = []
+        for (bodyRange, nlRange) in lines {
+            var start = bodyRange.lowerBound
+            var i = start
+            let end = bodyRange.upperBound
+            while i < end {
+                let ch = scalars[i]
+                if isTerminator(ch) {
+                    var j = i
+                    while j + 1 < end && isTerminator(scalars[j + 1]) { j += 1 }
+                    while j + 1 < end && isCloser(scalars[j + 1]) { j += 1 }
+                    var k = j + 1
+                    while k < end && isSpaceOrTab(scalars[k]) { k += 1 }
+                    if k > j + 1 && k < end {
+                        var isAbbrev = false
+                        if ch.value == 0x002E && j == i {
+                            var wStart = i - 1
+                            while wStart >= start && (isASCIIAlpha(scalars[wStart]) || scalars[wStart].value == 0x002E) {
+                                wStart -= 1
+                            }
+                            let word = stringFromScalars(scalars, (wStart + 1)..<i).lowercased()
+                            if abbreviations.contains(word) {
+                                isAbbrev = true
+                            } else if word.unicodeScalars.count == 1, let first = word.unicodeScalars.first, isASCIIAlpha(first) {
+                                isAbbrev = true
+                            }
+                        }
+                        if !isAbbrev && trimmedScalarCount(scalars, start..<(j + 1)) >= minChunkScalars {
+                            raw.append((
+                                stringFromScalars(scalars, start..<(j + 1)),
+                                stringFromScalars(scalars, (j + 1)..<k)
+                            ))
+                            start = k
+                            i = k
+                            continue
+                        }
+                    }
+                }
+                i += 1
+            }
+            raw.append((
+                stringFromScalars(scalars, start..<end),
+                stringFromScalars(scalars, nlRange)
+            ))
+        }
+
+        // 3) Normalize into (lead, core, trail) with trimmed core; fold blank-only lines into adjacent sep.
+        var chunks: [FixChunk] = []
+        var pendingLead = ""
+        for (bodyPart, sep) in raw {
+            let bs = Array(bodyPart.unicodeScalars)
+            var li = 0
+            while li < bs.count && isSpaceOrTab(bs[li]) { li += 1 }
+            let lead = stringFromScalars(bs, 0..<li)
+            var ti = bs.count
+            while ti > li && isSpaceOrTab(bs[ti - 1]) { ti -= 1 }
+            let core = stringFromScalars(bs, li..<ti)
+            let trail = stringFromScalars(bs, ti..<bs.count) + sep
+            if core.isEmpty {
+                if !chunks.isEmpty {
+                    let last = chunks[chunks.count - 1]
+                    chunks[chunks.count - 1] = FixChunk(lead: last.lead, core: last.core, trail: last.trail + lead + trail)
+                } else {
+                    pendingLead += lead + trail
+                }
+            } else {
+                chunks.append(FixChunk(lead: pendingLead + lead, core: core, trail: trail))
+                pendingLead = ""
+            }
+        }
+        if chunks.isEmpty {
+            return [FixChunk(lead: "", core: "", trail: text)]
+        }
+        if !pendingLead.isEmpty {
+            let last = chunks[chunks.count - 1]
+            chunks[chunks.count - 1] = FixChunk(lead: last.lead, core: last.core, trail: last.trail + pendingLead)
+        }
+
+        // 4) Cap to maxChunks by merging shortest same-line adjacent pairs (never putting \n in core).
+        while chunks.count > maxChunks {
+            var bestIdx: Int?
+            var bestLen = Int.max
+            for idx in 0..<(chunks.count - 1) {
+                let t = chunks[idx].trail
+                if t.unicodeScalars.contains(where: { $0.value == 0x0A || $0.value == 0x0D }) {
+                    continue
+                }
+                let combinedLen = chunks[idx].core.unicodeScalars.count + chunks[idx + 1].core.unicodeScalars.count
+                if combinedLen < bestLen {
+                    bestLen = combinedLen
+                    bestIdx = idx
+                }
+            }
+            guard let idx = bestIdx else { break }
+            let a = chunks[idx]
+            let b = chunks[idx + 1]
+            let merged = FixChunk(lead: a.lead, core: a.core + a.trail + b.lead + b.core, trail: b.trail)
+            chunks.replaceSubrange(idx...(idx + 1), with: [merged])
+        }
+
+        return chunks
+    }
+
+    private static func hasParagraphBreak(_ s: String) -> Bool {
+        let bytes = Array(s.utf8)
+        let n = bytes.count
+        guard n >= 2 else { return false }
+        for i in 0..<(n - 1) {
+            if bytes[i] == 0x0A && bytes[i + 1] == 0x0A { return true }
+            if i + 3 < n && bytes[i] == 0x0D && bytes[i + 1] == 0x0A
+                && bytes[i + 2] == 0x0D && bytes[i + 3] == 0x0A
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func formatMarkedInput(_ chunks: [FixChunk]) -> String {
+        var out = "<message>\n"
+        for (i, chunk) in chunks.enumerated() {
+            if i > 0 {
+                let pt = chunks[i - 1].trail
+                out += hasParagraphBreak(pt) ? "\n\n" : "\n"
+            }
+            out += "§\(i + 1) \(chunk.core)"
+        }
+        out += "\n</message>"
+        return out
+    }
+
+    public static func reconstruct(_ chunks: [FixChunk]) -> String {
+        chunks.map { $0.lead + $0.core + $0.trail }.joined()
+    }
+}
+
+/// Incremental parser for Hybrid Edit-only Fix streams (`✓`, 1-chunk plain text, or `§k <text>` lines).
+///
+/// Enforces every safety invariant from the 3-way review:
+/// - Stops immediately when Token 0 is `✓` (without waiting for EOS).
+/// - Commits `§k` chunks ONLY on newline or clean EOS (discarding truncated lines at max_tokens).
+/// - Requires strictly increasing `1 <= k <= chunks.count` (aborts immediately on duplicate/decreasing `k`
+///   or non-`§` prose without waiting for `\n`).
+/// - Rejects empty replacements, stray `§`/`✓` in replacements, or silent deletion of a sentence.
+/// - Drops no-op lines (`newCore == "✓"` or unchanged) cleanly.
+/// - Checks cross-chunk sentence-terminator shifts affecting untouched same-line `k+1` (CRLF-safe).
+public struct FixEditStreamParser: Sendable {
+    public enum Outcome: Equatable, Sendable {
+        case clean
+        case edited(String, changedChunks: Int)
+        case malformed
+    }
+
+    public let original: String
+    public let chunks: [FixChunk]
+    public let marked: Bool
+
+    private var raw = ""
+    private var updatedChunks: [FixChunk]
+    private var editedIndices: Set<Int> = []
+    private var lastCommittedK = 0
+    private var processedUTF8Offset = 0
+    private var isSectionZeroMode = false
+    private var singleModeConfirmed = false
+
+    public private(set) var shouldStopImmediately = false
+    public private(set) var shouldAbort = false
+
+    public init(original: String, chunks: [FixChunk], marked: Bool) {
+        self.original = original
+        self.chunks = chunks
+        self.marked = marked
+        self.updatedChunks = chunks
+    }
+
+    private static func trimLeadingWS(_ s: String) -> Substring {
+        var idx = s.unicodeScalars.startIndex
+        let end = s.unicodeScalars.endIndex
+        while idx < end {
+            let v = s.unicodeScalars[idx].value
+            if v == 0x20 || v == 0x09 || v == 0x0A || v == 0x0D {
+                idx = s.unicodeScalars.index(after: idx)
+            } else {
+                break
+            }
+        }
+        return s[idx...]
+    }
+
+    private static func isSectionZeroPrefix(_ s: Substring) -> Bool {
+        var it = s.unicodeScalars.makeIterator()
+        guard it.next()?.value == 0x00A7, it.next()?.value == 0x0030, let third = it.next()?.value else {
+            return false
+        }
+        return third == 0x20 || third == 0x0A || third == 0x0D
+    }
+
+    /// True if `s` contains any unmasked Edit-Fix protocol sentinel (`✓` or `§`).
+    public static func containsProtocolMarker(_ s: String) -> Bool {
+        s.unicodeScalars.contains { $0.value == 0x2713 || $0.value == 0x00A7 }
+    }
+
+    /// Consumes a streamed text delta and returns an updated partial document when safe to display.
+    /// Returns `nil` while waiting on Token 0 or an incomplete `§k` line so raw markers never flash.
+    public mutating func append(_ piece: String) -> String? {
+        guard !shouldStopImmediately && !shouldAbort else { return nil }
+        raw += piece
+
+        let trimmedStart = Self.trimLeadingWS(raw)
+        if trimmedStart.isEmpty { return nil }
+
+        // Token-0 clean sentinel detection: stop immediately without waiting for EOS.
+        if trimmedStart.unicodeScalars.first?.value == 0x2713 {
+            let rest = Self.trimLeadingWS(String(trimmedStart.unicodeScalars.dropFirst()))
+            if rest.isEmpty {
+                shouldStopImmediately = true
+                return nil
+            }
+            if marked {
+                shouldAbort = true
+                return nil
+            }
+        }
+
+        if !marked {
+            // Unmarked 1-chunk (or plain fallback): wait until we know it doesn't start with ✓ or §0/§1.
+            if !singleModeConfirmed {
+                if trimmedStart.unicodeScalars.first?.value == 0x00A7 && trimmedStart.unicodeScalars.count < 3 {
+                    return nil
+                }
+                singleModeConfirmed = true
+            }
+            let display = Self.stripUnmarkedPrefix(String(trimmedStart), chunkCount: chunks.count)
+            if display.isEmpty || Self.containsProtocolMarker(display) { return nil }
+            return display
+        }
+
+        // Marked >=2-chunk mode: check for rare §0 escape prefix on line 1.
+        if lastCommittedK == 0 && !isSectionZeroMode {
+            if trimmedStart.unicodeScalars.first?.value == 0x00A7 && trimmedStart.unicodeScalars.count < 3 {
+                return nil
+            }
+            if Self.isSectionZeroPrefix(trimmedStart) {
+                isSectionZeroMode = true
+            }
+        }
+
+        if isSectionZeroMode {
+            let body = Self.stripSectionZeroPrefix(raw)
+            if body.isEmpty || Self.containsProtocolMarker(body) { return nil }
+            return body
+        }
+
+        // Process only complete `\n`-terminated lines using UTF-8 offsets (immune to Swift's `\r\n`
+        // grapheme-cluster behavior and O(1) per delta).
+        var changed = false
+        let utf8 = raw.utf8
+        while processedUTF8Offset < utf8.count {
+            let startIdx = utf8.index(utf8.startIndex, offsetBy: processedUTF8Offset)
+            guard let nlIdx = utf8[startIdx...].firstIndex(of: 0x0A) else { break }
+            var endIdx = nlIdx
+            if endIdx > startIdx, utf8[utf8.index(before: endIdx)] == 0x0D {
+                endIdx = utf8.index(before: endIdx)
+            }
+            let line = String(decoding: utf8[startIdx..<endIdx], as: UTF8.self)
+            processedUTF8Offset = utf8.distance(from: utf8.startIndex, to: utf8.index(after: nlIdx))
+            if !processMarkedLine(line) {
+                shouldAbort = true
+                return nil
+            }
+            changed = true
+        }
+
+        // Fail fast on the incomplete current line if its prefix is already malformed (plain prose
+        // without `§`, non-digit after `§`, duplicate/decreasing/out-of-range `§k `, or stray `§`).
+        if processedUTF8Offset < utf8.count {
+            let startIdx = utf8.index(utf8.startIndex, offsetBy: processedUTF8Offset)
+            let pending = String(decoding: utf8[startIdx...], as: UTF8.self)
+            if isMalformedPendingMarkedLine(pending) {
+                shouldAbort = true
+                return nil
+            }
+        }
+
+        return changed ? FixChunker.reconstruct(updatedChunks) : nil
+    }
+
+    private func isMalformedPendingMarkedLine(_ pending: String) -> Bool {
+        let trimmed = Self.trimLeadingWS(pending)
+        guard let first = trimmed.unicodeScalars.first else { return false }
+        // Every non-empty marked line must start with `§` (Token-0 `✓` was handled above).
+        guard first.value == 0x00A7 else { return true }
+
+        let afterSec = trimmed.unicodeScalars.dropFirst()
+        guard let firstAfter = afterSec.first else { return false } // Just "§" so far; wait for digit.
+        guard firstAfter.value >= 48 && firstAfter.value <= 57 else { return true }
+
+        var idx = afterSec.startIndex
+        while idx < afterSec.endIndex {
+            let v = afterSec[idx].value
+            if v >= 48 && v <= 57 {
+                idx = afterSec.index(after: idx)
+            } else {
+                break
+            }
+        }
+        // Still reading digits (e.g. "§1" might become "§12"); wait for delimiter.
+        if idx == afterSec.endIndex { return false }
+
+        let delim = afterSec[idx].value
+        guard delim == 0x20 else { return true } // Require space delimiter after digits.
+        let digitsStr = String(afterSec[..<idx])
+        guard let k = Int(digitsStr),
+              k > lastCommittedK,
+              k >= 1 && k <= chunks.count
+        else { return true }
+
+        let bodyAfterSpace = afterSec[afterSec.index(after: idx)...]
+        if bodyAfterSpace.contains(where: { $0.value == 0x00A7 }) {
+            return true
+        }
+        return false
+    }
+
+    /// Finalizes the stream once generation completes. If `wasTruncated` is true (hit `max_tokens`),
+    /// unmarked/`§0` outputs are rejected as malformed and any incomplete trailing `§k` line is
+    /// discarded rather than silently deleting the end of a sentence.
+    public mutating func finish(wasTruncated: Bool = false) -> Outcome {
+        if shouldAbort { return .malformed }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .malformed }
+        if trimmed == "✓" { return .clean }
+
+        if !marked {
+            if wasTruncated { return .malformed }
+            let cleaned = Self.stripUnmarkedPrefix(trimmed, chunkCount: chunks.count)
+            if cleaned.isEmpty { return .malformed }
+            if cleaned == "✓" { return .clean }
+            if Self.containsProtocolMarker(cleaned) {
+                let unwrapped = Rewriter.answer(in: cleaned, mode: .fix, draft: original)
+                if unwrapped == "✓" { return .clean }
+                return .malformed
+            }
+            return .edited(cleaned, changedChunks: cleaned == original ? 0 : 1)
+        }
+
+        if isSectionZeroMode || Self.isSectionZeroPrefix(Self.trimLeadingWS(trimmed)) {
+            if wasTruncated { return .malformed }
+            let body = Self.stripSectionZeroPrefix(trimmed)
+            if body.isEmpty || Self.containsProtocolMarker(body) { return .malformed }
+            return .edited(body, changedChunks: body == original ? 0 : chunks.count)
+        }
+
+        // Process final trailing line if stream ended cleanly (not truncated at max_tokens).
+        let utf8 = raw.utf8
+        if processedUTF8Offset < utf8.count {
+            let startIdx = utf8.index(utf8.startIndex, offsetBy: processedUTF8Offset)
+            let remainder = String(decoding: utf8[startIdx...], as: UTF8.self)
+            if !remainder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if wasTruncated {
+                    // Discard incomplete truncated line rather than corrupting the sentence.
+                    if editedIndices.isEmpty { return .malformed }
+                } else if !processMarkedLine(remainder) {
+                    return .malformed
+                }
+            }
+        }
+
+        // Guard: if a marked edit changed whether chunk k ends with a sentence terminator while
+        // same-line chunk k+1 was untouched and capitalization mismatches, fall back to plain Fix.
+        if hasUnsafeBoundaryShift() {
+            return .malformed
+        }
+
+        let merged = FixChunker.reconstruct(updatedChunks)
+        return .edited(merged, changedChunks: editedIndices.count)
+    }
+
+    private mutating func processMarkedLine(_ rawLine: String) -> Bool {
+        let strippedScalars = rawLine.unicodeScalars.filter { $0.value != 0x0D }
+        let line = String(Self.trimLeadingWS(String(String.UnicodeScalarView(strippedScalars))))
+        if line.isEmpty { return true }
+        guard line.unicodeScalars.first?.value == 0x00A7 else { return false }
+
+        let afterSec = line.unicodeScalars.dropFirst()
+        var digitEnd = afterSec.startIndex
+        while digitEnd < afterSec.endIndex {
+            let v = afterSec[digitEnd].value
+            if v >= 48 && v <= 57 {
+                digitEnd = afterSec.index(after: digitEnd)
+            } else {
+                break
+            }
+        }
+        guard digitEnd > afterSec.startIndex,
+              let k = Int(String(afterSec[..<digitEnd])),
+              k > lastCommittedK,
+              k >= 1 && k <= chunks.count
+        else { return false }
+
+        // Require exactly one space delimiter after digits (reject malformed "§2foo").
+        guard digitEnd < afterSec.endIndex && afterSec[digitEnd].value == 0x20 else { return false }
+        let contentStart = afterSec.index(after: digitEnd)
+        let newCore = String(afterSec[contentStart...]).trimmingCharacters(in: .whitespaces)
+        // Reject empty replacement (would delete a sentence) or stray § inside content.
+        guard !newCore.isEmpty && !newCore.unicodeScalars.contains(where: { $0.value == 0x00A7 }) else { return false }
+
+        lastCommittedK = k
+        // Drop no-op lines (or accidental standalone ✓ inside a chunk slot) safely;
+        // reject mixed text containing a leaked ✓ (e.g. "Fixed sentence ✓").
+        if newCore == "✓" || newCore == chunks[k - 1].core {
+            return true
+        }
+        if newCore.unicodeScalars.contains(where: { $0.value == 0x2713 }) {
+            return false
+        }
+        let orig = chunks[k - 1]
+        updatedChunks[k - 1] = FixChunk(lead: orig.lead, core: newCore, trail: orig.trail)
+        editedIndices.insert(k)
+        return true
+    }
+
+    private func hasUnsafeBoundaryShift() -> Bool {
+        func endsSentence(_ s: String) -> Bool {
+            var scalars = Array(s.unicodeScalars)
+            while let last = scalars.last, FixChunker.isCloser(last) {
+                scalars.removeLast()
+            }
+            guard let last = scalars.last else { return false }
+            return FixChunker.isTerminator(last)
+        }
+        for k in editedIndices where k < chunks.count {
+            let origChunk = chunks[k - 1]
+            if origChunk.trail.unicodeScalars.contains(where: { $0.value == 0x0A || $0.value == 0x0D }) {
+                continue
+            }
+            if editedIndices.contains(k + 1) { continue }
+            let wasEnd = endsSentence(origChunk.core)
+            let isEnd = endsSentence(updatedChunks[k - 1].core)
+            if wasEnd != isEnd {
+                // Only flag if next untouched chunk starts with a letter whose case could break.
+                if let nextFirst = chunks[k].core.first, nextFirst.isLetter {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func stripUnmarkedPrefix(_ s: String, chunkCount: Int) -> String {
+        let trimmed = trimLeadingWS(s)
+        if trimmed.hasPrefix("§0 ") { return String(trimmed.dropFirst(3)) }
+        if chunkCount == 1 && trimmed.hasPrefix("§1 ") { return String(trimmed.dropFirst(3)) }
+        return String(trimmed)
+    }
+
+    private static func stripSectionZeroPrefix(_ s: String) -> String {
+        let trimmed = trimLeadingWS(s)
+        let scalars = trimmed.unicodeScalars
+        let it = scalars.startIndex
+        guard it < scalars.endIndex, scalars[it].value == 0x00A7 else { return String(trimmed) }
+        let idx0 = scalars.index(after: it)
+        guard idx0 < scalars.endIndex, scalars[idx0].value == 0x0030 else { return String(trimmed) }
+        let idx2 = scalars.index(after: idx0)
+        guard idx2 < scalars.endIndex else { return String(trimmed) }
+        let v = scalars[idx2].value
+        if v == 0x20 || v == 0x0A {
+            return String(scalars[scalars.index(after: idx2)...])
+        }
+        if v == 0x0D {
+            let afterCR = scalars.index(after: idx2)
+            if afterCR < scalars.endIndex && scalars[afterCR].value == 0x0A {
+                return String(scalars[scalars.index(after: afterCR)...])
+            }
+            return String(scalars[afterCR...])
+        }
+        return String(trimmed)
+    }
+}

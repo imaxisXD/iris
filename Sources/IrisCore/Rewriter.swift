@@ -1,11 +1,29 @@
 import Foundation
 
+/// An event emitted by a streaming generator that also reports length-cap truncation.
+public enum TextStreamEvent: Equatable, Sendable {
+    case text(String)
+    /// Generation stopped because it hit `maxTokens` rather than EOS.
+    case truncated
+}
+
 /// Anything that can turn chat turns into streamed text. The MLX engine conforms;
 /// tests use a fake.
 public protocol TextGenerator: Sendable {
     /// Streams text deltas. `cacheKey` names the fixed part of the prompt (everything before
     /// the user's text) so a generator can reuse its prefill across requests.
     func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error>
+    /// Extended stream supporting per-token logit biases (e.g. calibrated `✓` margin + alias
+    /// hard-bans), an optional `sectionTokenId` so Mac PLD waits past `§` before drafting, and
+    /// explicit `.truncated` notification when generation hits `maxTokens`.
+    func stream(
+        _ turns: [PromptTurn],
+        temperature: Float,
+        maxTokens: Int,
+        cacheKey: String?,
+        logitBiases: [(Int, Float)],
+        sectionTokenId: Int?
+    ) -> AsyncThrowingStream<TextStreamEvent, Error>
     /// Gets the generator ready (loaded into memory) before the timed part of a request starts.
     func ensureReady() async throws
     /// Prefills the fixed part of a prompt ahead of time.
@@ -13,6 +31,29 @@ public protocol TextGenerator: Sendable {
 }
 
 public extension TextGenerator {
+    func stream(
+        _ turns: [PromptTurn],
+        temperature: Float,
+        maxTokens: Int,
+        cacheKey: String?,
+        logitBiases: [(Int, Float)],
+        sectionTokenId: Int?
+    ) -> AsyncThrowingStream<TextStreamEvent, Error> {
+        let base = stream(turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await delta in base {
+                        continuation.yield(.text(delta))
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
     func ensureReady() async throws {}
     func prewarm(_ turns: [PromptTurn], cacheKey: String) async {}
 }
@@ -104,6 +145,8 @@ public struct Rewriter: Checker {
     let spellingHints: (@Sendable (String) async -> [SpellingHint])?
     /// How the model is asked: Iris's trained models get the short prompts they learned with.
     public let promptStyle: PromptStyle
+    /// Fix wire protocol: `.plain` for v0.7.0 / Gemma models; `.hybridEdit` for v0.8.0 Qwen models.
+    public let fixProtocol: FixProtocol
     /// Scales the per-attempt time limit. Tests shrink it; CPU engines raise it.
     public var timeLimitScale: Double = 1
 
@@ -111,9 +154,11 @@ public struct Rewriter: Checker {
                 isForeign: (@Sendable (String) async -> Bool)? = nil,
                 spellingHints: (@Sendable (String) async -> [SpellingHint])? = nil,
                 promptStyle: PromptStyle = .taught,
+                fixProtocol: FixProtocol = .plain,
                 timeLimitScale: Double = 1) {
         self.generator = generator
         self.promptStyle = promptStyle
+        self.fixProtocol = fixProtocol
         self.protector = Protector(glossary: glossary)
         self.styleRules = styleRules
         self.isForeign = isForeign
@@ -150,27 +195,38 @@ public struct Rewriter: Checker {
     /// Starts loading the model and prefilling this mode's fixed prompt, so the request
     /// that follows only pays for the user's own words.
     public func prewarm(mode: Mode) async {
-        let turns = Self.turns(for: "x", mode: mode, styleRules: styleRules, style: promptStyle)
-        await generator.prewarm(turns, cacheKey: Self.cacheKey(for: turns, mode: mode))
+        let editFix = mode.isFix && fixProtocol.editConfig != nil
+        let turns = Self.turns(for: "x", mode: mode, styleRules: styleRules, style: promptStyle, editFix: editFix)
+        await generator.prewarm(turns, cacheKey: Self.cacheKey(for: turns, mode: mode, editFix: editFix))
     }
 
     static func turns(for body: String, mode: Mode, styleRules: [String] = [], hints: [SpellingHint] = [],
-                      style: PromptStyle = .taught) -> [PromptTurn] {
+                      style: PromptStyle = .taught, editFix: Bool = false, markedChunks: [FixChunk]? = nil) -> [PromptTurn] {
         mode.isFix
-            ? Prompts.fixTurns(for: body, hints: hints, style: style)
+            ? Prompts.fixTurns(for: body, hints: hints, style: style, editFix: editFix, markedChunks: markedChunks)
             : Prompts.toneTurns(for: body, mode: mode, styleRules: styleRules, style: style)
     }
 
-    /// Names the fixed part of the prompt: the mode plus a hash of every turn before the
-    /// user's text, so editing a tone's instruction invalidates its cache.
-    static func cacheKey(for turns: [PromptTurn], mode: Mode) -> String {
+    /// Names the fixed part of the prompt: the mode (or `"translate"` when translating, `"fix-v2"`
+    /// for Hybrid Edit-only Fix) plus a hash of every turn before the user's text, so editing a
+    /// tone's instruction invalidates its cache, translations stay off verbatim Fix PLD, and
+    /// v0.7.0 / v0.8.0 Fix slots never collide.
+    static func cacheKey(for turns: [PromptTurn], mode: Mode, translating: Bool = false, editFix: Bool = false) -> String {
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         for turn in turns.dropLast() {
             for byte in (turn.role.rawValue + "\u{1}" + turn.content).utf8 {
                 hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3
             }
         }
-        return "\(mode.id):\(String(hash, radix: 16))"
+        let prefix: String
+        if translating {
+            prefix = "translate"
+        } else if editFix && mode.isFix {
+            prefix = "fix-v2"
+        } else {
+            prefix = mode.id
+        }
+        return "\(prefix):\(String(hash, radix: 16))"
     }
 
     /// Time allowed for the first token once the model is loaded (covers prompt evaluation):
@@ -199,20 +255,27 @@ public struct Rewriter: Checker {
             throw RewriteError.tooLong(limit: Self.maxInputCharacters)
         }
 
-        let masked = protector.mask(text)
+        let editCfg = mode.isFix ? fixProtocol.editConfig : nil
+        let masked = protector.mask(text, maskEditMarkers: editCfg != nil)
         let body = masked.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let foreign = await isForeign?(body) ?? false
-        // A tone writes English whatever it's given; Fix has to be told to translate.
-        let translating = mode.isFix && foreign
+        // A tone writes English whatever it's given; Fix has to be told to translate. Overlap
+        // the language check with generation for tones so it adds zero latency to first token.
+        let toneForeignTask: Task<Bool, Never>? = mode.isFix
+            ? nil
+            : isForeign.map { check in Task { await check(body) } }
+        defer { toneForeignTask?.cancel() }
+        let fixForeign = mode.isFix ? (await isForeign?(body) ?? false) : false
+        let translating = mode.isFix && fixForeign
+        let useEditFix = mode.isFix && !translating && editCfg != nil
         // One word on its own is as often a name or random letters as a typo: no hints. Trained
         // models were taught without them.
-        let hints = mode.isFix && !translating && promptStyle == .taught && FixGuard.wordCount(body) >= 2
+        let hints = mode.isFix && !translating && !useEditFix && promptStyle == .taught && FixGuard.wordCount(body) >= 2
             ? Array((await spellingHints?(body) ?? []).prefix(SpellingHint.limit)) : []
-        let turns = translating
+        let baseTurns = translating
             ? Prompts.translateTurns(for: body)
-            : Self.turns(for: body, mode: mode, styleRules: styleRules, hints: hints, style: promptStyle)
+            : Self.turns(for: body, mode: mode, styleRules: styleRules, hints: hints, style: promptStyle, editFix: useEditFix)
         let maxTokens = Prompts.maxTokens(for: body, mode: mode)
-        let cacheKey = Self.cacheKey(for: turns, mode: mode)
+        let cacheKey = Self.cacheKey(for: baseTurns, mode: mode, translating: translating, editFix: useEditFix)
 
         try await generator.ensureReady()
         let started = Date()
@@ -228,9 +291,73 @@ public struct Rewriter: Checker {
         }
         var restored: String?
         var offTask = false, lostText = false
-        for temperature in temperatures {
+        let editChunks: [FixChunk] = useEditFix ? FixChunker.split(body) : []
+        let canMarkEdit = useEditFix && editChunks.count >= 2 && editChunks.count <= FixChunker.maxChunks
+
+        for (attemptIndex, temperature) in temperatures.enumerated() {
+            if let editCfg, useEditFix {
+                // Attempt 0 uses Hybrid Edit-only Fix (1-chunk plain or >=2-chunk §1..§n);
+                // Attempt 1 falls back to trained unmarked plain Fix on the exact same warm fix-v2 slot
+                // with both ✓ (+ aliases) and § hard-banned.
+                let isFallback = attemptIndex > 0
+                let marked = !isFallback && canMarkEdit
+                let overMaxChunks = editChunks.count > FixChunker.maxChunks
+                let attemptTurns = Prompts.fixTurns(
+                    for: body, style: promptStyle, editFix: true, markedChunks: marked ? editChunks : nil
+                )
+                let biases = editCfg.logitBiases(
+                    marked: marked,
+                    suppressCheck: retry || isFallback || overMaxChunks,
+                    suppressSection: !marked
+                )
+                let outcome = try await generateEditFixWithDeadline(
+                    attemptTurns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
+                    logitBiases: biases, sectionTokenId: marked ? editCfg.sectionTokenId : nil,
+                    original: body, chunks: editChunks, marked: marked,
+                    firstTokenTimeout: Self.deadline(maxTokens: maxTokens, mode: mode) * timeLimitScale,
+                    stallTimeout: Self.stallTimeout(scale: timeLimitScale),
+                    hardCap: Self.hardCap(maxTokens: maxTokens, mode: mode, scale: timeLimitScale)
+                ) { partialMerged in
+                    let partialCleaned = Self.answer(in: partialMerged, mode: mode, draft: text)
+                    if !partialCleaned.isEmpty && !FixEditStreamParser.containsProtocolMarker(partialCleaned) {
+                        onPartial(protector.restoringWhatsThere(partialCleaned, from: masked))
+                    }
+                }
+                var cleaned: String
+                switch outcome {
+                case .clean:
+                    if isFallback || retry { continue }
+                    cleaned = body
+                case .edited(let merged, _):
+                    cleaned = Self.answer(in: merged, mode: mode, draft: text)
+                    if cleaned == "✓" {
+                        if isFallback || retry { continue }
+                        cleaned = body
+                    } else if FixEditStreamParser.containsProtocolMarker(cleaned) {
+                        // Protector masked every literal ✓/✔/✅/§ in the draft, so any marker
+                        // surviving `Self.answer` (e.g. `<think>…</think>✓` leak or `§3 …` on a
+                        // 24-chunk unmarked draft) is a protocol leak and must trigger fallback.
+                        continue
+                    }
+                case .malformed:
+                    continue
+                }
+                guard !cleaned.isEmpty else { continue }
+                cleaned = FixGuard.capitalizingI(cleaned)
+                guard !Self.isOffTask(cleaned, input: body, mode: mode) else {
+                    offTask = true
+                    continue
+                }
+                if let value = try? protector.restore(cleaned, from: masked) {
+                    restored = value
+                    break
+                }
+                lostText = true
+                continue
+            }
+
             let output = try await generateWithDeadline(
-                turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
+                baseTurns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
                 firstTokenTimeout: Self.deadline(maxTokens: maxTokens, mode: mode) * timeLimitScale,
                 stallTimeout: Self.stallTimeout(scale: timeLimitScale),
                 hardCap: Self.hardCap(maxTokens: maxTokens, mode: mode, scale: timeLimitScale)
@@ -266,6 +393,7 @@ public struct Rewriter: Checker {
         let toned = FixGuard.preservingOuterWhitespace(
             of: text, in: FixGuard.replacingAddedDashes(
                 in: FixGuard.removingAddedEmoji(from: finalText, keeping: text), keeping: text))
+        let foreign = mode.isFix ? fixForeign : await (toneForeignTask?.value ?? false)
         return RewriteResult(mode: mode, original: text, text: toned, segments: WordDiff.diff(text, toned),
                              verdict: nil, translated: foreign, latencyMs: latency)
     }
@@ -344,6 +472,60 @@ public struct Rewriter: Checker {
             guard let first = try await group.next(), let output = first else { throw RewriteError.timedOut }
             try Task.checkCancellation()
             return output
+        }
+    }
+
+    /// Streams Hybrid Edit-only Fix under the same stream-aware deadline, stopping immediately
+    /// when Token 0 is `✓` or when the `§k` parser detects a loop/malformed line.
+    private func generateEditFixWithDeadline(
+        _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String,
+        logitBiases: [(Int, Float)], sectionTokenId: Int?,
+        original: String, chunks: [FixChunk], marked: Bool,
+        firstTokenTimeout: Duration, stallTimeout: Duration, hardCap: Duration,
+        onPartial: @escaping @Sendable (String) -> Void
+    ) async throws -> FixEditStreamParser.Outcome {
+        let generator = self.generator
+        let watch = StreamWatch()
+        return try await withThrowingTaskGroup(of: FixEditStreamParser.Outcome?.self) { group in
+            group.addTask {
+                var parser = FixEditStreamParser(original: original, chunks: chunks, marked: marked)
+                var wasTruncated = false
+                var lastEmit = ContinuousClock.Instant.now - .seconds(1)
+                for try await event in generator.stream(
+                    turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
+                    logitBiases: logitBiases, sectionTokenId: sectionTokenId
+                ) {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .text(let delta):
+                        let now = ContinuousClock.Instant.now
+                        watch.noteToken(at: now)
+                        if let partial = parser.append(delta) {
+                            if marked || now - lastEmit >= .milliseconds(16) {
+                                lastEmit = now
+                                onPartial(partial)
+                            }
+                        }
+                    case .truncated:
+                        wasTruncated = true
+                    }
+                    if parser.shouldStopImmediately || parser.shouldAbort {
+                        break
+                    }
+                }
+                try Task.checkCancellation()
+                return parser.finish(wasTruncated: wasTruncated)
+            }
+            group.addTask {
+                while let wait = watch.remaining(now: .now, firstToken: firstTokenTimeout, stall: stallTimeout, hardCap: hardCap) {
+                    try await Task.sleep(for: wait)
+                }
+                return nil
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next(), let outcome = first else { throw RewriteError.timedOut }
+            try Task.checkCancellation()
+            return outcome
         }
     }
 

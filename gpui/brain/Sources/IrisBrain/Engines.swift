@@ -37,6 +37,7 @@ enum BrainState {
 protocol BrainEngine: Sendable {
     var generator: any TextGenerator { get }
     func promptStyle() async -> PromptStyle
+    func fixProtocol() async -> FixProtocol
     /// The model chosen in Settings (or the one Iris starts on).
     func chosen() async -> String
     /// Chooses the model with this id; false (and nothing happens) for an id this engine
@@ -83,6 +84,8 @@ struct MLXBrainEngine: BrainEngine {
     var generator: any TextGenerator { Engine.shared }
 
     func promptStyle() async -> PromptStyle { await Engine.shared.preferredChoice.promptStyle }
+
+    func fixProtocol() async -> FixProtocol { await Engine.shared.preferredChoice.fixProtocol }
 
     func chosen() async -> String { await Engine.shared.preferredChoice.rawValue }
 
@@ -165,6 +168,8 @@ struct LlamaBrainEngine: BrainEngine {
 
     // The same trained models as the Mac's Best and Lighter.
     func promptStyle() async -> PromptStyle { .trained }
+
+    func fixProtocol() async -> FixProtocol { await LlamaEngine.shared.preferredModel.fixProtocol }
 
     func chosen() async -> String { await LlamaEngine.shared.preferredModel.rawValue }
 

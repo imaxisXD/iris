@@ -147,6 +147,7 @@ actor Brain {
     /// the language and spelling checks, and the prompt style of the model in use.
     func rewriter(_ req: [String: Any]) async -> Rewriter {
         let style = await engine.promptStyle()
+        let fixProto = await engine.fixProtocol()
         // Windows' app sends its own language check and unknown words (it has the dictionaries;
         // the brain there doesn't). The Mac's app sends neither: the brain asks the Mac's own.
         let foreign = req["looksForeign"] as? Bool
@@ -163,6 +164,7 @@ actor Brain {
                             return await engine.spellingHints(text)
                         },
                         promptStyle: style,
+                        fixProtocol: fixProto,
                         timeLimitScale: engine.timeLimitScale)
     }
 

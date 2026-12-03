@@ -140,5 +140,33 @@ import Testing
         #expect(throws: LoopbackHTTPError.unexpectedEOF) {
             _ = try empty.finish()
         }
+
+        // Premature socket EOF mid-chunked SSE stream (before terminal `0\r\n\r\n` or `[DONE]`)
+        // must throw `unexpectedEOF` rather than silently committing a half-streamed answer.
+        var midStream = LoopbackHTTPStream(parseSSE: true)
+        let part = Data("data: {\"choices\":[{\"delta\":{\"content\":\"§1 Half\"}}]}\n\n".utf8)
+        var broken = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)
+        broken.append(Data("\(String(part.count, radix: 16))\r\n".utf8))
+        broken.append(part)
+        broken.append(Data("\r\n".utf8))
+        _ = try midStream.feed(broken)
+        #expect(!midStream.isComplete)
+        #expect(throws: LoopbackHTTPError.unexpectedEOF) {
+            _ = try midStream.finish()
+        }
+    }
+
+    @Test func capturesFinishReasonLengthFromSSE() throws {
+        let sse1 = Data("data: {\"choices\":[{\"delta\":{\"content\":\"§1 Fixed.\"},\"finish_reason\":null}]}\n\n".utf8)
+        let sse2 = Data("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n".utf8)
+        var wire = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)
+        wire.append(Self.chunked([sse1, sse2]))
+
+        var parser = LoopbackHTTPStream(parseSSE: true)
+        var pieces = try parser.feed(wire)
+        pieces.append(contentsOf: try parser.finish())
+        #expect(pieces == ["§1 Fixed."])
+        #expect(parser.finishReason == "length")
+        #expect(parser.isComplete)
     }
 }

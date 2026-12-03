@@ -62,6 +62,7 @@ public struct LoopbackHTTPStream: Sendable {
     public private(set) var statusCode: Int?
     public private(set) var headersComplete = false
     public private(set) var isComplete = false
+    public private(set) var finishReason: String?
     public private(set) var errorBody = ""
 
     public init(parseSSE: Bool = true) {
@@ -222,7 +223,7 @@ public struct LoopbackHTTPStream: Sendable {
         return deltas
     }
 
-    /// Flushes any remaining line at EOF and validates the HTTP status code.
+    /// Flushes any remaining line at EOF and validates the HTTP status code and framing completion.
     public mutating func finish() throws -> [String] {
         guard headersComplete, let code = statusCode else {
             throw LoopbackHTTPError.unexpectedEOF
@@ -231,6 +232,11 @@ public struct LoopbackHTTPStream: Sendable {
         compact(&body, offset: &bodyOffset)
         if code != 200 {
             throw LoopbackHTTPError.httpStatus(code, errorBody)
+        }
+        // A chunked or Content-Length SSE response that hit socket EOF before its terminal
+        // chunk or `[DONE]` sentinel means llama-server crashed or disconnected mid-stream.
+        if parseSSE && framing != .eof && !isComplete {
+            throw LoopbackHTTPError.unexpectedEOF
         }
         return deltas
     }
@@ -274,7 +280,11 @@ public struct LoopbackHTTPStream: Sendable {
             }
             guard let obj = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
                   let choices = obj["choices"] as? [[String: Any]],
-                  let delta = choices.first?["delta"] as? [String: Any],
+                  let firstChoice = choices.first else { continue }
+            if let reason = firstChoice["finish_reason"] as? String {
+                finishReason = reason
+            }
+            guard let delta = firstChoice["delta"] as? [String: Any],
                   let text = delta["content"] as? String, !text.isEmpty else { continue }
             out.append(text)
         }

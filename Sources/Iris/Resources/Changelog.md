@@ -12,6 +12,17 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.4 · Faster fixes
+date: 2026-12-03
+
+## Much quicker fixes on Fast and Tiny
+On Fast and Tiny, Fix now checks what you wrote and only rewrites the sentences that actually have mistakes, so clean messages and quick tweaks come back much faster while keeping the rest of your wording untouched.
+
+## Lighter downloads and memory on Windows
+Fast and Tiny now take less room on disk (1.2 GB and 471 MB on Windows) and use less memory on 4 GB and 8 GB computers, and switching to the updated models clears out the older model files automatically.
+
+- Checking English drafts on Windows starts faster without waiting on system dictionaries when it doesn't need them.
+
 # 0.9.3 · Quiet notes
 date: 2026-12-02
 

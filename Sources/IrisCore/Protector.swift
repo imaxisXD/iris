@@ -43,12 +43,17 @@ public struct Protector: Sendable {
         try? NSRegularExpression(pattern: $0, options: [])
     }
 
-    public func mask(_ input: String) -> Masked {
+    private static let editMarkerRegex = try! NSRegularExpression(
+        pattern: "(?:[✓✔✅]\u{FE0F}?|§)+", options: []
+    )
+
+    public func mask(_ input: String, maskEditMarkers: Bool = false) -> Masked {
         var text = input
         var originals: [String] = []
 
         var regexes = Self.builtInRegexes
         // Longest glossary terms first so "Opentaps CRM" wins over "Opentaps".
+        // Glossary runs before edit-marker masking so glossary terms containing `§` or `✓` stay whole.
         if !glossary.isEmpty {
             for term in glossary.map({ $0.trimmingCharacters(in: .whitespaces) })
                 .filter({ !$0.isEmpty })
@@ -61,6 +66,9 @@ public struct Protector: Sendable {
                     assertionFailure("Protector pattern \(pattern) doesn't compile")
                 }
             }
+        }
+        if maskEditMarkers {
+            regexes.append(Self.editMarkerRegex)
         }
 
         for (passIndex, regex) in regexes.enumerated() {

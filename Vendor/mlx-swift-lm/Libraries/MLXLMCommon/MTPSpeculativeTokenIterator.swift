@@ -1199,6 +1199,12 @@ extension MTPSpeculativeTokenIterator: MTPStatsCollecting {
     public var acceptedDraftTokens: Int { acceptedCount }
 }
 
+extension MTPSpeculativeTokenIterator: BufferedTokenIterator {
+    public var hasBufferedTokens: Bool {
+        pendingIndex < pendingTokens.count
+    }
+}
+
 extension MTPSpeculativeTokenIterator {
     /// Test-only setter for the canonical `LogitProcessor`. Lets regression
     /// tests install a recording probe AFTER `init` (which calls `prepare`

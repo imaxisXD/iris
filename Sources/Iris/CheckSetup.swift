@@ -24,7 +24,8 @@ struct CheckSetup: Equatable {
             Rewriter(generator: Engine.shared, glossary: glossary, styleRules: styleRules,
                      isForeign: { await LanguageCheck.looksNonEnglish($0) },
                      spellingHints: { await SpellCheck.hints(for: $0) },
-                     promptStyle: model.promptStyle)
+                     promptStyle: model.promptStyle,
+                     fixProtocol: model.fixProtocol)
         case .canned: MockAnswers()
         case .never: NoAnswers()
         }

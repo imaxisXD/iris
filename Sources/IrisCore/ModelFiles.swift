@@ -9,11 +9,23 @@ import Foundation
 /// `model.safetensors.index.json` names, each non-empty. Counting bytes in the folder, as
 /// before, called a download that stopped past halfway "downloaded".
 public enum ModelFiles {
-    public static func complete(in repoFolder: URL) -> Bool {
+    /// Returns true once every required weight file for `revision` (or any snapshot when
+    /// `revision` is nil) is linked and non-empty on disk.
+    public static func complete(in repoFolder: URL, revision: String? = nil) -> Bool {
         let fm = FileManager.default
         let snapshots = repoFolder.appendingPathComponent("snapshots")
-        guard let commits = try? fm.contentsOfDirectory(at: snapshots, includingPropertiesForKeys: nil) else { return false }
-        return commits.contains { snapshot in
+        let candidates: [URL]
+        if let revision {
+            let pinned = snapshots.appendingPathComponent(revision)
+            guard fm.fileExists(atPath: pinned.path) else { return false }
+            candidates = [pinned]
+        } else {
+            guard let commits = try? fm.contentsOfDirectory(at: snapshots, includingPropertiesForKeys: nil) else {
+                return false
+            }
+            candidates = commits
+        }
+        return candidates.contains { snapshot in
             weightFiles(in: snapshot).map { names in
                 !names.isEmpty && names.allSatisfy { name in
                     // Follows the link into blobs/; a dangling link has no size.
@@ -21,6 +33,43 @@ public enum ModelFiles {
                     return (size ?? 0) > 0
                 }
             } ?? false
+        }
+    }
+
+    /// Removes superseded Hugging Face snapshots and unreferenced blobs once `revision` is
+    /// verified complete on disk, so upgrading to a new pinned commit doesn't strand gigabytes
+    /// of dead weights.
+    public static func pruneSupersededSnapshots(in repoFolder: URL, keeping revision: String) {
+        guard complete(in: repoFolder, revision: revision) else { return }
+        let fm = FileManager.default
+        let snapshots = repoFolder.appendingPathComponent("snapshots")
+        guard let commits = try? fm.contentsOfDirectory(at: snapshots, includingPropertiesForKeys: nil) else { return }
+        let oldCommits = commits.filter { $0.lastPathComponent != revision }
+        guard !oldCommits.isEmpty else { return }
+        for old in oldCommits {
+            try? fm.removeItem(at: old)
+        }
+        // Collect every blob filename still referenced by the kept snapshot.
+        let kept = snapshots.appendingPathComponent(revision)
+        let blobsDir = repoFolder.appendingPathComponent("blobs").standardizedFileURL
+        var referencedBlobs: Set<String> = []
+        if let items = fm.enumerator(at: kept, includingPropertiesForKeys: nil) {
+            for case let url as URL in items {
+                let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+                if resolved.deletingLastPathComponent().path == blobsDir.path {
+                    referencedBlobs.insert(resolved.lastPathComponent)
+                }
+            }
+        }
+        guard !referencedBlobs.isEmpty,
+              let blobs = try? fm.contentsOfDirectory(at: blobsDir, includingPropertiesForKeys: nil)
+        else { return }
+        for blob in blobs {
+            let name = blob.lastPathComponent
+            if name.hasSuffix(".incomplete") || name.hasSuffix(".lock") { continue }
+            if !referencedBlobs.contains(name) {
+                try? fm.removeItem(at: blob)
+            }
         }
     }
 

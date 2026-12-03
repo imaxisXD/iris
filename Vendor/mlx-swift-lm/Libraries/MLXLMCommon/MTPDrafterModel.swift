@@ -127,6 +127,13 @@ extension MTPDrafterModel {
 /// select an in-place path whose recurrent checkpoint is too shallow.
 public protocol SpeculativeCacheRewindModel {
     var maximumNativeTargetCacheRewind: Int { get }
+    /// Iris: whether the target supports stashing recurrent/GDN layer inputs via
+    /// ``speculativeReplayStashFlagKey`` for arbitrary-depth speculative rewind.
+    var supportsSpeculativeReplayStash: Bool { get }
+}
+
+extension SpeculativeCacheRewindModel {
+    public var supportsSpeculativeReplayStash: Bool { false }
 }
 
 /// Per-stream state for MTP drafters that need their own transient storage.
@@ -427,6 +434,15 @@ public let mtpSkipLogitSoftcapKey = LMOutput.Key<Bool>("mtp.skipLogitSoftcap")
 /// state after the always-committed bonus token without replaying the model.
 public let mtpCacheCheckpointIndexKey =
     LMOutput.Key<Int>("mtp.cacheCheckpointIndex")
+
+/// Iris: requests that hybrid recurrent (GDN / Mamba) targets stash pre-round
+/// state and causal post-conv/norm inputs on `MambaCache` during a multi-token
+/// speculative verify pass (`S > 1`), allowing `rewindSpeculativePromptCache`
+/// to rewind any rejected tail `1 ..< S` by replaying only `gatedDeltaUpdate`.
+/// Kept separate from `mtpEmitFlagKey` so single-token fallback steps retain
+/// compiled decode segments without hidden-state or shared-KV emission.
+public let speculativeReplayStashFlagKey =
+    LMOutput.Key<Bool>("speculative.replayStash")
 
 /// Which cache entry each ``mtpSharedKVStatesKey`` tuple was read from, keyed the same way.
 ///
