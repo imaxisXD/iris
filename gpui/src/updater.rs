@@ -46,7 +46,7 @@ impl Status {
         let platform = update_policy::current_platform();
         match verdict {
             Verdict::UpToDate => Some(Status::UpToDate),
-            Verdict::Available { target, .. } => {
+            Verdict::Available { target, .. } | Verdict::Recommended { target, .. } => {
                 let page = update_policy::release_page_url(target);
                 let url = can_install
                     .then(|| update_policy::download_url(target, platform, local_base.as_deref()))

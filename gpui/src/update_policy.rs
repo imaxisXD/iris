@@ -58,10 +58,15 @@ pub const SLEEP_DETECT_JUMP_SECS: u64 = 180;
 /// Failure backoff: 1 h, 2 h, 4 h, 8 h, 16 h, capped at 24 h.
 pub const FAILURE_BASE_SECS: u64 = 3600;
 pub const FAILURE_MAX_SECS: u64 = 24 * 3600;
-/// Soft updates nudge at most once every 7 days (even if multiple releases ship in a week).
+/// Soft updates nudge once per version, then wait 7 days on dismiss/snooze (resets on a newer release).
 pub const SOFT_NUDGE_COOLDOWN_SECS: u64 = 7 * 86_400;
-/// Hard updates show at most one passive ambient hint per day.
+/// Recommended updates re-nudge every 24 h if ignored, or stay quiet 48 h when the user clicks Later.
+pub const RECOMMENDED_NUDGE_COOLDOWN_SECS: u64 = 24 * 3600;
+pub const RECOMMENDED_SNOOZE_SECS: u64 = 48 * 3600;
+/// Hard updates show at most one passive/card notice per day.
 pub const HARD_NUDGE_COOLDOWN_SECS: u64 = 24 * 3600;
+/// Upper bound on persisted snooze durations so a backward clock jump never freezes updates forever.
+pub const MAX_SNOOZE_SECS: u64 = 14 * 86_400;
 /// A cached `Required` verdict unconfirmed for over 7 days degrades to a non-blocking nudge.
 pub const REQUIRED_STALE_SECS: u64 = 7 * 86_400;
 /// Number of failed installs for the same target before a `Required` gate unlocks bypass.
@@ -269,6 +274,8 @@ pub struct PolicySig {
 pub enum PolicyLevel {
     #[default]
     Soft,
+    /// Proactive non-blocking push: pre-stages quietly in background and shows an actionable Update Card.
+    Recommended,
     Required,
     Unsafe,
     /// Future level unknown to this client: treated conservatively as `Required` if version is bad.
@@ -472,8 +479,10 @@ pub enum Verdict {
     /// Unreadable installed version (e.g. `"dev"`), missing platform entry, or bad latest tag.
     Unknown,
     UpToDate,
-    /// Soft update available.
+    /// Quiet optional update available.
     Available { target: SemVer, notes: Vec<String> },
+    /// Proactive non-blocking update: quietly pre-stages and shows an actionable Update Card.
+    Recommended { target: SemVer, why: Option<String>, notes: Vec<String> },
     /// Hard update required (bypassable only when fix is unreachable / unreplaceable / stale / 2-strike failed).
     Required { target: SemVer, why: String, notes: Vec<String> },
     /// Emergency kill-switch for text/data-corrupting bugs (no "use anyway" bypass for checking text).
@@ -486,7 +495,10 @@ pub enum Verdict {
 impl Verdict {
     pub fn target(&self) -> Option<&SemVer> {
         match self {
-            Self::Available { target, .. } | Self::Required { target, .. } | Self::Unsafe { target, .. } => Some(target),
+            Self::Available { target, .. }
+            | Self::Recommended { target, .. }
+            | Self::Required { target, .. }
+            | Self::Unsafe { target, .. } => Some(target),
             _ => None,
         }
     }
@@ -495,19 +507,28 @@ impl Verdict {
         matches!(self, Self::Required { .. } | Self::Unsafe { .. } | Self::Recalled { .. })
     }
 
+    #[cfg(test)]
+    pub fn is_recommended(&self) -> bool {
+        matches!(self, Self::Recommended { .. })
+    }
+
     pub fn is_unsafe(&self) -> bool {
         matches!(self, Self::Unsafe { .. } | Self::Recalled { is_unsafe: true, .. })
     }
 
     pub fn notes(&self) -> &[String] {
         match self {
-            Self::Available { notes, .. } | Self::Required { notes, .. } | Self::Unsafe { notes, .. } => notes,
+            Self::Available { notes, .. }
+            | Self::Recommended { notes, .. }
+            | Self::Required { notes, .. }
+            | Self::Unsafe { notes, .. } => notes,
             _ => &[],
         }
     }
 
     pub fn why(&self) -> Option<&str> {
         match self {
+            Self::Recommended { why, .. } => why.as_deref(),
             Self::Required { why, .. } | Self::Unsafe { why, .. } | Self::Recalled { why, .. } => Some(why),
             _ => None,
         }
@@ -553,8 +574,8 @@ pub fn evaluate(policy: &PolicyPayload, platform: &str, installed_raw: &str, cur
                 why: clean_why.unwrap_or_else(|| DEFAULT_UNSAFE_WHY.into()),
                 notes,
             },
-            // Soft/Required/Unknown on a version marked bad (< min_version or in blocked) is still Required.
-            PolicyLevel::Soft | PolicyLevel::Required | PolicyLevel::Unknown => Verdict::Required {
+            // Soft/Recommended/Required/Unknown on a version marked bad (< min_version or in blocked) is still Required.
+            PolicyLevel::Soft | PolicyLevel::Recommended | PolicyLevel::Required | PolicyLevel::Unknown => Verdict::Required {
                 target: latest,
                 why: clean_why.unwrap_or_else(|| DEFAULT_REQUIRED_WHY.into()),
                 notes,
@@ -567,7 +588,11 @@ pub fn evaluate(policy: &PolicyPayload, platform: &str, installed_raw: &str, cur
             why: clean_why.unwrap_or_else(|| if is_unsafe { DEFAULT_UNSAFE_WHY.into() } else { DEFAULT_RECALLED_WHY.into() }),
         }
     } else if has_target {
-        Verdict::Available { target: latest, notes }
+        if entry.level == PolicyLevel::Recommended {
+            Verdict::Recommended { target: latest, why: clean_why, notes }
+        } else {
+            Verdict::Available { target: latest, notes }
+        }
     } else {
         Verdict::UpToDate
     }
@@ -580,6 +605,7 @@ pub enum Ambient {
     Quiet,
     Passive,
     SoftNudge,
+    RecommendedNudge,
     HardNudge,
 }
 
@@ -607,6 +633,10 @@ pub struct Posture {
     pub slip_command: Option<String>,
     /// One-line status detail under the slip's sky band (Hard / Recalled only).
     pub slip_header_line: Option<String>,
+    /// Quiet one-line update prompt shown below the Iris panel's footer when an update is pending.
+    pub panel_strip: Option<String>,
+    /// Whether Settings › Updates shows a subtle pending-update dot on its navigation row.
+    pub show_settings_dot: bool,
     pub gate: GatePolicy,
     /// Whether the updater should quietly pre-download & verify the target in the background.
     pub should_stage: bool,
@@ -619,6 +649,8 @@ impl Posture {
             restore_hidden_flower: false,
             slip_command: None,
             slip_header_line: None,
+            panel_strip: None,
+            show_settings_dot: false,
             gate: GatePolicy::None,
             should_stage: false,
         }
@@ -640,6 +672,9 @@ pub struct PostureInput<'a> {
     pub now_epoch: u64,
     pub last_soft_nudge_epoch: Option<u64>,
     pub last_hard_nudge_epoch: Option<u64>,
+    pub last_nudged_version: Option<&'a str>,
+    pub snoozed_version: Option<&'a str>,
+    pub snoozed_until_epoch: Option<u64>,
 }
 
 /// Pure UI/behavior decision given the current verdict and environment facts.
@@ -647,7 +682,7 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
     if !i.is_release_build || !i.setup_complete {
         return Posture::quiet();
     }
-    // Opting out of background checks silences Available/Required/non-unsafe Recalled verdicts,
+    // Opting out of background checks silences Available/Recommended/Required/non-unsafe Recalled verdicts,
     // but an emergency Unsafe kill-switch cannot be disarmed by the auto-check toggle.
     if !i.auto_check_enabled && !i.verdict.is_unsafe() {
         return Posture::quiet();
@@ -655,11 +690,21 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
     let stale_over_7d = i
         .feed_cached_at_epoch
         .is_some_and(|at| i.now_epoch > at && (i.now_epoch - at) >= REQUIRED_STALE_SECS);
+    let target_str = i.verdict.target().map(ToString::to_string);
+    let target_ref = target_str.as_deref();
 
     match i.verdict {
         Verdict::Unknown | Verdict::UpToDate => Posture::quiet(),
         Verdict::Available { .. } => Posture {
-            ambient: if nudge_due(i.last_soft_nudge_epoch, i.now_epoch, SOFT_NUDGE_COOLDOWN_SECS) {
+            ambient: if version_nudge_due(
+                target_ref,
+                i.last_nudged_version,
+                i.last_soft_nudge_epoch,
+                i.snoozed_version,
+                i.snoozed_until_epoch,
+                i.now_epoch,
+                SOFT_NUDGE_COOLDOWN_SECS,
+            ) {
                 Ambient::SoftNudge
             } else {
                 Ambient::Passive
@@ -667,11 +712,51 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
             restore_hidden_flower: false,
             slip_command: Some("Get the new Iris…".into()),
             slip_header_line: None,
+            panel_strip: Some(if i.staged_for_target { "New Iris ready" } else { "A new Iris is out" }.into()),
+            show_settings_dot: true,
             gate: GatePolicy::None,
             should_stage: false,
         },
+        Verdict::Recommended { .. } => {
+            let ambient = if version_nudge_due(
+                target_ref,
+                i.last_nudged_version,
+                i.last_soft_nudge_epoch,
+                i.snoozed_version,
+                i.snoozed_until_epoch,
+                i.now_epoch,
+                RECOMMENDED_NUDGE_COOLDOWN_SECS,
+            ) {
+                Ambient::RecommendedNudge
+            } else {
+                Ambient::Passive
+            };
+            let should_stage = i.auto_check_enabled
+                && i.can_replace
+                && !i.app_translocated
+                && !i.staged_for_target
+                && i.failed_install_attempts < INSTALL_FAILURE_BYPASS_STRIKES;
+            Posture {
+                ambient,
+                restore_hidden_flower: false,
+                slip_command: Some(if i.staged_for_target { "Install the new Iris…" } else { "Get the new Iris…" }.into()),
+                slip_header_line: None,
+                panel_strip: Some(if i.staged_for_target { "New Iris ready" } else { "A new Iris is out" }.into()),
+                show_settings_dot: true,
+                gate: GatePolicy::None,
+                should_stage,
+            }
+        }
         Verdict::Required { .. } => {
-            let ambient = if nudge_due(i.last_hard_nudge_epoch, i.now_epoch, HARD_NUDGE_COOLDOWN_SECS) {
+            let ambient = if version_nudge_due(
+                target_ref,
+                i.last_nudged_version,
+                i.last_hard_nudge_epoch,
+                i.snoozed_version,
+                i.snoozed_until_epoch,
+                i.now_epoch,
+                HARD_NUDGE_COOLDOWN_SECS,
+            ) {
                 Ambient::HardNudge
             } else {
                 Ambient::Passive
@@ -699,12 +784,22 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
                 restore_hidden_flower: true,
                 slip_command: Some("Update Iris…".into()),
                 slip_header_line: Some("A new Iris fixes an issue. Update when you can.".into()),
+                panel_strip: Some("Update needed".into()),
+                show_settings_dot: true,
                 gate,
                 should_stage,
             }
         }
         Verdict::Unsafe { .. } => {
-            let ambient = if nudge_due(i.last_hard_nudge_epoch, i.now_epoch, HARD_NUDGE_COOLDOWN_SECS) {
+            let ambient = if version_nudge_due(
+                target_ref,
+                i.last_nudged_version,
+                i.last_hard_nudge_epoch,
+                i.snoozed_version,
+                i.snoozed_until_epoch,
+                i.now_epoch,
+                HARD_NUDGE_COOLDOWN_SECS,
+            ) {
                 Ambient::HardNudge
             } else {
                 Ambient::Passive
@@ -715,6 +810,8 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
                 restore_hidden_flower: true,
                 slip_command: Some("Update Iris…".into()),
                 slip_header_line: Some("Iris needs this update before it checks text again.".into()),
+                panel_strip: Some("Update needed".into()),
+                show_settings_dot: true,
                 // Unsafe never offers "Use anyway" for checking/pasting; Settings/Updates/Quit still work.
                 gate: GatePolicy::Block { allow_bypass: false, bypass_reason: None },
                 should_stage,
@@ -739,6 +836,8 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
                 restore_hidden_flower: true,
                 slip_command: None,
                 slip_header_line: Some("This copy of Iris has an issue. A fix is on the way.".into()),
+                panel_strip: Some("Update needed".into()),
+                show_settings_dot: true,
                 gate,
                 should_stage: false,
             }
@@ -756,6 +855,37 @@ pub fn nudge_due(last_nudge_epoch: Option<u64>, now_epoch: u64, cooldown_secs: u
         Some(last) if now_epoch < last => true,
         Some(last) => now_epoch - last >= cooldown_secs,
     }
+}
+
+/// Version-scoped nudge/snooze evaluator:
+/// - Explicit per-version snooze (`snoozed_version == target`) stays quiet until `snoozed_until_epoch`
+///   (bounded by `MAX_SNOOZE_SECS` so a backward clock jump can never freeze updates forever).
+/// - A newer release (`last_nudged_version == Some(prev)` with `prev != target`) resets the cooldown
+///   immediately so rapid releases don't stay muted behind an earlier 7-day cooldown.
+/// - Otherwise applies `nudge_due(last_nudge_epoch, now_epoch, cooldown_secs)`.
+pub fn version_nudge_due(
+    target_version: Option<&str>,
+    last_nudged_version: Option<&str>,
+    last_nudge_epoch: Option<u64>,
+    snoozed_version: Option<&str>,
+    snoozed_until_epoch: Option<u64>,
+    now_epoch: u64,
+    cooldown_secs: u64,
+) -> bool {
+    if let (Some(tgt), Some(sv), Some(until)) = (target_version, snoozed_version, snoozed_until_epoch)
+        && sv == tgt
+        && now_epoch < until
+        && (until - now_epoch) <= MAX_SNOOZE_SECS
+        && last_nudge_epoch.is_none_or(|last| now_epoch >= last)
+    {
+        return false;
+    }
+    if let (Some(tgt), Some(last_v)) = (target_version, last_nudged_version)
+        && last_v != tgt
+    {
+        return true;
+    }
+    nudge_due(last_nudge_epoch, now_epoch, cooldown_secs)
 }
 
 /// Computes seconds until the next background policy check using wall-clock timestamps.
@@ -963,6 +1093,9 @@ mod tests {
             now_epoch: 1_000_100,
             last_soft_nudge_epoch: None,
             last_hard_nudge_epoch: None,
+            last_nudged_version: None,
+            snoozed_version: None,
+            snoozed_until_epoch: None,
         };
 
         // Reachable & installable Required -> strict gate, stages quietly, restores hidden flower.
@@ -1050,6 +1183,77 @@ mod tests {
         assert!(sleep_wake_detected(10_000, 13_600));
         // Backward clock jump does not panic or spuriously trigger sleep wake.
         assert!(!sleep_wake_detected(50_000, 40_000));
+    }
+
+    #[test]
+    fn recommended_tier_pre_stages_without_gating_and_respects_version_scoped_snooze() {
+        let p = sample_payload(8, mac_policy("0.9.6", Some("0.9.2"), &[], PolicyLevel::Recommended));
+        // Below min_version -> still Required!
+        assert!(matches!(evaluate(&p, PLATFORM_MACOS_ARM64, "0.9.0", "15.2"), Verdict::Required { ref target, .. } if target.to_string() == "0.9.6"));
+        // Meets min_version but older than latest -> Recommended!
+        let rec = evaluate(&p, PLATFORM_MACOS_ARM64, "0.9.5", "15.2");
+        assert!(matches!(rec, Verdict::Recommended { ref target, .. } if target.to_string() == "0.9.6"));
+        assert!(!rec.is_hard() && rec.is_recommended());
+
+        let base = PostureInput {
+            verdict: &rec,
+            auto_check_enabled: true,
+            setup_complete: true,
+            is_release_build: true,
+            can_replace: true,
+            app_translocated: false,
+            staged_for_target: false,
+            online_known_offline: false,
+            failed_install_attempts: 0,
+            feed_cached_at_epoch: Some(1_000_000),
+            now_epoch: 1_000_100,
+            last_soft_nudge_epoch: None,
+            last_hard_nudge_epoch: None,
+            last_nudged_version: None,
+            snoozed_version: None,
+            snoozed_until_epoch: None,
+        };
+        let post = decide_posture(&base);
+        assert_eq!(post.ambient, Ambient::RecommendedNudge);
+        assert_eq!(post.gate, GatePolicy::None);
+        assert!(post.should_stage);
+        assert!(!post.restore_hidden_flower);
+        assert!(post.show_settings_dot);
+        assert_eq!(post.panel_strip.as_deref(), Some("A new Iris is out"));
+
+        // Once staged, slip & panel copy reflect ready-to-install state.
+        let staged = decide_posture(&PostureInput { staged_for_target: true, ..base.clone() });
+        assert!(!staged.should_stage);
+        assert_eq!(staged.slip_command.as_deref(), Some("Install the new Iris…"));
+        assert_eq!(staged.panel_strip.as_deref(), Some("New Iris ready"));
+
+        // Explicit Later snooze on 0.9.6 silences 0.9.6 for 48 h, even past 24 h cooldown.
+        let snoozed = PostureInput {
+            now_epoch: 1_000_000 + 30 * 3600,
+            last_soft_nudge_epoch: Some(1_000_000),
+            last_nudged_version: Some("0.9.6"),
+            snoozed_version: Some("0.9.6"),
+            snoozed_until_epoch: Some(1_000_000 + RECOMMENDED_SNOOZE_SECS),
+            ..base.clone()
+        };
+        assert_eq!(decide_posture(&snoozed).ambient, Ambient::Passive);
+
+        // When 0.9.7 ships 10 hours later, 0.9.6's snooze & cooldown DO NOT mute 0.9.7!
+        let newer = Verdict::Recommended {
+            target: SemVer::parse("0.9.7").unwrap(),
+            why: None,
+            notes: vec![],
+        };
+        let next_ver = PostureInput {
+            verdict: &newer,
+            now_epoch: 1_000_000 + 10 * 3600,
+            ..snoozed.clone()
+        };
+        assert_eq!(decide_posture(&next_ver).ambient, Ambient::RecommendedNudge);
+
+        // Backward clock jump past MAX_SNOOZE_SECS never freezes snoozed version forever.
+        let skewed = PostureInput { now_epoch: 100, ..snoozed };
+        assert_eq!(decide_posture(&skewed).ambient, Ambient::RecommendedNudge);
     }
 
     #[test]

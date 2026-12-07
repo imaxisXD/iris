@@ -70,6 +70,8 @@ jobs:
 
           for plat, entry in payload["platforms"].items():
               latest = entry["latest"]
+              level = entry.get("level", "soft")
+              assert level in ("soft", "recommended", "required", "unsafe"), f"{plat}: invalid level {level!r}"
               assert latest not in entry.get("blocked", []), f"{plat}: latest {latest} is blocked"
               for text in [entry.get("why") or "", *entry.get("notes", [])]:
                   assert not re.search(r"(https?://|www\.|://)", text, re.I), f"URL in policy copy: {text!r}"

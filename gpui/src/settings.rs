@@ -145,6 +145,8 @@ pub struct Values {
     pub install_phase: Option<crate::update_install::InstallPhase>,
     /// Last install failure recovered after relaunch (shown with manual Download fallback).
     pub last_install_error: Option<String>,
+    /// Whether an update is waiting (shows a subtle printed riso dot on the Updates nav row).
+    pub has_pending_update: bool,
 }
 
 /// A tone's row on Tones.
@@ -209,7 +211,7 @@ impl Default for Values {
             tones: tone_rows(&s), style_rules: vec![], glossary: vec![],
             excluded: s.excluded_apps.iter().map(|a| (a.bundle_id.clone(), a.name.clone())).collect(), per_app: vec![],
             model: None, idle_minutes: 30, load_at_launch: true, light_mode: false, fields: None, update_check: None,
-            auto_check_updates: true, install_phase: None, last_install_error: None,
+            auto_check_updates: true, install_phase: None, last_install_error: None, has_pending_update: false,
         }
     }
 }
@@ -282,7 +284,7 @@ pub fn window(page: Page, v: &Values, height: f32, cx: &Ctx) -> Div {
         let page_col = column().w(z(content_w)).h(z(height)).items_center()
             .child(body).child(grow()).child(page_foot(page, content_w, layout.page_w, cx.scale));
         let body = row().w(z(WIDTH)).h(z(height)).items_start()
-            .child(rail(page, height, None, None, cx))
+            .child(rail(page, height, v.has_pending_update, None, None, cx))
             .child(divider(height, cx))
             .child(page_col);
         sized(WIDTH, height).bg(col(ink::PAPER))
@@ -327,7 +329,7 @@ pub fn window_live(
         page_area = page_area.child(at(sb, content_w - 15.0, 8.0));
     }
     let body = row().w(z(win_w)).h(z(height)).items_start()
-        .child(rail(page, height, Some(turn), rail_scroll, cx))
+        .child(rail(page, height, v.has_pending_update, Some(turn), rail_scroll, cx))
         .child(divider(height, cx))
         .child(page_area);
     let drag = div().id("settings-title-band").w(z(win_w)).h(z(TITLE_BAR)).window_control_area(WindowControlArea::Drag);
@@ -343,7 +345,7 @@ pub fn window_live(
 
 // MARK: - The rail
 
-fn rail(current: Page, height: f32, turn: Option<&Turn>, rail_scroll: Option<&gpui::ScrollHandle>, cx: &Ctx) -> gpui::AnyElement {
+fn rail(current: Page, height: f32, has_pending_update: bool, turn: Option<&Turn>, rail_scroll: Option<&gpui::ScrollHandle>, cx: &Ctx) -> gpui::AnyElement {
     let (logo, _, _) = letters::iris_logo(26.0, cx.scale);
     let compact = turn.is_some() && height < 474.0;
     let (logo_top, logo_bot, foot_bot) = if compact { (18.0, 12.0, 14.0) } else { (40.0, 18.0, 26.0) };
@@ -352,6 +354,7 @@ fn rail(current: Page, height: f32, turn: Option<&Turn>, rail_scroll: Option<&gp
     let l = crate::interact::get();
     for p in PAGES {
         let here = p == current;
+        let show_dot = p == Page::Updates && has_pending_update;
         let w = RAIL - 20.0;
         // `RailRow`: the current page two steps of wash, the one under the pointer one, fading
         // in place (`penWash`); its words darken; squeezed to 0.99 while held.
@@ -360,9 +363,13 @@ fn rail(current: Page, height: f32, turn: Option<&Turn>, rail_scroll: Option<&gp
             if here || hover > 0.001 {
                 item = item.child(at(crate::controls::wash(p.title().len() as i64 * 5 + 1, w, 32.0, hover, here), 0.0, 0.0));
             }
-            item.child(at(row().w(z(w)).h(z(32.0)).px(z(10.0)).gap(z(10.0)).items_center()
+            let mut label_row = row().w(z(w)).h(z(32.0)).px(z(10.0)).gap(z(10.0)).items_center()
                 .child(printed(24.0, 24.0, &p.icon().image_at(24.0, cx.scale)))
-                .child(t(p.title(), body(), if here { hue::I12 } else { crate::interact::mix(hue::I11, hue::I12, hover) })), 0.0, 0.0))
+                .child(t(p.title(), body(), if here { hue::I12 } else { crate::interact::mix(hue::I11, hue::I12, hover) }));
+            if show_dot {
+                label_row = label_row.child(grow()).child(printed(8.0, 8.0, &update_nav_dot(cx.scale)));
+            }
+            item.child(at(label_row, 0.0, 0.0))
                 .into_any_element()
         };
         let item = match (&l, turn) {
@@ -384,6 +391,20 @@ fn rail(current: Page, height: f32, turn: Option<&Turn>, rail_scroll: Option<&gp
     } else {
         col_el.h(z(height)).into_any_element()
     }
+}
+
+/// Small printed riso ink dab shown on the Updates navigation row when a new Iris is waiting.
+fn update_nav_dot(scale: f32) -> riso::Img {
+    let plate = Plate { w: 8.0, h: 8.0, scale };
+    riso::cached("settings-update-nav-dot".into(), &plate, || {
+        let mut mask = plate.mask();
+        let mut pb = PathBuilder::new();
+        pb.push_circle(4.0, 4.0, 3.0);
+        if let Some(p) = pb.finish() {
+            mask.fill_path(&p, FillRule::Winding, true, plate.transform());
+        }
+        riso::print(&plate, ink::PINK, 97, &mask, 1.0)
+    })
 }
 
 /// Report a bug, at the rail's foot under a short pen line (`ReportBugRow`): live, the rail's

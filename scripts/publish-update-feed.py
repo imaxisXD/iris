@@ -9,11 +9,13 @@ default).
 
 Usage:
   uv run --with cryptography python3 scripts/publish-update-feed.py \\
-    --platform macos-arm64 --latest 0.8.0 --level soft \\
-    --note "Checks quietly for new versions on GitHub."
+    --platform all --latest 0.9.6 --level recommended \\
+    --why "Actionable update cards, faster answers, and lighter writing." \\
+    --note "Smoother flower and faster opening." \\
+    --push
 
   uv run --with cryptography python3 scripts/publish-update-feed.py \\
-    --platform all --latest 0.8.1 --level required --min-version 0.8.1 \\
+    --platform all --latest 0.9.6 --level required --min-version 0.9.6 \\
     --why "This version can paste the wrong text in some chat apps. Updating takes about a minute." \\
     --push
 """
@@ -222,8 +224,10 @@ def run_binary_matrix(iris_bin: Path, policy_path: Path, payload: dict, test_key
     print("\nVerdict matrix (as evaluated by compiled Iris binary):")
     print(f"  {'platform':<14} {'installed':<10} {'verdict':<16} {'target':<10} why")
     print("  " + "-" * 78)
+    by_plat_verdict: dict[str, dict[str, list[str]]] = {}
     for plat in sorted(payload["platforms"].keys()):
         os_ver = EVAL_OS.get(plat, "15.0")
+        groups: dict[str, list[str]] = {}
         for inst in versions:
             ecmd = [str(iris_bin), "--verify-policy", str(policy_path)]
             if test_keys:
@@ -237,6 +241,33 @@ def run_binary_matrix(iris_bin: Path, policy_path: Path, payload: dict, test_key
             tgt = parts[1] if len(parts) > 1 else "-"
             why = parts[2] if len(parts) > 2 else "-"
             print(f"  {plat:<14} {inst:<10} {kind:<16} {tgt:<10} {why}")
+            if inst != "dev":
+                groups.setdefault(kind, []).append(inst)
+        by_plat_verdict[plat] = groups
+
+    ux_desc = {
+        "unsafe": "HARD KILL-SWITCH (no Use anyway, blocks Open Iris & Quick Fix)",
+        "recalled-unsafe": "RECALLED UNSAFE (no fix yet, blocks checking text)",
+        "required": "HARD GATE (pre-stage + clickable card + Open Iris/Quick Fix gate)",
+        "recalled": "RECALLED (fix on the way, bypassable)",
+        "recommended": "RECOMMENDED (pre-stage + clickable card + panel strip, non-blocking)",
+        "available": "SOFT (version-scoped clickable card + panel strip, downloads on click)",
+        "up-to-date": "up-to-date (no prompt)",
+    }
+    print("\nWho gets what:")
+    for plat, groups in by_plat_verdict.items():
+        e = payload["platforms"][plat]
+        print(f"  [{plat}] latest={e['latest']} level={e['level']} min_version={e.get('min_version') or '-'} blocked={e.get('blocked') or []}")
+        for kind in ("unsafe", "recalled-unsafe", "required", "recalled", "recommended", "available", "up-to-date"):
+            vers = groups.get(kind)
+            if vers:
+                print(f"    • {', '.join(vers):<30} → {ux_desc.get(kind, kind)}")
+        if e.get("min_version") and semver_key(e["min_version"]) < semver_key(e["latest"]):
+            print(
+                f"    ! Note: min_version ({e['min_version']}) < latest ({e['latest']}): "
+                f"versions >= {e['min_version']} get {e['level'].upper()}, NOT a hard gate. "
+                f"Pass --level required --min-version {e['latest']} to hard-push everyone."
+            )
 
 
 def sign_policy(payload: dict, key_path: Path, key_id: str) -> bytes:
@@ -286,7 +317,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Sign and publish Iris's update policy feed.")
     p.add_argument("--platform", choices=["macos-arm64", "windows-x64", "all"], required=True)
     p.add_argument("--latest", help="Latest release version (e.g. 0.8.0)")
-    p.add_argument("--level", choices=["soft", "required", "unsafe"], default="soft")
+    p.add_argument("--level", "--tier", dest="level", choices=["soft", "recommended", "required", "unsafe"], default="soft")
     p.add_argument("--min-version", help="Minimum allowed version (optional; defaults to --latest for required/unsafe unless --block is used)")
     p.add_argument("--clear-min-version", action="store_true", help="Clear min_version (retract a hard floor)")
     p.add_argument("--min-os", help="Minimum OS version for the platform(s)")
@@ -335,15 +366,23 @@ def main() -> None:
             blocked = [v for v in blocked if v != nub]
         entry["blocked"] = sorted(blocked, key=semver_key)
 
+        prev_min = entry.get("min_version")
         if args.clear_min_version:
             entry["min_version"] = None
-            entry["level"] = "soft"
-        elif args.level == "soft":
+            entry["level"] = args.level if args.level in ("soft", "recommended") else "soft"
+        elif args.level in ("soft", "recommended"):
             if args.min_version:
                 entry["min_version"] = normalize_ver(args.min_version)
             else:
                 entry.setdefault("min_version", None)
-            entry["level"] = "soft"
+                if prev_min and semver_key(prev_min) < semver_key(latest):
+                    print(
+                        f"note: {plat} keeps existing min_version={prev_min} from seq {current_seq} "
+                        f"(versions < {prev_min} stay required; >= {prev_min} get {args.level}). "
+                        f"Use --clear-min-version to lift the floor.",
+                        file=sys.stderr,
+                    )
+            entry["level"] = args.level
         else:
             if args.min_version:
                 entry["min_version"] = normalize_ver(args.min_version)
@@ -355,8 +394,14 @@ def main() -> None:
             entry["why"] = why_clean
         elif args.level in ("required", "unsafe") and not entry.get("why"):
             fail(f"--why is required when pushing a {args.level} update")
-        elif args.level == "soft" and not entry.get("min_version") and not entry.get("blocked"):
+        elif args.level in ("soft", "recommended") and not entry.get("min_version") and not entry.get("blocked"):
             entry["why"] = None
+        elif args.level in ("soft", "recommended") and entry.get("why") and prev_min and semver_key(prev_min) < semver_key(latest):
+            print(
+                f"note: {plat} carries over previous --why ({entry['why']!r}) for versions < {prev_min}. "
+                f"Pass --why to refresh it.",
+                file=sys.stderr,
+            )
 
         if notes_clean is not None:
             entry["notes"] = notes_clean

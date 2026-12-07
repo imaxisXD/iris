@@ -66,6 +66,9 @@ pub struct LocalUpdateState {
     pub consecutive_failures: u32,
     pub last_soft_nudge_epoch: Option<u64>,
     pub last_hard_nudge_epoch: Option<u64>,
+    pub last_nudged_version: Option<String>,
+    pub snoozed_version: Option<String>,
+    pub snoozed_until_epoch: Option<u64>,
     pub failed_install_version: Option<String>,
     pub failed_install_attempts: u32,
     pub last_install_error: Option<String>,
@@ -315,6 +318,11 @@ pub fn mock_verdict(kind: &str) -> Option<Verdict> {
         "soft" | "available" => Verdict::Available {
             target,
             notes: vec!["Faster fixes when waking from sleep.".into(), "Cleaner menu bar slip on Windows.".into()],
+        },
+        "recommended" => Verdict::Recommended {
+            target,
+            why: Some("Faster answers, smoother opening, and lighter writing.".into()),
+            notes: vec!["Faster fixes when waking from sleep.".into(), "Lighter writing on Windows.".into()],
         },
         "required" | "hard" => Verdict::Required {
             target,

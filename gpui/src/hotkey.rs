@@ -673,7 +673,15 @@ mod win {
 
     unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == SHOW_SETTINGS {
-            run(|cx| crate::open_settings(crate::settings::Page::General, cx));
+            run(|cx| {
+                if !crate::live_setup::progress(cx).is_complete() {
+                    crate::live_setup::show(cx);
+                } else if crate::update_watch::has_pending_update(cx) {
+                    crate::open_settings(crate::settings::Page::Updates, cx);
+                } else {
+                    crate::open_settings(crate::settings::Page::General, cx);
+                }
+            });
             return LRESULT(0);
         }
         if msg == WM_HOTKEY {

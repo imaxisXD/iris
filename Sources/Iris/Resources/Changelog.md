@@ -12,6 +12,20 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.6 · Updates in one click
+date: 2026-12-07
+
+## Update right from the notice
+When a new Iris is ready, a quiet notice appears with Update & reopen and Later buttons right on it, stays put while you click elsewhere, and shows download progress without vanishing.
+
+## Quiet reminders where you already look
+A single-line update row at the bottom of the panel and a small pink dot beside Updates in Settings let you see when a newer Iris is waiting without getting in the way of your writing.
+
+- Recommended updates download quietly ahead of time so installing takes a moment, and clicking Later holds off only on that version instead of muting future releases.
+- When an urgent fix is needed, Quick Fix shows a clickable notice with Update & reopen instead of disappearing on your next keystroke, and pressing Quick Fix again brings up the full update window.
+- Clicking Update & reopen in the menu bar keeps download progress in view, and any failed download surfaces a Try again and Download prompt instead of failing quietly.
+- Opening Iris from the Start menu on Windows now lands straight on Updates when a new version is waiting.
+
 # 0.9.5 · Smooth start
 date: 2026-12-07
 

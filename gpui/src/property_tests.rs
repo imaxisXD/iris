@@ -576,6 +576,9 @@ fn prop_update_policy_scheduling_clock_skew_and_unsafe_non_bypass() {
                             now_epoch: 10_000_000,
                             last_soft_nudge_epoch: None,
                             last_hard_nudge_epoch: Some(9_999_999),
+                            last_nudged_version: None,
+                            snoozed_version: None,
+                            snoozed_until_epoch: None,
                         });
                         assert_eq!(p.gate, GatePolicy::Block { allow_bypass: false, bypass_reason: None });
                         assert!(p.restore_hidden_flower);

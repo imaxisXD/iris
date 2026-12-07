@@ -221,6 +221,8 @@ pub struct OpeningView {
     pub tick_scheduled: bool,
     /// Cached `(window.bounds(), origin, visible_frame)` so `room()` avoids 60fps `NSScreen` queries.
     pub cached_screen: Option<(Bounds<Pixels>, (f64, f64), [f64; 4])>,
+    pub(crate) _watch_updates: Subscription,
+    pub(crate) _watch_install: Subscription,
 }
 
 const MEMO_LIMIT: usize = 32;
@@ -393,6 +395,14 @@ impl OpeningView {
             asked_h: 0.0,
             tick_scheduled: false,
             cached_screen: None,
+            _watch_updates: {
+                let st = crate::update_watch::state(cx);
+                cx.observe(&st, |_, _, cx| cx.notify())
+            },
+            _watch_install: {
+                let st = crate::update_install::state(cx);
+                cx.observe(&st, |_, _, cx| cx.notify())
+            },
         }
     }
 
@@ -771,7 +781,18 @@ impl Render for OpeningView {
             let e = entity.clone();
             crate::interact::act(move |window, cx| e.update(cx, |v, cx| v.accept(window, cx)))
         };
-        let look = crate::panel::Look { scale, icon: &crate::app_icon, pick: Some(&pick_fn), act: Some(act) };
+        let update_strip = crate::update_watch::posture(cx).panel_strip.map(|lead| {
+            let verdict = crate::update_watch::verdict(cx);
+            let staged = verdict.target().is_some_and(|tgt| crate::update_install::is_staged_for(tgt, cx));
+            let action_label = if staged { "Install" } else { "Update" }.to_string();
+            let on_click = crate::interact::act(|window, cx| {
+                set_open_panel(None);
+                window.remove_window();
+                crate::update_gate::open_card_and_install(cx);
+            });
+            (lead, action_label, on_click)
+        });
+        let look = crate::panel::Look { scale, icon: &crate::app_icon, pick: Some(&pick_fn), act: Some(act), update_strip };
         self.room(window, cx);
         let anim = self.anim.clone();
         let (panel, paper_h) = (self.panel.clone(), self.paper_h.clone());

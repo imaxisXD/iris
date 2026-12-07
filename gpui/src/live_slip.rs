@@ -216,8 +216,18 @@ pub struct SlipView {
     monitor_id: Option<u64>,
 }
 
+thread_local! {
+    static SLIP_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True while the menu bar / tray paper slip window is currently open.
+pub fn is_open() -> bool {
+    SLIP_OPEN.with(|o| o.get())
+}
+
 impl Drop for SlipView {
     fn drop(&mut self) {
+        SLIP_OPEN.with(|o| o.set(false));
         #[cfg(target_os = "macos")]
         if let Some(id) = self.monitor_id.take() {
             crate::monitor::stop(id);
@@ -244,6 +254,7 @@ fn project_brain_engine(engine: &crate::brain::Engine, chosen: Option<&str>) -> 
 
 impl SlipView {
     pub fn new(cx: &mut Context<Self>) -> SlipView {
+        SLIP_OPEN.with(|o| o.set(true));
         let mut v = SlipView {
             start: Instant::now(),
             opened: Instant::now(),
@@ -429,12 +440,25 @@ impl SlipView {
             "page-action" => {
                 if self.install_phase.is_user_visible_progress() {
                     crate::update_install::cancel(cx);
+                } else if let crate::update_install::InstallPhase::Failed { target, manual_url, .. } = &self.install_phase {
+                    if let Some(ver) = crate::update_policy::SemVer::parse(target)
+                        && crate::update_install::can_self_update()
+                        && !crate::update_install::is_app_translocated()
+                        && let Some(url) = crate::update_policy::download_url(
+                            &ver,
+                            crate::update_policy::current_platform(),
+                            crate::update_feed::local_asset_base().as_deref(),
+                        )
+                    {
+                        crate::update_install::install(ver, url, manual_url.clone(), cx);
+                    } else {
+                        crate::controls::open_url(manual_url);
+                    }
                 } else if let Some(status) = self.effective_status() {
                     match status {
-                        // A downloaded copy installs the release itself when it can; else its page.
+                        // Keep the slip open on the live Updating progress page (never vanish silently!).
                         crate::updater::Status::NewRelease(tag, _, Some(zip))
                         | crate::updater::Status::RequiredRelease(tag, _, Some(zip), _) => {
-                            window.remove_window();
                             crate::updater::install_release(tag, zip, cx);
                         }
                         crate::updater::Status::NewRelease(_, page, None)
@@ -1109,6 +1133,20 @@ fn update_page(
             )
             .then_some("Cancel"),
             warning: false,
+        };
+    }
+    if let crate::update_install::InstallPhase::Failed { message, .. } = install_phase {
+        return Page {
+            title: "Couldn't update".into(),
+            lead: message.chars().take(120).collect(),
+            outcome: Outcome::Failed,
+            changes: vec![],
+            button: Some(if crate::update_install::can_self_update() && !crate::update_install::is_app_translocated() {
+                "Try again"
+            } else {
+                "Download"
+            }),
+            warning: true,
         };
     }
     let page_for_status = |status: &Status| {

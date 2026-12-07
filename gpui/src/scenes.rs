@@ -17,7 +17,7 @@ use crate::slip::{self, Engine, Slip, rows};
 pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option<AnyElement> {
     Some(match name {
         "opening-full" | "opening-quick" | "opening-away" => {
-            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, act: None };
+            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, act: None, update_strip: None };
             let script = match name { "opening-quick" => opening::QUICK, "opening-away" => opening::AWAY, _ => opening::FULL };
             let (w, h, rgba) = opening::rig_rgba(at, &script, scale);
             let rig = riso::image(w, h, rgba);
@@ -55,6 +55,22 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         "menubar-hint" => crate::toast::hint_sheet(scale).into_any_element(),
         "live-slip" => div().pl(px(18.0)).pr(px(18.0)).pb(px(26.0))
             .child(slip::slip(&live_slip_state(), 1000.0 + at, scale)).into_any_element(),
+        // Compact clickable Update Card states (`update-card-recommended`, `-soft`, `-quickfix`,
+        // `-downloading`, `-failed`).
+        #[cfg(feature = "tooling")]
+        _ if name.starts_with("update-card-") => {
+            let kind = &name["update-card-".len()..];
+            let model = crate::update_gate::CardModel::sample(kind)?;
+            div()
+                .size_full()
+                .bg(crate::riso::col(crate::riso::hue::GROUND))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .child(crate::update_gate::update_card_view(&model, None, scale))
+                .into_any_element()
+        }
         // Hard-update paper slip gate states (`update-gate-required`, `-unsafe`, `-offline`,
         // `-downloading`, `-recalled`).
         #[cfg(feature = "tooling")]

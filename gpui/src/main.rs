@@ -152,7 +152,7 @@ struct PanelView {
 #[cfg(feature = "tooling")]
 impl Render for PanelView {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let look = panel::Look { scale: window.scale_factor(), icon: &app_icon, pick: None, act: None };
+        let look = panel::Look { scale: window.scale_factor(), icon: &app_icon, pick: None, act: None, update_strip: None };
         let body = panel::panel(&self.panel, &look);
         div()
             .size_full()
@@ -878,6 +878,9 @@ fn main() {
                 update_policy::Verdict::Unknown => println!("unknown\t-\t-"),
                 update_policy::Verdict::UpToDate => println!("up-to-date\t-\t-"),
                 update_policy::Verdict::Available { target, .. } => println!("available\t{target}\t-"),
+                update_policy::Verdict::Recommended { target, why, .. } => {
+                    println!("recommended\t{target}\t{}", why.as_deref().unwrap_or("-"));
+                }
                 update_policy::Verdict::Required { target, why, .. } => println!("required\t{target}\t{why}"),
                 update_policy::Verdict::Unsafe { target, why, .. } => println!("unsafe\t{target}\t{why}"),
                 update_policy::Verdict::Recalled { is_unsafe, why } => {

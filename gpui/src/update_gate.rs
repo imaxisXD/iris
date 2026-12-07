@@ -6,9 +6,9 @@
 //! For Quick Fix (whose default double-tap Control trigger can fire by accident), shows a brief
 //! warning paper note by the text instead of opening a larger sheet.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::*;
 
@@ -18,7 +18,7 @@ use crate::interact::{self, Act, Anim};
 use crate::parts::*;
 use crate::pen;
 use crate::riso::{col, hue, ink, over};
-use crate::toast::{self, Message};
+use crate::toast;
 use crate::update_feed;
 use crate::update_install::{self, InstallPhase};
 use crate::update_policy::{self, BypassReason, GatePolicy, SemVer, Verdict};
@@ -26,8 +26,19 @@ use crate::update_policy::{self, BypassReason, GatePolicy, SemVer, Verdict};
 pub const WIDTH: f32 = 468.0;
 const PAD: f32 = 22.0;
 
+/// Compact actionable Update Card (`UpdateCardView`): distinct width (`428 pt` outer) from the
+/// centered Hard Update gate (`512 pt` outer), non-activating, clickable on macOS and Windows.
+pub const CARD_WIDTH: f32 = 396.0;
+const CARD_PAD: f32 = 16.0;
+const CARD_HOLD_SECS: f32 = 20.0;
+const CARD_FAILURE_HOLD_SECS: f32 = 45.0;
+const QUICK_FIX_ESCALATE_SECS: u64 = 5;
+
 thread_local! {
     static OPEN: RefCell<Option<WindowHandle<GateView>>> = const { RefCell::new(None) };
+    static CARD_OPEN: RefCell<Option<(WindowHandle<UpdateCardView>, u64)>> = const { RefCell::new(None) };
+    static NEXT_CARD_ID: Cell<u64> = const { Cell::new(0) };
+    static LAST_QUICK_FIX_BLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Pure view model for the Hard Update paper slip (shared between live window and `--snap` scenes).
@@ -494,6 +505,7 @@ pub fn show(on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) {
     if GateModel::from_live(cx).is_none() {
         return;
     }
+    close_card(cx);
     let ww = WIDTH + 2.0 * PAD;
     let wh = 260.0 + 2.0 * PAD;
     let (x, y) = match crate::test_display() {
@@ -547,18 +559,620 @@ pub fn show(on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) {
     }
 }
 
-/// Concise non-hijacking warning paper note for Quick Fix when a Hard update is active
-/// (so accidental double-tap Control never pops a gate sheet).
-pub fn show_quick_fix_notice(cx: &mut App) {
-    let v = crate::update_watch::verdict(cx);
-    let msg = match v {
-        Verdict::Required { .. } | Verdict::Unsafe { .. } => {
-            Message::problem("update needed", "A new Iris fixes an issue. Open Iris to update.")
+// MARK: - Actionable Update Card (Soft / Recommended / Hard / Quick Fix / Install failure)
+
+#[derive(Clone, Debug)]
+pub enum CardMode {
+    Proactive,
+    QuickFixBlocked,
+    InstallFailed {
+        target: Option<SemVer>,
+        message: String,
+        manual_url: String,
+    },
+}
+
+/// Pure view model for the compact, non-activating clickable Update Card (shared by live & snapshots).
+#[derive(Clone, Debug)]
+pub struct CardModel {
+    pub mode: CardMode,
+    pub target: Option<SemVer>,
+    pub is_unsafe: bool,
+    pub recalled: bool,
+    pub headline: String,
+    pub body: String,
+    pub allow_bypass: bool,
+    pub can_replace: bool,
+    pub app_translocated: bool,
+    pub staged: bool,
+    pub install_phase: InstallPhase,
+}
+
+impl CardModel {
+    pub fn from_live(mode: &CardMode, cx: &App) -> Option<Self> {
+        let can_replace = update_install::can_self_update();
+        let app_translocated = update_install::is_app_translocated();
+        let install_phase = update_install::phase(cx);
+
+        if let CardMode::InstallFailed { target, message, .. } = mode {
+            let staged = target.as_ref().is_some_and(|t| update_install::is_staged_for(t, cx));
+            return Some(Self {
+                mode: mode.clone(),
+                target: target.clone(),
+                is_unsafe: true,
+                recalled: false,
+                headline: "couldn't update".into(),
+                body: message.clone(),
+                allow_bypass: false,
+                can_replace,
+                app_translocated,
+                staged,
+                install_phase,
+            });
         }
-        Verdict::Recalled { .. } => {
-            Message::problem("update needed", "This copy of Iris has a known issue. A fix is on the way.")
+
+        let verdict = crate::update_watch::verdict(cx);
+        let posture = crate::update_watch::posture(cx);
+        let auto_on = crate::app::with_settings(|s| s.auto_check_updates);
+        if matches!(mode, CardMode::QuickFixBlocked) {
+            if !matches!(posture.gate, GatePolicy::Block { .. }) {
+                return None;
+            }
+        } else if (!auto_on && !verdict.is_unsafe()) || (verdict.target().is_none() && !verdict.is_hard()) {
+            return None;
         }
-        _ => return,
+
+        let target = verdict.target().cloned();
+        let staged = target.as_ref().is_some_and(|t| update_install::is_staged_for(t, cx));
+        let (headline, body) = match &verdict {
+            Verdict::Available { notes, .. } => (
+                "a new iris is out".to_string(),
+                notes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Ready to install when you have a minute. Your settings stay.".into()),
+            ),
+            Verdict::Recommended { why, notes, .. } => (
+                "a new iris is out".to_string(),
+                why.clone()
+                    .or_else(|| notes.first().cloned())
+                    .unwrap_or_else(|| "A new Iris is ready to install. Your settings stay.".into()),
+            ),
+            Verdict::Required { why, .. } | Verdict::Unsafe { why, .. } | Verdict::Recalled { why, .. } => {
+                ("update needed".to_string(), why.clone())
+            }
+            _ => return None,
+        };
+        let allow_bypass = matches!(mode, CardMode::QuickFixBlocked)
+            && matches!(posture.gate, GatePolicy::Block { allow_bypass: true, .. });
+
+        Some(Self {
+            mode: mode.clone(),
+            target,
+            is_unsafe: verdict.is_unsafe(),
+            recalled: matches!(verdict, Verdict::Recalled { .. }),
+            headline,
+            body,
+            allow_bypass,
+            can_replace,
+            app_translocated,
+            staged,
+            install_phase,
+        })
+    }
+
+    #[cfg(feature = "tooling")]
+    pub fn sample(kind: &str) -> Option<Self> {
+        let target = SemVer::parse("0.9.6")?;
+        let base = Self {
+            mode: CardMode::Proactive,
+            target: Some(target.clone()),
+            is_unsafe: false,
+            recalled: false,
+            headline: "a new iris is out".into(),
+            body: "Smoother flower, faster answers, and lighter writing. Your settings stay.".into(),
+            allow_bypass: false,
+            can_replace: true,
+            app_translocated: false,
+            staged: true,
+            install_phase: InstallPhase::Staged { target: "0.9.6".into(), artifact: std::path::PathBuf::new() },
+        };
+        Some(match kind {
+            "recommended" => base,
+            "soft" => Self {
+                staged: false,
+                install_phase: InstallPhase::Idle,
+                body: "A new Iris is ready when you have a minute. Your settings stay.".into(),
+                ..base
+            },
+            "quickfix" => Self {
+                mode: CardMode::QuickFixBlocked,
+                headline: "update needed".into(),
+                body: "This version can paste the wrong text in some chat apps. Updating takes about a minute.".into(),
+                allow_bypass: false,
+                ..base
+            },
+            "downloading" => Self {
+                staged: false,
+                install_phase: InstallPhase::Downloading {
+                    target: "0.9.6".into(),
+                    downloaded: 26_400_000,
+                    total: Some(48_200_000),
+                    staged_only: false,
+                },
+                ..base
+            },
+            "failed" => Self {
+                mode: CardMode::InstallFailed {
+                    target: Some(target),
+                    message: "Couldn't reach GitHub. Check your connection and try again.".into(),
+                    manual_url: crate::updater::RELEASES.into(),
+                },
+                is_unsafe: true,
+                headline: "couldn't update".into(),
+                body: "Couldn't reach GitHub. Check your connection and try again.".into(),
+                staged: false,
+                install_phase: InstallPhase::Failed {
+                    target: "0.9.6".into(),
+                    message: "Couldn't reach GitHub. Check your connection and try again.".into(),
+                    manual_url: crate::updater::RELEASES.into(),
+                },
+                ..base
+            },
+            _ => return None,
+        })
+    }
+
+    fn failed_message(&self) -> Option<&str> {
+        if let InstallPhase::Failed { message, .. } = &self.install_phase {
+            return Some(message.as_str());
+        }
+        if let CardMode::InstallFailed { message, .. } = &self.mode {
+            return Some(message.as_str());
+        }
+        None
+    }
+
+    fn manual_url(&self) -> String {
+        if let InstallPhase::Failed { manual_url, .. } = &self.install_phase {
+            return manual_url.clone();
+        }
+        if let CardMode::InstallFailed { manual_url, .. } = &self.mode {
+            return manual_url.clone();
+        }
+        self.target
+            .as_ref()
+            .map(update_policy::release_page_url)
+            .unwrap_or_else(|| crate::updater::RELEASES.into())
+    }
+}
+
+pub struct CardActs {
+    pub primary: Act,
+    pub cancel: Act,
+    pub later: Act,
+    pub bypass: Act,
+    pub manual_download: Act,
+    pub check_again: Act,
+}
+
+/// Pure riso paper slip rendering of the compact clickable Update Card (shared by live & snapshots).
+pub fn update_card_view(m: &CardModel, acts: Option<&CardActs>, scale: f32) -> Div {
+    let inner = CARD_WIDTH - 36.0;
+    let is_failed = m.failed_message().is_some();
+    let is_red = m.is_unsafe || m.recalled || is_failed;
+    let headline_ink = if is_red { hue::RED_TEXT } else { hue::I12 };
+
+    let mark = if is_red {
+        let q = brush(18.0);
+        let qh = line_box(18.0, BRUSH_LINE);
+        let qw = brush_w("?", 18.0);
+        sized(22.0, 22.0)
+            .child(at(t("?", q, hue::RED_TEXT), (22.0 - qw) / 2.0, (22.0 - qh) / 2.0))
+            .child(at(toast::brush_ring(ink::RED, 23, 22.0, 22.0, 1.0, scale), 0.0, 0.0))
+    } else {
+        sized(22.0, 22.0).child(printed(22.0, 22.0, &Icon::Updates.image_at(22.0, scale)))
     };
-    crate::notes_live::show(msg, None, None, cx);
+
+    let lw = brush_w(&m.headline, 22.0);
+    let lh = line_box(22.0, BRUSH_LINE);
+    let mut title_box = sized(lw, lh);
+    if !is_red {
+        let (marker, pad) = marker_swipe(lw + 6.0, 5.0, 17, -1.0, scale);
+        title_box = title_box.child(at(marker, -3.0, lh - 8.0 - pad));
+    }
+    title_box = title_box.child(at(t(&m.headline, brush(22.0), headline_ink), 0.0, 0.0));
+
+    let head = row()
+        .w(z(inner))
+        .gap(z(8.0))
+        .items_center()
+        .child(mark)
+        .child(title_box)
+        .child(grow());
+
+    let body_text = m.failed_message().unwrap_or(&m.body);
+    let body_ink = if is_failed { hue::RED_TEXT } else { hue::I11 };
+
+    let mut content = column()
+        .w(z(CARD_WIDTH))
+        .pt(z(15.0))
+        .px(z(18.0))
+        .pb(z(12.0))
+        .gap(z(8.0))
+        .child(head.id("update-card-title").role(Role::Heading).aria_label(m.headline.clone()))
+        .child(styled(caption(), body_ink).w(z(inner)).whitespace_normal().child(body_text.to_string()));
+
+    if m.install_phase.is_user_visible_progress() {
+        let frac = m.install_phase.progress_fraction().unwrap_or(0.05);
+        let mut prog = column().w(z(inner)).gap(z(4.0)).pt(z(2.0)).child(crate::slip::progress_track(frac, inner, scale));
+        if let Some(cap) = m.install_phase.progress_caption() {
+            prog = prog.child(t(cap, caption(), hue::I10));
+        }
+        content = content.child(prog);
+    }
+
+    let noop = || interact::act(|_, _| {});
+    let later_act = acts.map_or_else(noop, |a| a.later.clone());
+    let (later_btn, _) = c::button(&Button::ghost("Later").compact().id("card-later"), scale, later_act);
+
+    let mut left_actions = row().gap(z(6.0)).items_center();
+    if !m.install_phase.is_user_visible_progress() {
+        left_actions = left_actions.child(later_btn);
+        if m.allow_bypass {
+            let bypass_act = acts.map_or_else(noop, |a| a.bypass.clone());
+            let (b, _) = c::button(&Button::secondary("Use anyway").compact().id("card-bypass"), scale, bypass_act);
+            left_actions = left_actions.child(b);
+        }
+    }
+
+    let mut right_actions = row().gap(z(6.0)).items_center();
+    if m.install_phase.is_user_visible_progress() {
+        let cancel_act = acts.map_or_else(noop, |a| a.cancel.clone());
+        let (b, _) = c::button(&Button::secondary("Cancel").compact().id("card-cancel"), scale, cancel_act);
+        right_actions = right_actions.child(b);
+    } else if is_failed {
+        let dl_act = acts.map_or_else(noop, |a| a.manual_download.clone());
+        if m.target.is_some() && m.can_replace && !m.app_translocated {
+            let (dl, _) = c::button(&Button::secondary("Download").compact().id("card-download"), scale, dl_act);
+            let retry_act = acts.map_or_else(noop, |a| a.primary.clone());
+            let (retry, _) = c::button(&Button::primary("Try again").compact().id("card-retry"), scale, retry_act);
+            right_actions = right_actions.child(dl).child(retry);
+        } else {
+            let (dl, _) = c::button(&Button::primary("Download").compact().id("card-download"), scale, dl_act);
+            right_actions = right_actions.child(dl);
+        }
+    } else if m.target.is_some() && m.can_replace && !m.app_translocated {
+        let label = if m.staged { "Install & reopen" } else { "Update & reopen" };
+        let act = acts.map_or_else(noop, |a| a.primary.clone());
+        let (b, _) = c::button(&Button::primary(label).compact().id("card-update"), scale, act);
+        right_actions = right_actions.child(b);
+    } else if m.target.is_some() {
+        let act = acts.map_or_else(noop, |a| a.manual_download.clone());
+        let (b, _) = c::button(&Button::primary("Download").compact().id("card-download"), scale, act);
+        right_actions = right_actions.child(b);
+    } else {
+        let act = acts.map_or_else(noop, |a| a.check_again.clone());
+        let (b, _) = c::button(&Button::secondary("Check again").compact().id("card-check-again"), scale, act);
+        right_actions = right_actions.child(b);
+    }
+
+    let actions = row()
+        .w(z(CARD_WIDTH))
+        .px(z(14.0))
+        .py(z(10.0))
+        .gap(z(8.0))
+        .items_center()
+        .child(left_actions)
+        .child(grow())
+        .child(right_actions);
+
+    let sheet = column()
+        .w(z(CARD_WIDTH))
+        .bg(col(ink::PAPER))
+        .child(content)
+        .child(pen_rule(769, CARD_WIDTH, over(hue::I12, 0.3, ink::PAPER), 1.0))
+        .child(actions);
+
+    let edge = canvas(|_, _, _| (), move |b, _, window, _| {
+        let (w, h) = (f32::from(b.size.width) / zoom(), f32::from(b.size.height) / zoom());
+        if let Some(p) = pen::hand_rect(71, 0.45, 2.0, false, 0.0, 0.0, w, h).gpui(b.origin, Some(1.1), zoom()) {
+            window.paint_path(p, over(hue::I12, 0.6, ink::PAPER));
+        }
+    })
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+
+    let grain = canvas(|_, _, _| (), move |b, _, window, _| {
+        let (w, h) = (f32::from(b.size.width) / zoom(), f32::from(b.size.height) / zoom());
+        let img = crate::riso::grain(w.max(1.0), h.max(1.0), scale, 0.22);
+        let _ = window.paint_image(b, b, Default::default(), img, 0, false);
+    })
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+
+    div()
+        .relative()
+        .w(z(CARD_WIDTH))
+        .shadow(vec![
+            BoxShadow {
+                color: black().opacity(0.20),
+                offset: point(px(0.0), z(8.0)),
+                blur_radius: z(10.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: black().opacity(0.10),
+                offset: point(px(0.0), z(1.0)),
+                blur_radius: z(0.8),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ])
+        .child(sheet)
+        .child(grain)
+        .child(edge)
+}
+
+pub struct UpdateCardView {
+    mode: CardMode,
+    anim: Rc<RefCell<Anim>>,
+    born: Instant,
+    hovered: Rc<Cell<bool>>,
+    on_bypass: Option<Rc<dyn Fn(&mut App)>>,
+    _watch_policy: Subscription,
+    _watch_install: Subscription,
+}
+
+impl Drop for UpdateCardView {
+    fn drop(&mut self) {
+        CARD_OPEN.with(|o| *o.borrow_mut() = None);
+    }
+}
+
+impl UpdateCardView {
+    fn trigger_primary(&mut self, cx: &mut App) {
+        let Some(m) = CardModel::from_live(&self.mode, cx) else { return };
+        if m.install_phase.is_user_visible_progress() {
+            return;
+        }
+        if let Some(target) = m.target {
+            let manual = update_policy::release_page_url(&target);
+            if m.can_replace && !m.app_translocated {
+                let local_base = update_feed::local_asset_base();
+                if let Some(url) = update_policy::download_url(&target, update_policy::current_platform(), local_base.as_deref()) {
+                    if matches!(self.mode, CardMode::InstallFailed { .. }) {
+                        self.mode = CardMode::Proactive;
+                    }
+                    update_install::install(target, url, manual, cx);
+                    return;
+                }
+            }
+            c::open_url(&manual);
+        } else {
+            crate::update_watch::check_background(5, true, false, cx);
+        }
+    }
+}
+
+impl Render for UpdateCardView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::riso::let_go_of_last_frame(window);
+        let Some(model) = CardModel::from_live(&self.mode, cx) else {
+            cx.spawn_in(window, async move |_, cx| {
+                let _ = cx.update(|window, _| window.remove_window());
+            })
+            .detach();
+            return div().size_0().into_any_element();
+        };
+
+        let reduce = crate::live_slip::reduce_motion();
+        let slow = crate::parts::slow();
+        let since = self.born.elapsed().as_secs_f32() / slow;
+        let alpha = crate::parts::ds_curve(since / 0.16);
+        let rise = if reduce { 0.0 } else { 8.0 * (1.0 - alpha) };
+        if since < 0.22 {
+            window.request_animation_frame();
+        }
+
+        let entity = cx.entity();
+        let on_bypass = self.on_bypass.clone();
+        let manual_url = model.manual_url();
+        let snooze_on_later = matches!(self.mode, CardMode::Proactive);
+        let acts = CardActs {
+            primary: interact::act({
+                let e = entity.clone();
+                move |_, cx| e.update(cx, |v, cx| v.trigger_primary(cx))
+            }),
+            cancel: interact::act(|_, cx| update_install::cancel(cx)),
+            later: interact::act(move |window, cx| {
+                if snooze_on_later {
+                    crate::update_watch::snooze_current(cx);
+                }
+                window.remove_window();
+            }),
+            bypass: interact::act(move |window, cx| {
+                window.remove_window();
+                if let Some(f) = &on_bypass {
+                    f(cx);
+                }
+            }),
+            manual_download: interact::act(move |_, _| c::open_url(&manual_url)),
+            check_again: interact::act(|_, cx| crate::update_watch::check_background(5, true, false, cx)),
+        };
+
+        let scale = window.scale_factor();
+        let anim = self.anim.clone();
+        let card = interact::build(&anim, reduce, window, cx, || update_card_view(&model, Some(&acts), scale));
+
+        let fit = canvas(|_, _, _| (), move |b, _, window, _| {
+            let want = size(b.size.width, b.size.height);
+            if (window.bounds().size.height - want.height).abs() > px(0.5)
+                || (window.bounds().size.width - want.width).abs() > px(0.5)
+            {
+                window.resize(want);
+            }
+        })
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let hovered = self.hovered.clone();
+        div()
+            .id("update-card-root")
+            .size_full()
+            .on_hover(move |over, _, _| hovered.set(*over))
+            .opacity(alpha)
+            .child(div().relative().top(px(rise)).p(px(CARD_PAD)).child(card).child(fit))
+            .into_any_element()
+    }
+}
+
+pub fn is_card_open() -> bool {
+    CARD_OPEN.with(|o| o.borrow().is_some())
+}
+
+pub fn close_card(cx: &mut App) -> bool {
+    CARD_OPEN.with(|o| o.borrow_mut().take())
+        .is_some_and(|(h, _)| h.update(cx, |_, window, _| window.remove_window()).is_ok())
+}
+
+/// Opens the compact, non-activating clickable Update Card in the screen corner (top-right on macOS,
+/// bottom-right above the taskbar on Windows). Never steals focus and never vanishes on clicks in other apps.
+pub fn open_card(mode: CardMode, on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) -> bool {
+    if is_open() {
+        return false;
+    }
+    if CardModel::from_live(&mode, cx).is_none() {
+        return false;
+    }
+    close_card(cx);
+
+    let ww = CARD_WIDTH + 2.0 * CARD_PAD;
+    let wh = 212.0 + 2.0 * CARD_PAD;
+    let (x, y) = match crate::test_display() {
+        Some((dx, dy)) if crate::textbridge::under_test() => (dx + 1920.0 - ww as f64 - 20.0, dy + 40.0),
+        _ => {
+            let [vx, vy, vw, vh] = crate::primary_work_area(cx);
+            let x = (vx + vw - ww as f64 - 10.0).max(vx + 8.0);
+            #[cfg(windows)]
+            let y = (vy + vh - wh as f64 - 10.0).max(vy + 8.0);
+            #[cfg(not(windows))]
+            let y = (vy + 10.0).min((vy + vh - wh as f64 - 8.0).max(vy + 8.0));
+            (x, y)
+        }
+    };
+
+    let options = crate::notes_live::popup_options(point(px(x as f32), px(y as f32)), size(px(ww), px(wh)));
+    let hovered = Rc::new(Cell::new(false));
+    let hovered_view = hovered.clone();
+    let is_failure = matches!(mode, CardMode::InstallFailed { .. });
+    let opened = cx.open_window(options, move |window, cx| {
+        crate::no_system_shadow(window);
+        cx.new(|cx| {
+            let watch_st = crate::update_watch::state(cx);
+            let install_st = update_install::state(cx);
+            UpdateCardView {
+                mode,
+                anim: Rc::default(),
+                born: Instant::now(),
+                hovered: hovered_view,
+                on_bypass,
+                _watch_policy: cx.observe(&watch_st, |_, _, cx| cx.notify()),
+                _watch_install: cx.observe(&install_st, |_, _, cx| cx.notify()),
+            }
+        })
+    });
+
+    let Ok(handle) = opened else { return false };
+    let id = NEXT_CARD_ID.with(|n| {
+        let next = n.get().wrapping_add(1);
+        n.set(next);
+        next
+    });
+    crate::live::news("update card open");
+    CARD_OPEN.with(|o| *o.borrow_mut() = Some((handle, id)));
+
+    // Gently auto-hide after CARD_HOLD_SECS if ignored (never while hovered, downloading, or under test).
+    if !crate::textbridge::under_test() {
+        let hold_secs = if is_failure { CARD_FAILURE_HOLD_SECS } else { CARD_HOLD_SECS } * crate::parts::slow();
+        cx.spawn(async move |cx| {
+            let mut idle_secs = 0.0f32;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let done = cx.update(|cx| {
+                    let still_mine = CARD_OPEN.with(|o| o.borrow().as_ref().map(|x| x.1)) == Some(id);
+                    if !still_mine {
+                        return true;
+                    }
+                    let phase = update_install::phase(cx);
+                    if hovered.get() || phase.is_user_visible_progress() {
+                        idle_secs = 0.0;
+                        return false;
+                    }
+                    idle_secs += 1.0;
+                    if idle_secs >= hold_secs {
+                        close_card(cx);
+                        return true;
+                    }
+                    false
+                });
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    true
+}
+
+/// Opens the compact Update Card and immediately starts installing the pending target (used when the
+/// user clicks the quiet update strip in the Iris panel so progress and Cancel stay clearly visible).
+pub fn open_card_and_install(cx: &mut App) {
+    let verdict = crate::update_watch::verdict(cx);
+    if let Some(target) = verdict.target().cloned() {
+        let manual = update_policy::release_page_url(&target);
+        if update_install::can_self_update() && !update_install::is_app_translocated() {
+            let local_base = update_feed::local_asset_base();
+            if let Some(url) = update_policy::download_url(&target, update_policy::current_platform(), local_base.as_deref()) {
+                let _ = open_card(CardMode::Proactive, None, cx);
+                update_install::install(target, url, manual, cx);
+                return;
+            }
+        }
+        c::open_url(&manual);
+    } else {
+        let _ = open_card(CardMode::Proactive, None, cx);
+    }
+}
+
+/// Opens the compact Update Card in InstallFailed mode so errors are never swallowed silently.
+pub fn open_failure_card(target: Option<SemVer>, message: String, manual_url: String, cx: &mut App) {
+    let _ = open_card(CardMode::InstallFailed { target, message, manual_url }, None, cx);
+}
+
+/// Actionable non-activating warning card for Quick Fix when a Hard update is active:
+/// - First press shows the clickable Update Card (never stealing focus on accidental Ctrl×2).
+/// - A second Quick Fix press within 5 seconds while the card is open opens the centered GateView
+///   so Quick Fix–only users can also update with a single Return press.
+pub fn open_quick_fix_card(on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) {
+    let now = Instant::now();
+    let recent = LAST_QUICK_FIX_BLOCK.with(|t| {
+        t.get().is_some_and(|prev| now.saturating_duration_since(prev) <= Duration::from_secs(QUICK_FIX_ESCALATE_SECS))
+    });
+    if is_card_open() && recent {
+        LAST_QUICK_FIX_BLOCK.with(|t| t.set(None));
+        close_card(cx);
+        open(on_bypass, cx);
+        return;
+    }
+    LAST_QUICK_FIX_BLOCK.with(|t| t.set(Some(now)));
+    let _ = open_card(CardMode::QuickFixBlocked, on_bypass, cx);
 }

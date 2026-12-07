@@ -95,6 +95,8 @@ pub struct Look<'a> {
     pub pick: Option<&'a dyn Fn(usize) -> crate::interact::Act>,
     /// What a click on the button does (live only).
     pub act: Option<crate::interact::Act>,
+    /// Optional quiet update strip below the footer: `(lead_text, action_label, on_click)`.
+    pub update_strip: Option<(String, String, crate::interact::Act)>,
 }
 
 #[cfg(feature = "tooling")]
@@ -279,6 +281,9 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
             .children(scrollbar(p, selected, &l, scale).map(|bar| at(bar, 16.0 + tw + 3.0, 14.0))))
         .child(div().pl(z(16.0)).child(pen_rule(29, tw, over(hue::I12, 0.3, ink::PAPER), 1.0)))
         .child(footer(p, look))
+        .children(look.update_strip.as_ref().map(|(lead, action, on_click)| {
+            update_strip_row(lead, action, on_click.clone(), pw, tw, scale, &l)
+        }))
         // The paper's tooth over everything on it, sized at paint time to the paper.
         .child(div().absolute().top_0().left_0().size_full().child(grain_canvas(scale, height_moving)));
     // `paperShadow(spread: 16, drop: 18, opacity: 0.24)`: a black sheet pulled in 16 points at
@@ -1177,6 +1182,71 @@ fn footer(p: &Panel, look: &Look) -> Div {
         r = r.child(div().id("action").aria_keyshortcuts(keys).child(b));
     }
     r
+}
+
+/// Calm single-line update prompt beneath the panel footer when a non-blocking update is pending.
+/// Never shifts the writing flow or steals keyboard focus; one click opens the live Update Card.
+fn update_strip_row(
+    lead: &str,
+    action_label: &str,
+    on_click: crate::interact::Act,
+    pw: f32,
+    tw: f32,
+    scale: f32,
+    l: &crate::interact::Live,
+) -> Div {
+    let label_s = action_label.to_string();
+    let ts = caption();
+    let act_w = measured_w(ts, action_label) + 14.0;
+    let act_h = 20.0;
+    let btn = crate::interact::pressable(
+        l,
+        "panel-update-action",
+        act_w,
+        act_h,
+        0.97,
+        Some(on_click),
+        move |hover| {
+            let mut box_ = sized(act_w, act_h);
+            if hover > 0.001 {
+                box_ = box_.child(at(
+                    hand_fill(47, 0.45, act_w, act_h, crate::interact::alpha(col(hue::I3), hover)),
+                    0.0,
+                    0.0,
+                ));
+            }
+            box_.child(at(
+                row()
+                    .w(z(act_w))
+                    .h(z(act_h))
+                    .items_center()
+                    .justify_center()
+                    .child(t(&label_s, ts, ink::PINK_TEXT)),
+                0.0,
+                0.0,
+            ))
+            .into_any_element()
+        },
+    )
+    .role(Role::Button)
+    .aria_label(format!("{lead}. {action_label}"));
+
+    column()
+        .w(z(pw))
+        .child(div().pl(z(16.0)).child(pen_rule(37, tw, over(hue::I12, 0.22, ink::PAPER), 0.9)))
+        .child(
+            row()
+                .id("panel-update-strip")
+                .w(z(pw))
+                .px(z(16.0))
+                .py(z(5.0))
+                .gap(z(8.0))
+                .items_center()
+                .child(sized(15.0, 15.0).child(printed(15.0, 15.0, &crate::icons::Icon::Updates.image_at(15.0, scale))))
+                .child(t(lead, caption(), hue::I10))
+                .child(grow())
+                .child(btn),
+        )
 }
 
 

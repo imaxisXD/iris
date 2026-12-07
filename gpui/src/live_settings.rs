@@ -45,6 +45,13 @@ thread_local! {
     pub static MOMENT: RefCell<Moment> = RefCell::new(Moment::default());
     /// The Settings window, for the control socket.
     static WINDOW: RefCell<Option<WindowHandle<SettingsView>>> = const { RefCell::new(None) };
+    /// Active page when the Settings window is open (cleared in `Drop`).
+    static OPEN_PAGE: Cell<Option<Page>> = const { Cell::new(None) };
+}
+
+/// True when the Settings window is open and showing `page`.
+pub fn is_open_on(page: Page) -> bool {
+    OPEN_PAGE.with(|p| p.get() == Some(page))
 }
 
 impl SettingsView {
@@ -120,6 +127,7 @@ impl SettingsView {
             })
             .detach();
         }
+        OPEN_PAGE.with(|p| p.set(Some(page)));
         SettingsView {
             page,
             values: Values::default(),
@@ -139,6 +147,7 @@ impl SettingsView {
 
 impl Drop for SettingsView {
     fn drop(&mut self) {
+        OPEN_PAGE.with(|p| p.set(None));
         // Ensure global shortcuts are restored and stage router cleared if Settings closes,
         // and stop the About meadow painter thread / release its buffers.
         crate::pages::shortcuts::stop(None);
@@ -236,6 +245,7 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
             auto_check_updates: s.auto_check_updates,
             install_phase: Some(crate::update_install::phase(cx)),
             last_install_error: crate::update_watch::last_install_error(cx),
+            has_pending_update: crate::update_watch::posture(cx).show_settings_dot,
         }
     })
 }
@@ -243,6 +253,7 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let began = Instant::now();
+        OPEN_PAGE.with(|p| p.set(Some(self.page)));
         crate::riso::let_go_of_last_frame(window);
         crate::pages::about::let_go(window);
         // A page turned to starts at rest: nothing on it replays.

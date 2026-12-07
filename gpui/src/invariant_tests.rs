@@ -93,6 +93,9 @@ fn proved12_unsafe_non_bypass_under_active_release_posture() {
                     now_epoch: u64::MAX / 4,
                     last_soft_nudge_epoch: None,
                     last_hard_nudge_epoch: None,
+                    last_nudged_version: None,
+                    snoozed_version: None,
+                    snoozed_until_epoch: None,
                 });
                 assert_eq!(p.gate, GatePolicy::Block { allow_bypass: false, bypass_reason: None });
             }
@@ -160,6 +163,9 @@ fn ce_rs01_decide_posture_enforces_unsafe_even_when_auto_check_disabled() {
         now_epoch: 1_700_000_100,
         last_soft_nudge_epoch: None,
         last_hard_nudge_epoch: None,
+        last_nudged_version: None,
+        snoozed_version: None,
+        snoozed_until_epoch: None,
     });
     assert_eq!(p.gate, GatePolicy::Block { allow_bypass: false, bypass_reason: None });
     assert!(!p.should_stage);

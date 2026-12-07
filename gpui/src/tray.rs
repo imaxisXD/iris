@@ -459,8 +459,9 @@ fn tooltip(cx: &App) -> String {
         Some(crate::brain::Engine::Failed { .. }) => "the model needs a look",
         _ => "resting",
     };
-    if let crate::update_policy::Verdict::Available { .. } = verdict {
-        return format!("Iris: {state} · a new version is out");
+    if matches!(verdict, crate::update_policy::Verdict::Available { .. } | crate::update_policy::Verdict::Recommended { .. }) {
+        let ready = verdict.target().is_some_and(|t| crate::update_install::is_staged_for(t, cx));
+        return format!("Iris: {state} · {}", if ready { "update ready" } else { "a new version is out" });
     }
     format!("Iris: {state}")
 }

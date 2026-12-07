@@ -53,8 +53,24 @@ pub fn state(cx: &mut App) -> Entity<WatchState> {
     }
     let install_st = update_install::state(cx);
     let e = cx.new(|cx| {
-        let sub = cx.observe(&install_st, |v: &mut WatchState, _, cx| {
+        let sub = cx.observe(&install_st, |v: &mut WatchState, inst, cx| {
             v.recompute(cx);
+            // Safety net: if a user-initiated install fails while no update surface is visible
+            // (for example, started from the menu bar slip that later closed), show the actionable
+            // Update Card instead of swallowing the failure silently.
+            if let update_install::InstallPhase::Failed { target, message, manual_url } = inst.read(cx).phase.clone()
+                && !crate::update_gate::is_open()
+                && !crate::update_gate::is_card_open()
+                && !crate::live_slip::is_open()
+                && !crate::live_settings::is_open_on(crate::settings::Page::Updates)
+            {
+                let parsed = update_policy::SemVer::parse(&target);
+                cx.defer(move |cx| {
+                    if !is_fullscreen_or_presenting() && !is_locked_or_asleep() {
+                        crate::update_gate::open_failure_card(parsed, message, manual_url, cx);
+                    }
+                });
+            }
             cx.notify();
         });
         WatchState {
@@ -126,6 +142,9 @@ impl WatchState {
             now_epoch: update_feed::now_epoch(),
             last_soft_nudge_epoch: local.last_soft_nudge_epoch,
             last_hard_nudge_epoch: local.last_hard_nudge_epoch,
+            last_nudged_version: local.last_nudged_version.as_deref(),
+            snoozed_version: local.snoozed_version.as_deref(),
+            snoozed_until_epoch: local.snoozed_until_epoch,
         });
     }
 }
@@ -168,13 +187,19 @@ pub fn init(cx: &mut App) -> StartupReport {
     });
     sync_flower_visibility(cx);
 
-    // Surface any post-relaunch install failure once so the user isn't silently stuck on the old copy.
+    // Surface any post-relaunch install failure once as an actionable Update Card so the user isn't
+    // silently stuck on the old copy (and isn't relying on a 1-click-vanishing hint).
     if let Some(msg) = report.failed_message.clone() {
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let _ = cx.update(|cx| {
-                if !is_fullscreen_or_presenting() {
-                    crate::live_hint::show(vec![], Some("couldn't update".into()), Some(msg), cx);
+                if !is_fullscreen_or_presenting() && !is_locked_or_asleep() {
+                    let target = verdict(cx).target().cloned();
+                    let manual = target
+                        .as_ref()
+                        .map(update_policy::release_page_url)
+                        .unwrap_or_else(|| crate::updater::RELEASES.into());
+                    crate::update_gate::open_failure_card(target, msg, manual, cx);
                 }
             });
         })
@@ -277,12 +302,12 @@ fn maybe_check_if_due(allow_immediate_boot: bool, cx: &mut App) {
     if delay == 0 || launch_or_wake_due {
         check_background(15, false, true, cx);
     } else if allow_immediate_boot {
-        // Recent check (< 5 min): keep cached posture active and still deliver the once-daily
-        // ambient hard-update nudge if it hasn't been shown yet.
+        // Recent check (< 5 min): keep cached posture active and still deliver any due update card
+        // (soft, recommended, or hard) if it hasn't been shown yet for this version.
         recompute_now(cx);
         maybe_start_staging(cx);
-        if posture(cx).ambient == Ambient::HardNudge {
-            show_ambient_nudge(true, cx);
+        if let Some(hard) = ambient_is_due(posture(cx).ambient) {
+            show_ambient_nudge(hard, cx);
         }
     }
 }
@@ -354,9 +379,17 @@ pub fn apply_outcome(outcome: CheckOutcome, allow_ambient_hint: bool, cx: &mut A
 
     if allow_ambient_hint {
         let p = posture(cx);
-        if p.ambient == Ambient::HardNudge {
-            show_ambient_nudge(true, cx);
+        if let Some(hard) = ambient_is_due(p.ambient) {
+            show_ambient_nudge(hard, cx);
         }
+    }
+}
+
+fn ambient_is_due(ambient: Ambient) -> Option<bool> {
+    match ambient {
+        Ambient::SoftNudge | Ambient::RecommendedNudge => Some(false),
+        Ambient::HardNudge => Some(true),
+        Ambient::Quiet | Ambient::Passive => None,
     }
 }
 
@@ -395,6 +428,7 @@ pub fn on_auto_check_toggled(enabled: bool, cx: &mut App) {
             update_install::cancel(cx);
         }
         crate::update_gate::close(cx);
+        crate::update_gate::close_card(cx);
     }
     recompute_now(cx);
     if enabled && update_feed::is_release_build() {
@@ -406,14 +440,11 @@ pub fn on_auto_check_toggled(enabled: bool, cx: &mut App) {
 /// (even with hidden menu bar flower or Windows tray overflow). Shows at most 1 gentle soft note
 /// per 7 days (or 1 hard hint per day), after the undo toast clears, never in fullscreen.
 pub fn on_replace_finished(cx: &mut App) {
-    let p = posture(cx);
-    let hard = match p.ambient {
-        Ambient::SoftNudge => false,
-        Ambient::HardNudge => true,
-        _ => return,
+    let Some(hard) = ambient_is_due(posture(cx).ambient) else {
+        return;
     };
     cx.spawn(async move |cx| {
-        // Let the 2.4 s undo toast fade cleanly before showing an ambient update note.
+        // Let the 2.4 s undo toast fade cleanly before showing an update card.
         cx.background_executor().timer(Duration::from_secs_f32(3.2 * crate::parts::slow())).await;
         let _ = cx.update(|cx| {
             // Skip if the user opened the panel or entered fullscreen meanwhile.
@@ -469,30 +500,23 @@ fn maybe_start_staging(cx: &mut App) {
 }
 
 fn show_ambient_nudge(hard: bool, cx: &mut App) {
-    // Nobody would see it: keep today's notice for the next wake or Replace.
-    if is_fullscreen_or_presenting() || is_locked_or_asleep() {
+    // Nobody would see it (or a gate/card is already up): keep today's notice for the next wake or Replace.
+    if is_fullscreen_or_presenting() || is_locked_or_asleep() || crate::update_gate::is_open() || crate::update_gate::is_card_open() {
         return;
     }
     let v = verdict(cx);
-    let (lead, detail) = match &v {
-        Verdict::Available { .. } => (
-            "a new iris is out".into(),
-            crate::words::w("Open the menu bar flower to update when you have a minute.").to_string(),
-        ),
-        Verdict::Required { .. } | Verdict::Unsafe { .. } => (
-            "update needed".into(),
-            crate::words::w("A new Iris fixes an issue. Open the menu bar flower to update.").to_string(),
-        ),
-        Verdict::Recalled { .. } => (
-            "update needed".into(),
-            "This copy of Iris has a known issue. A fix is on the way.".into(),
-        ),
-        _ => return,
-    };
+    if v.target().is_none() && !v.is_hard() {
+        return;
+    }
 
-    // Record cooldown timestamp in machine-local state before showing.
+    if !crate::update_gate::open_card(crate::update_gate::CardMode::Proactive, None, cx) {
+        return;
+    }
+
+    // Record version-scoped nudge timestamp only after the card actually opened.
     let mut local = LocalUpdateState::load();
     let now = update_feed::now_epoch();
+    local.last_nudged_version = v.target().map(ToString::to_string);
     if hard {
         local.last_hard_nudge_epoch = Some(now);
     } else {
@@ -500,8 +524,33 @@ fn show_ambient_nudge(hard: bool, cx: &mut App) {
     }
     let _ = local.save();
     recompute_now(cx);
+}
 
-    crate::live_hint::show(vec![], Some(lead), Some(detail), cx);
+/// Records an explicit "Later" snooze for the currently pending version so the Update Card stays
+/// quiet until the snooze expires (or a newer version ships).
+pub fn snooze_current(cx: &mut App) {
+    let v = verdict(cx);
+    let now = update_feed::now_epoch();
+    let duration = match &v {
+        Verdict::Available { .. } => update_policy::SOFT_NUDGE_COOLDOWN_SECS,
+        Verdict::Recommended { .. } => update_policy::RECOMMENDED_SNOOZE_SECS,
+        Verdict::Required { .. } | Verdict::Unsafe { .. } | Verdict::Recalled { .. } => update_policy::HARD_NUDGE_COOLDOWN_SECS,
+        _ => return,
+    };
+    let mut local = LocalUpdateState::load();
+    let ver_str = v.target().map(ToString::to_string);
+    local.last_nudged_version = ver_str.clone();
+    if v.is_hard() {
+        local.last_hard_nudge_epoch = Some(now);
+    } else {
+        local.last_soft_nudge_epoch = Some(now);
+    }
+    if let Some(vs) = ver_str {
+        local.snoozed_version = Some(vs);
+        local.snoozed_until_epoch = Some(now.saturating_add(duration));
+    }
+    let _ = local.save();
+    recompute_now(cx);
 }
 
 /// Ensures the macOS menu bar flower temporarily reappears during a Hard update even if

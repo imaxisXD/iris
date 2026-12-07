@@ -70,12 +70,14 @@ pub fn quick_fix(target: Option<i32>, cx: &mut App) {
     if !crate::live_setup::can_check(cx) {
         return crate::live_setup::show(cx);
     }
-    // Quick Fix's default trigger (tap Control twice) can fire accidentally: show a concise paper
-    // note by the text rather than popping a larger gate sheet.
+    // Quick Fix's default trigger (tap Control twice) can fire accidentally: show a compact,
+    // non-activating clickable Update Card first (never stealing focus), and escalate to the full
+    // centered GateView if Quick Fix is pressed again within 5 seconds.
     if matches!(crate::update_watch::gate_policy(cx), crate::update_policy::GatePolicy::Block { .. }) {
         crate::update_watch::pre_gate_recheck(cx, move |_verdict, posture, cx| {
             if matches!(posture.gate, crate::update_policy::GatePolicy::Block { .. }) {
-                crate::update_gate::show_quick_fix_notice(cx);
+                let bypass = std::rc::Rc::new(move |cx: &mut App| quick_fix_unchecked(target, cx));
+                crate::update_gate::open_quick_fix_card(Some(bypass), cx);
             } else {
                 quick_fix_unchecked(target, cx);
             }

@@ -380,14 +380,14 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
             let arg = words.next().unwrap_or("");
             if crate::live_settings::bench_command(arg, cx) { "ok".into() } else { format!("error: bench {arg}") }
         }
-        // `update-policy soft|required|unsafe|recalled|up-to-date|clear` (test display only).
+        // `update-policy soft|recommended|required|unsafe|recalled|up-to-date|clear` (test display only).
         Some("update-policy") => {
             let arg = words.next().unwrap_or("");
             if crate::update_watch::set_test_policy(arg, cx) {
                 cx.refresh_windows();
                 "ok".into()
             } else {
-                "error: update-policy soft|required|unsafe|recalled|up-to-date|clear".into()
+                "error: update-policy soft|recommended|required|unsafe|recalled|up-to-date|clear".into()
             }
         }
         Some("update-offline") => {
@@ -403,13 +403,21 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
             crate::update_gate::show(None, cx);
             "ok".into()
         }
+        Some("update-card") => {
+            if crate::update_gate::is_card_open() {
+                crate::update_gate::close_card(cx);
+            } else {
+                let _ = crate::update_gate::open_card(crate::update_gate::CardMode::Proactive, None, cx);
+            }
+            "ok".into()
+        }
         Some("update-state") => {
             let v = crate::update_watch::verdict(cx);
             let p = crate::update_watch::posture(cx);
             let ip = crate::update_install::phase(cx);
             format!(
-                "verdict={v:?} gate={:?} ambient={:?} slip={:?} header={:?} install={ip:?} gate_open={}",
-                p.gate, p.ambient, p.slip_command, p.slip_header_line, crate::update_gate::is_open()
+                "verdict={v:?} gate={:?} ambient={:?} slip={:?} header={:?} panel={:?} install={ip:?} gate_open={} card_open={}",
+                p.gate, p.ambient, p.slip_command, p.slip_header_line, p.panel_strip, crate::update_gate::is_open(), crate::update_gate::is_card_open()
             )
         }
         Some("state") => with_settings(|s| serde_json::to_string(s).unwrap_or_default()),
