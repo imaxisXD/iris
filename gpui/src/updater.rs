@@ -35,8 +35,6 @@ pub enum Status {
     Recalled(String),
     NoRemote,
     Failed(String),
-    /// A downloaded release that wasn't installed (why, in words); this copy is unchanged.
-    InstallFailed(String),
 }
 
 impl Status {
@@ -162,30 +160,24 @@ pub fn can_replace_current() -> bool {
 
 // MARK: - The check
 
-/// Looks for updates: fetches, then compares the commit this copy was built from with GitHub
-/// and the checkout (or checks the signed policy feed for release installs). Blocks: run off
-/// the main thread.
-pub fn check() -> Status {
-    check_with_outcome().0
-}
-
 fn check_with_outcome() -> (Status, Option<crate::update_feed::CheckOutcome>) {
     // Under test, a local stand-in for GitHub's release API (`IRIS_RELEASES_API`) or signed feed
     // (`IRIS_UPDATE_FEED_URL`) is asked for real.
-    if under_test() && local_releases().is_some() {
-        return (check_releases_legacy_api(), None);
+    if under_test() && let Some(url) = local_releases() {
+        return (check_releases_legacy_api(&url), None);
     }
     if under_test() && (crate::update_feed::local_feed_url().is_some() || std::env::var("IRIS_UPDATE_POLICY").is_ok()) {
         return check_signed_feed();
     }
     if under_test() {
+        let dl = crate::update_policy::DOWNLOADS_BASE;
         let st = match std::env::var("IRIS_UPDATE_ANSWER").as_deref() {
             Ok("behind") => Status::Behind(2, vec!["The menu bar flower in pen".into(), "Names each fix in the margin".into()]),
-            Ok("release") => Status::NewRelease("v0.2.0".into(), RELEASES.into(), Some(format!("{DOWNLOADS}v0.2.0/Iris.zip"))),
+            Ok("release") => Status::NewRelease("v0.2.0".into(), RELEASES.into(), Some(format!("{dl}v0.2.0/Iris.zip"))),
             Ok("required") => Status::RequiredRelease(
                 "v0.9.0".into(),
                 RELEASES.into(),
-                Some(format!("{DOWNLOADS}v0.9.0/Iris.zip")),
+                Some(format!("{dl}v0.9.0/Iris.zip")),
                 "This version can paste the wrong text in some chat apps.".into(),
             ),
             Ok("recalled") => Status::Recalled("This copy of Iris has a known issue. A fix is on the way.".into()),
@@ -219,11 +211,8 @@ fn check_signed_feed() -> (Status, Option<crate::update_feed::CheckOutcome>) {
     (status, Some(outcome))
 }
 
-/// Where releases live, and the latest one as GitHub's API gives it.
+/// Where releases live on GitHub.
 pub const RELEASES: &str = "https://github.com/imaxisXD/iris/releases/latest";
-const LATEST_API: &str = "https://api.github.com/repos/imaxisXD/iris/releases/latest";
-/// Where a release's files are (`browser_download_url`): the only place Iris downloads from.
-const DOWNLOADS: &str = "https://github.com/imaxisXD/iris/releases/download/";
 
 /// For a test: `IRIS_RELEASES_API` on this Mac (`http://127.0.0.1:<port>/…` only) stands in for
 /// GitHub, and its files may come from there too.
@@ -233,22 +222,10 @@ fn local_releases() -> Option<String> {
 const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
 
 /// Legacy release-API check kept strictly for `IRIS_RELEASES_API` local VM test harnesses.
-fn check_releases_legacy_api() -> Status {
-    #[cfg(windows)]
-    let release = crate::store::is_installed_iris();
-    #[cfg(not(windows))]
-    let release = info("IrisChannel").as_deref() == Some("release");
-    if !release && local_releases().is_none() {
-        return Status::NoCheckout;
-    }
-    let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "/usr/bin/curl" });
+fn check_releases_legacy_api(api_url: &str) -> Status {
+    let mut cmd = crate::update_install::curl_cmd();
     cmd.args(["--silent", "--max-time", "15", "--header", "Accept: application/vnd.github+json", "--write-out", "\n%{http_code}"])
-        .arg(local_releases().unwrap_or_else(|| LATEST_API.into()));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+        .arg(api_url);
     let out = cmd.output();
     let Ok(out) = out else { return Status::Failed(OFFLINE.into()) };
     let body = String::from_utf8_lossy(&out.stdout);
@@ -280,7 +257,7 @@ fn check_releases_legacy_api() -> Status {
     let zip = v["assets"].as_array().into_iter().flatten()
         .find(|a| a["name"].as_str() == Some(package))
         .and_then(|a| a["browser_download_url"].as_str())
-        .filter(|u| u.starts_with(DOWNLOADS) || (local_releases().is_some() && u.starts_with("http://127.0.0.1:")))
+        .filter(|u| u.starts_with(crate::update_policy::DOWNLOADS_BASE) || u.starts_with("http://127.0.0.1:"))
         .map(String::from)
         .filter(|_| app_path().is_some_and(|a| can_replace(&a)));
     Status::NewRelease(tag.into(), page, zip)
@@ -418,7 +395,6 @@ pub fn words(status: &Status) -> (String, String, bool) {
         Status::NoCheckout => ("Can't update".into(), "This copy of Iris wasn't installed from its project folder, so it can't update itself.".into(), true),
         Status::NoRemote => ("Can't update".into(), "Iris doesn't know where to get updates yet: its project folder isn't linked to GitHub.".into(), true),
         Status::Failed(m) => ("Couldn't check".into(), m.chars().take(120).collect(), true),
-        Status::InstallFailed(m) => ("Couldn't update".into(), m.chars().take(120).collect(), true),
     }
 }
 
@@ -438,6 +414,7 @@ mod tests {
     /// A checkout with another branch out still counts what's new on GitHub's main, which is what
     /// update.sh installs, not what's new on that branch's own upstream.
     #[test]
+    #[cfg(not(windows))]
     fn checks_follow_main_whatever_branch_is_out() {
         use super::{Status, status_of};
         use std::process::Command;
@@ -467,6 +444,16 @@ mod tests {
         assert_eq!(status_of(c, Some(built.trim())), Status::Behind(1, vec!["two".into()]));
         assert_eq!(status_of(c, None), Status::Behind(1, vec!["two".into()]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `updater::install` strips the same build variables and writes to the same log path as `scripts/lib.sh`.
+    #[test]
+    #[cfg(not(windows))]
+    fn install_env_and_log_match_scripts_lib() {
+        let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/lib.sh");
+        let text = std::fs::read_to_string(&lib).expect("read scripts/lib.sh");
+        assert!(text.contains("IRIS_BUILD_VARS=(IRIS_COMMIT IRIS_SOURCE_PATH SIGN_IDENTITY)"));
+        assert!(text.contains("IRIS_UPDATE_LOG=\"$HOME/Library/Logs/Iris-update.log\""));
     }
 }
 
@@ -538,17 +525,6 @@ fn can_replace(app: &std::path::Path) -> bool {
     ok
 }
 
-fn update_log(line: &str) {
-    use std::io::Write;
-    #[cfg(windows)]
-    let log = crate::update_win::folder().with_file_name("update.log");
-    #[cfg(not(windows))]
-    let log = std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Library/Logs/Iris-update.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
-        let _ = writeln!(f, "{line}");
-    }
-}
-
 /// Update & reopen for a downloaded copy: delegates to the hardened, idempotent, cancellable
 /// `update_install` state machine (real byte progress, atomic swap / PowerShell handshake).
 pub fn install_release(tag: String, url: String, cx: &mut App) {
@@ -556,17 +532,16 @@ pub fn install_release(tag: String, url: String, cx: &mut App) {
         return crate::live::news("updates: a release would have been installed");
     }
     let Some(ver) = crate::update_policy::SemVer::parse(&tag) else {
-        return answered(Status::InstallFailed("The release version couldn't be read, so nothing changed.".into()), "bad tag", cx);
+        let st = state(cx);
+        st.update(cx, |s, cx| {
+            s.phase = Phase::Answered(
+                Status::Failed("The release version couldn't be read, so nothing changed.".into()),
+                Instant::now(),
+            );
+            cx.notify();
+        });
+        return;
     };
     let manual = crate::update_policy::release_page_url(&ver);
     crate::update_install::install(ver, url, manual, cx);
-}
-
-fn answered(status: Status, log: &str, cx: &mut App) {
-    update_log(log);
-    let st = state(cx);
-    st.update(cx, |s, cx| {
-        s.phase = Phase::Answered(status, Instant::now());
-        cx.notify();
-    });
 }

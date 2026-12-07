@@ -1,7 +1,9 @@
 # Iris for Windows (beta): what can only be measured on Windows, before there is a Windows app.
-#  - core-tests: the brain's rules (IrisCore) and their tests, built by Swift on Windows.
+#  - core-tests: the brain's rules (IrisCore) and their tests, built by Swift on Windows; then
+#    the brain itself, with llama.cpp inside it (scripts/llama/PIN), started and self-tested.
 #  - llama-cpu: llama.cpp's prebuilt Windows server replaying the brain's own requests on the
-#    runner's CPU: time against Iris's time limits, and memory.
+#    runner's CPU: time against Iris's time limits, and memory. The older way (a server beside
+#    the brain), kept to compare against.
 # Runs on pushes to the windows-beta branch that touch these parts (llama-cpu only when the
 # commit message says [llama-cpu]), or by hand.
 name: windows-beta
@@ -17,6 +19,8 @@ on:
       - "gpui/Cargo.toml"
       - "gpui/brain/Sources/IrisBrain/**"
       - "Sources/IrisLlama/**"
+      - "Sources/CIrisLlama/**"
+      - "scripts/llama/**"
       - ".github/workflows/windows-beta.yml"
   workflow_dispatch:
     inputs:
@@ -36,6 +40,8 @@ concurrency:
   group: windows-beta-${{ github.ref }}
   cancel-in-progress: true
 
+# llama.cpp's pin, as scripts/llama/PIN has it (core-tests checks they agree). The brain's own
+# build reads PIN (fetch-llama.ps1); these are for llama-cpu, which downloads the whole zip.
 env:
   LLAMA_TAG: b12110
   LLAMA_ZIP: llama-b12110-bin-win-cpu-x64.zip
@@ -64,12 +70,6 @@ jobs:
           Get-ChildItem Tests\IrisCoreTests\*.swift |
             Where-Object { Select-String -Path $_ -Pattern '^(@testable )?import (IrisSpelling|IrisEngine)' -Quiet } |
             ForEach-Object { "left out: $($_.Name)"; Remove-Item $_ }
-          # CoreGraphics is the Mac's; elsewhere Foundation has CGFloat, CGRect and CGPoint.
-          Get-ChildItem -Recurse Sources\IrisCore\*.swift, Tests\IrisCoreTests\*.swift | ForEach-Object {
-            $t = Get-Content -Raw $_
-            $u = $t -replace '(?m)^import CoreGraphics\r?$', "#if canImport(CoreGraphics)`nimport CoreGraphics`n#else`nimport Foundation`n#endif"
-            if ($u -ne $t) { Set-Content -NoNewline -Encoding utf8NoBOM $_ $u }
-          }
           @(
             '// swift-tools-version: 6.2',
             'import PackageDescription',
@@ -87,50 +87,99 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           swift test --skip-build 2>&1 | Tee-Object "$env:RUNNER_TEMP\swift-test.txt"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      # What the Windows model helper needs from Foundation on Windows: streaming, a large
-      # download with progress, child processes, memory, free disk space.
-      - name: Swift on Windows, for the model helper
+      # This file's llama.cpp pin (env, for llama-cpu) is the one in scripts/llama/PIN.
+      - name: The llama.cpp pin
         if: always()
         shell: pwsh
-        working-directory: gpui/windows/ci/swift-probe
         run: |
-          swift run -c release 2>&1 | Tee-Object "$env:RUNNER_TEMP\swift-probe.txt"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      # The brain for Windows: the rules and llama.cpp's engine, no MLX. It must start and
-      # answer hello with Windows' three offered models (no model file needed for that).
+          $pin = @{}
+          foreach ($line in Get-Content scripts/llama/PIN) {
+            if ($line -match '^([A-Za-z0-9_]+)=(.*)$') { $pin[$Matches[1]] = $Matches[2].Trim() }
+          }
+          $want = @{ LLAMA_TAG = $pin.LLAMA_TAG; LLAMA_ZIP = $pin.WIN_CPU_X64_ZIP; LLAMA_SHA256 = $pin.WIN_CPU_X64_SHA256 }
+          foreach ($k in $want.Keys) {
+            $have = [Environment]::GetEnvironmentVariable($k)
+            if (-not $want[$k] -or $have -ne $want[$k]) { throw "$k is '$have' here and '$($want[$k])' in scripts/llama/PIN" }
+          }
+          "llama.cpp $($pin.LLAMA_TAG): this workflow and scripts/llama/PIN agree"
+      # The brain for Windows: the rules and llama.cpp inside it (its DLLs loaded only when a
+      # model is first needed), no MLX. Proved here in two steps:
+      #  1. with none of llama.cpp's DLLs anywhere near it, it still starts and answers hello with
+      #     Windows' three offered models (no model file needed for that);
+      #  2. with the 18 DLLs beside it, as on a PC, its self-test loads llama.cpp and a CPU
+      #     variant: the one this runner's CPU picks, then the plainest (x64) and AVX2 (haswell).
       - name: Build the Windows brain
         if: always()
         shell: pwsh
         run: |
-          git checkout -- Package.swift Sources/IrisCore
-          pwsh gpui/windows/build-brain.ps1
+          git checkout -- Package.swift
+          $sdk = "$env:RUNNER_TEMP\llama-sdk"
+          pwsh gpui/windows/fetch-llama.ps1 -Out $sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh gpui/windows/build-brain.ps1 -LlamaDir $sdk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bin = swift build -c release --show-bin-path
+
+          # 1. No llama.cpp beside the brain, and none of the three DLLs it links (llama, ggml,
+          # ggml-base) anywhere Windows would find them, and it answers hello all the same.
+          $llamaDlls = @(Get-ChildItem "$sdk\bin\*.dll" | Select-Object -ExpandProperty Name)
+          if ($llamaDlls.Count -ne 18) { throw "$sdk\bin has $($llamaDlls.Count) DLLs, expected 18" }
+          $near = @($llamaDlls | Where-Object { Test-Path -LiteralPath (Join-Path $bin $_) })
+          if ($near.Count -gt 0) { throw "llama.cpp DLLs are already beside the brain, so this proves nothing: $($near -join ', ')" }
+          $onPath = @('llama.dll', 'ggml.dll', 'ggml-base.dll' | Where-Object { Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue })
+          if ($onPath.Count -gt 0) { throw "the DLLs the brain links are on PATH, so this proves nothing: $($onPath -join ', ')" }
           $hello = '{"op":"hello"}' | & "$bin\iris-brain.exe" 2>&1 | Out-String
           $hello
-          if ($hello -notmatch '"event":"hello"' -or $hello -notmatch '"fast"' -or $hello -notmatch '"tiny"') { throw "the brain didn't answer hello" }
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\brain" | Out-Null
-          Copy-Item "$bin\iris-brain.exe" "$env:RUNNER_TEMP\brain\"
-          Get-ChildItem "$bin\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$env:RUNNER_TEMP\brain\"
-          # Swift's runtime (Foundation, concurrency, ICU): a PC without Swift needs these beside the brain.
+          if ($hello -notmatch '"event":"hello"' -or $hello -notmatch '"fast"' -or $hello -notmatch '"tiny"') { throw "the brain didn't answer hello without llama.cpp's DLLs beside it" }
+
+          # The helper as a PC gets it, in one folder: the brain, Swift's runtime (Foundation,
+          # concurrency, ICU), Microsoft's C++ runtime (a fresh PC has none; from Visual Studio's
+          # redistributable folder) and llama.cpp's 18 DLLs with their licences. No llama\
+          # folder, no llama-server.exe, and not Microsoft's OpenMP: llama.cpp brings libomp.dll.
+          $brain = "$env:RUNNER_TEMP\brain"
+          New-Item -ItemType Directory -Force $brain | Out-Null
+          Copy-Item "$bin\iris-brain.exe" $brain
+          Get-ChildItem "$bin\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $brain
           $rt = Split-Path (Get-Command swiftCore.dll).Source
           "Swift runtime: $rt"
-          Get-ChildItem "$rt\*.dll" | Copy-Item -Destination "$env:RUNNER_TEMP\brain\"
-          "{0:N0} MB with the runtime" -f ((Get-ChildItem "$env:RUNNER_TEMP\brain" | Measure-Object Length -Sum).Sum / 1MB)
-          # llama.cpp's server beside it (hash-checked), with Microsoft's C++ runtime: a fresh PC
-          # has none, and llama-server won't start without it (measured in a Windows 11 VM; the
-          # DLLs beside it are enough, nothing installed). From Visual Studio's redistributable folder.
-          $zip = "$env:RUNNER_TEMP\$env:LLAMA_ZIP"
-          Invoke-WebRequest "https://github.com/ggml-org/llama.cpp/releases/download/$env:LLAMA_TAG/$env:LLAMA_ZIP" -OutFile $zip
-          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower() -ne $env:LLAMA_SHA256) { throw "llama.cpp zip hash" }
-          Expand-Archive $zip "$env:RUNNER_TEMP\brain\llama"
+          Get-ChildItem "$rt\*.dll" | Copy-Item -Destination $brain
+          "{0:N1} MB with Swift's runtime" -f ((Get-ChildItem $brain | Measure-Object Length -Sum).Sum / 1MB)
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
-          $omp = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.OpenMP" -Directory | Sort-Object FullName | Select-Object -Last 1
           "C++ runtime: $($crt.FullName)"
-          Copy-Item "$($crt.FullName)\*.dll" "$env:RUNNER_TEMP\brain\llama\"
-          if ($omp) { Copy-Item "$($omp.FullName)\*.dll" "$env:RUNNER_TEMP\brain\llama\" }
-          "{0:N0} MB with llama.cpp and the C++ runtime" -f ((Get-ChildItem -Recurse "$env:RUNNER_TEMP\brain" | Measure-Object Length -Sum).Sum / 1MB)
+          Copy-Item "$($crt.FullName)\*.dll" $brain
+          Copy-Item "$sdk\bin\*.dll" $brain -Force
+          Copy-Item "$sdk\bin\LICENSE" "$brain\LICENSE-llama.cpp.txt"
+          if (Test-Path "$sdk\bin\LICENSE-LLVM-OpenMP") { Copy-Item "$sdk\bin\LICENSE-LLVM-OpenMP" "$brain\LICENSE-LLVM-OpenMP.txt" }
+          if ((Test-Path "$brain\llama") -or (Get-ChildItem $brain -Recurse -Filter llama-server.exe) -or (Get-ChildItem $brain -Recurse -Filter "vcomp140*.dll")) {
+            throw "the helper's folder has a llama\ folder, llama-server.exe or vcomp140"
+          }
+
+          # 2. llama.cpp inside the brain: its self-test (the answer's backend is "<variant>:
+          # <CPU features>"), on the CPU variant this runner picks, then forced to the plainest
+          # one and to AVX2, each a brain of its own.
+          foreach ($variant in '', 'x64', 'haswell') {
+            $ask = if ($variant) { '{"op":"selftest","forceVariant":"' + $variant + '"}' } else { '{"op":"selftest"}' }
+            "> $ask"
+            $said = $ask | & "$brain\iris-brain.exe" 2>&1 | Out-String
+            $said
+            $answer = $said -split "`r?`n" | Where-Object { $_ -match '^\s*\{.*"event"\s*:\s*"selftest"' } | Select-Object -Last 1
+            if (-not $answer) { throw "the brain didn't answer $ask" }
+            $r = $answer | ConvertFrom-Json
+            if ($r.ok -ne $true) { throw "the brain's self-test failed for $ask`: $($r.error)" }
+            if ($r.hasLlama -ne $true -or -not $r.backend) { throw "the self-test passed without llama.cpp ($ask): $answer" }
+            if ($variant -and $r.backend -notmatch "^(ggml-cpu-)?$variant(\.dll)?\s*:") { throw "asked for the $variant variant, got '$($r.backend)'" }
+            "  backend: $($r.backend)"
+          }
+
+          # 3. IrisLlamaTests against the real Windows llama.cpp DLLs (C ABI, worker, cancel,
+          # snapshot store, and real backend init / variant loader).
+          $env:IRIS_LLAMA_DIR = $brain
+          swift test --filter IrisLlamaTests 2>&1 | Tee-Object "$env:RUNNER_TEMP\iris-llama-test.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:IRIS_LLAMA_DIR -ErrorAction SilentlyContinue
+
+          "{0:N1} MB: the whole helper (the brain, Swift's and the C++ runtime, llama.cpp)" -f ((Get-ChildItem -Recurse -File $brain | Measure-Object Length -Sum).Sum / 1MB)
       - if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -149,7 +198,7 @@ jobs:
           name: core-tests
           path: |
             ${{ runner.temp }}/swift-test.txt
-            ${{ runner.temp }}/swift-probe.txt
+            ${{ runner.temp }}/iris-llama-test.txt
           if-no-files-found: ignore
 
   llama-cpu:
@@ -213,7 +262,7 @@ jobs:
           if-no-files-found: ignore
 
   # The Windows app and its installer: iris.exe built here (GPUI's shaders compiled by Windows'
-  # own fxc), the brain and its helper beside it, packed by Inno Setup. An artifact only: no
+  # own fxc), the brain and what it needs beside it in one folder, packed by Inno Setup. An artifact only: no
   # secrets, nothing published. Long and billed at Windows rates, so only when a commit's
   # message carries the windows-app tag in square brackets, or by hand.
   windows-app:
@@ -254,15 +303,32 @@ jobs:
         run: |
           cargo build --release --no-default-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # llama.cpp at scripts/llama/PIN: the 18 DLLs the brain loads, and what it links against.
+      - name: llama.cpp
+        shell: pwsh
+        run: |
+          pwsh gpui/windows/fetch-llama.ps1 -Out "$env:RUNNER_TEMP\llama-sdk"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: The brain
         shell: pwsh
         run: |
-          pwsh gpui/windows/build-brain.ps1
+          pwsh gpui/windows/build-brain.ps1 -LlamaDir "$env:RUNNER_TEMP\llama-sdk"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "BRAIN_BIN=$(swift build -c release --show-bin-path)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      # One flat folder: no llama\ folder and no llama-server.exe may reach the installer.
       - name: The bundle
         shell: pwsh
-        run: pwsh gpui/windows/bundle.ps1 -Iris gpui\target\release\iris.exe -BrainBin $env:BRAIN_BIN -Out "$env:RUNNER_TEMP\bundle"
+        run: |
+          pwsh gpui/windows/bundle.ps1 -Iris gpui\target\release\iris.exe -BrainBin $env:BRAIN_BIN -Out "$env:RUNNER_TEMP\bundle" -LlamaDir "$env:RUNNER_TEMP\llama-sdk"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = "$env:RUNNER_TEMP\bundle"
+          if (Test-Path -LiteralPath "$bundle\llama") { throw "$bundle\llama exists: the bundle must be one flat folder" }
+          $servers = @(Get-ChildItem -LiteralPath $bundle -Recurse -File -Filter llama-server.exe)
+          if ($servers.Count -gt 0) { throw "llama-server.exe is in the bundle: $($servers.FullName -join ', ')" }
+          foreach ($need in 'iris.exe', 'iris-brain.exe', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'libomp.dll', 'LICENSE-llama.cpp.txt') {
+            if (-not (Test-Path -LiteralPath "$bundle\$need" -PathType Leaf)) { throw "the bundle has no $need" }
+          }
+          "the bundle is flat: no llama\ folder, no llama-server.exe"
       - name: The installer
         shell: pwsh
         run: |

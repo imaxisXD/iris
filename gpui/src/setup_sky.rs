@@ -78,11 +78,6 @@ fn record_bake(label: &str) {
     }
 }
 
-#[allow(dead_code)]
-pub fn cache_bake_count() -> u64 {
-    CACHE_MISSES.load(Ordering::Relaxed)
-}
-
 /// Decoded RGBA sprite grid at native 1-dot-per-pixel resolution.
 struct RawSprite {
     w: u32,
@@ -325,26 +320,71 @@ fn sky_body_img(w_bucket: f32, scale: f32) -> Img {
     })
 }
 
+/// Builds a clip mask whose bottom edge follows `y = y_base + plate_wob(fx)`.
+fn plate_wob_mask(plate: &Plate, w_bucket: f32, y_base: f32) -> tiny_skia::Mask {
+    let mut pb = PathBuilder::new();
+    pb.move_to(0.0, 0.0);
+    pb.line_to(w_bucket, 0.0);
+    pb.line_to(w_bucket, y_base);
+    let steps = ((w_bucket / 28.0).ceil() as usize).max(12);
+    for i in (0..=steps).rev() {
+        let fx = i as f32 / steps as f32;
+        pb.line_to(w_bucket * fx, y_base + plate_wob(fx));
+    }
+    pb.close();
+    let mut mask = plate.mask();
+    if let Some(p) = pb.finish() {
+        mask.fill_path(&p, FillRule::Winding, true, plate.transform());
+    }
+    mask
+}
+
 /// 10pt bottom organic contour lip for P0 sky (`y = 0..10`, wobbled edge at `y = 6 + wob(fx)`).
 fn sky_contour_lip_img(w_bucket: f32, scale: f32) -> Img {
     let plate = Plate { w: w_bucket, h: 10.0, scale };
     riso::cached(format!("meadow-sky-lip-v2-{}", w_bucket as i32), &plate, || {
         record_bake("sky-lip");
-        let mut pb = PathBuilder::new();
-        pb.move_to(0.0, 0.0);
-        pb.line_to(w_bucket, 0.0);
-        pb.line_to(w_bucket, 6.0);
-        let steps = ((w_bucket / 28.0).ceil() as usize).max(12);
-        for i in (0..=steps).rev() {
-            let fx = i as f32 / steps as f32;
-            pb.line_to(w_bucket * fx, 6.0 + plate_wob(fx));
-        }
-        pb.close();
-        let mut mask = plate.mask();
-        if let Some(p) = pb.finish() {
-            mask.fill_path(&p, FillRule::Winding, true, plate.transform());
-        }
+        let mask = plate_wob_mask(&plate, w_bucket, 6.0);
         riso::print_with(&plate, SKY, 19, 0.85, 0.56, &mask, 1.0, |c| c)
+    })
+}
+
+/// Soft concentric screened sun-ripple rings (`360 × 280pt`) radiating gently behind the Ready
+/// garden's sun on `ALL ✻ SET` (echoing `iris.imabhishek.fyi`'s `GO WRITE ✻ SOMETHING` footer).
+fn sun_ripples_img(scale: f32) -> Img {
+    let plate = Plate { w: 360.0, h: 280.0, scale };
+    riso::cached("setup-proof-sun-ripples".into(), &plate, || {
+        let (pw, ph) = plate.px();
+        let mut mask = plate.mask();
+        let dst = mask.data_mut();
+        let (cx, cy) = (plate.w * 0.62, plate.h * 0.56);
+        let radii = [46.0f32, 82.0, 120.0, 160.0];
+        let half_w = 5.5f32;
+        let smooth = |e0: f32, e1: f32, v: f32| {
+            let t = ((v - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        for py in 0..ph {
+            let y = (py as f32 + 0.5) / ph as f32 * plate.h;
+            for px in 0..pw {
+                let x = (px as f32 + 0.5) / pw as f32 * plate.w;
+                let (dx, dy) = (x - cx, y - cy);
+                let ang = dy.atan2(dx);
+                let dist = dx.hypot(dy) + (ang * 2.0 + 0.5).sin() * 2.5 + (ang * 3.0).cos() * 1.4;
+                let mut best = 0.0f32;
+                for (idx, &rad) in radii.iter().enumerate() {
+                    let delta = (dist - rad).abs();
+                    if delta < half_w {
+                        let t = 1.0 - delta / half_w;
+                        best = best.max(t * t * (1.0 - idx as f32 * 0.16));
+                    }
+                }
+                let fade = smooth(8.0, 44.0, x) * smooth(4.0, 24.0, y);
+                let v = (best * fade * 255.0).round() as u8;
+                dst[(py * pw + px) as usize] = if v <= 6 { 0 } else { v };
+            }
+        }
+        riso::print_with(&plate, ink::PAPER, 781, 1.0, 0.9, &mask, 0.22, |c| c)
     })
 }
 
@@ -757,20 +797,7 @@ fn far_hill_img(w_bucket: f32, hill_h: f32, farther: bool, owns_wobble: bool, sc
         mask.fill_path(&shape, FillRule::Winding, true, plate.transform());
         // If compact/short plate (no meadow band), far hill owns the exact `wob(fx)` bottom contour!
         if owns_wobble {
-            let mut wob_pb = PathBuilder::new();
-            wob_pb.move_to(0.0, 0.0);
-            wob_pb.line_to(w_bucket, 0.0);
-            wob_pb.line_to(w_bucket, hb);
-            let steps = ((w_bucket / 28.0).ceil() as usize).max(12);
-            for i in (0..=steps).rev() {
-                let fx = i as f32 / steps as f32;
-                wob_pb.line_to(w_bucket * fx, hb + plate_wob(fx));
-            }
-            wob_pb.close();
-            let mut clip_m = plate.mask();
-            if let Some(p) = wob_pb.finish() {
-                clip_m.fill_path(&p, FillRule::Winding, true, plate.transform());
-            }
+            let clip_m = plate_wob_mask(&plate, w_bucket, hb);
             for (d, &c) in mask.data_mut().iter_mut().zip(clip_m.data()) {
                 *d = ((*d as u32 * c as u32 + 127) / 255) as u8;
             }
@@ -801,20 +828,7 @@ fn meadow_band_img(w_bucket: f32, meadow_h: f32, scale: f32) -> Img {
         let crest = meadow_crest_mask();
         let (pw, ph) = plate.px();
         // Build bottom contour clip mask using exact `plate_wob(fx)` at `y = band_h + plate_wob(fx)`.
-        let mut wob_pb = PathBuilder::new();
-        wob_pb.move_to(0.0, 0.0);
-        wob_pb.line_to(w_bucket, 0.0);
-        wob_pb.line_to(w_bucket, band_h);
-        let steps = ((w_bucket / 28.0).ceil() as usize).max(12);
-        for i in (0..=steps).rev() {
-            let fx = i as f32 / steps as f32;
-            wob_pb.line_to(w_bucket * fx, band_h + plate_wob(fx));
-        }
-        wob_pb.close();
-        let mut wob_clip = plate.mask();
-        if let Some(p) = wob_pb.finish() {
-            wob_clip.fill_path(&p, FillRule::Winding, true, plate.transform());
-        }
+        let wob_clip = plate_wob_mask(&plate, w_bucket, band_h);
 
         // Tile `crest` horizontally (2400px represents 1200pt @2x so grass blades read at natural botanical scale!).
         let tile_pt_w = 1200.0f32;
@@ -905,6 +919,54 @@ fn petal_frame_img(petal_idx: usize, rot_idx: usize, scale: f32) -> (Img, f32) {
     (img, side)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_butterfly_rgba(
+    plate: &Plate,
+    species: FlySpecies,
+    size_pt: f32,
+    h_i: usize,
+    f_i: usize,
+    haze: f64,
+    sigma: f32,
+    grain: f32,
+) -> Vec<u8> {
+    let (wings, body) = sprite_butterfly(species);
+    let (pw, ph) = plate.px();
+    let mut pm = Pixmap::new(pw, ph).unwrap();
+    let mut w_rgba = wings.rgba.clone();
+    let mut b_rgba = body.rgba.clone();
+    if haze > 0.0 {
+        for buf in [&mut w_rgba, &mut b_rgba] {
+            for px in buf.chunks_exact_mut(4) {
+                if px[3] > 0 {
+                    let m = mix_rgb((px[0], px[1], px[2]), HAZE, haze);
+                    px[0] = m.0;
+                    px[1] = m.1;
+                    px[2] = m.2;
+                }
+            }
+        }
+    }
+    let w_pm = pixmap_from(&w_rgba, wings.w, wings.h);
+    let b_pm = pixmap_from(&b_rgba, body.w, body.h);
+    let flap_sx = [1.00f32, 0.82, 0.62, 0.44, 0.30, 0.22][f_i.min(5)];
+    let draw_px = size_pt * plate.scale;
+    let kw = draw_px / wings.w as f32;
+    let kh = draw_px / wings.h as f32;
+    let center = Transform::from_translate(pw as f32 * 0.5, ph as f32 * 0.5).pre_rotate(h_i as f32 * 45.0);
+    let w_tf = center.pre_scale(kw * flap_sx, kh).pre_translate(-(wings.w as f32) * 0.5, -(wings.h as f32) * 0.5);
+    let b_tf = center.pre_scale(kw, kh).pre_translate(-(body.w as f32) * 0.5, -(body.h as f32) * 0.5);
+    let q = if sigma > 0.0 || h_i % 2 == 1 { tiny_skia::FilterQuality::Bilinear } else { tiny_skia::FilterQuality::Nearest };
+    pm.draw_pixmap(0, 0, w_pm.as_ref(), &PixmapPaint { quality: q, ..Default::default() }, w_tf, None);
+    pm.draw_pixmap(0, 0, b_pm.as_ref(), &PixmapPaint { quality: q, ..Default::default() }, b_tf, None);
+    if sigma > 0.0 {
+        blur(&mut pm, sigma * plate.scale);
+        grain_over_soft_rgba(&pm, plate.w, plate.h, plate.scale, grain)
+    } else {
+        straight(&pm)
+    }
+}
+
 /// P2a / P3 Butterfly atlas frame (4 species × 8 headings × 6 flap frames, lazily cached once per
 /// frame & scale, exact cell-by-cell native sprite re-printed cleanly!).
 /// `far_haze`: true for P2 far butterflies (mixed 45% toward `HAZE` at 13pt).
@@ -932,49 +994,7 @@ pub fn butterfly_frame_img(species: FlySpecies, heading_idx: usize, flap_idx: us
     let key = format!("meadow-fly-{sp_name}-h{h_i}-f{f_i}-far{}", far_haze as u8);
     let img = riso::cached(key, &plate, || {
         record_bake("butterfly-frame");
-        let (wings, body) = sprite_butterfly(species);
-        let (pw, ph) = plate.px();
-        let mut pm = Pixmap::new(pw, ph).unwrap();
-        let mut w_rgba = wings.rgba.clone();
-        let mut b_rgba = body.rgba.clone();
-        if far_haze {
-            // Mix 45% toward HAZE `(178, 216, 186)` for atmospheric distance (§2.3).
-            for buf in [&mut w_rgba, &mut b_rgba] {
-                for px in buf.chunks_exact_mut(4) {
-                    if px[3] > 0 {
-                        let m = mix_rgb((px[0], px[1], px[2]), HAZE, 0.45);
-                        px[0] = m.0;
-                        px[1] = m.1;
-                        px[2] = m.2;
-                    }
-                }
-            }
-        }
-        let w_pm = pixmap_from(&w_rgba, wings.w, wings.h);
-        let b_pm = pixmap_from(&b_rgba, body.w, body.h);
-        let flap_sx = match f_i {
-            0 => 1.00f32,
-            1 => 0.82,
-            2 => 0.62,
-            3 => 0.44,
-            4 => 0.30,
-            _ => 0.22, // 5 = wings folded closed (sheltering under leaf / waiting)
-        };
-        let deg = h_i as f32 * 45.0;
-        let draw_px = base_pt * scale;
-        let kw = draw_px / wings.w as f32;
-        let kh = draw_px / wings.h as f32;
-        let center = Transform::from_translate(pw as f32 * 0.5, ph as f32 * 0.5).pre_rotate(deg);
-        let w_tf = center
-            .pre_scale(kw * flap_sx, kh)
-            .pre_translate(-(wings.w as f32) * 0.5, -(wings.h as f32) * 0.5);
-        let b_tf = center
-            .pre_scale(kw, kh)
-            .pre_translate(-(body.w as f32) * 0.5, -(body.h as f32) * 0.5);
-        let q = if h_i % 2 == 0 { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
-        pm.draw_pixmap(0, 0, w_pm.as_ref(), &PixmapPaint { quality: q, ..Default::default() }, w_tf, None);
-        pm.draw_pixmap(0, 0, b_pm.as_ref(), &PixmapPaint { quality: q, ..Default::default() }, b_tf, None);
-        straight(&pm)
+        render_butterfly_rgba(&plate, species, base_pt, h_i, f_i, if far_haze { 0.45 } else { 0.0 }, 0.0, 0.0)
     });
     (img, box_pt)
 }
@@ -987,51 +1007,17 @@ pub fn butterfly_frame_img(species: FlySpecies, heading_idx: usize, flap_idx: us
 pub fn flock_fly_img(species: FlySpecies, plane: sb::FlockPlane, size: f32, heading_idx: usize, flap_idx: usize, scale: f32) -> (Img, f32) {
     let h_i = heading_idx % 8;
     let f_i = flap_idx.min(4);
-    let (sigma, haze) = match plane {
-        sb::FlockPlane::Back => (0.7f32, 0.40f64),
-        sb::FlockPlane::Mid => (0.0, 0.0),
-        sb::FlockPlane::Front => (1.8, 0.0),
+    let (sigma, haze, grain) = match plane {
+        sb::FlockPlane::Back => (0.7f32, 0.40f64, 0.25f32),
+        sb::FlockPlane::Mid => (0.0, 0.0, 0.0),
+        sb::FlockPlane::Front => (1.8, 0.0, 0.40),
     };
     let box_pt = (size * 1.25 + sigma * 6.0).ceil();
     let plate = Plate { w: box_pt, h: box_pt, scale };
     let key = format!("flock-fly-{species:?}-{plane:?}-s{}-h{h_i}-f{f_i}", (size * 4.0).round() as i32);
     let img = riso::cached(key, &plate, || {
         record_bake("flock-frame");
-        let (wings, body) = sprite_butterfly(species);
-        let (pw, ph) = plate.px();
-        let mut pm = Pixmap::new(pw, ph).unwrap();
-        let mut w_rgba = wings.rgba.clone();
-        let mut b_rgba = body.rgba.clone();
-        if haze > 0.0 {
-            for buf in [&mut w_rgba, &mut b_rgba] {
-                for px in buf.chunks_exact_mut(4) {
-                    if px[3] > 0 {
-                        let m = mix_rgb((px[0], px[1], px[2]), HAZE, haze);
-                        px[0] = m.0;
-                        px[1] = m.1;
-                        px[2] = m.2;
-                    }
-                }
-            }
-        }
-        let w_pm = pixmap_from(&w_rgba, wings.w, wings.h);
-        let b_pm = pixmap_from(&b_rgba, body.w, body.h);
-        let flap_sx = [1.00f32, 0.82, 0.62, 0.44, 0.30][f_i];
-        let draw_px = size * scale;
-        let kw = draw_px / wings.w as f32;
-        let kh = draw_px / wings.h as f32;
-        let center = Transform::from_translate(pw as f32 * 0.5, ph as f32 * 0.5).pre_rotate(h_i as f32 * 45.0);
-        let w_tf = center.pre_scale(kw * flap_sx, kh).pre_translate(-(wings.w as f32) * 0.5, -(wings.h as f32) * 0.5);
-        let b_tf = center.pre_scale(kw, kh).pre_translate(-(body.w as f32) * 0.5, -(body.h as f32) * 0.5);
-        let q = if sigma > 0.0 || h_i % 2 == 1 { tiny_skia::FilterQuality::Bilinear } else { tiny_skia::FilterQuality::Nearest };
-        pm.draw_pixmap(0, 0, w_pm.as_ref(), &PixmapPaint { quality: q, ..Default::default() }, w_tf, None);
-        pm.draw_pixmap(0, 0, b_pm.as_ref(), &PixmapPaint { quality: q, ..Default::default() }, b_tf, None);
-        if sigma > 0.0 {
-            blur(&mut pm, sigma * scale);
-            grain_over_soft_rgba(&pm, box_pt, box_pt, scale, if plane == sb::FlockPlane::Front { 0.40 } else { 0.25 })
-        } else {
-            straight(&pm)
-        }
+        render_butterfly_rgba(&plate, species, size, h_i, f_i, haze, sigma, grain)
     });
     (img, box_pt)
 }
@@ -1138,40 +1124,6 @@ pub fn scribble_petal_img(shape: usize, rot_idx: usize, plane: sb::FlockPlane, s
             return grain_over_soft_rgba(&soft, side, side, scale, 0.30);
         }
         out
-    });
-    (img, side)
-}
-
-/// P4 Done bokeh `Rose` butterfly (54pt, blurred 0.5× → CPU-upscaled → 1× grained, cached once per scale).
-fn bokeh_rose_img(flap_idx: usize, scale: f32) -> (Img, f32) {
-    let f_i = flap_idx.min(4);
-    let side = 72.0f32;
-    let plate = Plate { w: side, h: side, scale };
-    let img = riso::cached(format!("meadow-bokeh-rose-f{f_i}"), &plate, || {
-        record_bake("bokeh-rose");
-        let (wings, body) = sprite_butterfly(FlySpecies::Rose);
-        let (pw, ph) = plate.px();
-        let half_s = (scale * 0.5).max(0.5);
-        let k = (scale / half_s).round().max(1.0) as u32;
-        let q = scale / k as f32;
-        let lw = ((side * q).ceil() as u32).max(1);
-        let lh = ((side * q).ceil() as u32).max(1);
-        let mut coarse = Pixmap::new(lw, lh).unwrap();
-        let w_pm = pixmap_from(&wings.rgba, wings.w, wings.h);
-        let b_pm = pixmap_from(&body.rgba, body.w, body.h);
-        let flap_sx = [1.0f32, 0.84, 0.66, 0.50, 0.36][f_i];
-        let draw_px = 54.0 * q;
-        let kw = draw_px / wings.w as f32;
-        let kh = draw_px / wings.h as f32;
-        let center = Transform::from_translate(lw as f32 * 0.5, lh as f32 * 0.5).pre_rotate(22.0);
-        let w_tf = center.pre_scale(kw * flap_sx, kh).pre_translate(-(wings.w as f32) * 0.5, -(wings.h as f32) * 0.5);
-        let b_tf = center.pre_scale(kw, kh).pre_translate(-(body.w as f32) * 0.5, -(body.h as f32) * 0.5);
-        coarse.draw_pixmap(0, 0, w_pm.as_ref(), &PixmapPaint::default(), w_tf, None);
-        coarse.draw_pixmap(0, 0, b_pm.as_ref(), &PixmapPaint::default(), b_tf, None);
-        blur(&mut coarse, 3.2 * q);
-        let mut full = Pixmap::new(pw, ph).unwrap();
-        lay_on(&mut full, &coarse, 0, 0, k);
-        grain_over_soft_rgba(&full, side, side, scale, 0.40)
     });
     (img, side)
 }
@@ -1328,7 +1280,7 @@ fn render_ghost_strip(layout: &PlateLayout, elapsed: f64, scale: f32) -> Option<
     // `plate_h - m_h * 0.40` (independent of `plate_h` so PLATE_SPRING never re-rasters ghost!).
     let tile_h = (sz * 1.12).ceil();
     let parts: Vec<&str> = word.split('|').collect();
-    let gap = sz * 0.52;
+    let gap = sz * crate::star::TICKER_GAP_RATIO;
     let total_w: f32 = parts.iter().map(|p| londrina_adv(&font, p, sz)).sum::<f32>()
         + if parts.len() > 1 { (parts.len() - 1) as f32 * gap } else { 0.0 };
     let y_draw = (layout.plate_h - m_h * 0.40) - tile_h + sz * 0.14;
@@ -1336,9 +1288,9 @@ fn render_ghost_strip(layout: &PlateLayout, elapsed: f64, scale: f32) -> Option<
     if !scrolls {
         let tw = (total_w + 24.0).min(layout.win_w + 40.0).max(160.0);
         let plate = Plate { w: tw, h: tile_h, scale };
-        let tile = riso::cached(format!("meadow-ghost-{word}-{size_i}"), &plate, || {
+        let tile = riso::cached(format!("meadow-ghost-v3-{word}-{size_i}"), &plate, || {
             record_bake("ghost-static");
-            draw_ghost_tile(&font, &parts, sz, tile_h, false, &plate)
+            draw_ghost_tile(&font, &parts, sz, tile_h, gap, 0.0, false, &plate)
         });
         let el = sized(layout.win_w, layout.plate_h)
             .overflow_hidden()
@@ -1354,9 +1306,9 @@ fn render_ghost_strip(layout: &PlateLayout, elapsed: f64, scale: f32) -> Option<
     let pad = 12.0;
     let tile_w = (cycle + pad * 2.0).ceil();
     let plate = Plate { w: tile_w, h: tile_h, scale };
-    let tile = riso::cached(format!("meadow-ghost-v2-scroll-{word}-{size_i}"), &plate, || {
+    let tile = riso::cached(format!("meadow-ghost-v3-scroll-{word}-{size_i}"), &plate, || {
         record_bake("ghost-scroll");
-        draw_ghost_tile(&font, &parts, sz, tile_h, true, &plate)
+        draw_ghost_tile(&font, &parts, sz, tile_h, gap, cycle, true, &plate)
     });
     let mut strip = sized(layout.win_w, layout.plate_h).overflow_hidden();
     for k in 0..copies {
@@ -1366,25 +1318,50 @@ fn render_ghost_strip(layout: &PlateLayout, elapsed: f64, scale: f32) -> Option<
     Some((strip, ghost_top))
 }
 
-fn draw_ghost_tile(font: &FontRef, parts: &[&str], size: f32, h: f32, trailing_star: bool, plate: &Plate) -> Vec<u8> {
+fn draw_ghost_tile(
+    font: &FontRef,
+    parts: &[&str],
+    size: f32,
+    h: f32,
+    gap: f32,
+    cycle: f32,
+    trailing_star: bool,
+    plate: &Plate,
+) -> Vec<u8> {
     let m = font.metrics(Size::new(size), LocationRef::default());
     let baseline = h + m.descent;
     let pad = if trailing_star { 12.0 } else { 0.0 };
-    let gap = size * 0.52;
     let mut glyphs = Mask::new(plate.px().0, plate.px().1).unwrap();
     let mut cursor = pad;
-    let mut pen = GhostPen { b: PathBuilder::new(), x: cursor, y: baseline };
+    let mut spans: Vec<(f32, f32)> = Vec::with_capacity(parts.len());
     for (idx, part) in parts.iter().enumerate() {
-        pen.x = cursor;
+        let adv = londrina_adv(font, part, size);
+        let mut pen = crate::raster::GlyphOutline { b: PathBuilder::new(), x: cursor, y: baseline };
         draw_londrina_word(font, part, size, &mut pen);
-        cursor += londrina_adv(font, part, size);
-        // Clean editorial word gap (no 6-lobed daisy `✻` separator -> preserves strict "one flower per view"!).
+        if let Some(p) = pen.b.finish() {
+            let b = p.bounds();
+            spans.push((b.left(), b.right()));
+            glyphs.fill_path(&p, FillRule::Winding, true, plate.transform());
+        } else {
+            spans.push((cursor, cursor + adv));
+        }
+        cursor += adv;
         if idx + 1 < parts.len() || trailing_star {
             cursor += gap;
         }
     }
-    if let Some(p) = pen.b.finish() {
-        glyphs.fill_path(&p, FillRule::Winding, true, plate.transform());
+    // Optically center the canonical brand star in every word gap (`FIX ✻ WRITE ✻ TONE ✻`,
+    // `SETTING UP ✻`, `WAKING UP ✻`) so every scrolling sky band matches slip & Model & memory.
+    let star_y = baseline - size * 0.36;
+    let star_r = crate::star::ticker_radius(size);
+    for idx in 0..spans.len() {
+        if idx + 1 < spans.len() {
+            let star_x = (spans[idx].1 + spans[idx + 1].0) / 2.0;
+            crate::star::fill_mask(&mut glyphs, plate, star_x, star_y, star_r);
+        } else if trailing_star && cycle > 0.0 {
+            let star_x = (spans[idx].1 + spans[0].0 + cycle) / 2.0;
+            crate::star::fill_mask(&mut glyphs, plate, star_x, star_y, star_r);
+        }
     }
     let paper = ink::PAPER;
     let mut rgba = vec![0u8; (plate.px().0 * plate.px().1 * 4) as usize];
@@ -1400,28 +1377,13 @@ fn draw_ghost_tile(font: &FontRef, parts: &[&str], size: f32, h: f32, trailing_s
     rgba
 }
 
-struct GhostPen {
-    b: PathBuilder,
-    x: f32,
-    y: f32,
-}
-impl skrifa::outline::OutlinePen for GhostPen {
-    fn move_to(&mut self, x: f32, y: f32) { self.b.move_to(self.x + x, self.y - y); }
-    fn line_to(&mut self, x: f32, y: f32) { self.b.line_to(self.x + x, self.y - y); }
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) { self.b.quad_to(self.x + cx, self.y - cy, self.x + x, self.y - y); }
-    fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
-        self.b.cubic_to(self.x + c1x, self.y - c1y, self.x + c2x, self.y - c2y, self.x + x, self.y - y);
-    }
-    fn close(&mut self) { self.b.close(); }
-}
-
 fn londrina_adv(font: &FontRef, s: &str, size: f32) -> f32 {
     let cm = font.charmap();
     let gm = font.glyph_metrics(Size::new(size), LocationRef::default());
     s.chars().filter_map(|c| cm.map(c)).map(|g| gm.advance_width(g).unwrap_or(0.0)).sum()
 }
 
-fn draw_londrina_word(font: &FontRef, s: &str, size: f32, pen: &mut GhostPen) {
+fn draw_londrina_word(font: &FontRef, s: &str, size: f32, pen: &mut crate::raster::GlyphOutline) {
     use skrifa::outline::DrawSettings;
     let cm = font.charmap();
     let outlines = font.outline_glyphs();
@@ -1457,74 +1419,71 @@ fn resolve_fly_xy(pose: &FlyPose, layout: &PlateLayout, cloud_boxes: &[Reserve],
         FlyCoord::FromIris => (layout.iris_x + pose.pos_x, p + pose.pos_y),
         FlyCoord::FromIrisRelY => (layout.iris_x + pose.pos_x, p + pose.pos_y * p),
         FlyCoord::ColumnBand => (layout.col_x + layout.col_w * pose.pos_x, p + pose.pos_y),
-        FlyCoord::PlateFrac => (layout.win_w * pose.pos_x, p * pose.pos_y),
     };
-    // Keep strictly inside visible open sky above meadow crest (except Try low escort band & P4 bokeh).
+    // Keep strictly inside visible open sky above meadow crest (except Try low escort band).
     let m = meadow_height(layout.station, p, layout.compact);
-    if pose.plane != FlyPlane::P4Bokeh {
-        y = y.clamp(16.0, (p - m * 0.45).max(24.0));
-        x = x.clamp(22.0, layout.win_w - 22.0);
-        // Never enter headline or wordmark reserve (§2.3 & §2.6).
-        if let Some(hl) = layout.headline
-            && hl.contains_pt(x, y, 16.0)
-        {
-            x = (hl.right() + 26.0).min(layout.win_w - 24.0);
+    y = y.clamp(16.0, (p - m * 0.45).max(24.0));
+    x = x.clamp(22.0, layout.win_w - 22.0);
+    // Never enter headline or wordmark reserve (§2.3 & §2.6).
+    if let Some(hl) = layout.headline
+        && hl.contains_pt(x, y, 16.0)
+    {
+        x = (hl.right() + 26.0).min(layout.win_w - 24.0);
+    }
+    if layout.logo.contains_pt(x, y, 14.0) {
+        x = (layout.logo.right() + 22.0).min(layout.win_w - 24.0);
+    }
+    // Never touch the sun's rays (§2.11 #6 / Model white butterfly & Done swallowtail clearance).
+    if let Some(sb) = sun_box
+        && sb.contains_pt(x, y, 18.0)
+    {
+        let shift_left = sb.x - 22.0;
+        let shift_right = sb.right() + 22.0;
+        if shift_left > layout.headline.map(|h| h.right() + 18.0).unwrap_or(44.0) {
+            x = shift_left;
+        } else {
+            x = shift_right.min(layout.win_w - 22.0);
         }
-        if layout.logo.contains_pt(x, y, 14.0) {
-            x = (layout.logo.right() + 22.0).min(layout.win_w - 24.0);
+    }
+    // Never fly over a cloud (§2.3), unless explicitly perched/sheltered on Iris's bloom/leaf.
+    let perched_on_iris = pose.coord == FlyCoord::FromIris && pose.pos_x.abs() <= 34.0 && pose.wings_closed;
+    if !perched_on_iris {
+        for cb in cloud_boxes {
+            if cb.contains_pt(x, y, 6.0) {
+                y = (cb.bottom() + 14.0).min((p - m * 0.45).max(24.0));
+            }
         }
-        // Never touch the sun's rays (§2.11 #6 / Model white butterfly & Done swallowtail clearance).
-        if let Some(sb) = sun_box
-            && sb.contains_pt(x, y, 18.0)
+        // Keep non-perched P3 butterflies clearly outside Iris's pink bloom circle on Model,
+        // Downloading, Loading, and Done so no wing ever overlaps a petal at any size (580..1920).
+        if matches!(layout.station, SkyStation::Model | SkyStation::Downloading | SkyStation::Loading | SkyStation::Done)
+            && pose.plane == FlyPlane::P3Sharp
         {
-            let shift_left = sb.x - 22.0;
-            let shift_right = sb.right() + 22.0;
-            if shift_left > layout.headline.map(|h| h.right() + 18.0).unwrap_or(44.0) {
-                x = shift_left;
+            let bloom_cx = layout.iris_x;
+            let rig_k = if layout.compact {
+                1.0
             } else {
-                x = shift_right.min(layout.win_w - 22.0);
-            }
-        }
-        // Never fly over a cloud (§2.3), unless explicitly perched/sheltered on Iris's bloom/leaf.
-        let perched_on_iris = pose.coord == FlyCoord::FromIris && pose.pos_x.abs() <= 34.0 && pose.wings_closed;
-        if !perched_on_iris {
-            for cb in cloud_boxes {
-                if cb.contains_pt(x, y, 6.0) {
-                    y = (cb.bottom() + 14.0).min((p - m * 0.45).max(24.0));
+                (p * 0.45).clamp(116.0, 146.0) / 120.0
+            };
+            let bloom_cy = p - match layout.station {
+                SkyStation::Model => if layout.compact { 58.0 } else { 78.0 },
+                SkyStation::Downloading | SkyStation::Loading => {
+                    if layout.compact { 70.0 } else { 94.0 * rig_k }
                 }
-            }
-            // Keep non-perched P3 butterflies clearly outside Iris's pink bloom circle on Model,
-            // Downloading, Loading, and Done so no wing ever overlaps a petal at any size (580..1920).
-            if matches!(layout.station, SkyStation::Model | SkyStation::Downloading | SkyStation::Loading | SkyStation::Done)
-                && pose.plane == FlyPlane::P3Sharp
-            {
-                let bloom_cx = layout.iris_x;
-                let rig_k = if layout.compact {
-                    1.0
-                } else {
-                    (p * 0.45).clamp(116.0, 146.0) / 120.0
-                };
-                let bloom_cy = p - match layout.station {
-                    SkyStation::Model => if layout.compact { 58.0 } else { 78.0 },
-                    SkyStation::Downloading | SkyStation::Loading => {
-                        if layout.compact { 70.0 } else { 94.0 * rig_k }
-                    }
-                    _ => if layout.compact { 76.0 } else { 104.0 * rig_k },
-                };
-                let min_r = if layout.compact { 46.0 } else { (62.0 * rig_k).max(60.0) };
-                let dx = x - bloom_cx;
-                let dy = y - bloom_cy;
-                let dist = dx.hypot(dy);
-                if dist < min_r {
-                    let (ux, uy) = if dist > 1.0 { (dx / dist, dy / dist) } else { (-0.85, -0.52) };
-                    x = (bloom_cx + ux * min_r).clamp(22.0, layout.win_w - 22.0);
-                    y = (bloom_cy + uy * min_r).clamp(18.0, (p - m * 0.45).max(24.0));
-                    // If clamping against the right edge forced the butterfly back over the bloom,
-                    // flip it to clean open sky left-upper of the bloom!
-                    if (x - bloom_cx).hypot(y - bloom_cy) < min_r - 4.0 {
-                        x = (bloom_cx - min_r - 12.0).max(22.0);
-                        y = (bloom_cy - 18.0).clamp(18.0, (p - m * 0.45).max(24.0));
-                    }
+                _ => if layout.compact { 76.0 } else { 104.0 * rig_k },
+            };
+            let min_r = if layout.compact { 46.0 } else { (62.0 * rig_k).max(60.0) };
+            let dx = x - bloom_cx;
+            let dy = y - bloom_cy;
+            let dist = dx.hypot(dy);
+            if dist < min_r {
+                let (ux, uy) = if dist > 1.0 { (dx / dist, dy / dist) } else { (-0.85, -0.52) };
+                x = (bloom_cx + ux * min_r).clamp(22.0, layout.win_w - 22.0);
+                y = (bloom_cy + uy * min_r).clamp(18.0, (p - m * 0.45).max(24.0));
+                // If clamping against the right edge forced the butterfly back over the bloom,
+                // flip it to clean open sky left-upper of the bloom!
+                if (x - bloom_cx).hypot(y - bloom_cy) < min_r - 4.0 {
+                    x = (bloom_cx - min_r - 12.0).max(22.0);
+                    y = (bloom_cy - 18.0).clamp(18.0, (p - m * 0.45).max(24.0));
                 }
             }
         }
@@ -1561,7 +1520,6 @@ pub fn build(
     let off_p2_hill = (snap_px(-DRIFT_FAR * ux, scale), 0.0f32); // bottom-anchored: dy == 0!
     let off_p2_air = (snap_px(-DRIFT_FAR * ux, scale), snap_px(-1.0 * uy + sky.dolly[2], scale));
     let off_p4_leaves = (snap_px(DRIFT_NEAR * ux, scale), 0.0f32); // bottom-anchored: dy == 0!
-    let off_p4_bokeh = (snap_px(DRIFT_NEAR * ux, scale), snap_px(2.4 * uy + sky.dolly[4], scale));
 
     // ── P0..P2a inner sky clip (`win_w × (p - 1.5)`): seals ALL clouds, beams, sun, hills, rain,
     // dust, petals, and far butterflies strictly ABOVE the organic `plate_wob` contour so ZERO
@@ -1587,7 +1545,7 @@ pub fn build(
 
     // Done concentric sun ripples centered strictly on the new sun formula (§2.5).
     if layout.station == SkyStation::Done && !layout.compact {
-        let ripples = crate::setup_proof::sun_ripples_img(scale);
+        let ripples = sun_ripples_img(scale);
         sky_clip = sky_clip.child(at(
             printed(360.0, 280.0, &ripples),
             snap_px(sx - 360.0 * 0.62, scale),
@@ -2003,28 +1961,6 @@ pub fn build(
             }
         }
 
-        // Done 54pt bokeh `Rose` butterfly in P4 (1440+ ONLY per §2.8, strictly outside Iris column [x_i-90, x_i+90]!).
-        if win_w >= 1200.0 {
-            for pose in &sky.flies {
-                if pose.active && pose.plane == FlyPlane::P4Bokeh && pose.alpha > 0.01 {
-                    let (mut bx, by) = resolve_fly_xy(pose, layout, &cloud_boxes, sun_box);
-                    if rest {
-                        bx = (win_w - 76.0).max(layout.iris_x + 126.0);
-                    }
-                    let (b_img, side) = bokeh_rose_img(pose.flap_idx, scale);
-                    let px = snap_px(bx + off_p4_bokeh.0 - side * 0.5, scale);
-                    let py = snap_px(by + off_p4_bokeh.1 - side * 0.5, scale);
-                    let in_iris_col = (bx - layout.iris_x).abs() < 108.0;
-                    let hits_res = layout.logo.contains_pt(bx, by, 32.0)
-                        || layout.headline.is_some_and(|h| h.contains_pt(bx, by, 32.0));
-                    if !hits_res && !in_iris_col {
-                        lens = lens.child(at(div().opacity(pose.alpha).child(printed(side, side, &b_img)), px, py));
-                        any_lens = true;
-                    }
-                }
-            }
-        }
-
         any_lens.then_some(lens)
     };
 
@@ -2305,7 +2241,7 @@ mod tests {
                 let (sx, sy, ss) = sun_geometry(&layout, frame.sun_rise);
                 let sun_box = Some(Reserve::new(sx - ss * 0.62, sy - ss * 0.62, ss * 1.24, ss * 1.24));
                 for pose in &frame.flies {
-                    if !pose.active || pose.plane == FlyPlane::P4Bokeh || pose.alpha <= 0.01 {
+                    if !pose.active || pose.alpha <= 0.01 {
                         continue;
                     }
                     let (fx, fy) = resolve_fly_xy(pose, &layout, &clouds, sun_box);

@@ -89,9 +89,13 @@ pub fn quit_now(status: i32, why: &str) -> ! {
     say(&format!("quit {status} {why}"));
     eprintln!("Iris --on-display: {why}");
     let _ = std::fs::remove_dir_all(home());
+    #[cfg(unix)]
     unsafe { sys::_exit(status) }
+    #[cfg(not(unix))]
+    std::process::exit(status)
 }
 
+#[cfg(unix)]
 mod sys {
     unsafe extern "C" {
         pub fn _exit(status: i32) -> !;
@@ -103,13 +107,22 @@ mod sys {
 
 static ASKED_TO_STOP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_term(_: i32) {
     ASKED_TO_STOP.store(true, Ordering::SeqCst);
 }
 
 /// Whether a process is still there.
 fn alive(pid: i32) -> bool {
-    unsafe { sys::kill(pid, 0) == 0 }
+    #[cfg(unix)]
+    {
+        unsafe { sys::kill(pid, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 /// Before anything else: finds the screen (or quits 3), points every window at it, seals the
@@ -132,7 +145,8 @@ pub fn prepare() {
         std::env::set_var("IRIS_REDUCE_MOTION", "1");
         std::env::remove_var("IRIS_TAKE_KEYS");
         std::env::remove_var("IRIS_CONTROL");
-        sys::signal(sys::SIGTERM, on_term as usize);
+        #[cfg(unix)]
+        sys::signal(sys::SIGTERM, on_term as *const () as usize);
     }
     let parent = std::env::var("IRIS_VERIFY_PARENT").ok().and_then(|p| p.parse::<i32>().ok());
     let deadline = std::env::var("IRIS_VERIFY_MAX_SECONDS").ok().and_then(|s| s.parse::<f64>().ok())
@@ -254,10 +268,11 @@ fn command(line: &str, cx: &mut App) {
         }
         "engine" => {
             use crate::brain::Engine;
+            let model = crate::app::settings().model.unwrap_or_else(|| crate::mock::MODEL.into());
             let engine = match arg {
                 "idle" => Engine::Idle,
-                "loading" => Engine::Loading,
-                "ready" => Engine::Ready(crate::app::settings().model.unwrap_or_else(|| crate::mock::MODEL.into())),
+                "loading" => Engine::loading(model),
+                "ready" => Engine::Ready(model),
                 _ => return say(&format!("error engine: unknown state {arg}")),
             };
             match crate::brain::get(cx) {
@@ -433,7 +448,7 @@ fn panel_settling(s: &mut Settle, cx: &mut App) {
         return;
     }
     s.said = true;
-    let tone = crate::brain::get(cx).and_then(|b| b.read(cx).tones.get(sig.1).map(|m| m.id.clone())).unwrap_or_else(|| sig.1.to_string());
+    let tone = crate::live::current_modes(cx).get(sig.1).map(|m| m.id.clone()).unwrap_or_else(|| sig.1.to_string());
     if let Some(n) = number(h.into(), cx) {
         say(&format!("panel settled {tone} {} window {n}", sig.2));
     }

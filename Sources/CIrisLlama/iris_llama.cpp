@@ -1,0 +1,1707 @@
+// iris_llama.cpp: the one C++ file behind iris_llama.h (pure C99). Compiled into the brain.
+//
+// With IRIS_HAVE_LLAMA it drives llama.cpp b12110 (scripts/llama/PIN) through llama.h's C API
+// only, compiled against the pinned headers in llama-include/. Without it, every backend, model
+// and session function returns IRIS_E_UNAVAILABLE; logging, SHA-256 and cancel tokens still work.
+//
+// Rules kept throughout (see iris_llama.h):
+// - No exception escapes an extern "C" function; errors become a status and a sanitised sentence
+//   in a thread-local (never prompt text, never paths).
+// - Nothing that can reach a GGML_ASSERT (which aborts the process) is called with arguments the
+//   shim hasn't validated: token ids, outputs per decode, n_ubatch vs n_rs_seq, logits rows.
+// - The CPU backend's own functions (ggml-cpu.h: thread pools, features) are reached only through
+//   ggml_backend_reg_get_proc_address: in a GGML_BACKEND_DL build they live in the variant
+//   library, so the exe may link only llama, ggml and ggml-base.
+// - On Windows no llama/ggml import is touched before iris_backend_init has loaded the DLLs by
+//   absolute path (they may be delay-loaded).
+
+#if defined(_WIN32) && defined(__clang__) && !defined(_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
+// Swift 6.3.3 ships Clang 21 while VS 2026 (MSVC 14.52) STL headers gate on Clang 22 (STL1000).
+#  define _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+#endif
+
+#include "iris_llama.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <mutex>
+#include <new>
+#include <string>
+#include <thread>
+#include <vector>
+
+// ---------------------------------------------------------------------------------------------
+// Shared by both build modes: errors, SHA-256, logging configuration, cancel tokens.
+// ---------------------------------------------------------------------------------------------
+
+struct iris_cancel {
+    std::atomic<bool> fired{false};
+};
+
+namespace {
+
+thread_local std::string t_last_error;
+
+void set_error(const char * fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 1, 2)))
+#endif
+    ;
+
+void set_error(const char * fmt, ...) {
+    char buf[320];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    try {
+        t_last_error.assign(buf, n < 0 ? 0 : std::min<size_t>((size_t) n, sizeof(buf) - 1));
+    } catch (...) {
+        // Out of memory while reporting an error: keep the previous message.
+    }
+}
+
+[[maybe_unused]] void clear_error() { t_last_error.clear(); }
+
+// ---- SHA-256, FIPS 180-4 ----------------------------------------------------------------------
+
+struct Sha256 {
+    uint32_t h[8];
+    uint64_t total = 0;
+    uint8_t  block[64];
+    size_t   used = 0;
+
+    Sha256() {
+        static const uint32_t init[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                                         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+        std::memcpy(h, init, sizeof(h));
+    }
+
+    static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+    void compress(const uint8_t * p) {
+        static const uint32_t k[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) {
+            w[i] = (uint32_t) p[4 * i] << 24 | (uint32_t) p[4 * i + 1] << 16 | (uint32_t) p[4 * i + 2] << 8 |
+                   (uint32_t) p[4 * i + 3];
+        }
+        for (int i = 16; i < 64; i++) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; i++) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ (~e & g);
+            const uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + mj;
+            hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+
+    void update(const uint8_t * p, size_t n) {
+        total += n;
+        while (n > 0) {
+            const size_t take = std::min(n, sizeof(block) - used);
+            std::memcpy(block + used, p, take);
+            used += take; p += take; n -= take;
+            if (used == sizeof(block)) { compress(block); used = 0; }
+        }
+    }
+
+    void finish(uint8_t out[32]) {
+        const uint64_t bits = total * 8;
+        const uint8_t one = 0x80, zero = 0;
+        update(&one, 1);
+        while (used != 56) { update(&zero, 1); }
+        uint8_t len[8];
+        for (int i = 0; i < 8; i++) { len[i] = (uint8_t) (bits >> (56 - 8 * i)); }
+        update(len, 8);
+        for (int i = 0; i < 8; i++) {
+            out[4 * i]     = (uint8_t) (h[i] >> 24);
+            out[4 * i + 1] = (uint8_t) (h[i] >> 16);
+            out[4 * i + 2] = (uint8_t) (h[i] >> 8);
+            out[4 * i + 3] = (uint8_t) h[i];
+        }
+    }
+};
+
+// ---- logging configuration --------------------------------------------------------------------
+// The hook can change from any thread while ggml's compute threads log, so the three values are
+// read together under a mutex and the hook is called outside it.
+
+std::mutex  g_log_mu;
+iris_log_fn g_log_fn   = nullptr;
+void *      g_log_user = nullptr;
+int32_t     g_log_min  = IRIS_LOG_WARN;
+
+void emit_log(int32_t level, const char * msg) {
+    iris_log_fn fn;
+    void *      user;
+    int32_t     min;
+    {
+        std::lock_guard<std::mutex> lock(g_log_mu);
+        fn = g_log_fn; user = g_log_user; min = g_log_min;
+    }
+    if (fn && msg && level >= min) { fn(level, msg, user); }
+}
+
+[[maybe_unused]] void emit_logf(int32_t level, const char * fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+
+[[maybe_unused]] void emit_logf(int32_t level, const char * fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    emit_log(level, buf);
+}
+
+} // namespace
+
+extern "C" {
+
+uint32_t iris_abi_version(void) { return IRIS_LLAMA_ABI; }
+
+const char * iris_last_error(void) { return t_last_error.c_str(); }
+
+int32_t iris_has_llama(void) {
+#if IRIS_HAVE_LLAMA
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+void iris_sha256(const void * data, size_t n, uint8_t out[32]) {
+    if (!out) { return; }
+    Sha256 s;
+    if (data && n > 0) { s.update(static_cast<const uint8_t *>(data), n); }
+    s.finish(out);
+}
+
+void iris_set_log(iris_log_fn fn, void * user, int32_t min_level) {
+    std::lock_guard<std::mutex> lock(g_log_mu);
+    g_log_fn   = fn;
+    g_log_user = user;
+    g_log_min  = std::max<int32_t>(IRIS_LOG_DEBUG, std::min<int32_t>(min_level, IRIS_LOG_ERROR));
+}
+
+iris_cancel * iris_cancel_new(void) { return new (std::nothrow) iris_cancel(); }
+
+void iris_cancel_fire(iris_cancel * c) {
+    if (c) { c->fired.store(true, std::memory_order_release); }
+}
+
+bool iris_cancel_fired(const iris_cancel * c) {
+    return c != nullptr && c->fired.load(std::memory_order_acquire);
+}
+
+void iris_cancel_free(iris_cancel * c) { delete c; }
+
+} // extern "C"
+
+#if IRIS_HAVE_LLAMA
+// ---------------------------------------------------------------------------------------------
+// The real engine: llama.cpp b12110.
+// ---------------------------------------------------------------------------------------------
+
+#include "llama.h"
+#include "ggml-backend.h"
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <stdlib.h>
+#  include <windows.h>
+#  if defined(IRIS_GGML_DELAYLOAD)
+#    include <delayimp.h>
+#  endif
+#else
+#  include <dirent.h>
+#  include <dlfcn.h>
+#  include <unistd.h>
+#  if defined(__APPLE__)
+#    include <sys/sysctl.h>
+#  endif
+#endif
+
+static_assert(sizeof(iris_token) == sizeof(llama_token), "iris_token must match llama_token");
+
+struct iris_model {
+    llama_model *       model   = nullptr;
+    const llama_vocab * vocab   = nullptr;
+    int32_t             n_vocab = 0;
+    bool                vocab_only = false;
+    iris_model_info     info{};
+};
+
+struct iris_session {
+    iris_model *        model = nullptr;
+    llama_context *     ctx   = nullptr;
+    llama_memory_t      mem   = nullptr;
+    const llama_vocab * vocab = nullptr;
+    int32_t             n_vocab = 0;
+
+    uint32_t n_ctx = 0, n_ubatch = 0, n_outputs_max = 0, n_rs_seq = 0;
+    int32_t  rollback = IRIS_ROLLBACK_UNSUPPORTED;
+
+    ggml_threadpool_t tp       = nullptr;
+    ggml_threadpool_t tp_batch = nullptr;   // == tp when the counts match
+
+    llama_batch batch{};
+    bool        batch_ok = false;
+
+    int32_t n_past = 0;
+    bool    dirty  = false;
+
+    std::atomic<bool>          shutdown{false};
+    std::atomic<iris_cancel *> active{nullptr};
+
+    // sampling
+    float                         temperature = 0.0f;
+    std::vector<llama_logit_bias> biases;      // merged, sorted by token, in range, finite, != 0
+    std::vector<llama_token>      suppress;    // GGUF tokenizer.ggml.suppress_tokens (-inf)
+    llama_sampler *               chain = nullptr;   // temperature > 0 only
+
+    std::vector<float>   row;                  // scratch: one biased logits row
+    std::vector<uint8_t> ckpt;                 // PARTIAL_ONLY checkpoint for verify
+    bool                 keep_logits = false;
+    std::vector<float>   kept;                 // kept_rows x n_vocab biased rows
+    int32_t              kept_rows = 0;
+};
+
+namespace {
+
+// ggml's backend interface version at b12110 (ggml/src/ggml-backend-impl.h, GGML_BACKEND_API_VERSION;
+// struct ggml_backend_reg begins with `int api_version`). Checked before registering a variant we
+// loaded ourselves, as ggml_backend_load would. Re-check when the pin moves.
+[[maybe_unused]] constexpr int kGgmlBackendApiVersion = 3;
+
+std::mutex          g_backend_mu;
+std::atomic<bool>   g_backend_ready{false};
+std::string         g_backend_desc;
+
+using threadpool_new_fn  = ggml_threadpool_t (*)(struct ggml_threadpool_params *);
+using threadpool_free_fn = void (*)(ggml_threadpool_t);
+threadpool_new_fn  g_tp_new  = nullptr;
+threadpool_free_fn g_tp_free = nullptr;
+
+// ---- llama.cpp / ggml log and abort hooks ----
+
+void log_trampoline(enum ggml_log_level level, const char * text, void *) {
+    static thread_local int32_t last = IRIS_LOG_INFO;
+    int32_t lv;
+    switch (level) {
+        case GGML_LOG_LEVEL_DEBUG: lv = IRIS_LOG_DEBUG; break;
+        case GGML_LOG_LEVEL_INFO:  lv = IRIS_LOG_INFO;  break;
+        case GGML_LOG_LEVEL_WARN:  lv = IRIS_LOG_WARN;  break;
+        case GGML_LOG_LEVEL_ERROR: lv = IRIS_LOG_ERROR; break;
+        case GGML_LOG_LEVEL_CONT:  lv = last;           break;
+        default:                   lv = IRIS_LOG_INFO;  break;
+    }
+    if (level != GGML_LOG_LEVEL_CONT) { last = lv; }
+    emit_log(lv, text);
+}
+
+void abort_trampoline(const char * message) {
+    char buf[1024];
+    std::snprintf(buf, sizeof(buf), "ggml abort: %s", message ? message : "");
+    emit_log(IRIS_LOG_ERROR, buf);
+}
+
+// ---- small helpers ----
+
+bool valid_variant_name(const char * v) {
+    if (!v || !*v) { return false; }
+    for (const char * p = v; *p; ++p) {
+        const unsigned char c = (unsigned char) *p;
+        if (!(std::isalnum(c) || c == '_')) { return false; }
+    }
+    return std::strlen(v) < 64;
+}
+
+[[maybe_unused]] bool iequals(const std::string & a, const std::string & b) {
+    if (a.size() != b.size()) { return false; }
+    for (size_t i = 0; i < a.size(); i++) {
+        if (std::tolower((unsigned char) a[i]) != std::tolower((unsigned char) b[i])) { return false; }
+    }
+    return true;
+}
+
+[[maybe_unused]] bool istarts_with(const std::string & s, const std::string & p) {
+    return s.size() >= p.size() && iequals(s.substr(0, p.size()), p);
+}
+
+[[maybe_unused]] bool iends_with(const std::string & s, const std::string & p) {
+    return s.size() >= p.size() && iequals(s.substr(s.size() - p.size()), p);
+}
+
+void copy_out(const std::string & s, char * dst, size_t cap) {
+    if (!dst || cap == 0) { return; }
+    const size_t n = std::min(s.size(), cap - 1);
+    std::memcpy(dst, s.data(), n);
+    dst[n] = '\0';
+}
+
+std::string features_of(ggml_backend_reg_t reg) {
+    std::string out;
+    if (!reg) { return out; }
+    auto fn = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features");
+    if (!fn) { return out; }
+    for (const ggml_backend_feature * f = fn(reg); f && f->name; ++f) {
+        if (!out.empty()) { out += ' '; }
+        out += f->name;
+        if (f->value && std::strcmp(f->value, "1") != 0) { out += '='; out += f->value; }
+    }
+    return out;
+}
+
+int physical_cores() {
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0) {
+        std::vector<uint8_t> buf(len);
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore,
+                (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
+            int n = 0;
+            for (DWORD off = 0; off < len;) {
+                auto * info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (buf.data() + off);
+                if (info->Relationship == RelationProcessorCore) { n++; }
+                if (info->Size == 0) { break; }
+                off += info->Size;
+            }
+            if (n > 0) { return n; }
+        }
+    }
+#elif defined(__APPLE__)
+    int n = 0;
+    size_t len = sizeof(n);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &len, nullptr, 0) == 0 && n > 0) { return n; }
+    len = sizeof(n);
+    if (sysctlbyname("hw.physicalcpu", &n, &len, nullptr, 0) == 0 && n > 0) { return n; }
+#else
+    // Linux: distinct thread-sibling sets are physical cores.
+    std::vector<std::string> seen;
+    for (int cpu = 0; cpu < 4096; cpu++) {
+        char path[128];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings", cpu);
+        FILE * f = std::fopen(path, "r");
+        if (!f) { break; }
+        char line[256] = {0};
+        const bool ok = std::fgets(line, sizeof(line), f) != nullptr;
+        std::fclose(f);
+        if (ok && std::find(seen.begin(), seen.end(), std::string(line)) == seen.end()) { seen.emplace_back(line); }
+    }
+    if (!seen.empty()) { return (int) seen.size(); }
+#endif
+    const unsigned hc = std::thread::hardware_concurrency();
+    return hc == 0 ? 4 : (hc <= 4 ? (int) hc : (int) hc / 2);
+}
+
+// An environment variable, "" when unset. (MSVC's CRT deprecates getenv.)
+std::string env_string(const char * name) {
+#if defined(_WIN32)
+    char * v = nullptr;
+    size_t n = 0;
+    if (_dupenv_s(&v, &n, name) != 0 || v == nullptr) { return std::string(); }
+    std::string out(v);
+    std::free(v);
+    return out;
+#else
+    const char * v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+#endif
+}
+
+int env_threads() {
+    const std::string s = env_string("IRIS_LLAMA_THREADS");
+    if (s.empty()) { return 0; }
+    const char * v = s.c_str();
+    char * end = nullptr;
+    errno = 0;
+    const long n = std::strtol(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0' || n < 1 || n > 512) { return 0; }
+    return (int) n;
+}
+
+// ---- loading the CPU variant (GGML_BACKEND_DL builds) ----
+
+#if defined(IRIS_GGML_DL)
+
+#if defined(_WIN32)
+const char * const kVariantPrefix = "ggml-cpu";
+const char * const kVariantSuffix = ".dll";
+
+std::wstring widen(const std::string & s, bool * ok) {
+    *ok = true;
+    if (s.empty()) { return std::wstring(); }
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), nullptr, 0);
+    if (n <= 0) { *ok = false; return std::wstring(); }
+    std::wstring w((size_t) n, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), &w[0], n);
+    return w;
+}
+
+std::string narrow(const wchar_t * w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) { return std::string(); }
+    std::string s((size_t) n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+struct LibDir {
+    std::wstring wdir;   // absolute, backslashes, no trailing separator
+};
+
+bool open_dir(const char * dir, LibDir * out) {
+    if (!dir) { set_error("iris_backend_init: no library folder given"); return false; }
+    std::string d(dir);
+    std::replace(d.begin(), d.end(), '/', '\\');
+    while (d.size() > 3 && d.back() == '\\') { d.pop_back(); }
+    const bool drive = d.size() >= 3 && std::isalpha((unsigned char) d[0]) && d[1] == ':' && d[2] == '\\';
+    const bool unc   = d.size() >= 3 && d[0] == '\\' && d[1] == '\\';
+    if (!drive && !unc) { set_error("iris_backend_init: the library folder must be an absolute path"); return false; }
+    if (d.back() == '\\') { d.pop_back(); }   // "C:\" -> "C:"; files are joined with "\"
+    bool ok = false;
+    out->wdir = widen(d, &ok);
+    if (!ok) { set_error("iris_backend_init: the library folder isn't valid UTF-8"); return false; }
+    return true;
+}
+
+// Loads `file` from the folder by absolute path; its own imports resolve from that folder, then
+// System32 (never the current directory or PATH). No error dialog.
+void * lib_open(const LibDir & dir, const std::string & file, unsigned long * err) {
+    bool ok = false;
+    const std::wstring path = dir.wdir + L"\\" + widen(file, &ok);
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    HMODULE h = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const DWORD e = h ? 0 : GetLastError();
+    SetThreadErrorMode(old_mode, nullptr);
+    if (err) { *err = e; }
+    return (void *) h;
+}
+
+bool lib_exists(const LibDir & dir, const std::string & file) {
+    bool ok = false;
+    const std::wstring path = dir.wdir + L"\\" + widen(file, &ok);
+    const DWORD a = GetFileAttributesW(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+void * lib_sym(void * h, const char * name) { return (void *) GetProcAddress((HMODULE) h, name); }
+void   lib_close(void * h) { if (h) { FreeLibrary((HMODULE) h); } }
+
+std::vector<std::string> list_dir(const LibDir & dir) {
+    std::vector<std::string> names;
+    WIN32_FIND_DATAW fd;
+    const std::wstring pattern = dir.wdir + L"\\ggml-cpu*.dll";
+    HANDLE fh = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    if (fh == INVALID_HANDLE_VALUE) { return names; }
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { names.push_back(narrow(fd.cFileName)); }
+    } while (FindNextFileW(fh, &fd));
+    FindClose(fh);
+    return names;
+}
+
+#if defined(IRIS_GGML_DELAYLOAD)
+// Resolves every delay-loaded import of `dll` now, so a missing export fails here instead of
+// raising an exception in the middle of a model call. No C++ objects: SEH only.
+HRESULT preflight_imports(const char * dll) {
+    HRESULT hr = E_FAIL;
+    __try {
+        hr = __HrLoadAllImportsForDll(dll);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        hr = E_FAIL;
+    }
+    return hr;
+}
+#endif
+
+// The core libraries in dependency order (import tables of upstream's zip): libomp is imported by
+// ggml-base and every variant; llama imports ggml and ggml-base. Loaded by absolute path so every
+// later by-name request (the delay-load helper, the variants' own imports) finds them loaded.
+void * g_core[4] = {nullptr, nullptr, nullptr, nullptr};
+
+bool preload_core(const LibDir & dir) {
+    static const char * const names[4] = {"libomp.dll", "ggml-base.dll", "ggml.dll", "llama.dll"};
+    for (int i = 0; i < 4; i++) {
+        if (g_core[i]) { continue; }
+        if (i == 0 && !lib_exists(dir, names[0])) { continue; }   // a build without OpenMP has none
+        unsigned long err = 0;
+        g_core[i] = lib_open(dir, names[i], &err);
+        if (!g_core[i]) {
+            set_error("iris_backend_init: couldn't load %s from the app folder (Windows error %lu)", names[i], err);
+            for (int j = i - 1; j >= 0; j--) { lib_close(g_core[j]); g_core[j] = nullptr; }
+            return false;
+        }
+    }
+#if defined(IRIS_GGML_DELAYLOAD)
+    static const char * const delayed[3] = {"llama.dll", "ggml.dll", "ggml-base.dll"};
+    for (const char * dll : delayed) {
+        const HRESULT hr = preflight_imports(dll);
+        if (FAILED(hr)) {
+            set_error("iris_backend_init: %s is missing functions this build needs (0x%08lx)", dll, (unsigned long) hr);
+            for (int j = 3; j >= 0; j--) { lib_close(g_core[j]); g_core[j] = nullptr; }
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
+#else  // POSIX dlopen: the same selection for GGML_BACKEND_DL builds on the Mac and Linux.
+
+const char * const kVariantPrefix = "libggml-cpu";
+const char * const kVariantSuffix = ".so";   // ggml names its backends .so on macOS too
+
+struct LibDir {
+    std::string dir;
+};
+
+bool open_dir(const char * dir, LibDir * out) {
+    if (!dir || dir[0] != '/') { set_error("iris_backend_init: the library folder must be an absolute path"); return false; }
+    std::string d(dir);
+    while (d.size() > 1 && d.back() == '/') { d.pop_back(); }
+    out->dir = d;
+    return true;
+}
+
+void * lib_open(const LibDir & dir, const std::string & file, unsigned long * err) {
+    const std::string path = dir.dir + "/" + file;
+    void * h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (err) { *err = h ? 0 : 1; }
+    return h;
+}
+
+void * lib_sym(void * h, const char * name) { return dlsym(h, name); }
+void   lib_close(void * h) { if (h) { dlclose(h); } }
+
+std::vector<std::string> list_dir(const LibDir & dir) {
+    std::vector<std::string> names;
+    DIR * d = opendir(dir.dir.c_str());
+    if (!d) { return names; }
+    while (struct dirent * e = readdir(d)) { names.emplace_back(e->d_name); }
+    closedir(d);
+    return names;
+}
+
+bool preload_core(const LibDir &) { return true; }   // linked normally; found through @rpath / RUNPATH
+
+#endif
+
+// Variant name of a CPU backend file, or false. "ggml-cpu-haswell.dll" -> "haswell";
+// "ggml-cpu.dll" (a DL build without GGML_CPU_ALL_VARIANTS) -> "".
+bool variant_of(const std::string & file, std::string * variant) {
+    if (!istarts_with(file, kVariantPrefix) || !iends_with(file, kVariantSuffix)) { return false; }
+    std::string mid = file.substr(std::strlen(kVariantPrefix), file.size() - std::strlen(kVariantPrefix) - std::strlen(kVariantSuffix));
+    if (mid.empty()) { *variant = ""; return true; }
+    if (mid[0] != '-' || !valid_variant_name(mid.c_str() + 1)) { return false; }
+    *variant = mid.substr(1);
+    return true;
+}
+
+// Scores every CPU variant in `dir` on this CPU, registers the best (or the forced one) with
+// ggml, and unloads the rest. Never calls ggml_backend_load*: that converts a narrow path with
+// the ANSI code page on Windows, and load_all also searches the current directory and
+// GGML_BACKEND_PATH.
+bool register_cpu_variant(const LibDir & dir, const char * force, std::string * chosen) {
+    using score_fn = int (*)(void);
+    using init_fn  = ggml_backend_reg_t (*)(void);
+
+    std::vector<std::string> files = list_dir(dir);
+    std::sort(files.begin(), files.end());
+
+    void *      best_h = nullptr;
+    int         best_score = 0;
+    std::string best_variant;
+    bool        found_forced = false;
+    int         candidates = 0;
+
+    for (const std::string & file : files) {
+        std::string variant;
+        if (!variant_of(file, &variant)) { continue; }
+        if (force && !iequals(variant, force)) { continue; }
+        candidates++;
+        if (force) { found_forced = true; }
+        unsigned long err = 0;
+        void * h = lib_open(dir, file, &err);
+        if (!h) {
+            emit_logf(IRIS_LOG_WARN, "iris_llama: couldn't load %s (error %lu)\n", file.c_str(), err);
+            continue;
+        }
+        auto score = (score_fn) lib_sym(h, "ggml_backend_score");
+        // A library without a score (a single-variant DL build) runs anywhere it loads.
+        const int s = score ? score() : 1;
+        if (s > best_score) {
+            lib_close(best_h);
+            best_h = h; best_score = s; best_variant = variant;
+        } else {
+            lib_close(h);
+        }
+    }
+
+    if (!best_h) {
+        if (force && !found_forced) {
+            set_error("iris_backend_init: there is no CPU variant \"%s\" in the app folder", force);
+        } else if (force) {
+            set_error("iris_backend_init: this computer's CPU can't run the \"%s\" variant", force);
+        } else if (candidates == 0) {
+            set_error("iris_backend_init: no CPU backend library in the app folder");
+        } else {
+            set_error("iris_backend_init: none of the %d CPU backend libraries runs on this computer", candidates);
+        }
+        return false;
+    }
+
+    auto init = (init_fn) lib_sym(best_h, "ggml_backend_init");
+    ggml_backend_reg_t reg = init ? init() : nullptr;
+    if (!reg || *(const int *) reg != kGgmlBackendApiVersion) {
+        lib_close(best_h);
+        set_error("iris_backend_init: the CPU backend library doesn't match this build of llama.cpp");
+        return false;
+    }
+    ggml_backend_register(reg);   // the library stays loaded for the life of the process
+    *chosen = best_variant.empty() ? "cpu" : best_variant;
+    return true;
+}
+
+#endif  // IRIS_GGML_DL
+
+// ---- sessions: decode plumbing ----
+
+struct ActiveCancel {
+    iris_session * s;
+    ActiveCancel(iris_session * s_, iris_cancel * c) : s(s_) { s->active.store(c, std::memory_order_release); }
+    ~ActiveCancel() { s->active.store(nullptr, std::memory_order_release); }
+    ActiveCancel(const ActiveCancel &) = delete;
+    ActiveCancel & operator=(const ActiveCancel &) = delete;
+};
+
+// Called by ggml's compute thread 0 after every graph node: one or two relaxed atomic loads.
+bool abort_callback(void * data) {
+    auto * s = static_cast<iris_session *>(data);
+    if (s->shutdown.load(std::memory_order_relaxed)) { return true; }
+    iris_cancel * c = s->active.load(std::memory_order_acquire);
+    return c != nullptr && c->fired.load(std::memory_order_relaxed);
+}
+
+bool stop_requested(const iris_session * s, const iris_cancel * c) {
+    return s->shutdown.load(std::memory_order_relaxed) || (c && c->fired.load(std::memory_order_acquire));
+}
+
+bool valid_token(const iris_session * s, llama_token t) { return t >= 0 && t < s->n_vocab; }
+
+// Fills the shared batch: tokens at positions p0.., sequence 0. `n` <= n_ubatch (checked by callers).
+void fill_batch(iris_session * s, int32_t n, llama_pos p0, const llama_token * head, int32_t n_head,
+                const llama_token * tail, bool logits_all, bool logits_last) {
+    llama_batch & b = s->batch;
+    for (int32_t i = 0; i < n; i++) {
+        b.token[i]     = i < n_head ? head[i] : tail[i - n_head];
+        b.pos[i]       = p0 + i;
+        b.n_seq_id[i]  = 1;
+        b.seq_id[i][0] = 0;
+        b.logits[i]    = (int8_t) (logits_all || (logits_last && i == n - 1));
+    }
+    b.n_tokens = n;
+}
+
+// The one place llama_decode is called. Any failure leaves the session DIRTY (processed ubatches
+// stay in memory, and an aborted hybrid sequence can't be trimmed back: research §1).
+iris_status decode(iris_session * s, const char * fn) {
+    const int32_t r = llama_decode(s->ctx, s->batch);
+    if (r == 0) { return IRIS_OK; }
+    s->dirty = true;
+    switch (r) {
+        case 2:
+            set_error("%s: cancelled", fn);
+            return IRIS_CANCELLED;
+        case 1:
+            set_error("%s: no room left in the context (llama_decode 1)", fn);
+            return IRIS_E_CONTEXT_FULL;
+        case -2:
+            set_error("%s: couldn't allocate compute memory (llama_decode -2)", fn);
+            return IRIS_E_NOMEM;
+        default:
+            set_error("%s: llama_decode failed (%d)", fn, r);
+            return IRIS_E_DECODE;
+    }
+}
+
+iris_status cancelled_before(iris_session * s, const char * fn) {
+    s->dirty = true;
+    set_error("%s: cancelled", fn);
+    return IRIS_CANCELLED;
+}
+
+iris_status broken(iris_session * s, const char * fn, const char * what) {
+    s->dirty = true;
+    set_error("%s: %s", fn, what);
+    return IRIS_E_INTERNAL;
+}
+
+// Biased logits row for batch index `idx` into s->row (when biases, suppression or a kept copy
+// need it) and its first maximum.
+iris_status pick_greedy(iris_session * s, int32_t idx, int32_t keep_row, llama_token * out, const char * fn) {
+    const float * lg = llama_get_logits_ith(s->ctx, idx);
+    if (!lg) { return broken(s, fn, "no logits for that row"); }
+    const float * row = lg;
+    if (!s->biases.empty() || !s->suppress.empty() || keep_row >= 0) {
+        std::memcpy(s->row.data(), lg, sizeof(float) * (size_t) s->n_vocab);
+        for (const llama_logit_bias & b : s->biases) { s->row[(size_t) b.token] += b.bias; }
+        for (llama_token t : s->suppress) { s->row[(size_t) t] = -INFINITY; }
+        row = s->row.data();
+        if (keep_row >= 0) {
+            std::memcpy(s->kept.data() + (size_t) keep_row * (size_t) s->n_vocab, row, sizeof(float) * (size_t) s->n_vocab);
+        }
+    }
+    // First maximum, as llama.cpp's greedy sampler.
+    int32_t best = 0;
+    for (int32_t j = 1; j < s->n_vocab; j++) {
+        if (row[j] > row[best]) { best = j; }
+    }
+    *out = best;
+    return IRIS_OK;
+}
+
+// Samples the token after the last decode's output row `idx` with the session's sampling.
+iris_status sample_next(iris_session * s, int32_t idx, llama_token * out, const char * fn) {
+    if (s->keep_logits) {
+        s->kept.resize((size_t) s->n_vocab);
+        s->kept_rows = 1;
+    }
+    if (s->temperature <= 0.0f || !s->chain) {
+        return pick_greedy(s, idx, s->keep_logits ? 0 : -1, out, fn);
+    }
+    if (s->keep_logits) {
+        // Keep the biased row for the test hook; the chain applies the same biases itself.
+        llama_token ignored = 0;
+        const iris_status st = pick_greedy(s, idx, 0, &ignored, fn);
+        if (st != IRIS_OK) { return st; }
+    }
+    if (!llama_get_logits_ith(s->ctx, idx)) { return broken(s, fn, "no logits for that row"); }
+    const llama_token t = llama_sampler_sample(s->chain, s->ctx, idx);
+    if (!valid_token(s, t)) { return broken(s, fn, "the sampler returned no token"); }
+    *out = t;
+    return IRIS_OK;
+}
+
+// Appends toks at n_past in chunks of n_ubatch. Logits only on the very last token when
+// `want_last_logits`. Checks the cancel token between chunks (and ggml checks it per node).
+iris_status prefill_chunks(iris_session * s, const llama_token * toks, int32_t n, iris_cancel * cancel,
+                           bool want_last_logits, const char * fn) {
+    for (int32_t off = 0; off < n; off += (int32_t) s->n_ubatch) {
+        if (stop_requested(s, cancel)) { return cancelled_before(s, fn); }
+        const int32_t m = std::min<int32_t>((int32_t) s->n_ubatch, n - off);
+        fill_batch(s, m, s->n_past, toks + off, m, nullptr, false, want_last_logits && off + m == n);
+        const iris_status st = decode(s, fn);
+        if (st != IRIS_OK) { return st; }
+        s->n_past += m;
+    }
+    if (llama_memory_seq_pos_max(s->mem, 0) != s->n_past - 1) {
+        return broken(s, fn, "the sequence doesn't end where it should after prefill");
+    }
+    return IRIS_OK;
+}
+
+void free_session(iris_session * s) {
+    if (!s) { return; }
+    if (s->ctx) {
+        llama_detach_threadpool(s->ctx);
+        llama_free(s->ctx);
+        s->ctx = nullptr;
+    }
+    if (g_tp_free) {
+        if (s->tp_batch && s->tp_batch != s->tp) { g_tp_free(s->tp_batch); }
+        if (s->tp) { g_tp_free(s->tp); }
+    }
+    s->tp = s->tp_batch = nullptr;
+    if (s->chain) { llama_sampler_free(s->chain); s->chain = nullptr; }
+    if (s->batch_ok) { llama_batch_free(s->batch); s->batch_ok = false; }
+    delete s;
+}
+
+iris_status nomem(const char * fn) {
+    set_error("%s: out of memory", fn);
+    return IRIS_E_NOMEM;
+}
+
+iris_status internal(const char * fn) {
+    set_error("%s: internal error (exception)", fn);
+    return IRIS_E_INTERNAL;
+}
+
+// Runs a session operation; any exception marks the session dirty.
+template <class F>
+iris_status session_guard(iris_session * s, const char * fn, F && body) {
+    try {
+        return body();
+    } catch (const std::bad_alloc &) {
+        if (s) { s->dirty = true; }
+        return nomem(fn);
+    } catch (...) {
+        if (s) { s->dirty = true; }
+        return internal(fn);
+    }
+}
+
+bool backend_ready(const char * fn) {
+    if (g_backend_ready.load(std::memory_order_acquire)) { return true; }
+    set_error("%s: call iris_backend_init first", fn);
+    return false;
+}
+
+} // namespace
+
+extern "C" {
+
+iris_status iris_backend_init(const char * dir, const char * force_variant, char * desc, size_t cap) {
+    try {
+        std::lock_guard<std::mutex> lock(g_backend_mu);
+        clear_error();
+        if (g_backend_ready.load(std::memory_order_acquire)) {
+            copy_out(g_backend_desc, desc, cap);
+            return IRIS_OK;
+        }
+#if defined(_WIN32)
+        // Suppress modal CRT abort/WER dialogs if ggml ever calls abort() inside this process.
+        _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+        const char * force = (force_variant && *force_variant) ? force_variant : nullptr;
+        if (force && !valid_variant_name(force)) {
+            set_error("iris_backend_init: a CPU variant name is letters, digits and _ only");
+            return IRIS_E_INVALID;
+        }
+
+        std::string variant = "cpu";
+#if defined(IRIS_GGML_DL)
+        LibDir libdir;
+        if (!open_dir(dir, &libdir)) { return IRIS_E_UNAVAILABLE; }
+        if (!preload_core(libdir)) { return IRIS_E_UNAVAILABLE; }
+        // From here llama.dll and the ggml DLLs are loaded: hooks first, so loading logs route.
+        llama_log_set(log_trampoline, nullptr);
+        ggml_set_abort_callback(abort_trampoline);
+        if (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) == nullptr &&
+            !register_cpu_variant(libdir, force, &variant)) {
+            return IRIS_E_UNAVAILABLE;
+        }
+#else
+        (void) dir;
+        if (force) {
+            set_error("iris_backend_init: this build has one CPU backend; CPU variants need GGML_BACKEND_DL");
+            return IRIS_E_UNAVAILABLE;
+        }
+        llama_log_set(log_trampoline, nullptr);
+        ggml_set_abort_callback(abort_trampoline);
+#endif
+        // A CPU backend is registered, so this never calls ggml_backend_load_all().
+        if (ggml_backend_reg_count() == 0) {
+            set_error("iris_backend_init: no CPU backend registered");
+            return IRIS_E_UNAVAILABLE;
+        }
+        llama_backend_init();
+
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (!dev) {
+            set_error("iris_backend_init: no CPU device");
+            return IRIS_E_UNAVAILABLE;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        g_tp_new  = (threadpool_new_fn) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new");
+        g_tp_free = (threadpool_free_fn) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
+        if (!g_tp_new || !g_tp_free) { g_tp_new = nullptr; g_tp_free = nullptr; }
+
+        const std::string features = features_of(reg);
+        g_backend_desc = variant + ": " + features;
+        emit_logf(IRIS_LOG_INFO, "iris_llama: CPU backend %s\n", g_backend_desc.c_str());
+        copy_out(g_backend_desc, desc, cap);
+        g_backend_ready.store(true, std::memory_order_release);
+        return IRIS_OK;
+    } catch (const std::bad_alloc &) {
+        return nomem("iris_backend_init");
+    } catch (...) {
+        return internal("iris_backend_init");
+    }
+}
+
+// ---- model ----
+
+iris_status iris_model_load(const iris_model_params * params, iris_model ** out) {
+    static const char * fn = "iris_model_load";
+    if (out) { *out = nullptr; }
+    if (!params || !out || !params->path || !*params->path) {
+        set_error("%s: a model path and an out pointer are required", fn);
+        return IRIS_E_INVALID;
+    }
+    if (!backend_ready(fn)) { return IRIS_E_UNAVAILABLE; }
+    try {
+        clear_error();
+        iris_cancel * cancel = params->cancel;
+        if (iris_cancel_fired(cancel)) {
+            set_error("%s: cancelled", fn);
+            return IRIS_CANCELLED;
+        }
+        llama_model_params mp = llama_model_default_params();
+        // CPU only: an empty device list (what `-dev none` does). Listing the CPU device here
+        // would make the context create a second CPU backend beside its own.
+        ggml_backend_dev_t devices[1] = {nullptr};
+        mp.devices         = devices;
+        mp.n_gpu_layers    = 0;
+        mp.split_mode      = LLAMA_SPLIT_MODE_NONE;
+        mp.load_mode       = LLAMA_LOAD_MODE_MMAP;
+        mp.lazy_mode       = LLAMA_LAZY_MODE_AUTO;
+        mp.use_extra_bufts = params->repack;
+        mp.vocab_only      = params->vocab_only;
+        mp.check_tensors   = false;
+        mp.progress_callback = [](float, void * user) -> bool {
+            return !iris_cancel_fired(static_cast<const iris_cancel *>(user));
+        };
+        mp.progress_callback_user_data = cancel;
+
+        llama_model * model = llama_model_load_from_file(params->path, mp);
+        if (!model) {
+            if (iris_cancel_fired(cancel)) {
+                set_error("%s: cancelled", fn);
+                return IRIS_CANCELLED;
+            }
+            set_error("%s: llama.cpp couldn't load the model file", fn);
+            return IRIS_E_LOAD;
+        }
+
+        iris_model * m = new (std::nothrow) iris_model();
+        if (!m) {
+            llama_model_free(model);
+            return nomem(fn);
+        }
+        m->model      = model;
+        m->vocab      = llama_model_get_vocab(model);
+        m->n_vocab    = llama_vocab_n_tokens(m->vocab);
+        m->vocab_only = params->vocab_only;
+
+        iris_model_info & info = m->info;
+        info.n_vocab     = m->n_vocab;
+        info.n_ctx_train = llama_model_n_ctx_train(model);
+        info.n_layer     = llama_model_n_layer(model);
+        info.n_swa       = llama_model_n_swa(model);
+        info.recurrent   = llama_model_is_recurrent(model);
+        info.hybrid      = llama_model_is_hybrid(model);
+        info.add_bos     = llama_vocab_get_add_bos(m->vocab);
+        if (llama_model_meta_val_str(model, "general.architecture", info.arch, sizeof(info.arch)) < 0) {
+            info.arch[0] = '\0';
+        }
+        info.default_top_k = 40;
+        {
+            char buf[32] = {0};
+            const char * key = llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_TOP_K);
+            if (key && llama_model_meta_val_str(model, key, buf, sizeof(buf)) > 0) {
+                char * end = nullptr;
+                errno = 0;
+                const long k = std::strtol(buf, &end, 10);
+                if (errno == 0 && end != buf && *end == '\0' && k > 0 && k <= m->n_vocab) { info.default_top_k = (int32_t) k; }
+            }
+        }
+        if (const char * tmpl = llama_model_chat_template(model, nullptr)) {
+            iris_sha256(tmpl, std::strlen(tmpl), info.template_sha256);
+        }
+        *out = m;
+        return IRIS_OK;
+    } catch (const std::bad_alloc &) {
+        return nomem(fn);
+    } catch (...) {
+        return internal(fn);
+    }
+}
+
+void iris_model_get_info(const iris_model * m, iris_model_info * out) {
+    if (!out) { return; }
+    if (!m) { std::memset(out, 0, sizeof(*out)); return; }
+    *out = m->info;
+}
+
+void iris_model_free(iris_model * m) {
+    if (!m) { return; }
+    try {
+        if (m->model) { llama_model_free(m->model); }
+    } catch (...) {
+    }
+    delete m;
+}
+
+int32_t iris_tokenize(const iris_model * m, const char * utf8, int32_t n_bytes, bool add_special,
+                      bool parse_special, iris_token * out, int32_t cap) {
+    static const char * fn = "iris_tokenize";
+    if (!m || n_bytes < 0 || (!utf8 && n_bytes > 0) || cap < 0 || (!out && cap > 0)) {
+        set_error("%s: invalid arguments", fn);
+        return INT32_MIN;
+    }
+    try {
+        const int32_t r = llama_tokenize(m->vocab, utf8 ? utf8 : "", n_bytes, out, cap, add_special, parse_special);
+        if (r == INT32_MIN) { set_error("%s: the text is too long to tokenize", fn); }
+        return r;
+    } catch (...) {
+        set_error("%s: internal error (exception)", fn);
+        return INT32_MIN;
+    }
+}
+
+int32_t iris_token_bytes(const iris_model * m, iris_token t, char * buf, int32_t cap) {
+    static const char * fn = "iris_token_bytes";
+    if (!m || t < 0 || t >= m->n_vocab || cap < 0 || (!buf && cap > 0)) {
+        set_error("%s: invalid model or token", fn);
+        return INT32_MIN;
+    }
+    try {
+        char dummy[1];
+        return llama_token_to_piece(m->vocab, t, buf ? buf : dummy, cap, 0, false);
+    } catch (...) {
+        set_error("%s: internal error (exception)", fn);
+        return INT32_MIN;
+    }
+}
+
+bool iris_token_is_eog(const iris_model * m, iris_token t) {
+    if (!m || t < 0 || t >= m->n_vocab) { return false; }
+    try { return llama_vocab_is_eog(m->vocab, t); } catch (...) { return false; }
+}
+
+bool iris_token_is_control(const iris_model * m, iris_token t) {
+    if (!m || t < 0 || t >= m->n_vocab) { return false; }
+    try { return llama_vocab_is_control(m->vocab, t); } catch (...) { return false; }
+}
+
+// ---- session ----
+
+iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris_session ** out) {
+    static const char * fn = "iris_session_new";
+    if (out) { *out = nullptr; }
+    if (!m || !p || !out) {
+        set_error("%s: a model, params and an out pointer are required", fn);
+        return IRIS_E_INVALID;
+    }
+    if (!backend_ready(fn)) { return IRIS_E_UNAVAILABLE; }
+    if (m->vocab_only) {
+        set_error("%s: the model was loaded vocab_only", fn);
+        return IRIS_E_INVALID;
+    }
+    if (p->n_ctx < 16 || p->n_ctx > (1u << 20) || p->n_ubatch < 1 || p->n_ubatch > p->n_ctx ||
+        p->n_outputs_max < 1 || p->n_outputs_max > p->n_ubatch ||
+        (p->kv_type != IRIS_KV_F16 && p->kv_type != IRIS_KV_Q8_0) || p->n_rs_seq > 1024 ||
+        (p->n_rs_seq > 0 && p->n_ubatch < p->n_rs_seq + 2)) {
+        set_error("%s: invalid session parameters (need 16 <= n_ctx, 1 <= n_outputs_max <= n_ubatch <= n_ctx, "
+                  "a known kv_type, n_ubatch >= n_rs_seq + 2)", fn);
+        return IRIS_E_INVALID;
+    }
+    iris_session * s = nullptr;
+    const iris_status st = session_guard(nullptr, fn, [&]() -> iris_status {
+        clear_error();
+        s = new iris_session();
+        s->model         = m;
+        s->vocab         = m->vocab;
+        s->n_vocab       = m->n_vocab;
+        s->n_ctx         = p->n_ctx;
+        s->n_ubatch      = p->n_ubatch;
+        s->n_outputs_max = p->n_outputs_max;
+        s->keep_logits   = p->keep_logits;
+
+        int n_threads       = p->n_threads > 0 ? p->n_threads : physical_cores();
+        int n_threads_batch = p->n_threads_batch > 0 ? p->n_threads_batch : n_threads;
+        if (const int forced = env_threads()) { n_threads = n_threads_batch = forced; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx                 = p->n_ctx;
+        cp.n_batch               = p->n_ubatch;
+        cp.n_ubatch              = p->n_ubatch;
+        cp.n_seq_max             = 1;
+        cp.n_rs_seq              = p->n_rs_seq;
+        cp.n_outputs_max         = p->n_outputs_max;
+        cp.n_outputs_max_per_seq = p->n_outputs_max;
+        cp.n_threads             = n_threads;
+        cp.n_threads_batch       = n_threads_batch;
+        cp.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cp.type_k                = p->kv_type == IRIS_KV_Q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        cp.type_v                = cp.type_k;
+        cp.abort_callback        = abort_callback;
+        cp.abort_callback_data   = s;
+        cp.embeddings            = false;
+        cp.no_perf               = true;
+        cp.swa_full              = false;   // the C default is true; llama-server sets false
+        cp.kv_unified            = false;
+
+        s->ctx = llama_init_from_model(m->model, cp);
+        if (!s->ctx) {
+            set_error("%s: llama.cpp couldn't create the context (memory, or an unsupported KV type)", fn);
+            return IRIS_E_NOMEM;
+        }
+        s->mem = llama_get_memory(s->ctx);
+
+        if (g_tp_new) {
+            struct ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
+            s->tp = g_tp_new(&tpp);
+            if (s->tp && n_threads_batch != n_threads) {
+                struct ggml_threadpool_params tpb = ggml_threadpool_params_default(n_threads_batch);
+                s->tp_batch = g_tp_new(&tpb);
+            } else {
+                s->tp_batch = s->tp;
+            }
+            if (s->tp && s->tp_batch) {
+                llama_attach_threadpool(s->ctx, s->tp, s->tp_batch);
+            } else {
+                emit_log(IRIS_LOG_WARN, "iris_llama: couldn't create a thread pool; ggml will make its own\n");
+            }
+        }
+
+        s->batch    = llama_batch_init((int32_t) p->n_ubatch, 0, 1);
+        s->batch_ok = s->batch.token != nullptr;
+        if (!s->batch_ok) { return nomem(fn); }
+        s->row.resize((size_t) s->n_vocab);
+
+        int32_t n_sup = 0;
+        const llama_token * sup = llama_vocab_get_suppress_tokens(s->vocab, &n_sup);
+        for (int32_t i = 0; sup && i < n_sup; i++) {
+            if (sup[i] >= 0 && sup[i] < s->n_vocab) { s->suppress.push_back(sup[i]); }
+        }
+
+        s->n_rs_seq = llama_n_rs_seq(s->ctx);   // silently clamped to 0 for archs without rollback
+        const llama_model * lm = m->model;
+        if (!s->mem || llama_model_has_encoder(lm) || llama_model_is_diffusion(lm)) {
+            s->rollback = IRIS_ROLLBACK_UNSUPPORTED;
+        } else if (llama_model_is_recurrent(lm) || llama_model_is_hybrid(lm)) {
+            s->rollback = s->n_rs_seq > 0 ? IRIS_ROLLBACK_RS : IRIS_ROLLBACK_CHECKPOINT;
+        } else {
+            s->rollback = IRIS_ROLLBACK_ATTN;
+            // Test knob: take the checkpoint + replay path on an attention model, to exercise it
+            // where no hybrid model is at hand. Never needed in production.
+            if (env_string("IRIS_LLAMA_ROLLBACK") == "checkpoint") { s->rollback = IRIS_ROLLBACK_CHECKPOINT; }
+        }
+        return IRIS_OK;
+    });
+    if (st != IRIS_OK) {
+        try { free_session(s); } catch (...) {}
+        return st;
+    }
+    *out = s;
+    return IRIS_OK;
+}
+
+void iris_session_free(iris_session * s) {
+    try { free_session(s); } catch (...) {}
+}
+
+int32_t iris_session_n_past(const iris_session * s) { return s ? s->n_past : -1; }
+
+bool iris_session_is_dirty(const iris_session * s) { return s ? s->dirty : true; }
+
+int32_t iris_session_rollback_kind(const iris_session * s) { return s ? s->rollback : IRIS_ROLLBACK_UNSUPPORTED; }
+
+void iris_session_request_shutdown(iris_session * s) {
+    if (s) { s->shutdown.store(true, std::memory_order_relaxed); }
+}
+
+iris_status iris_session_clear(iris_session * s) {
+    static const char * fn = "iris_session_clear";
+    if (!s) { set_error("%s: no session", fn); return IRIS_E_INVALID; }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        llama_memory_clear(s->mem, false);
+        s->n_past = 0;
+        s->dirty = false;
+        s->kept_rows = 0;
+        return IRIS_OK;
+    });
+}
+
+iris_status iris_session_warmup(iris_session * s, iris_cancel * cancel, iris_rates * out) {
+    static const char * fn = "iris_session_warmup";
+    if (!s) { set_error("%s: no session", fn); return IRIS_E_INVALID; }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        ActiveCancel active(s, cancel);
+        llama_memory_clear(s->mem, false);
+        s->n_past = 0;
+        s->dirty = false;
+        if (stop_requested(s, cancel)) { return cancelled_before(s, fn); }
+
+        // Any real token works; BOS when the vocabulary has one.
+        llama_token tok = llama_vocab_bos(s->vocab);
+        if (!valid_token(s, tok)) { tok = 0; }
+        const int32_t n_steps  = 4;
+        const int32_t n_prompt = std::min<int32_t>(64, (int32_t) s->n_ctx - n_steps);
+        std::vector<llama_token> toks((size_t) n_prompt, tok);
+
+        using clock = std::chrono::steady_clock;
+        const auto t0 = clock::now();
+        iris_status st = prefill_chunks(s, toks.data(), n_prompt, cancel, true, fn);
+        if (st != IRIS_OK) { return st; }
+        const auto t1 = clock::now();
+        for (int32_t i = 0; i < n_steps; i++) {
+            if (stop_requested(s, cancel)) { return cancelled_before(s, fn); }
+            fill_batch(s, 1, s->n_past, &tok, 1, nullptr, true, true);
+            st = decode(s, fn);
+            if (st != IRIS_OK) { return st; }
+            s->n_past += 1;
+        }
+        const auto t2 = clock::now();
+
+        llama_memory_clear(s->mem, false);
+        s->n_past = 0;
+        s->dirty = false;
+        s->kept_rows = 0;
+        if (out) {
+            const double tp = std::chrono::duration<double>(t1 - t0).count();
+            const double td = std::chrono::duration<double>(t2 - t1).count();
+            out->prefill_tok_s = tp > 0 ? n_prompt / tp : 0.0;
+            out->decode_tok_s  = td > 0 ? n_steps / td : 0.0;
+        }
+        return IRIS_OK;
+    });
+}
+
+iris_status iris_session_set_sampling(iris_session * s, const iris_sampling * p) {
+    static const char * fn = "iris_session_set_sampling";
+    if (!s || !p || std::isnan(p->temperature) || std::isnan(p->top_p) || std::isnan(p->min_p) ||
+        p->n_biases < 0 || (p->n_biases > 0 && !p->biases)) {
+        set_error("%s: invalid sampling parameters", fn);
+        return IRIS_E_INVALID;
+    }
+    // Not a decode: a failure here leaves the sequence as it was.
+    try {
+        clear_error();
+        // As MLX's TokenLogitBias: drop out-of-range, non-finite and zero entries, sort by token
+        // (stable, so duplicates sum in the caller's order), merge duplicates by summing, then drop
+        // sums that became non-finite or zero.
+        std::vector<llama_logit_bias> valid;
+        valid.reserve((size_t) p->n_biases);
+        for (int32_t i = 0; i < p->n_biases; i++) {
+            const iris_bias & b = p->biases[i];
+            if (b.token >= 0 && b.token < s->n_vocab && std::isfinite(b.bias) && b.bias != 0.0f) {
+                valid.push_back({b.token, b.bias});
+            }
+        }
+        std::stable_sort(valid.begin(), valid.end(),
+                         [](const llama_logit_bias & a, const llama_logit_bias & b) { return a.token < b.token; });
+        std::vector<llama_logit_bias> merged;
+        merged.reserve(valid.size());
+        for (const llama_logit_bias & b : valid) {
+            if (!merged.empty() && merged.back().token == b.token) {
+                merged.back().bias += b.bias;
+            } else {
+                merged.push_back(b);
+            }
+        }
+        merged.erase(std::remove_if(merged.begin(), merged.end(),
+                                    [](const llama_logit_bias & b) { return !std::isfinite(b.bias) || b.bias == 0.0f; }),
+                     merged.end());
+
+        llama_sampler * chain = nullptr;
+        if (p->temperature > 0.0f) {
+            // llama-server's chain for Iris's requests (research §4): logit_bias (+ the vocab's
+            // suppress tokens at -inf) -> top_k -> top_p -> min_p -> temperature -> dist(seed).
+            std::vector<llama_logit_bias> all = merged;
+            for (llama_token t : s->suppress) { all.push_back({t, -INFINITY}); }
+            chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            if (!chain) { return nomem(fn); }
+            auto add_sampler = [&](llama_sampler * sub) -> bool {
+                if (!sub) {
+                    llama_sampler_free(chain);
+                    chain = nullptr;
+                    return false;
+                }
+                llama_sampler_chain_add(chain, sub);
+                return true;
+            };
+            if (!all.empty()) {
+                if (!add_sampler(llama_sampler_init_logit_bias(s->n_vocab, (int32_t) all.size(), all.data()))) {
+                    return nomem(fn);
+                }
+            }
+            if (!add_sampler(llama_sampler_init_top_k(p->top_k)) ||
+                !add_sampler(llama_sampler_init_top_p(p->top_p, 0)) ||
+                !add_sampler(llama_sampler_init_min_p(p->min_p, 0)) ||
+                !add_sampler(llama_sampler_init_temp_ext(p->temperature, 0.0f, 1.0f)) ||
+                !add_sampler(llama_sampler_init_dist(p->seed))) {
+                return nomem(fn);
+            }
+        }
+        if (s->chain) { llama_sampler_free(s->chain); }
+        s->chain       = chain;
+        s->biases      = std::move(merged);
+        s->temperature = p->temperature > 0.0f ? p->temperature : 0.0f;
+        return IRIS_OK;
+    } catch (const std::bad_alloc &) {
+        return nomem(fn);
+    } catch (...) {
+        return internal(fn);
+    }
+}
+
+size_t iris_session_snapshot_size(iris_session * s) {
+    if (!s) { set_error("iris_session_snapshot_size: no session"); return 0; }
+    try {
+        return llama_state_seq_get_size(s->ctx, 0);
+    } catch (...) {
+        set_error("iris_session_snapshot_size: internal error (exception)");
+        return 0;
+    }
+}
+
+iris_status iris_session_snapshot(iris_session * s, uint8_t * dst, size_t cap, size_t * written) {
+    static const char * fn = "iris_session_snapshot";
+    if (written) { *written = 0; }
+    if (!s || !dst || !written) { set_error("%s: invalid arguments", fn); return IRIS_E_INVALID; }
+    if (s->dirty) { set_error("%s: the session is dirty", fn); return IRIS_E_INVALID; }
+    // Reads state only: a failure leaves the session as it was.
+    try {
+        clear_error();
+        const size_t need = llama_state_seq_get_size(s->ctx, 0);
+        if (need == 0 || cap < need) {
+            set_error("%s: the buffer holds %zu bytes, the state needs %zu", fn, cap, need);
+            return IRIS_E_INVALID;
+        }
+        const size_t w = llama_state_seq_get_data(s->ctx, dst, cap, 0);
+        if (w == 0) { set_error("%s: llama.cpp couldn't write the state", fn); return IRIS_E_STATE; }
+        *written = w;
+        return IRIS_OK;
+    } catch (const std::bad_alloc &) {
+        return nomem(fn);
+    } catch (...) {
+        return internal(fn);
+    }
+}
+
+iris_status iris_session_restore(iris_session * s, const uint8_t * src, size_t n, int32_t n_past) {
+    static const char * fn = "iris_session_restore";
+    if (!s || !src || n == 0 || n_past < 0 || (uint32_t) n_past > s->n_ctx) {
+        set_error("%s: invalid arguments", fn);
+        return IRIS_E_INVALID;
+    }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        s->kept_rows = 0;
+        llama_memory_seq_rm(s->mem, 0, -1, -1);
+        const size_t r = llama_state_seq_set_data(s->ctx, src, n, 0);
+        if (r == 0) {
+            s->dirty = true;
+            set_error("%s: llama.cpp refused the snapshot (another model or session layout?)", fn);
+            return IRIS_E_STATE;
+        }
+        if (llama_memory_seq_pos_max(s->mem, 0) != n_past - 1) {
+            s->dirty = true;
+            set_error("%s: the snapshot doesn't hold %d tokens", fn, n_past);
+            return IRIS_E_STATE;
+        }
+        s->n_past = n_past;
+        s->dirty = false;
+        return IRIS_OK;
+    });
+}
+
+iris_status iris_session_prefill(iris_session * s, const iris_token * toks, int32_t n, iris_cancel * cancel,
+                                 iris_token * next) {
+    static const char * fn = "iris_session_prefill";
+    if (!s || n < 0 || (n > 0 && !toks) || (next && n == 0)) {
+        set_error("%s: invalid arguments", fn);
+        return IRIS_E_INVALID;
+    }
+    if (s->dirty) { set_error("%s: the session is dirty", fn); return IRIS_E_INVALID; }
+    if ((int64_t) s->n_past + n > (int64_t) s->n_ctx) {
+        set_error("%s: %d more tokens don't fit (n_past %d, n_ctx %u)", fn, n, s->n_past, s->n_ctx);
+        return IRIS_E_CONTEXT_FULL;
+    }
+    for (int32_t i = 0; i < n; i++) {
+        if (!valid_token(s, toks[i])) { set_error("%s: token %d is out of range", fn, i); return IRIS_E_INVALID; }
+    }
+    if (n == 0) { return IRIS_OK; }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        ActiveCancel active(s, cancel);
+        s->kept_rows = 0;
+        iris_status st = prefill_chunks(s, toks, n, cancel, next != nullptr, fn);
+        if (st != IRIS_OK) { return st; }
+        if (next) {
+            llama_token t = 0;
+            st = sample_next(s, -1, &t, fn);
+            if (st != IRIS_OK) { return st; }
+            *next = t;
+        }
+        return IRIS_OK;
+    });
+}
+
+iris_status iris_session_step(iris_session * s, iris_token y, iris_cancel * cancel, iris_token * next) {
+    static const char * fn = "iris_session_step";
+    if (!s || !next || !valid_token(s, y)) {
+        set_error("%s: invalid arguments", fn);
+        return IRIS_E_INVALID;
+    }
+    if (s->dirty) { set_error("%s: the session is dirty", fn); return IRIS_E_INVALID; }
+    if ((uint32_t) s->n_past + 1 > s->n_ctx) {
+        set_error("%s: the context is full (n_ctx %u)", fn, s->n_ctx);
+        return IRIS_E_CONTEXT_FULL;
+    }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        ActiveCancel active(s, cancel);
+        s->kept_rows = 0;
+        if (stop_requested(s, cancel)) { return cancelled_before(s, fn); }
+        const llama_token tok = y;
+        fill_batch(s, 1, s->n_past, &tok, 1, nullptr, true, true);
+        iris_status st = decode(s, fn);
+        if (st != IRIS_OK) { return st; }
+        s->n_past += 1;
+        llama_token t = 0;
+        st = sample_next(s, 0, &t, fn);
+        if (st != IRIS_OK) { return st; }
+        *next = t;
+        return IRIS_OK;
+    });
+}
+
+iris_status iris_session_verify(iris_session * s, iris_token y, const iris_token * d, int32_t n, iris_cancel * cancel,
+                                iris_token * targets, int32_t * accepted) {
+    static const char * fn = "iris_session_verify";
+    if (accepted) { *accepted = 0; }
+    if (!s || !d || !targets || !accepted || n < 1 || (int64_t) n + 1 > (int64_t) s->n_outputs_max ||
+        !valid_token(s, y)) {
+        set_error("%s: invalid arguments (need 1 <= n and 1 + n <= n_outputs_max)", fn);
+        return IRIS_E_INVALID;
+    }
+    if (s->temperature > 0.0f) { set_error("%s: verify is greedy only (temperature > 0)", fn); return IRIS_E_INVALID; }
+    if (s->rollback == IRIS_ROLLBACK_UNSUPPORTED) {
+        set_error("%s: this model's memory can't take back draft tokens", fn);
+        return IRIS_E_INVALID;
+    }
+    if (s->dirty) { set_error("%s: the session is dirty", fn); return IRIS_E_INVALID; }
+    if ((int64_t) s->n_past + 1 + n > (int64_t) s->n_ctx) {
+        set_error("%s: the draft doesn't fit (n_past %d, n %d, n_ctx %u)", fn, s->n_past, n, s->n_ctx);
+        return IRIS_E_CONTEXT_FULL;
+    }
+    for (int32_t i = 0; i < n; i++) {
+        if (!valid_token(s, d[i])) { set_error("%s: draft token %d is out of range", fn, i); return IRIS_E_INVALID; }
+    }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        ActiveCancel active(s, cancel);
+        s->kept_rows = 0;
+        if (stop_requested(s, cancel)) { return cancelled_before(s, fn); }
+
+        const int32_t p_before = s->n_past;
+        const bool use_ckpt = s->rollback == IRIS_ROLLBACK_CHECKPOINT ||
+                              (s->rollback == IRIS_ROLLBACK_RS && (uint32_t) n > s->n_rs_seq);
+        size_t ckpt_bytes = 0;
+        if (use_ckpt) {
+            // Only the partial state (recurrent / SWA): the attention tail is trimmed by seq_rm.
+            const size_t need = llama_state_seq_get_size_ext(s->ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (need == 0) { return broken(s, fn, "no partial state to checkpoint"); }
+            if (s->ckpt.size() < need) { s->ckpt.resize(need); }
+            ckpt_bytes = llama_state_seq_get_data_ext(s->ctx, s->ckpt.data(), s->ckpt.size(), 0,
+                                                      LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (ckpt_bytes == 0) {
+                s->dirty = true;
+                set_error("%s: couldn't checkpoint the partial state", fn);
+                return IRIS_E_STATE;
+            }
+        }
+
+        // [y, d0 .. dn-1] at p_before .. p_before + n, a logits row for every token.
+        const llama_token head = y;
+        fill_batch(s, n + 1, p_before, &head, 1, d, true, true);
+        iris_status st = decode(s, fn);
+        if (st != IRIS_OK) { return st; }
+
+        if (s->keep_logits) {
+            s->kept.resize((size_t) (n + 1) * (size_t) s->n_vocab);
+        }
+        for (int32_t i = 0; i <= n; i++) {
+            llama_token t = 0;
+            st = pick_greedy(s, i, s->keep_logits ? i : -1, &t, fn);
+            if (st != IRIS_OK) { return st; }
+            targets[i] = t;
+        }
+        if (s->keep_logits) { s->kept_rows = n + 1; }
+
+        int32_t a = 0;
+        while (a < n && targets[a] == d[a]) { a++; }
+        const int32_t keep = p_before + a + 1;   // y and the accepted drafts stay
+
+        if (a < n) {
+            if (use_ckpt) {
+                // Restore the partial state from before the batch, drop everything the batch wrote,
+                // and replay [y, d0 .. d(a-1)] without logits (llama-server's own path).
+                if (llama_state_seq_set_data_ext(s->ctx, s->ckpt.data(), ckpt_bytes, 0,
+                                                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+                    s->dirty = true;
+                    set_error("%s: couldn't restore the checkpoint", fn);
+                    return IRIS_E_STATE;
+                }
+                if (!llama_memory_seq_rm(s->mem, 0, p_before, -1)) {
+                    s->dirty = true;
+                    set_error("%s: llama.cpp refused to drop the verify batch", fn);
+                    return IRIS_E_STATE;
+                }
+                fill_batch(s, a + 1, p_before, &head, 1, d, false, false);
+                st = decode(s, fn);
+                if (st != IRIS_OK) { return st; }
+            } else if (!llama_memory_seq_rm(s->mem, 0, keep, -1)) {
+                s->dirty = true;
+                set_error("%s: llama.cpp refused to drop the rejected draft tokens", fn);
+                return IRIS_E_STATE;
+            }
+        }
+        if (llama_memory_seq_pos_max(s->mem, 0) != keep - 1) {
+            s->dirty = true;
+            set_error("%s: the sequence doesn't end where it should after rollback", fn);
+            return IRIS_E_STATE;
+        }
+        s->n_past = keep;
+        *accepted = a;
+        return IRIS_OK;
+    });
+}
+
+iris_status iris_session_last_logits(iris_session * s, int32_t row, float * dst, int32_t cap) {
+    static const char * fn = "iris_session_last_logits";
+    if (!s || !dst || cap < s->n_vocab) { set_error("%s: invalid arguments", fn); return IRIS_E_INVALID; }
+    if (!s->keep_logits) { set_error("%s: the session wasn't created with keep_logits", fn); return IRIS_E_INVALID; }
+    if (row < 0 || row >= s->kept_rows) { set_error("%s: no such row in the last decode", fn); return IRIS_E_INVALID; }
+    std::memcpy(dst, s->kept.data() + (size_t) row * (size_t) s->n_vocab, sizeof(float) * (size_t) s->n_vocab);
+    return IRIS_OK;
+}
+
+} // extern "C"
+
+#else  // !IRIS_HAVE_LLAMA
+// ---------------------------------------------------------------------------------------------
+// Stub: built without llama.cpp. Nothing is loaded; every engine call says so.
+// ---------------------------------------------------------------------------------------------
+
+struct iris_model {};
+struct iris_session {};
+
+namespace {
+iris_status unavailable(const char * fn) {
+    set_error("%s: this build has no llama.cpp", fn);
+    return IRIS_E_UNAVAILABLE;
+}
+} // namespace
+
+extern "C" {
+
+iris_status iris_backend_init(const char *, const char *, char * desc, size_t cap) {
+    if (desc && cap > 0) { desc[0] = '\0'; }
+    return unavailable("iris_backend_init");
+}
+
+iris_status iris_model_load(const iris_model_params *, iris_model ** out) {
+    if (out) { *out = nullptr; }
+    return unavailable("iris_model_load");
+}
+
+void iris_model_get_info(const iris_model *, iris_model_info * out) {
+    if (out) { std::memset(out, 0, sizeof(*out)); }
+}
+
+void iris_model_free(iris_model *) {}
+
+int32_t iris_tokenize(const iris_model *, const char *, int32_t, bool, bool, iris_token *, int32_t) {
+    unavailable("iris_tokenize");
+    return INT32_MIN;
+}
+
+int32_t iris_token_bytes(const iris_model *, iris_token, char *, int32_t) {
+    unavailable("iris_token_bytes");
+    return INT32_MIN;
+}
+
+bool iris_token_is_eog(const iris_model *, iris_token) { return false; }
+bool iris_token_is_control(const iris_model *, iris_token) { return false; }
+
+iris_status iris_session_new(iris_model *, const iris_session_params *, iris_session ** out) {
+    if (out) { *out = nullptr; }
+    return unavailable("iris_session_new");
+}
+
+void        iris_session_free(iris_session *) {}
+int32_t     iris_session_n_past(const iris_session *) { return -1; }
+bool        iris_session_is_dirty(const iris_session *) { return true; }
+iris_status iris_session_clear(iris_session *) { return unavailable("iris_session_clear"); }
+void        iris_session_request_shutdown(iris_session *) {}
+int32_t     iris_session_rollback_kind(const iris_session *) { return IRIS_ROLLBACK_UNSUPPORTED; }
+
+iris_status iris_session_warmup(iris_session *, iris_cancel *, iris_rates *) {
+    return unavailable("iris_session_warmup");
+}
+
+iris_status iris_session_set_sampling(iris_session *, const iris_sampling *) {
+    return unavailable("iris_session_set_sampling");
+}
+
+size_t iris_session_snapshot_size(iris_session *) {
+    unavailable("iris_session_snapshot_size");
+    return 0;
+}
+
+iris_status iris_session_snapshot(iris_session *, uint8_t *, size_t, size_t * written) {
+    if (written) { *written = 0; }
+    return unavailable("iris_session_snapshot");
+}
+
+iris_status iris_session_restore(iris_session *, const uint8_t *, size_t, int32_t) {
+    return unavailable("iris_session_restore");
+}
+
+iris_status iris_session_prefill(iris_session *, const iris_token *, int32_t, iris_cancel *, iris_token *) {
+    return unavailable("iris_session_prefill");
+}
+
+iris_status iris_session_step(iris_session *, iris_token, iris_cancel *, iris_token *) {
+    return unavailable("iris_session_step");
+}
+
+iris_status iris_session_verify(iris_session *, iris_token, const iris_token *, int32_t, iris_cancel *, iris_token *,
+                                int32_t * accepted) {
+    if (accepted) { *accepted = 0; }
+    return unavailable("iris_session_verify");
+}
+
+iris_status iris_session_last_logits(iris_session *, int32_t, float *, int32_t) {
+    return unavailable("iris_session_last_logits");
+}
+
+} // extern "C"
+
+#endif  // IRIS_HAVE_LLAMA

@@ -10,9 +10,11 @@ public enum WordDiff {
     }
 
     private static let maxDPTableCells = 4_000_000
+    /// Bounded edit-distance cap for Myers O(ND) fallback when a long draft exceeds the DP cell cap.
+    private static let maxMyersEditDistance = 256
 
     private static let tokenRegex = try! NSRegularExpression(
-        pattern: "\\s+|[\\p{L}\\p{N}_]+(?:['’][\\p{L}\\p{N}_]+)*|" + Protector.placeholderPattern + "|[^\\p{L}\\p{N}_\\s]"
+        pattern: "\\s+|[\\p{L}\\p{M}\\p{N}_]+(?:['’][\\p{L}\\p{M}\\p{N}_]+)*|" + Protector.placeholderPattern + "|\\X"
     )
 
     /// Splits into words (keeping apostrophes: "it's", "don’t"), whitespace runs,
@@ -62,10 +64,18 @@ public enum WordDiff {
                 raw.append(.removed(a[k]))
             }
         } else if (aMidCount + 1) > Self.maxDPTableCells / (bMidCount + 1) {
-            // Very large full-text rewrite: skip allocating a huge O(N*M) table and show the
-            // differing span as one replacement block.
-            for k in prefixLen ..< (prefixLen + aMidCount) { raw.append(.removed(a[k])) }
-            for k in prefixLen ..< (prefixLen + bMidCount) { raw.append(.added(b[k])) }
+            // Very long draft exceeding DP table cap: try bounded Myers O(ND) first so sparse edits
+            // (e.g. two typos at opposite ends of a 1,000-word draft) still produce an exact minimal diff.
+            if let myers = myersDiff(
+                a[prefixLen ..< (prefixLen + aMidCount)],
+                b[prefixLen ..< (prefixLen + bMidCount)],
+                maxD: Self.maxMyersEditDistance
+            ) {
+                raw.append(contentsOf: myers)
+            } else {
+                for k in prefixLen ..< (prefixLen + aMidCount) { raw.append(.removed(a[k])) }
+                for k in prefixLen ..< (prefixLen + bMidCount) { raw.append(.added(b[k])) }
+            }
         } else {
             // Flat contiguous Int32 LCS table (instead of array-of-arrays) for cache locality.
             let strideM = bMidCount + 1
@@ -152,6 +162,73 @@ public enum WordDiff {
             }
         }
         return out
+    }
+
+    /// Bounded Myers O(ND) shortest edit script over token slices; returns `nil` if edit distance exceeds `maxD`.
+    private static func myersDiff(_ aSlice: ArraySlice<String>, _ bSlice: ArraySlice<String>, maxD: Int) -> [Segment]? {
+        let a = Array(aSlice), b = Array(bSlice)
+        let n = a.count, m = b.count
+        let limit = min(maxD, n + m)
+        let offset = limit
+        var v = [Int](repeating: 0, count: 2 * limit + 1)
+        var trace: [[Int]] = []
+        trace.reserveCapacity(min(limit + 1, 64))
+
+        var foundD: Int?
+        outer: for d in 0 ... limit {
+            trace.append(v)
+            for k in stride(from: -d, through: d, by: 2) {
+                let ki = k + offset
+                var x: Int
+                if k == -d || (k != d && v[ki - 1] < v[ki + 1]) {
+                    x = v[ki + 1]
+                } else {
+                    x = v[ki - 1] + 1
+                }
+                var y = x - k
+                while x < n && y < m && a[x] == b[y] {
+                    x += 1
+                    y += 1
+                }
+                v[ki] = x
+                if x == n && y == m {
+                    foundD = d
+                    break outer
+                }
+            }
+        }
+        guard let dFinal = foundD else { return nil }
+
+        var reversed: [Segment] = []
+        var x = n, y = m
+        for d in stride(from: dFinal, through: 1, by: -1) {
+            let prevV = trace[d]
+            let k = x - y
+            let prevK: Int
+            if k == -d || (k != d && prevV[k - 1 + offset] < prevV[k + 1 + offset]) {
+                prevK = k + 1
+            } else {
+                prevK = k - 1
+            }
+            let prevX = prevV[prevK + offset]
+            let prevY = prevX - prevK
+            while x > prevX && y > prevY {
+                x -= 1; y -= 1
+                reversed.append(.same(a[x]))
+            }
+            if x == prevX {
+                y -= 1
+                reversed.append(.added(b[y]))
+            } else {
+                x -= 1
+                reversed.append(.removed(a[x]))
+            }
+        }
+        while x > 0 && y > 0 {
+            x -= 1; y -= 1
+            reversed.append(.same(a[x]))
+        }
+        return reversed.reversed()
     }
 
     private static func isChange(_ s: Segment) -> Bool {

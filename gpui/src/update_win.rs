@@ -18,12 +18,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
+
+use crate::update_install::{self, DownloadControl};
 
 pub const SETUP: &str = "Iris-Setup-x64.exe";
 pub const MANIFEST: &str = "Iris-Setup-x64.manifest";
@@ -38,16 +39,6 @@ const BROKEN: &str = "The download wasn't a whole Iris, so nothing changed.";
 const UNSIGNED: &str = "The download isn't signed as Iris, so nothing changed.";
 const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
 const NO_SPACE: &str = "Not enough free space on this PC to download the update.";
-const CANCELLED: &str = "Update cancelled.";
-
-/// Progress and cancellation handles shared with `update_install`.
-pub struct DownloadControl {
-    pub downloaded: Arc<AtomicU64>,
-    pub total: Arc<AtomicU64>,
-    pub verifying: Arc<AtomicBool>,
-    pub child_pid: Arc<AtomicU32>,
-    pub cancelled: Arc<AtomicBool>,
-}
 
 /// The public keys built into this copy (hex, comma-separated, env override or committed defaults).
 fn keys() -> Vec<VerifyingKey> {
@@ -55,14 +46,7 @@ fn keys() -> Vec<VerifyingKey> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(DEFAULT_RELEASE_KEYS);
     raw.split(',')
-        .filter_map(|h| {
-            let h = h.trim();
-            if h.len() != 64 {
-                return None;
-            }
-            let bytes: Vec<u8> = (0..32).filter_map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect();
-            VerifyingKey::from_bytes(&bytes.try_into().ok()?).ok()
-        })
+        .filter_map(crate::update_policy::parse_hex_verifying_key)
         .collect()
 }
 
@@ -139,29 +123,8 @@ pub fn is_elevated() -> bool {
     }
 }
 
-fn content_length(url: &str) -> Option<u64> {
-    use std::os::windows::process::CommandExt;
-    let out = Command::new("curl.exe")
-        .args(["--head", "--location", "--silent", "--max-time", "10", url])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .rev()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok()).flatten()
-        })
-        .filter(|&n| n > 0)
-}
-
 fn download_small(url: &str, to: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let out = Command::new("curl.exe")
+    let out = update_install::curl_cmd()
         .args([
             "--location",
             "--fail",
@@ -175,90 +138,9 @@ fn download_small(url: &str, to: &Path) -> Result<(), String> {
         ])
         .arg(to)
         .arg(url)
-        .creation_flags(0x0800_0000)
         .output()
         .map_err(|_| OFFLINE.to_string())?;
     if out.status.success() { Ok(()) } else { Err(OFFLINE.into()) }
-}
-
-fn download_tracked(url: &str, to: &Path, ctrl: Option<&DownloadControl>) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
-        return Err(CANCELLED.into());
-    }
-    let total = content_length(url);
-    if let (Some(c), Some(t)) = (ctrl, total) {
-        c.total.store(t, Ordering::SeqCst);
-    }
-    if let Some(dir) = to.parent()
-        && let Some(free) = free_disk_bytes(dir)
-    {
-        let need = total.map_or(250 * 1024 * 1024, |t| t.saturating_mul(3).max(250 * 1024 * 1024));
-        if free < need {
-            return Err(NO_SPACE.into());
-        }
-    }
-
-    let mut child = Command::new("curl.exe")
-        .args([
-            "--location",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--continue-at",
-            "-",
-            "--speed-limit",
-            "1000",
-            "--speed-time",
-            "25",
-            "--retry",
-            "2",
-            "--max-time",
-            "900",
-            "--output",
-        ])
-        .arg(to)
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .creation_flags(0x0800_0000)
-        .spawn()
-        .map_err(|_| OFFLINE.to_string())?;
-
-    if let Some(c) = ctrl {
-        c.child_pid.store(child.id(), Ordering::SeqCst);
-    }
-    loop {
-        if let Some(c) = ctrl {
-            if let Ok(m) = std::fs::metadata(to) {
-                c.downloaded.store(m.len(), Ordering::SeqCst);
-            }
-            if c.cancelled.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                let _ = child.wait();
-                c.child_pid.store(0, Ordering::SeqCst);
-                return Err(CANCELLED.into());
-            }
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if let Some(c) = ctrl {
-                    c.child_pid.store(0, Ordering::SeqCst);
-                    if let Ok(m) = std::fs::metadata(to) {
-                        c.downloaded.store(m.len(), Ordering::SeqCst);
-                    }
-                }
-                if status.success() {
-                    return Ok(());
-                }
-                // curl exit 23 = write error (commonly disk full).
-                return Err(if status.code() == Some(23) { NO_SPACE.into() } else { OFFLINE.into() });
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
-            Err(_) => return Err(OFFLINE.into()),
-        }
-    }
 }
 
 /// Where updates are downloaded to: `%LOCALAPPDATA%\Iris\update`.
@@ -333,7 +215,7 @@ pub fn fetch(
     }
 
     let _ = std::fs::remove_file(&verified_marker);
-    download_tracked(setup_url, &setup, ctrl)?;
+    update_install::curl_download_tracked(setup_url, &setup, free_disk_bytes(&ver_dir), ctrl, NO_SPACE)?;
     if let Some(c) = ctrl {
         c.verifying.store(true, Ordering::SeqCst);
     }

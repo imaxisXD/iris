@@ -12,6 +12,28 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.5 · Smooth start
+date: 2026-12-07
+
+## A smoother flower and faster opening when waking up
+The iris now moves smoothly while waiting for an answer instead of stepping in fits and starts, opens the panel right away when a model is waking up, and starts showing words as soon as the first ones arrive.
+
+## Quicker first answers on Best quality
+Best quality now wakes up ready to write at full speed on your very first check instead of catching up on the second one, and prepares the other tones right after so switching tabs feels immediate.
+
+## Important updates arrive on launch and wake
+Iris now checks for new releases when it opens or your computer wakes from sleep, remembers a pending update across restarts, and still lets you know when your Mac's menu bar hides automatically.
+
+## Faster, lighter writing on Windows
+On Windows, Iris now runs its writing model directly inside the app, cutting memory use nearly in half, finishing long drafts much faster, shrinking the installer, and recovering automatically if anything interrupts a check.
+
+- Settings pages now show the right scrollbar as soon as you switch tabs.
+- Fast and Tiny open and answer on Mac again.
+- Interrupted model downloads no longer appear finished in Settings, and switching to a model that is already on disk clears earlier download trouble from the menu bar right away.
+- The star in setup headlines, scrolling banners, the Settings margin, and update letters now matches everywhere across Iris.
+- Drafts with accented letters, emoji, or non-Latin text keep accurate highlights and protected links, and switching models or cancelling a check frees memory promptly.
+- Urgent update notices stay active even when automatic update checks are turned off, interrupted update downloads retry cleanly, and long drafts keep full room and reliable Undo across Mac and Windows.
+
 # 0.9.4 · Faster fixes
 date: 2026-12-03
 

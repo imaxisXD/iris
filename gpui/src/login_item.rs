@@ -176,7 +176,11 @@ pub fn set(on: bool) {
         Ok(()) => None,
         Err(e) => {
             eprintln!("login item: {e}");
-            Some(crate::words::w("macOS didn't let Iris open at login. Add it in System Settings → General → Login Items.").to_string())
+            Some(if crate::keys::is_mac() {
+                "macOS didn't let Iris open at login. Add it in System Settings → General → Login Items."
+            } else {
+                "Windows didn't let Iris open at login. Turn it on in Windows Settings → Apps → Startup."
+            }.to_string())
         }
     };
     PROBLEM.with(|p| *p.borrow_mut() = problem);

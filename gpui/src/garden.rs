@@ -90,11 +90,6 @@ fn sprite_raw(key: &str, pixels: u32, seed: i64, colour: Rgb8, shade: fn(&mut Dr
     raw(&format!("sprite-{key}"), pixels, || raw_sprite(pixels, seed, colour, shade, pink, inked))
 }
 
-fn shown(r: &Raw, key: &str) -> Pixels {
-    let plate = Plate { w: r.0 as f32, h: r.0 as f32, scale: 1.0 };
-    riso::cached(format!("shown-{key}"), &plate, || r.1.clone())
-}
-
 fn raw_sprite(pixels: u32, seed: i64, colour: Rgb8, shade: fn(&mut Draw), pink: fn(&mut Draw), inked: fn(&mut Draw)) -> Vec<u8> {
     icons::print(pixels, seed, &[(ink::CREMA, 1, 1, shade), (colour, -1, -1, pink), (ink::ESPRESSO, 0, 0, inked)])
 }
@@ -115,10 +110,6 @@ fn wings() -> [(Path, u8); 4] {
 }
 
 /// Seen from above, wings open: pointed orange forewings, pale hindwings, an ink body.
-pub fn butterfly() -> Pixels {
-    shown(&butterfly_raw(), "butterfly")
-}
-
 pub fn butterfly_raw() -> Raw {
     sprite_raw("butterfly", 36, 21, ORANGE,
         |d| for (w, _) in wings() { d.fill(&w, 160) },
@@ -200,14 +191,7 @@ fn cloud_plates(kind: CloudShape, pixels: u32, fill_gray: u8, pen: f32) -> (Pixm
         inside.fill_path(p, FillRule::Winding, true, t);
     }
     // The union shrunk by half the pen: the pen's line is kept only outside it.
-    let mut inner = Mask::new(pixels, pixels).unwrap();
     let shrink = pen * s / 2.0;
-    for p in &parts {
-        if let Some(stroked) = p.stroke(&tiny_skia::Stroke { width: 0.01, ..Default::default() }, 1.0) {
-            let _ = stroked;
-        }
-        inner.fill_path(p, FillRule::Winding, true, t);
-    }
     let (w, h) = (pixels as i32, pixels as i32);
     let src = inside.data().to_vec();
     let r = shrink.round().max(1.0) as i32;
@@ -238,7 +222,6 @@ fn cloud_plates(kind: CloudShape, pixels: u32, fill_gray: u8, pen: f32) -> (Pixm
         let g = (255.0 - (255.0 - 25.0) * a).round() as u8;
         *dst = tiny_skia::ColorU8::from_rgba(g, g, g, 255).premultiply();
     }
-    let _ = inner;
     (fill, line)
 }
 
@@ -426,56 +409,6 @@ pub fn garden(stage: Stage, progress: f64, growth: Option<f64>, t: f64, zoom: f3
     (riso::frame_image(pw, ph, rgba), side)
 }
 
-/// The sky atmosphere alone (rotating sun, drifting clouds, rain when watering, orbiting butterflies)
-/// without the static flower, so setup can pair it with a live pointer-reactive `rig::draw_rig_gazed`
-/// hero flower (or keep a quiet flowerless sky band on Try).
-pub fn sky_layer(stage: Stage, progress: f64, t: f64, startle: f64, sunny_clouds: bool, zoom: f32, scale: f32) -> (Pixels, f32) {
-    let side = (SIZE + 2.0 * PAD) * zoom;
-    let plate = Plate { w: side, h: side, scale };
-    let startle = startle.clamp(0.0, 1.0);
-    let make = || {
-        let mut sh = Sheet::new(plate, 0.0, 0.0, 0.0);
-        let base = Transform::from_scale(zoom, zoom).pre_translate(PAD, PAD);
-        if stage >= Stage::Warming || sunny_clouds {
-            put(&mut sh, base, &sun_raw(), 38.0, 58.0, 58.0, 58.0, ((t * 9.0) % 360.0) as f32, 1.0);
-        }
-        if stage == Stage::Watering {
-            let c = single();
-            rain(&mut sh, base, t, &c, 0, 82.0, progress);
-            put(&mut sh, base, &(c.image)(), c.x(t), c.y, c.width, c.width, 0.0, 1.0);
-        } else if sunny_clouds {
-            let clouds = sky();
-            for c in clouds.iter().take(2) {
-                put(&mut sh, base, &(c.image)(), c.x(t), c.y + 4.0, c.width * 0.9, c.width * 0.9, 0.0, 0.92);
-            }
-        }
-        let b_count = if sunny_clouds && stage == Stage::Bud { 0 } else { stage.butterflies() };
-        let speed_mul = 1.0 + 2.0 * startle;
-        let radius_mul = 1.0 + 0.30 * startle;
-        for i in 0..b_count {
-            let l = LOOPS[i % LOOPS.len()];
-            let pt = |tt: f64| {
-                let a = tt * l.2 * speed_mul + l.3;
-                (
-                    95.0 + l.0 * radius_mul * a.sin(),
-                    50.0 + l.1 * radius_mul * (2.0 * a).sin() * 0.6 - 8.0 * (a * 1.3).sin(),
-                )
-            };
-            let (here, next) = (pt(t), pt(t + 0.05));
-            let heading = (next.1 - here.1).atan2(next.0 - here.0) + std::f64::consts::FRAC_PI_2;
-            let flap = 0.28 + 0.72 * (t * (15.0 + 10.0 * startle) + l.3).sin().abs();
-            wing_sprite(&mut sh, base, 32.0, flap, heading, here);
-        }
-        sh.rgba()
-    };
-    if t == 1000.0 && progress == 0.0 && startle == 0.0 {
-        let key = format!("sky-layer-{stage:?}-{sunny_clouds}-{zoom}");
-        return (riso::cached(key, &plate, make), side);
-    }
-    let (pw, ph) = plate.px();
-    (riso::frame_image(pw, ph, make()), side)
-}
-
 /// A butterfly `s` points, flapping (squeezed across), turned to its heading, centred on `at`.
 fn wing_sprite(sh: &mut Sheet, base: Transform, s: f32, flap: f64, heading: f64, at: (f64, f64)) {
     let b = butterfly_raw();
@@ -528,12 +461,6 @@ fn rain(sh: &mut Sheet, base: Transform, t: f64, cloud: &Cloud, salt: i64, flowe
 /// 128 points, standing on its ground, at `scale` pixels a point.
 pub fn flower_raw(open: bool, scale: f32) -> Raw {
     raw(&format!("flower-{open}-{scale}"), (128.0 * scale).round() as u32, || crate::rig::flower(128.0, crate::rig::Crop::Whole, open, scale).2)
-}
-
-/// The same, as a picture.
-pub fn flower_art(open: bool, scale: f32) -> Pixels {
-    let r = flower_raw(open, scale);
-    shown(&r, &format!("flower-{open}-{scale}"))
 }
 
 #[cfg(test)]

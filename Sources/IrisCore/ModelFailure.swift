@@ -29,14 +29,14 @@ public enum ModelFailure: Equatable, Sendable {
         case .noRoom(let needed, let free): return "The model needs \(needed) free, and this PC has \(free). Free up some space."
         case .offline: return "No internet. The model downloads once, and picks up where it stopped."
         case .notDownloaded: return "The model isn't on this PC yet. Click the Iris icon by the clock and finish setup to download it."
-        case .other: return "The model couldn't download. Try again in a moment."
+        case .other: return "Couldn't get the model ready. Try again in a moment."
         }
         #else
         switch self {
         case .noRoom(let needed, let free): "The model needs \(needed) free, and this Mac has \(free). Free up some space."
         case .offline: "No internet. The model downloads once, and picks up where it stopped."
         case .notDownloaded: "The model isn't on this Mac yet. Open the menu bar flower and finish setup to download it."
-        case .other: "The model couldn't download. Try again in a moment."
+        case .other: "Couldn't get the model ready. Try again in a moment."
         }
         #endif
     }

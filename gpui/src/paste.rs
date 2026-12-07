@@ -61,7 +61,15 @@ fn start_replace(captured: Captured, text: String, cx: &mut App, then: impl FnOn
     cx.spawn(async move |cx| {
         let _borrow = textbridge::begin_replace_borrow();
         let saved = Clipboard::take();
-        let ours = textbridge::put_on_clipboard(&text, true);
+        let Some(ours) = textbridge::put_on_clipboard(&text, true) else {
+            news("paste: clipboard write failed; aborting replace");
+            drop(_borrow);
+            let _ = cx.update(|cx| {
+                then(false, cx);
+                finish_replace(cx);
+            });
+            return;
+        };
         textbridge::activate(captured.pid);
         // Iris is a non-activating panel, so the target app usually already has focus once the
         // panel gives up keys; yield briefly instead of sleeping a flat 120ms, polling up to ~600ms.

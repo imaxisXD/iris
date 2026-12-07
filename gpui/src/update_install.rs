@@ -19,9 +19,7 @@
 //!   and detects crash loops (2 consecutive early deaths before 15 s boot confirmation).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-#[cfg(not(windows))]
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -108,7 +106,10 @@ impl InstallPhase {
     }
 }
 
+static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+
 struct ActiveJob {
+    id: u64,
     target: String,
     child_pid: Arc<AtomicU32>,
     cancelled: Arc<AtomicBool>,
@@ -198,21 +199,6 @@ pub fn can_self_update() -> bool {
     crate::updater::can_replace_current()
 }
 
-/// Detects whether another user on a multi-user Mac replaced `/Applications/Iris.app` beneath us.
-pub fn bundle_replaced_on_disk() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let running = crate::updater::version();
-        let Some(app) = crate::updater::current_app_path() else { return false };
-        let Some(disk) = plist_value(&app, "CFBundleShortVersionString") else { return false };
-        !running.is_empty() && running != "dev" && disk != running
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
-}
-
 // MARK: - Safe-to-quit gate
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,7 +222,7 @@ pub fn safe_to_quit(cx: &App) -> Result<(), QuitBlocker> {
     if crate::flow::is_busy() || crate::live::open_panel().is_some() || crate::pages::shortcuts::is_recording() {
         return Err(QuitBlocker::ActiveInteraction);
     }
-    if crate::brain::get(cx).is_some_and(|b| matches!(b.read(cx).engine, crate::brain::Engine::Downloading(_))) {
+    if crate::brain::get(cx).is_some_and(|b| b.read(cx).engine.is_downloading()) {
         return Err(QuitBlocker::ModelDownloading);
     }
     Ok(())
@@ -479,6 +465,7 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
     }
 
     // Fresh single-flight download + verify job.
+    let job_id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
     let downloaded = Arc::new(AtomicU64::new(0));
     let total = Arc::new(AtomicU64::new(0));
     let verifying = Arc::new(AtomicBool::new(false));
@@ -488,6 +475,7 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
 
     st.update(cx, |s, cx| {
         s.job = Some(ActiveJob {
+            id: job_id,
             target: target_s.clone(),
             child_pid: child_pid.clone(),
             cancelled: cancelled.clone(),
@@ -516,6 +504,9 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
                 }
                 let mut alive = false;
                 st_tick.update(cx, |s, cx| {
+                    if s.job.as_ref().is_none_or(|j| j.id != job_id) {
+                        return;
+                    }
                     let is_ver = ver_t.load(Ordering::SeqCst);
                     let so_now = !iwr_t.load(Ordering::SeqCst);
                     match &mut s.phase {
@@ -570,7 +561,13 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
         let _ = cx.update(|cx| {
             let was_cancelled = cancelled.load(Ordering::SeqCst);
             let should_install = install_when_ready.load(Ordering::SeqCst);
+            let mut owns_job = false;
             st_done.update(cx, |s, cx| {
+                // If this job was cancelled and replaced by a newer job, do not clobber the new job's state.
+                if s.job.as_ref().is_none_or(|j| j.id != job_id) {
+                    return;
+                }
+                owns_job = true;
                 s.job = None;
                 if was_cancelled {
                     s.phase = InstallPhase::Idle;
@@ -591,7 +588,7 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
                 }
                 cx.notify();
             });
-            if !was_cancelled && should_install
+            if owns_job && !was_cancelled && should_install
                 && let Ok(artifact) = fetched
             {
                 proceed_to_launch(target_s, artifact, manual_url, cx);
@@ -684,7 +681,164 @@ fn launch_now(target: String, artifact: PathBuf, manual_url: String, cx: &mut Ap
     .detach();
 }
 
+// MARK: - Shared curl download helpers (macOS & Windows)
+
+/// Progress and cancellation handles shared across macOS and Windows tracked downloads.
+pub(crate) struct DownloadControl {
+    pub downloaded: Arc<AtomicU64>,
+    pub total: Arc<AtomicU64>,
+    #[cfg(windows)]
+    pub verifying: Arc<AtomicBool>,
+    pub child_pid: Arc<AtomicU32>,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+/// Builds a `curl` command with `CREATE_NO_WINDOW` on Windows so background fetches never flash a console.
+pub(crate) fn curl_cmd() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "/usr/bin/curl" });
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+pub(crate) fn curl_content_length(url: &str) -> Option<u64> {
+    let out = curl_cmd()
+        .args(["--head", "--location", "--silent", "--max-time", "10", url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .rev()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok()).flatten()
+        })
+        .filter(|&n| n > 0)
+}
+
+/// Resumable, cancellable `curl` download with free-disk pre-check and real byte progress polling.
+pub(crate) fn curl_download_tracked(
+    url: &str,
+    to: &Path,
+    free_disk: Option<u64>,
+    ctrl: Option<&DownloadControl>,
+    no_space_msg: &str,
+) -> Result<(), String> {
+    const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
+    const CANCELLED: &str = "Update cancelled.";
+    if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
+        return Err(CANCELLED.into());
+    }
+    let expected_total = curl_content_length(url);
+    if let (Some(c), Some(t)) = (ctrl, expected_total) {
+        c.total.store(t, Ordering::SeqCst);
+    }
+    if let Some(free) = free_disk {
+        let need = expected_total.map_or(250 * 1024 * 1024, |t| t.saturating_mul(3).max(250 * 1024 * 1024));
+        if free < need {
+            return Err(no_space_msg.into());
+        }
+    }
+
+    // Drop stale oversized partial files before attempting resume so HTTP 416 is avoided up front.
+    if let Some(expected) = expected_total
+        && let Ok(meta) = std::fs::metadata(to)
+        && meta.len() > expected
+    {
+        let _ = std::fs::remove_file(to);
+    }
+
+    // Resume on attempt 0 if a partial exists; if the server rejects the byte range (HTTP 416 / curl 33),
+    // unlink the stale partial and retry cleanly from byte 0 once.
+    'attempts: for attempt in 0..2u8 {
+        let mut cmd = curl_cmd();
+        cmd.args(["--location", "--fail", "--silent", "--show-error"]);
+        if attempt == 0 && to.exists() {
+            cmd.args(["--continue-at", "-"]);
+        }
+        let mut child = cmd
+            .args([
+                "--speed-limit",
+                "1000",
+                "--speed-time",
+                "25",
+                "--retry",
+                "2",
+                "--max-time",
+                "900",
+                "--output",
+            ])
+            .arg(to)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| OFFLINE.to_string())?;
+
+        if let Some(c) = ctrl {
+            c.child_pid.store(child.id(), Ordering::SeqCst);
+        }
+        loop {
+            if let Some(c) = ctrl {
+                if let Ok(m) = std::fs::metadata(to) {
+                    c.downloaded.store(m.len(), Ordering::SeqCst);
+                }
+                if c.cancelled.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    c.child_pid.store(0, Ordering::SeqCst);
+                    return Err(CANCELLED.into());
+                }
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if let Some(c) = ctrl {
+                        c.child_pid.store(0, Ordering::SeqCst);
+                        if let Ok(m) = std::fs::metadata(to) {
+                            c.downloaded.store(m.len(), Ordering::SeqCst);
+                        }
+                    }
+                    if status.success() {
+                        return Ok(());
+                    }
+                    let mut stderr_text = String::new();
+                    if let Some(mut err) = child.stderr.take() {
+                        use std::io::Read;
+                        let _ = err.read_to_string(&mut stderr_text);
+                    }
+                    if attempt == 0 && to.exists() && is_range_resume_error(status.code(), &stderr_text) {
+                        let _ = std::fs::remove_file(to);
+                        if let Some(c) = ctrl {
+                            c.downloaded.store(0, Ordering::SeqCst);
+                        }
+                        continue 'attempts;
+                    }
+                    // curl exit 23 = write error (commonly disk full).
+                    return Err(if status.code() == Some(23) { no_space_msg.into() } else { OFFLINE.into() });
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(120)),
+                Err(_) => return Err(OFFLINE.into()),
+            }
+        }
+    }
+    Err(OFFLINE.into())
+}
+
 // MARK: - Platform fetch, verify, and atomic handoff
+
+/// Returns `true` when `curl --continue-at -` failed because a stale partial file triggered an
+/// HTTP 416 Range Not Satisfiable (exit 22 with `416` in stderr) or curl range error (exit 33).
+pub(crate) fn is_range_resume_error(exit_code: Option<i32>, stderr: &str) -> bool {
+    exit_code == Some(33) || (exit_code == Some(22) && stderr.contains("416"))
+}
 
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
@@ -698,7 +852,7 @@ fn fetch_and_verify_platform(
     child_pid: Arc<AtomicU32>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
-    let ctrl = crate::update_win::DownloadControl { downloaded, total, verifying, child_pid, cancelled };
+    let ctrl = DownloadControl { downloaded, total, verifying, child_pid, cancelled };
     let (setup, _ver) = crate::update_win::fetch(url, installed, Some(target), Some(&ctrl))?;
     Ok(setup)
 }
@@ -730,7 +884,6 @@ fn fetch_and_verify_platform(
     cancelled: Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
     const BROKEN: &str = "The download wasn't a whole Iris, so nothing changed.";
-    const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
     const NO_SPACE: &str = "Not enough free space on this Mac to download the update.";
 
     if is_app_translocated() {
@@ -753,70 +906,8 @@ fn fetch_and_verify_platform(
     let _ = std::fs::remove_file(&verified_marker);
     let _ = std::fs::remove_dir_all(&unpacked);
 
-    // Query Content-Length and pre-check free disk space (>= 3x archive size or 250 MB).
-    let expected_total = mac_content_length(url);
-    if let Some(t) = expected_total {
-        total.store(t, Ordering::SeqCst);
-    }
-    if let Some(free) = mac_free_disk_bytes(&ver_dir) {
-        let need = expected_total.map_or(250 * 1024 * 1024, |t| t.saturating_mul(3).max(250 * 1024 * 1024));
-        if free < need {
-            return Err(NO_SPACE.into());
-        }
-    }
-
-    let mut child = Command::new("/usr/bin/curl")
-        .args([
-            "--location",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--continue-at",
-            "-",
-            "--speed-limit",
-            "1000",
-            "--speed-time",
-            "25",
-            "--retry",
-            "2",
-            "--max-time",
-            "900",
-            "--output",
-        ])
-        .arg(&zip)
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| OFFLINE.to_string())?;
-
-    child_pid.store(child.id(), Ordering::SeqCst);
-    loop {
-        if let Ok(m) = std::fs::metadata(&zip) {
-            downloaded.store(m.len(), Ordering::SeqCst);
-        }
-        if cancelled.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            child_pid.store(0, Ordering::SeqCst);
-            return Err("Update cancelled.".into());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                child_pid.store(0, Ordering::SeqCst);
-                if let Ok(m) = std::fs::metadata(&zip) {
-                    downloaded.store(m.len(), Ordering::SeqCst);
-                }
-                if !status.success() {
-                    return Err(if status.code() == Some(23) { NO_SPACE.into() } else { OFFLINE.into() });
-                }
-                break;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
-            Err(_) => return Err(OFFLINE.into()),
-        }
-    }
+    let ctrl = DownloadControl { downloaded, total, child_pid, cancelled };
+    curl_download_tracked(url, &zip, mac_free_disk_bytes(&ver_dir), Some(&ctrl), NO_SPACE)?;
 
     verifying.store(true, Ordering::SeqCst);
     run_cmd("/usr/bin/ditto", &["-x", "-k", zip.to_str().unwrap_or_default(), unpacked.to_str().unwrap_or_default()])
@@ -969,25 +1060,6 @@ env -u IRIS_COMMIT -u IRIS_SOURCE_PATH -u SIGN_IDENTITY open -g "$old""#
 }
 
 #[cfg(not(windows))]
-fn mac_content_length(url: &str) -> Option<u64> {
-    let out = Command::new("/usr/bin/curl")
-        .args(["--head", "--location", "--silent", "--max-time", "10", url])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .rev()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok()).flatten()
-        })
-        .filter(|&n| n > 0)
-}
-
-#[cfg(not(windows))]
 fn mac_free_disk_bytes(dir: &Path) -> Option<u64> {
     let out = Command::new("/bin/df").arg("-k").arg(dir).output().ok()?;
     if !out.status.success() {
@@ -1046,5 +1118,13 @@ mod tests {
         assert!(s.contains("quit-timeout"));
         assert!(s.contains("open -g"));
         assert!(!s.contains("rm -rf \"$previous\"\n    echo \"Installed"));
+    }
+
+    #[test]
+    fn range_resume_error_identifies_http_416_and_curl_33() {
+        assert!(super::is_range_resume_error(Some(33), ""));
+        assert!(super::is_range_resume_error(Some(22), "curl: (22) The requested URL returned error: 416"));
+        assert!(!super::is_range_resume_error(Some(22), "curl: (22) The requested URL returned error: 404"));
+        assert!(!super::is_range_resume_error(Some(23), "write error"));
     }
 }

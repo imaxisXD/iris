@@ -34,6 +34,94 @@ pub fn under_test() -> bool {
     std::env::var("IRIS_CONTROL").is_ok() || crate::driven::on()
 }
 
+/// Bumped by every new `copy_selection` or Replace so an earlier late-copy watchdog stops.
+#[cfg(any(target_os = "macos", windows))]
+static LATE_COPY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Tracks active Replace clipboard borrows so `copy_selection` waits instead of snapshotting
+/// Iris's own transient clipboard entry.
+#[cfg(any(target_os = "macos", windows))]
+static REPLACE_BORROW: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// Guards the clipboard while Replace owns it; dropping releases waiting `copy_selection`s.
+pub struct ReplaceBorrow;
+
+#[cfg(any(target_os = "macos", windows))]
+impl Drop for ReplaceBorrow {
+    fn drop(&mut self) {
+        let (lock, cvar) = &REPLACE_BORROW;
+        let mut count = lock.lock().unwrap();
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Cancels any pending late-copy watchdog and marks the clipboard as borrowed by Replace.
+pub fn begin_replace_borrow() -> ReplaceBorrow {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        LATE_COPY_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        *REPLACE_BORROW.0.lock().unwrap() += 1;
+    }
+    ReplaceBorrow
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn wait_for_replace_borrow() {
+    let (lock, cvar) = &REPLACE_BORROW;
+    // Covers `paste::start_replace`'s worst-case hold (focus wait, select-all, 450ms restore).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+    let mut count = lock.lock().unwrap();
+    while *count > 0 {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+        let (next, timeout) = cvar.wait_timeout(count, remaining).unwrap();
+        count = next;
+        if timeout.timed_out() {
+            break;
+        }
+    }
+}
+
+/// Shared copy-selection fallback (⌘C on macOS, Ctrl+C on Windows): saves and restores the
+/// clipboard, polls `polls` × 20 ms for a change, and keeps watching for 1 s if the app answers late.
+#[cfg(any(target_os = "macos", windows))]
+fn copy_selection_with(expected_pid: i32, polls: usize, clean: fn(String) -> String) -> Option<String> {
+    wait_for_replace_borrow();
+    let generation = LATE_COPY_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    if !has_keyboard(expected_pid) {
+        return None;
+    }
+    let saved = Clipboard::take();
+    let before = clipboard_count();
+    copy_shortcut();
+    for _ in 0..polls {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if clipboard_count() != before {
+            let copied = clipboard_string().map(clean);
+            saved.restore();
+            // Abort if another app took focus during copy so we never misattribute its text.
+            return has_keyboard(expected_pid).then_some(copied).flatten();
+        }
+    }
+    // An app answering copy after Iris stopped waiting would leave the selection on the
+    // clipboard: keep looking for a second more, and put the clipboard back if it does.
+    std::thread::spawn(move || {
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if LATE_COPY_GEN.load(std::sync::atomic::Ordering::Acquire) != generation {
+                return;
+            }
+            if clipboard_count() != before {
+                saved.restore();
+                return;
+            }
+        }
+    });
+    None
+}
+
 #[cfg(target_os = "macos")]
 pub use mac::*;
 
@@ -78,7 +166,7 @@ mod other {
     }
     pub struct ReplaceBorrow;
     pub fn begin_replace_borrow() -> ReplaceBorrow { ReplaceBorrow }
-    pub fn put_on_clipboard(_text: &str, _transient: bool) -> isize { 0 }
+    pub fn put_on_clipboard(_text: &str, _transient: bool) -> Option<isize> { None }
     pub fn clipboard_count() -> isize { 0 }
     pub fn activate(_pid: i32) {}
     pub fn has_keyboard(_pid: i32) -> bool { false }
@@ -97,7 +185,6 @@ mod mac {
     use core_foundation::boolean::CFBoolean;
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::string::CFString;
-    use core_graphics::geometry::{CGPoint, CGRect, CGSize};
     use objc2::rc::{Retained, autoreleasepool};
     use objc2_app_kit::{NSApplicationActivationOptions, NSApplicationActivationPolicy, NSPasteboard, NSPasteboardItem, NSRunningApplication, NSWorkspace};
     use objc2_foundation::{NSArray, NSData, NSString};
@@ -258,50 +345,6 @@ mod mac {
 
     /// Apps already asked to build their Electron tree.
     static ELECTRON: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-
-    /// Bumped by every new `copy_selection` or `Replace` so an earlier `lateCopy` watchdog stops.
-    static LATE_COPY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    /// Tracks active Replace clipboard borrows so `copy_selection` waits instead of snapshotting
-    /// Iris's own transient pasteboard entry.
-    static REPLACE_BORROW: (std::sync::Mutex<usize>, std::sync::Condvar) =
-        (std::sync::Mutex::new(0), std::sync::Condvar::new());
-
-    /// Guards the clipboard while Replace owns it; dropping releases waiting `copy_selection`s.
-    pub struct ReplaceBorrow;
-
-    impl Drop for ReplaceBorrow {
-        fn drop(&mut self) {
-            let (lock, cvar) = &REPLACE_BORROW;
-            let mut count = lock.lock().unwrap();
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                cvar.notify_all();
-            }
-        }
-    }
-
-    /// Cancels any pending `lateCopy` watchdog and marks the clipboard as borrowed by Replace.
-    pub fn begin_replace_borrow() -> ReplaceBorrow {
-        LATE_COPY_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let (lock, _) = &REPLACE_BORROW;
-        *lock.lock().unwrap() += 1;
-        ReplaceBorrow
-    }
-
-    fn wait_for_replace_borrow() {
-        let (lock, cvar) = &REPLACE_BORROW;
-        // Cover `paste::start_replace`'s worst-case hold (20ms + 600ms focus poll + 60ms + 450ms).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
-        let mut count = lock.lock().unwrap();
-        while *count > 0 {
-            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
-            let (next, timeout) = cvar.wait_timeout(count, remaining).unwrap();
-            count = next;
-            if timeout.timed_out() {
-                break;
-            }
-        }
-    }
 
     #[derive(Default)]
     struct Read {
@@ -652,8 +695,8 @@ mod mac {
     }
 
     /// Puts `text` on the clipboard (marked transient, so clipboard managers skip it, when
-    /// `transient`); returns the clipboard's change count after.
-    pub fn put_on_clipboard(text: &str, transient: bool) -> isize {
+    /// `transient`); returns `Some(change_count)` on success.
+    pub fn put_on_clipboard(text: &str, transient: bool) -> Option<isize> {
         autoreleasepool(|_| {
             let pb = NSPasteboard::generalPasteboard();
             pb.clearContents();
@@ -665,8 +708,8 @@ mod mac {
                 }
             }
             let refs = [objc2::runtime::ProtocolObject::from_ref(&*item)];
-            pb.writeObjects(&NSArray::from_slice(&refs));
-            pb.changeCount()
+            let ok = pb.writeObjects(&NSArray::from_slice(&refs));
+            ok.then(|| pb.changeCount())
         })
     }
 
@@ -734,41 +777,22 @@ mod mac {
     /// Copies the selection with ⌘C, the clipboard put back as it was. Waits up to 0.3 s, and
     /// keeps watching for a further second if the app answers late (Swift's `lateCopy`).
     fn copy_selection(expected_pid: i32) -> Option<String> {
-        // Wait if a Replace is still borrowing the clipboard so we never snapshot Iris's own entry.
-        wait_for_replace_borrow();
-        let generation = LATE_COPY_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-        if !has_keyboard(expected_pid) {
-            return None;
-        }
-        let saved = Clipboard::take();
-        let before = clipboard_count();
-        copy_shortcut();
-        for _ in 0..15 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            if clipboard_count() != before {
-                let copied = clipboard_string().map(clean);
-                saved.restore();
-                // Abort if another app took focus during ⌘C so we never misattribute its text.
-                return has_keyboard(expected_pid).then_some(copied).flatten();
-            }
-        }
-        // An app that answers ⌘C after Iris stopped waiting would leave the selection on the
-        // clipboard: keep looking for a second more, and put the clipboard back if it does.
-        std::thread::spawn(move || {
-            for _ in 0..50 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                if LATE_COPY_GEN.load(std::sync::atomic::Ordering::Acquire) != generation {
-                    return;
-                }
-                if clipboard_count() != before {
-                    saved.restore();
-                    return;
-                }
-            }
-        });
-        None
+        copy_selection_with(expected_pid, 15, clean)
     }
+}
 
-    #[allow(dead_code)]
-    fn unused(_: CGPoint, _: CGRect, _: CGSize) {}
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::mac::clean;
+
+    #[test]
+    fn clean_removes_editor_markers_and_keeps_real_characters() {
+        assert_eq!(
+            clean("\u{E506}Going thriugh meganav stories\n\u{E506}NO\n\u{E506}NO".into()),
+            "Going thriugh meganav stories\nNO\nNO"
+        );
+        assert_eq!(clean("see \u{FFFC} above".into()), "see  above");
+        let real = "Ship it \u{F8FF} 🚀 — नमस्ते, “done” • item";
+        assert_eq!(clean(real.into()), real);
+    }
 }

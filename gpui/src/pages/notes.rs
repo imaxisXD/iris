@@ -37,7 +37,7 @@ pub type Cap = (Option<&'static str>, &'static str);
 /// Quick Fix's keys out of the box (`KeyCombo.quickFixDefault.keycaps`).
 /// Quick Fix's default keys, as the demo shows them (⌃⌥⇧G on the Mac, Ctrl+Alt+Shift+G on Windows).
 pub fn quick_fix_caps() -> Vec<Cap> {
-    crate::tones::caps(crate::keys::quick_fix_default())
+    crate::keys::labelled_caps(crate::keys::quick_fix_default())
 }
 
 /// Shortcuts to check the keys with: the default, someone's own, a wide key, the longest.
@@ -223,19 +223,19 @@ fn bubble_h() -> f32 {
 fn card_size_for(keys: &[Cap], gesture: DemoGesture) -> (f32, f32) {
     match gesture {
         DemoGesture::Keys => {
-            let plus = toast::shaped_brush_w("+", 16.0);
-            let caps: f32 = keys.iter().map(|k| key_size(*k).0).sum();
+            let plus = brush_w("+", 16.0);
+            let caps: f32 = keys.iter().map(|k| crate::keycap::demo_size(*k).0).sum();
             let n = keys.len().max(1) as f32;
             (2.0 * CARD_PAD.0 + caps + (n - 1.0) * (plus + 6.0), CARD_PAD.1 + KEY_H + CARD_PAD.2)
         }
         DemoGesture::TapTwice => {
-            let kw = keys.first().map_or(46.0, |k| key_size(*k).0);
-            let tw = toast::shaped_brush_w("×2", 18.0);
+            let kw = keys.first().map_or(46.0, |k| crate::keycap::demo_size(*k).0);
+            let tw = brush_w("×2", 18.0);
             (2.0 * CARD_PAD.0 + kw + 8.0 + tw, CARD_PAD.1 + KEY_H + CARD_PAD.2)
         }
         DemoGesture::Hold => {
-            let kw = keys.first().map_or(46.0, |k| key_size(*k).0);
-            let hw = toast::shaped_brush_w("hold", 16.0);
+            let kw = keys.first().map_or(46.0, |k| crate::keycap::demo_size(*k).0);
+            let hw = brush_w("hold", 16.0);
             (2.0 * CARD_PAD.0 + kw + 14.0 + hw, CARD_PAD.1 + KEY_H + CARD_PAD.2)
         }
     }
@@ -608,7 +608,7 @@ fn card_y(keys_in: f32) -> f32 {
 /// `desk` is the stage's size and `at` where the card lies on it, for the tape to print onto.
 fn key_card(d: &Demo, desk: (f32, f32), card_at: (f32, f32), scale: f32) -> El {
     let (w, h) = card_size_for(d.keys, d.gesture);
-    let plus_w = toast::shaped_brush_w("+", 16.0);
+    let plus_w = brush_w("+", 16.0);
     let plus_h = line_box(16.0, BRUSH_LINE);
     let mut keys = div().flex().flex_row().gap(z(3.0)).items_center();
     let mut flicks = vec![];
@@ -621,8 +621,8 @@ fn key_card(d: &Demo, desk: (f32, f32), card_at: (f32, f32), scale: f32) -> El {
                     keys = keys.child(sized(plus_w, plus_h).child(at(t("+", toast::brush_line(16.0, plus_h), if lit { ink::PINK_TEXT } else { TAN }), 0.0, 0.0)));
                     x += plus_w + 6.0;
                 }
-                keys = keys.child(drawn_keycap(*key, d.pressed(i) as f32, 70 + i as i64 * 9, scale));
-                let (kw, _) = key_size(*key);
+                keys = keys.child(crate::keycap::demo(*key, d.pressed(i) as f32, 70 + i as i64 * 9, scale));
+                let (kw, _) = crate::keycap::demo_size(*key);
                 let f = d.flick(i) as f32;
                 if f > 0.0 {
                     let (e, fx, fy) = key_flicks(kw, f);
@@ -637,10 +637,10 @@ fn key_card(d: &Demo, desk: (f32, f32), card_at: (f32, f32), scale: f32) -> El {
                 let p2 = ((d.t - 1.04) / 0.06).clamp(0.0, 1.0) * (1.0 - ((d.t - 1.18) / 0.08).clamp(0.0, 1.0));
                 let down = p1.max(p2) as f32;
                 let lit = d.t >= 1.04 && d.t < 1.32;
-                let tw = toast::shaped_brush_w("×2", 18.0);
+                let tw = brush_w("×2", 18.0);
                 let th = line_box(18.0, BRUSH_LINE);
                 keys = keys.gap(z(8.0))
-                    .child(drawn_keycap(key, down, 70, scale))
+                    .child(crate::keycap::demo(key, down, 70, scale))
                     .child(sized(tw, th).child(at(t("×2", toast::brush_line(18.0, th), if lit { ink::PINK_TEXT } else { TAN }), 0.0, 0.0)));
             }
         }
@@ -648,12 +648,12 @@ fn key_card(d: &Demo, desk: (f32, f32), card_at: (f32, f32), scale: f32) -> El {
             if let Some(&key) = d.keys.first() {
                 let down = (((d.t - 0.76) / 0.07).clamp(0.0, 1.0) * (1.0 - ((d.t - 1.30) / 0.10).clamp(0.0, 1.0))) as f32;
                 let ring_p = ((d.t - 0.78) / 0.45).clamp(0.0, 1.0) as f32;
-                let (kw, kh) = key_size(key);
-                let mut cap = sized(kw + 8.0, kh + 6.0).child(at(drawn_keycap(key, down, 70, scale), 4.0, 3.0));
+                let (kw, kh) = crate::keycap::demo_size(key);
+                let mut cap = sized(kw + 8.0, kh + 6.0).child(at(crate::keycap::demo(key, down, 70, scale), 4.0, 3.0));
                 if ring_p > 0.05 {
                     cap = cap.child(at(toast::brush_ring(ink::PINK_TEXT, 31, kw + 8.0, kh + 6.0, ring_p, scale), 0.0, 0.0));
                 }
-                let hw = toast::shaped_brush_w("hold", 16.0);
+                let hw = brush_w("hold", 16.0);
                 let hh = line_box(16.0, BRUSH_LINE);
                 keys = keys.gap(z(6.0))
                     .child(cap)
@@ -772,7 +772,7 @@ fn tape_label(u: &Under, lean: f32, scale: f32) -> El {
 }
 
 fn tape_size() -> (f32, f32) {
-    (toast::shaped_brush_w("you press", 15.0) + 24.0, 15.0 * BRUSH_LINE + 5.0)
+    (brush_w("you press", 15.0) + 24.0, 15.0 * BRUSH_LINE + 5.0)
 }
 
 
@@ -781,7 +781,7 @@ fn tape_size() -> (f32, f32) {
 /// over `under` (paper or sky) so the colour settles into what it's stuck to.
 pub(crate) fn tape_strip(label: &str, lean: f32, under: Rgb8, scale: f32) -> (El, f32, f32) {
     let size = 14.5;
-    let tw = toast::shaped_brush_w(label, size) + 22.0;
+    let tw = brush_w(label, size) + 22.0;
     let th = size * BRUSH_LINE + 4.0;
     let plate = Plate { w: tw, h: th, scale };
     let label_owned = label.to_string();
@@ -801,40 +801,6 @@ pub(crate) fn tape_strip(label: &str, lean: f32, under: Rgb8, scale: f32) -> (El
         word_into(s, brush(size), &label_owned, 11.0 + lead, 1.5 + size * BRUSH_ASCENT + (size * BRUSH_LINE - size * 1.26) / 2.0, hue::I12);
     });
     (el, tw, th)
-}
-
-/// A key's size: a modifier's cap, a lone letter's square, or a named key's wider cap.
-pub(crate) fn key_size(key: Cap) -> (f32, f32) {
-    let (symbol, word) = key;
-    if symbol.is_some() {
-        return (46.0, KEY_H);
-    }
-    if lone(key) {
-        return (KEY_H, KEY_H);
-    }
-    ((22.0 + word.chars().count() as f32 * 7.5).max(46.0), KEY_H)
-}
-
-fn lone(key: Cap) -> bool {
-    key.0.is_none() && key.1.chars().count() <= 3 && key.1 != "esc"
-}
-
-/// `DrawnKeycap`: the demo's key, 37 pt (`keycap::keycap`). `down` 0 up … 1 all the way down:
-/// the cap sinks into its rim and prints pink (its ink flicks are `key_flicks`).
-pub(crate) fn drawn_keycap(key: Cap, down: f32, seed: i64, scale: f32) -> El {
-    use crate::keycap::{Face, Label};
-    let (w, h) = key_size(key);
-    let (symbol, word) = key;
-    let lower = word.to_lowercase();
-    // A letter or an F-key sits large in the middle; a key with a name (ctrl, Alt, space) has
-    // its name along the bottom, like the modifiers beside it.
-    let f_key = word.len() > 1 && word.starts_with('F') && word[1..].chars().all(|c| c.is_ascii_digit());
-    let label = match symbol {
-        Some(sym) => Label::Key(Some(sym), word),
-        None if lone(key) && (word.chars().count() == 1 || f_key) => Label::Centre(word),
-        None => Label::Key(None, &lower),
-    };
-    crate::keycap::keycap(label, w, h, Face::Rest, down, seed, scale)
 }
 
 /// The three ink flicks over a key going down (`flick` 0 … 1), placed over a key `w` wide.

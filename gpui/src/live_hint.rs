@@ -26,14 +26,7 @@ struct HintView {
 impl Render for HintView {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         crate::riso::let_go_of_last_frame(window);
-        let slow = crate::parts::slow();
-        let alpha = match self.leaving {
-            Some(l) => 1.0 - crate::parts::ds_curve(l.elapsed().as_secs_f32() / slow / 0.12),
-            None => crate::parts::ds_curve(self.born.elapsed().as_secs_f32() / slow / 0.15),
-        };
-        if self.leaving.is_some() || self.born.elapsed().as_secs_f32() < 0.2 * slow {
-            window.request_animation_frame();
-        }
+        let alpha = crate::notes_live::fade_alpha(self.born, self.leaving, window);
         let keys: Vec<&str> = self.keys.iter().map(String::as_str).collect();
         let note = crate::toast::hint_with(&keys, self.lead.as_deref(), self.detail.as_deref(), 0.0, window.scale_factor());
         div().size_full().opacity(alpha).child(div().pl(px(SIDE)).child(note))
@@ -52,22 +45,14 @@ pub fn close(cx: &mut App) {
         crate::monitor::stop(id);
     }
     let Some((h, _)) = SHOWN.with(|s| s.borrow_mut().take()) else { return };
-    let _ = h.update(cx, |v, _, cx| {
-        v.leaving = Some(Instant::now());
-        cx.notify();
-    });
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(Duration::from_secs_f32(0.13 * crate::parts::slow())).await;
-        let _ = cx.update(|cx| h.update(cx, |_, window, _| window.remove_window()));
-    })
-    .detach();
+    crate::notes_live::fade_out(h, |v| v.leaving = Some(Instant::now()), cx);
 }
 
 /// "find me up here", with the keys that open Iris.
 pub fn find_me(cx: &mut App) {
-    let t = crate::app::settings().open_shortcut;
+    let t = crate::app::with_settings(|s| s.open_shortcut);
     match t {
-        crate::store::Trigger::Keys(_) => show(crate::app::shortcut_caps(t), None, None, cx),
+        crate::store::Trigger::Keys(_) => show(crate::keys::trigger_caps(t), None, None, cx),
         crate::store::Trigger::TapTwice(k) => show(
             vec![crate::keys::single_key_cap(k).to_string()],
             None,
@@ -122,17 +107,7 @@ fn show_under_flower(keys: Vec<String>, lead: Option<String>, detail: Option<Str
     // Centred under the flower, its tail's tip 2 points below the bar.
     let origin = point(px((x + w / 2.0) as f32 - ww / 2.0), px((y + h + 2.0) as f32));
     news(&format!("menu bar note: {}", lead.as_deref().unwrap_or("find me up here")));
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size: size(px(ww), px(wh)) })),
-        titlebar: None,
-        focus: false,
-        show: true,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
-    };
+    let options = crate::notes_live::popup_options(origin, size(px(ww), px(wh)));
     let Ok(handle) = cx.open_window(options, |window, cx| {
         crate::no_system_shadow(window);
         cx.new(|_| HintView { keys, lead, detail, born: Instant::now(), leaving: None })
@@ -145,24 +120,13 @@ fn show_under_flower(keys: Vec<String>, lead: Option<String>, detail: Option<Str
     let current = move || SHOWN.with(|s| s.borrow().as_ref().map(|x| x.1)) == Some(id);
     // Any click goes (watched, never swallowed); never under test, where clicks are someone's.
     if !crate::textbridge::under_test() {
-        let hit = std::rc::Rc::new(std::cell::Cell::new(false));
-        let h2 = hit.clone();
-        WATCH.with(|w| w.set(Some(crate::monitor::watch(crate::monitor::Watch::Clicks, move || h2.set(true)))));
-        cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(40)).await;
-                let done = cx.update(|cx| {
-                    if current() && hit.get() {
-                        close(cx);
-                    }
-                    !current() || hit.get()
-                });
-                if done {
-                    return;
+        WATCH.with(|w| {
+            w.set(Some(crate::monitor::watch_once(crate::monitor::Watch::Clicks, cx, move |cx| {
+                if current() {
+                    close(cx);
                 }
-            }
-        })
-        .detach();
+            })));
+        });
     }
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_secs_f32(8.0 * crate::parts::slow())).await;

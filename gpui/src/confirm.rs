@@ -19,7 +19,6 @@ use gpui::*;
 use crate::parts::*;
 use crate::riso::{self, col, hue, ink, over};
 use crate::controls as controls;
-use crate::settings_kit::{column, grow, row};
 use crate::interact::{self as live, Act, Anim, Live};
 
 const WIDTH: f32 = 420.0;
@@ -111,7 +110,6 @@ pub fn key(name: &str, window: &mut Window, cx: &mut App) -> bool {
 /// The dim and the card over the window, while one is up; put it last in the window's tree.
 pub fn layer<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> AnyElement {
     let id = window.window_handle().window_id();
-    let reduce = crate::live_slip::reduce_motion();
     let now = Instant::now();
     let slow = crate::parts::slow();
     let state = SHOWN.with(|s| {
@@ -124,6 +122,7 @@ pub fn layer<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> AnyElement
         Some((x.request.clone(), x.since, x.leaving, x.anim.clone(), x.focus.clone()))
     });
     let Some((req, since, leaving, anim, focus)) = state else { return div().into_any_element() };
+    let reduce = crate::live_slip::reduce_motion();
     // The card takes the keyboard as it comes up (`.keyboardShortcut(.cancelAction)` and
     // `.defaultAction` in Swift): Esc cancels, Return confirms.
     let focus = focus.unwrap_or_else(|| {
@@ -175,12 +174,11 @@ fn card(req: &Request, scale: f32) -> Div {
     let band = column().w(z(WIDTH)).pt(z(20.0)).px(z(20.0)).pb(z(16.0)).gap(z(6.0))
         .child(words(&req.title, brush(25.0), title_ink, inner).id("confirm-title").role(Role::Heading).aria_label(req.title.clone()))
         .child(words(&req.message, body(), hue::I11, inner));
-    let cancel = controls::secondary("Cancel", false, 32.0, true, scale, live::act(|window, _| dismiss(window)))
-        .map(|b| b.0).unwrap_or_else(|| div().into_any_element());
+    let cancel = controls::secondary("Cancel", false, 32.0, true, scale, live::act(|window, _| dismiss(window))).0;
     let confirm = if req.destructive {
         destructive(&req.confirm_title, scale)
     } else {
-        controls::primary(&req.confirm_title, false, true, scale, live::act(|window, cx| accept(window, cx))).map(|b| b.0).unwrap_or_else(|| div().into_any_element())
+        controls::primary(&req.confirm_title, false, true, scale, live::act(|window, cx| accept(window, cx))).0
     };
     let actions = row().w(z(WIDTH)).p(z(12.0)).gap(z(12.0)).items_center().child(cancel).child(grow()).child(confirm);
     let body = column().w(z(WIDTH)).bg(col(ink::PAPER))

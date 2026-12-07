@@ -92,11 +92,9 @@ pub fn start(brain: &Entity<Brain>, cx: &mut App) {
     APP.with(|a| *a.borrow_mut() = Some(cx.to_async()));
     brain.update(cx, |b, cx| {
         b.alive = true;
-        b.models = vec![ModelInfo { id: MODEL.into(), download_size: "3.4 GB".into(), downloaded: true }];
+        b.models = vec![ModelInfo { id: MODEL.into(), download_size: "3.4 GB".into(), downloaded: true, ..Default::default() }];
         b.recommended = Some(MODEL.into());
         b.chosen = Some(MODEL.into());
-        b.tones = tones();
-        b.starting = "fix".into();
         b.engine = Engine::Idle;
         cx.notify();
     });
@@ -315,6 +313,9 @@ mod tests {
 
     #[test]
     fn foreign_is_translated() {
+        // Non-Latin scripts are detected on every OS; Romanized Hindi relies on macOS NLLanguageRecognizer.
+        assert!(looks_non_english("कल ऑर्डर आ जाएगा, ग्राहक को बता दो"));
+        #[cfg(target_os = "macos")]
         assert!(looks_non_english(FOREIGN));
         let (a, _) = answer(FOREIGN, &fix(), true);
         // Translated, so the panel's "Translated to English" reads true.

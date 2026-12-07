@@ -7,13 +7,18 @@ import PackageDescription
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
 let hasEval = FileManager.default.fileExists(atPath: packageDir + "/Sources/IrisEval")
 
+// llama.cpp as scripts/llama/build-stripped.sh builds it (pinned in scripts/llama/PIN), also
+// git-ignored. Where it is, CIrisLlama is the real engine (IRIS_HAVE_LLAMA) and the llama tests
+// run against it; where it isn't (CI, a fresh checkout), CIrisLlama is the stub: every model call
+// returns IRIS_E_UNAVAILABLE and those tests are skipped. SwiftPM caches this manifest, so after
+// adding or removing the folder build with `--manifest-cache none` once.
+let llamaLibDir = packageDir + "/Vendor/llama.cpp/b12110/lib"
+let hasLlama = FileManager.default.fileExists(atPath: llamaLibDir + "/libllama.dylib")
+
 let package = Package(
     name: "Iris",
     platforms: [.macOS("15.0")],
-    products: [
-        // The SwiftUI app: deprecated, a reference only (Iris is the GPUI app, gpui/; CLAUDE.md).
-        .executable(name: "Iris", targets: ["Iris"]),
-    ] + (hasEval ? [.executable(name: "iris-eval", targets: ["IrisEval"])] : []),
+    products: hasEval ? [.executable(name: "iris-eval", targets: ["IrisEval"])] : [],
     dependencies: [
         // Pinned exactly: these move fast and break APIs between minors. mlx-swift 0.32+ needs
         // Swift tools 6.3 (Xcode 26.4+; built here with Xcode 27.2). mlx-swift-lm is a copy of
@@ -41,22 +46,30 @@ let package = Package(
                 .product(name: "MLXLLM", package: "mlx-swift-lm"),
                 .product(name: "MLXVLM", package: "mlx-swift-lm"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-                .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
                 .product(name: "Tokenizers", package: "swift-transformers"),
             ]
         ),
 
-        // The Mac's own dictionaries: spelling hints for Fix, and whether a draft is English.
-        // No MLX, so tests reach it.
-        .target(name: "IrisSpelling", dependencies: ["IrisCore"]),
+        // The Mac's own dictionaries: whether a draft is English. No MLX, so tests reach it.
+        .target(name: "IrisSpelling"),
 
-        .executableTarget(
-            name: "Iris",
-            dependencies: ["IrisCore", "IrisEngine", "IrisSpelling"],
-            resources: [.copy("Resources/Fonts"), .copy("Resources/Changelog.md")],
-            linkerSettings: [.linkedFramework("Carbon")]
+        // Iris's C ABI over llama.cpp (Sources/CIrisLlama/include/iris_llama.h): pure C99 to
+        // Swift, one C++ file behind it, compiled against the pinned headers in llama-include.
+        .target(
+            name: "CIrisLlama",
+            exclude: ["llama-include/LICENSE"],
+            cxxSettings: [.headerSearchPath("llama-include"), .unsafeFlags(["-std=c++17"])]
+                + (hasLlama ? [.define("IRIS_HAVE_LLAMA", to: "1")] : []),
+            linkerSettings: hasLlama
+                ? [.unsafeFlags(["-L\(llamaLibDir)", "-Xlinker", "-rpath", "-Xlinker", llamaLibDir]),
+                   .linkedLibrary("llama"), .linkedLibrary("ggml"), .linkedLibrary("ggml-base")]
+                : []
         ),
+
+        // Windows' engine: llama.cpp in this process (LlamaRuntime), or llama-server as a child
+        // process when IRIS_LLAMA_ENGINE=server. No MLX.
+        .target(name: "IrisLlama", dependencies: ["IrisCore", "CIrisLlama"]),
 
         .testTarget(
             name: "IrisCoreTests",
@@ -67,6 +80,10 @@ let package = Package(
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
             ]
         ),
+
+        // The in-process llama runtime: the worker, the snapshot store, the shim's ABI. Always
+        // runs; the tests that need a real llama.cpp are skipped without one.
+        .testTarget(name: "IrisLlamaTests", dependencies: ["IrisLlama", "IrisCore", "CIrisLlama"]),
     ] + (hasEval ? [.executableTarget(name: "IrisEval", dependencies: ["IrisCore", "IrisEngine", "IrisSpelling"])] : []),
     swiftLanguageModes: [.v5]
 )

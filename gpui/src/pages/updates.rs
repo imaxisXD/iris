@@ -21,15 +21,16 @@ use crate::pen;
 use crate::raster::{self, Sheet};
 use crate::riso::{self, Plate, Rgb8, col, hue, ink};
 use crate::settings::{Ctx, Values};
-use crate::settings_kit::*;
 
 /// The version this copy is (`Updater.version`: a build without one says "dev").
 fn installed() -> String {
     crate::updater::version()
 }
 
-/// Where new versions are published (`Updater.repo`'s releases).
-const RELEASES: &str = "https://github.com/imaxisXD/iris/releases/latest";
+fn shipped_issues() -> &'static [Issue] {
+    static SHIPPED_ISSUES: std::sync::OnceLock<Vec<Issue>> = std::sync::OnceLock::new();
+    SHIPPED_ISSUES.get_or_init(|| parse(SHIPPED))
+}
 
 thread_local! {
     /// What the live check came back with, for the words and the letter (none in a snapshot:
@@ -68,7 +69,7 @@ fn check_of_status(st: &crate::updater::Status) -> Check {
         Status::NewRelease(..) => Check::Release,
         Status::RequiredRelease(..) => Check::Required,
         Status::Recalled(..) => Check::Recalled,
-        Status::Failed(_) | Status::InstallFailed(_) => Check::Failed,
+        Status::Failed(_) => Check::Failed,
         Status::NoCheckout | Status::NoRemote => Check::Cant,
     }
 }
@@ -83,9 +84,8 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let check = v.update_check.unwrap_or_else(Check::from_env);
     let sample = std::env::var("IRIS_SAMPLE_CHANGELOG").is_ok_and(|v| v == "1");
     // Read once: the live page draws every frame it scrolls.
-    static SHIPPED_ISSUES: std::sync::OnceLock<Vec<Issue>> = std::sync::OnceLock::new();
     static SAMPLE_ISSUES: std::sync::OnceLock<Vec<Issue>> = std::sync::OnceLock::new();
-    let changelog = if sample { SAMPLE_ISSUES.get_or_init(|| parse(SAMPLE)) } else { SHIPPED_ISSUES.get_or_init(|| parse(SHIPPED)) };
+    let changelog: &[Issue] = if sample { SAMPLE_ISSUES.get_or_init(|| parse(SAMPLE)) } else { shipped_issues() };
     let installed = std::env::var("IRIS_UPDATES_INSTALLED").unwrap_or_else(|_| installed());
     // The version picked from the shelf, live; else the one the snapshot asks for.
     let start = crate::live_settings::MOMENT.with(|m| m.borrow().picked_version.clone()).or_else(|| std::env::var("IRIS_UPDATES_START").ok());
@@ -149,21 +149,16 @@ struct Issue {
 /// with, for About's colophon. None for a version the changelog doesn't have.
 pub fn installed_issue_title() -> Option<String> {
     let v = installed();
-    parse(SHIPPED).into_iter().find(|i| same(&i.version, &v)).map(|i| i.title)
+    shipped_issues().iter().find(|i| same(&i.version, &v)).map(|i| i.title.clone())
 }
 
-/// `ReleaseVersion.parts`: the numbers, without a leading v or anything after a dash.
-fn version_parts(v: &str) -> Option<Vec<u64>> {
-    let mut v = v.trim();
-    if v.starts_with(['v', 'V']) {
-        v = &v[1..];
-    }
-    let v = v.split('-').next().unwrap_or("");
-    v.split('.').map(|n| n.parse().ok()).collect()
+fn semver_core(v: &str) -> Option<(u64, u64, u64)> {
+    let s = crate::update_policy::SemVer::parse(v)?;
+    Some((s.major, s.minor, s.patch))
 }
 
 fn same(a: &str, b: &str) -> bool {
-    matches!((version_parts(a), version_parts(b)), (Some(x), Some(y)) if x == y)
+    matches!((semver_core(a), semver_core(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// `Changelog.parse`, line for line.
@@ -200,7 +195,7 @@ fn parse(text: &str) -> Vec<Issue> {
                 version.remove(0);
             }
             let title = if cut < head.len() { head[cut..].chars().skip(1).collect::<String>().trim().to_string() } else { String::new() };
-            skipping = version_parts(&version).is_none() || issues.iter().any(|i| same(&i.version, &version));
+            skipping = semver_core(&version).is_none() || issues.iter().any(|i| same(&i.version, &version));
             if skipping {
                 continue;
             }
@@ -616,7 +611,7 @@ fn your_copy(v: &Values, check: &Check, w: f32, s: f32) -> Div {
                     let page = match other {
                         Some(crate::updater::Status::NewRelease(_, page, None))
                         | Some(crate::updater::Status::RequiredRelease(_, page, None, _)) => page,
-                        _ => RELEASES.to_string(),
+                        _ => crate::updater::RELEASES.to_string(),
                     };
                     Some(c::button(
                         &Button::primary("Download").id("update-download"),
@@ -756,20 +751,10 @@ const LETTER_AT: (f32, f32) = (78.0, 54.0);
 const LETTER: (f32, f32) = (156.0, 80.0);
 const SKY: (f32, f32, f32, f32) = (116.0, 6.0, 134.0, 100.0);
 
-fn seg(t: f64, start: f64, length: f64) -> f64 {
-    if length <= 0.0 { if t >= start { 1.0 } else { 0.0 } } else { ((t - start) / length).clamp(0.0, 1.0) }
-}
-fn ease_out(x: f64) -> f64 {
-    1.0 - (1.0 - x).powi(3)
-}
-fn ease_in_out(x: f64) -> f64 {
-    if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (-2.0 * x + 2.0).powi(3) / 2.0 }
-}
-
 /// The live scene (`UpdateCheckScene`, wide) at moment `m`.
 fn wide_scene(check: Check, live: &crate::interact::Live, m: &crate::page::Moment, scale: f32) -> Div {
     let facts = check.letter().map(|(_, rows, _)| rows.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>().join("|")).unwrap_or_default();
-    let sky_ = move |clears: f64, sun_up: f64, drift: f64| sky(clears, sun_up, drift, scale);
+    let sky_ = move |clears: f64, sun_up: f64, drift: f64| crate::page::sky_patch(SKY.2, SKY.3, clears, sun_up, drift, scale);
     let bottom = move |sh: &mut Sheet, at_: Transform| letter_bottom_into(sh, at_, check, scale, false);
     let top = move |sh: &mut Sheet, at_: Transform| letter_top_into(sh, at_, check, scale);
     let tick = check.letter().is_some_and(|l| l.2).then(tick_place);
@@ -788,6 +773,7 @@ fn scene(check: &Check, scale: f32) -> Div {
 }
 
 fn scene_into(sh: &mut Sheet, check: Check, scale: f32) {
+    use crate::page::{ease_in_out, ease_out, seg};
     let failed = matches!(check, Check::Failed | Check::Cant | Check::Recalled);
     let open = if failed { 0.0 } else { ease_out(seg(A, 1.15, 0.45)) };
     let clears = if failed { 0.0 } else { ease_in_out(seg(A, 1.15 - 0.35, 0.9)) };
@@ -797,7 +783,7 @@ fn scene_into(sh: &mut Sheet, check: Check, scale: f32) {
     let perch = (ROOT.0 + 4.0, ROOT.1 - BUD - open as f32 * 4.0);
     let id = Transform::identity();
 
-    let sky_rgba = sky(clears, sun_up, drift, scale);
+    let sky_rgba = crate::page::sky_patch(SKY.2, SKY.3, clears, sun_up, drift, scale);
     sh.picture(&sky_rgba, SKY.2, SKY.3, SKY.0, SKY.1);
 
     // The flower: the bud, or the bloom it opened into.
@@ -818,84 +804,12 @@ fn scene_into(sh: &mut Sheet, check: Check, scale: f32) {
     sh.sprite_at(&wings.1, wings.0, wings.0, b * resting_wings as f32, b, at_, 1.0);
 }
 
-/// The patch of sky round the flower (`ScreenPlate(.sky, seed: 23)`), the sun up behind the
-/// bloom, the cloud gone, thinning into the paper from its middle.
-fn sky(clears: f64, sun_up: f64, drift: f64, scale: f32) -> Vec<u8> {
-    let (w, h) = (SKY.2, SKY.3);
-    let plate = Plate { w, h, scale };
-    let (pw, ph) = plate.px();
-    let dots = riso::screen(w as usize, h as usize, (120, 162, 220), 23, 1.0, 1.0);
-    let mut out = vec![0u8; (pw * ph * 4) as usize];
-    for y in 0..ph {
-        for x in 0..pw {
-            let c = dots[((y as f32 / scale) as usize).min(h as usize - 1) * w as usize + ((x as f32 / scale) as usize).min(w as usize - 1)];
-            let o = ((y * pw + x) * 4) as usize;
-            out[o..o + 4].copy_from_slice(&[c.0, c.1, c.2, 255]);
-        }
-    }
-    let sun = (w.min(h) * 0.26) as f64;
-    stamp(&mut out, pw, ph, scale, &garden::sun_rgba(), 44, (w as f64 * 0.42, h as f64 * 0.66 - sun_up * h as f64 * 0.32), sun, if sun_up > 0.0 { 1.0 } else { 0.0 });
-    let cloud = (w.min(h) * 0.5) as f64;
-    stamp(&mut out, pw, ph, scale, &garden::mist_cloud_rgba(), 44, (w as f64 * 0.47 + drift + clears * w as f64 * 0.35, h as f64 * 0.32), cloud, 1.0 - clears);
-    let stops = [(0.0, 1.0), (0.3, 0.8), (0.62, 0.4), (0.85, 0.12), (1.0, 0.0)];
-    for y in 0..ph {
-        for x in 0..pw {
-            let (px, py) = ((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale);
-            let d = (((px - 0.54 * w) / (0.5 * w)).powi(2) + ((py - 0.5 * h) / (0.5 * h)).powi(2)).sqrt();
-            let mut a = 0.0f32;
-            for k in 0..stops.len() - 1 {
-                let (t0, a0) = stops[k];
-                let (t1, a1) = stops[k + 1];
-                if d >= t0 && d <= t1 {
-                    a = a0 + (a1 - a0) * (d - t0) / (t1 - t0);
-                }
-            }
-            let o = ((y * pw + x) * 4 + 3) as usize;
-            out[o] = (out[o] as f32 * a).round() as u8;
-        }
-    }
-    out
-}
-
-/// A sprite of `px` pixels laid at `centre` (points), `size` points square, without smoothing.
-#[allow(clippy::too_many_arguments)]
-fn stamp(out: &mut [u8], pw: u32, ph: u32, scale: f32, rgba: &[u8], px: u32, centre: (f64, f64), size: f64, opacity: f64) {
-    if opacity <= 0.0 {
-        return;
-    }
-    let x0 = ((centre.0 - size / 2.0) * scale as f64) as i64;
-    let y0 = ((centre.1 - size / 2.0) * scale as f64) as i64;
-    let n = (size * scale as f64) as i64;
-    for dy in 0..n {
-        for dx in 0..n {
-            let (x, y) = (x0 + dx, y0 + dy);
-            if x < 0 || y < 0 || x >= pw as i64 || y >= ph as i64 { continue }
-            let sx = (dx * px as i64 / n) as usize;
-            let sy = (dy * px as i64 / n) as usize;
-            let s = &rgba[(sy * px as usize + sx) * 4..][..4];
-            let a = s[3] as f64 / 255.0 * opacity;
-            if a <= 0.0 { continue }
-            let o = ((y as u32 * pw + x as u32) * 4) as usize;
-            for k in 0..3 {
-                out[o + k] = (s[k] as f64 * a + out[o + k] as f64 * (1.0 - a)).round() as u8;
-            }
-        }
-    }
-}
-
 /// Today as "17 NOV" (`d MMM`, en_GB, upper-cased), from the clock.
 fn today() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
-    let z_ = secs.div_euclid(86_400) + 719_468;
-    let era = z_.div_euclid(146_097);
-    let doe = z_ - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-    format!("{d} {}", months[(m - 1) as usize])
+    use chrono::Datelike;
+    const MONTHS: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+    let now = chrono::Utc::now();
+    format!("{} {}", now.day(), MONTHS[now.month0() as usize])
 }
 
 /// The opened letter (`LetterView`, wide), drawn through `at`: who it's from and Iris's line on
@@ -1010,5 +924,57 @@ pub fn ring_drawn(sh: &mut Sheet, at_: Transform, d: f32, drawn: f64, q: f64, sc
     let lh = line_box(qs, BRUSH_LINE);
     if let Some(p) = raster::text_path(CAVEAT, qs, "?", (d - qw) / 2.0 + lead, (d - lh) / 2.0 + (lh - qs * BRUSH_LINE) / 2.0 + qs * BRUSH_ASCENT, 0.0) {
         sh.fill_at(&p, turn, hue::RED_TEXT, q as f32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SHIPPED, parse};
+
+    #[test]
+    fn parses_issues_chapters_also_and_deduplicates_versions() {
+        let md = "\
+# v0.3.0 · Fresh print
+date: 2026-11-20
+
+## Headline one
+First line of detail.
+Second line of detail.
+
+- Small fix one.
+* Small fix two.
+
+# 0.3.0 · Duplicate ignored
+## Should not appear
+Ignored.
+
+# 0.2.0 — Earlier
+## Older headline
+Older detail.
+";
+        let issues = parse(md);
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].version, "0.3.0");
+        assert_eq!(issues[0].title, "Fresh print");
+        assert_eq!(issues[0].date.as_deref(), Some("2026-11-20"));
+        assert_eq!(issues[0].number, 2);
+        assert_eq!(issues[0].chapters, vec![("Headline one".into(), "First line of detail. Second line of detail.".into())]);
+        assert_eq!(issues[0].also, vec!["Small fix one.".to_string(), "Small fix two.".to_string()]);
+        assert_eq!(issues[1].version, "0.2.0");
+        assert_eq!(issues[1].number, 1);
+    }
+
+    #[test]
+    fn shipped_changelog_has_valid_issues_and_chapter_details() {
+        let issues = parse(SHIPPED);
+        assert!(!issues.is_empty(), "shipped Changelog.md must contain at least one issue");
+        for issue in &issues {
+            assert!(!issue.version.is_empty());
+            assert!(!issue.title.is_empty(), "issue {} missing title", issue.version);
+            for (heading, detail) in &issue.chapters {
+                assert!(!heading.is_empty(), "issue {} has blank chapter heading", issue.version);
+                assert!(!detail.is_empty(), "issue {} chapter '{heading}' missing detail line", issue.version);
+            }
+        }
     }
 }

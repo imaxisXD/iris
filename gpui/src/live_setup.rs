@@ -11,6 +11,7 @@
 //! Under test (`IRIS_CONTROL`) nothing leaves the test display, and rest pose holds cleanly
 //! whenever Reduce Motion or `--setup-preview` / `driven::on()` is active.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -20,7 +21,6 @@ use gpui::*;
 use crate::brain;
 use crate::rig::curve;
 use crate::setup::{self, Act, Activity, Facts, Failure, Live, Progress, SetupState, Station, Step};
-use crate::store::{AppRef, Placement};
 use crate::textbridge::{self, under_test};
 
 thread_local! {
@@ -86,27 +86,14 @@ pub fn trusted() -> bool {
 }
 
 /// The model the brain will load: chosen in Settings, else the one it starts on.
-fn chosen_id(cx: &App) -> Option<String> {
-    crate::app::settings().model.clone()
+pub fn chosen_id(cx: &App) -> Option<String> {
+    crate::app::with_settings(|s| s.model.clone())
         .or_else(|| brain::get(cx).and_then(|b| b.read(cx).chosen.clone()))
-}
-
-fn interned(s: &str) -> &'static str {
-    thread_local! { static KEPT: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) }; }
-    KEPT.with(|k| {
-        let mut k = k.borrow_mut();
-        if let Some(found) = k.iter().find(|x| **x == s) {
-            return *found;
-        }
-        let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
-        k.push(leaked);
-        leaked
-    })
 }
 
 fn failure_of(f: &brain::ModelFailure) -> Failure {
     match f.kind.as_str() {
-        "noRoom" => Failure::NoRoom { needed: interned(&f.needed), free: interned(&f.free) },
+        "noRoom" => Failure::NoRoom { needed: Cow::Owned(f.needed.clone()), free: Cow::Owned(f.free.clone()) },
         "offline" => Failure::Offline,
         "notDownloaded" => Failure::NotDownloaded,
         _ => Failure::Other,
@@ -115,16 +102,25 @@ fn failure_of(f: &brain::ModelFailure) -> Failure {
 
 /// What the Mac says now (`SetupProgress.Facts.now`); the window adds what happened in it.
 pub fn facts_now(tried: bool, back_from_settings_untrusted: bool, cx: &App) -> Facts {
+    facts_with_trusted(trusted(), tried, back_from_settings_untrusted, cx)
+}
+
+fn facts_with_trusted(trusted: bool, tried: bool, back_from_settings_untrusted: bool, cx: &App) -> Facts {
     let chosen = chosen_id(cx);
     let (on_disk, activity) = match brain::get(cx) {
         Some(b) => {
             let b = b.read(cx);
-            let on_disk = b.models.iter().any(|m| Some(&m.id) == chosen.as_ref() && m.downloaded);
+            let chosen_ref = chosen.as_deref();
+            let downloading_chosen = chosen_ref.is_some_and(|c| b.engine.is_downloading_model(c));
+            let missing_chosen = chosen_ref.is_some_and(|c| b.engine.is_missing_model(c));
+            let on_disk = !downloading_chosen
+                && !missing_chosen
+                && b.models.iter().any(|m| Some(&m.id) == chosen.as_ref() && m.downloaded);
             let activity = match &b.engine {
-                brain::Engine::Failed(f) => Activity::Failed(failure_of(f)),
-                brain::Engine::Downloading(x) => Activity::Downloading(*x),
-                brain::Engine::Loading => Activity::Loading,
-                brain::Engine::Ready(m) if Some(m) == chosen.as_ref() => Activity::Ready,
+                brain::Engine::Failed { failure, .. } if b.engine.applies_to(chosen_ref) => Activity::Failed(failure_of(failure)),
+                brain::Engine::Downloading { fraction, .. } if b.engine.applies_to(chosen_ref) => Activity::Downloading(*fraction),
+                brain::Engine::Loading(_) if b.engine.applies_to(chosen_ref) => Activity::Loading,
+                brain::Engine::Ready(_) if b.engine.applies_to(chosen_ref) => Activity::Ready,
                 _ => Activity::None,
             };
             (on_disk, activity)
@@ -137,11 +133,11 @@ pub fn facts_now(tried: bool, back_from_settings_untrusted: bool, cx: &App) -> F
         _ => activity,
     };
     Facts {
-        trusted: trusted(),
+        trusted,
         model_on_disk: on_disk,
         activity,
         tried,
-        finished_before: crate::app::settings().onboarded,
+        finished_before: crate::app::with_settings(|s| s.onboarded),
         back_from_settings_untrusted,
     }
 }
@@ -162,16 +158,31 @@ pub fn can_check(cx: &App) -> bool {
 
 /// The slip's line under SETTING UP (`slipLine`); nil once setup is complete.
 pub fn slip_line(cx: &App) -> Option<String> {
-    let p = progress(cx);
+    slip_line_for(&progress(cx), cx)
+}
+
+/// Same as `slip_line`, reusing an already-computed `Progress`.
+pub fn slip_line_for(p: &Progress, cx: &App) -> Option<String> {
     let step = p.current()?;
     let numbered = |what: &str| format!("Step {} of {}: {what}.", step.number(), crate::setup::steps().len());
     Some(match step {
         Step::Allow if p.is_returning() => "Iris lost its permission to read text. Allow it again.".into(),
         Step::Allow => numbered("allow Iris to read the box you type in"),
-        Step::Model => match p.0.activity {
-            Activity::Failed(f) => brain::get(cx)
-                .and_then(|b| if let brain::Engine::Failed(m) = &b.read(cx).engine { Some(m.sentence.clone()) } else { None })
-                .unwrap_or_else(|| f.next_step()),
+        Step::Model => match &p.0.activity {
+            Activity::Failed(f) => {
+                let chosen = chosen_id(cx);
+                brain::get(cx)
+                    .and_then(|b| {
+                        let b = b.read(cx);
+                        match &b.engine {
+                            brain::Engine::Failed { failure, .. } if b.engine.applies_to(chosen.as_deref()) => {
+                                Some(failure.sentence.clone())
+                            }
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or_else(|| f.next_step())
+            }
             Activity::Downloading(_) => numbered("getting the model"),
             _ if p.is_returning() => crate::words::w("The model isn't on this Mac any more. Download it again.").into(),
             _ => numbered("get the model"),
@@ -296,15 +307,7 @@ pub fn write_practice(text: &str, cx: &mut App) -> bool {
 
 pub fn type_text(text: &str, cx: &mut App) -> bool {
     let Some((h, _)) = OPEN.with(|o| o.borrow().clone()) else { return false };
-    cx.update_window(h.into(), |_, window, cx| {
-        let mut took = true;
-        for ch in text.chars() {
-            let key = if ch == ' ' { "space".to_string() } else { ch.to_lowercase().to_string() };
-            let k = Keystroke { modifiers: Modifiers { shift: ch.is_uppercase(), ..Default::default() }, key, key_char: Some(ch.to_string()) };
-            took &= window.dispatch_keystroke(k, cx);
-        }
-        took
-    }).unwrap_or(false)
+    cx.update_window(h.into(), |_, window, cx| crate::text_field::type_into(window, text, cx)).unwrap_or(false)
 }
 
 pub fn key(keystroke: &str, cx: &mut App) -> bool {
@@ -331,21 +334,20 @@ fn open_url(url: &str) {
     if under_test() {
         return news(&format!("would open {url}"));
     }
-    if let Ok(mut child) = std::process::Command::new("open").arg(url).spawn() {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
+    crate::controls::open_url(url);
 }
 
 pub struct SetupLive {
     tried: bool,
     back_untrusted: bool,
     sent_to_settings: bool,
+    /// Raw OS trust cached by the 800ms `poll` / `came_back` so 60fps renders avoid `AXIsProcessTrusted`;
+    /// read through `is_trusted()` so `pretend untrusted|trusted` takes effect immediately.
+    os_trusted: bool,
+    /// Last effective `is_trusted()` seen by `poll`, for rising-edge grant celebration detection.
     trusted: bool,
     preloaded: bool,
     practice: Entity<crate::text_field::TextField>,
-    word_field: Entity<crate::text_field::TextField>,
     intro_done: bool,
     hello_epoch: u64,
     allow_granted_at: Option<Instant>,
@@ -356,8 +358,6 @@ pub struct SetupLive {
     hover_start_cta: bool,
     hover_cta_at: Instant,
     session_max_open: f32,
-    download_paused: bool,
-    download_pause_at: Option<Instant>,
     // Living Plate height spring & act choreography:
     plate_from: f32,
     plate_current: f32,
@@ -374,17 +374,12 @@ pub struct SetupLive {
     // Model specimen rack hover/pick storyboard:
     hovered_model: Option<usize>,
     model_pick_at: Instant,
-    // Make-It-Yours interactive springs + feature-highlight tour:
-    stamped_at: [Option<Instant>; 5],
-    place_from: f32,
-    place_target: f32,
-    place_at: Option<Instant>,
+    // Make-It-Yours feature-highlight tour:
     yours_tour_at: Instant,
     yours_manual_idx: Option<usize>,
     yours_prev_idx: Option<usize>,
     yours_switch_at: Instant,
     yours_tone: Option<(usize, Instant)>,
-    yours_place_pinned: bool,
     // Done finale:
     finale_at: Option<Instant>,
     scroll: ScrollHandle,
@@ -424,7 +419,7 @@ impl SetupLive {
         if !reduce_motion && !crate::driven::on() {
             cx.spawn(async move |this, cx| {
                 loop {
-                    let interval = crate::garden::frame_interval(crate::app::settings().light_mode_active());
+                    let interval = crate::garden::frame_interval(crate::app::with_settings(|s| s.light_mode_active()));
                     cx.background_executor().timer(interval).await;
                     if this.update(cx, |_, cx| cx.notify()).is_err() {
                         return;
@@ -435,12 +430,11 @@ impl SetupLive {
         }
         crate::text_field::init(cx);
         let practice = crate::text_field::TextField::new_multiline(setup::PRACTICE_SAMPLE, cx);
-        let word_field = crate::text_field::TextField::new(cx);
-        watch.push(cx.observe(&word_field, |_, _, cx| cx.notify()));
 
         let first_step = setup::steps()[0];
-        let start_facts = facts_now(false, false, cx);
-        let start_prog = Progress(start_facts);
+        let os_trusted = textbridge::is_trusted();
+        let start_facts = facts_with_trusted(!(under_test() && PRETEND_UNTRUSTED.get()) && os_trusted, false, false, cx);
+        let start_prog = Progress(start_facts.clone());
         let intro_done = if under_test() {
             !PRETEND_HELLO.get()
         } else {
@@ -450,16 +444,15 @@ impl SetupLive {
                 || start_facts.activity != Activity::None
                 || start_facts.back_from_settings_untrusted
         };
-        let init_place = if crate::app::settings().placement == Placement::AboveField { 0.0 } else { 1.0 };
         let now = Instant::now();
         let mut v = SetupLive {
             tried: false,
             back_untrusted: false,
             sent_to_settings: false,
-            trusted: trusted(),
+            os_trusted,
+            trusted: start_facts.trusted,
             preloaded: false,
             practice,
-            word_field,
             intro_done,
             hello_epoch: PRETEND_HELLO_EPOCH.get(),
             allow_granted_at: None,
@@ -470,8 +463,6 @@ impl SetupLive {
             hover_start_cta: false,
             hover_cta_at: now,
             session_max_open: 0.0,
-            download_paused: false,
-            download_pause_at: None,
             plate_from: setup::target_plate_h(if intro_done { Station::Allow } else { Station::Hello }, setup::HEIGHT),
             plate_current: setup::target_plate_h(if intro_done { Station::Allow } else { Station::Hello }, setup::HEIGHT),
             act_changed_at: now,
@@ -484,16 +475,11 @@ impl SetupLive {
             demo_hovered: false,
             hovered_model: None,
             model_pick_at: now,
-            stamped_at: [None; 5],
-            place_from: init_place,
-            place_target: init_place,
-            place_at: None,
             yours_tour_at: now,
             yours_manual_idx: None,
             yours_prev_idx: None,
             yours_switch_at: now,
             yours_tone: None,
-            yours_place_pinned: false,
             finale_at: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -510,12 +496,17 @@ impl SetupLive {
         PRETEND_LOGIN.get().unwrap_or_else(|| !under_test() && crate::login_item::enabled())
     }
 
+    fn is_trusted(&self) -> bool {
+        !(under_test() && PRETEND_UNTRUSTED.get()) && self.os_trusted
+    }
+
     fn facts(&self, cx: &App) -> Facts {
-        facts_now(self.tried, self.back_untrusted, cx)
+        facts_with_trusted(self.is_trusted(), self.tried, self.back_untrusted, cx)
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
-        let now = trusted();
+        self.os_trusted = textbridge::is_trusted();
+        let now = self.is_trusted();
         if now != self.trusted {
             let was = self.trusted;
             self.trusted = now;
@@ -572,16 +563,6 @@ impl SetupLive {
         }
     }
 
-    fn current_placement_pos(&self) -> f32 {
-        if self.reduce_motion || crate::driven::on() {
-            return self.place_target;
-        }
-        let Some(t0) = self.place_at else { return self.place_target };
-        let cfg = crate::setup_storyboard::PLACEMENT_SPRING;
-        let s = curve::spring(t0.elapsed().as_secs_f64(), cfg.visual_duration, cfg.bounce) as f32;
-        (self.place_from + (self.place_target - self.place_from) * s).clamp(-0.08, 1.08)
-    }
-
     fn current_yours_idx(&self) -> usize {
         let count = crate::setup_storyboard::YOURS_FEATURES.len();
         if let Some(idx) = self.yours_manual_idx {
@@ -625,8 +606,6 @@ impl SetupLive {
             }
             Act::Relaunch => relaunch(cx),
             Act::Download | Act::TryAgain => {
-                self.download_paused = false;
-                self.download_pause_at = None;
                 PRETEND_NO_MODEL.set(false);
                 crate::update_watch::check_before_setup_download(cx, |_| brain::load(true));
             }
@@ -641,7 +620,11 @@ impl SetupLive {
                     brain::unload();
                 },
             ),
-            Act::OpenStorage => open_url("x-apple.systempreferences:com.apple.settings.Storage"),
+            Act::OpenStorage => open_url(if crate::keys::is_mac() {
+                "x-apple.systempreferences:com.apple.settings.Storage"
+            } else {
+                "ms-settings:storagesense"
+            }),
             Act::Use(i) => {
                 crate::app::change(|s| s.model = Some(setup::model_id(i).to_string()));
                 self.model_pick_at = Instant::now();
@@ -696,48 +679,7 @@ impl SetupLive {
                 self.yours_prev_idx = None;
                 self.yours_tone = Some((ti.min(3), Instant::now()));
             }
-            Act::ToggleQuietApp(bundle, name, idx) => {
-                self.yours_manual_idx = Some(1);
-                self.yours_prev_idx = None;
-                let mut turned_off = false;
-                crate::app::change(|s| {
-                    if let Some(pos) = s.excluded_apps.iter().position(|a| a.bundle_id == bundle) {
-                        s.excluded_apps.remove(pos);
-                    } else {
-                        s.excluded_apps.push(AppRef { bundle_id: bundle.to_string(), name: name.to_string() });
-                        turned_off = true;
-                    }
-                });
-                if idx < 5 && turned_off && !self.reduce_motion {
-                    self.stamped_at[idx] = Some(Instant::now());
-                }
-            }
-            Act::AddKeptWord => {
-                self.yours_manual_idx = Some(2);
-                self.yours_prev_idx = None;
-                let word = self.word_field.read(cx).trimmed().to_string();
-                if !word.is_empty() && !crate::app::settings().glossary.contains(&word) {
-                    crate::app::change(|s| s.glossary.push(word));
-                }
-                crate::text_field::clear(&self.word_field, cx);
-            }
-            Act::RemoveKeptWord(word) => {
-                self.yours_manual_idx = Some(2);
-                self.yours_prev_idx = None;
-                crate::app::change(|s| s.glossary.retain(|w| w != &word));
-            }
-            Act::SetPlacement(pl) => {
-                self.yours_manual_idx = Some(3);
-                self.yours_prev_idx = None;
-                self.yours_place_pinned = true;
-                let cur = self.current_placement_pos();
-                self.place_from = cur;
-                self.place_target = if pl == Placement::AboveField { 0.0 } else { 1.0 };
-                self.place_at = Some(Instant::now());
-                crate::app::change(|s| s.placement = pl);
-            }
             Act::ChangeShortcut => crate::open_settings(crate::settings::Page::Shortcuts, cx),
-            Act::OpenSettings => crate::open_settings(crate::settings::Page::General, cx),
             Act::Done => {
                 if !crate::app::settings().onboarded {
                     crate::app::change(|s| s.onboarded = true);
@@ -763,18 +705,22 @@ impl SetupLive {
     fn state(&self, window: &Window, cx: &App) -> SetupState {
         let s = crate::app::settings();
         let fallback_rec = setup::model_index(crate::model_compare::recommended(crate::model_compare::mac_memory_gb())).unwrap_or(0);
-        let (recommended, on_disk) = match brain::get(cx) {
+        let (recommended, on_disk, model_sizes) = match brain::get(cx) {
             Some(b) => {
                 let b = b.read(cx);
                 let mut on_disk = [false; 3];
+                let mut model_sizes = [(0u64, 0u64); 3];
                 for m in &b.models {
                     if let Some(i) = setup::model_index(&m.id) {
-                        on_disk[i] = m.downloaded && !(under_test() && PRETEND_NO_MODEL.get());
+                        let active_download = b.engine.is_downloading_model(&m.id);
+                        let missing = b.engine.is_missing_model(&m.id);
+                        on_disk[i] = m.downloaded && !active_download && !missing && !(under_test() && PRETEND_NO_MODEL.get());
+                        model_sizes[i] = (m.model_bytes, m.download_bytes);
                     }
                 }
-                (b.recommended.as_deref().and_then(setup::model_index).unwrap_or(fallback_rec), on_disk)
+                (b.recommended.as_deref().and_then(setup::model_index).unwrap_or(fallback_rec), on_disk, model_sizes)
             }
-            None => (fallback_rec, [false; 3]),
+            None => (fallback_rec, [false; 3], [(0, 0); 3]),
         };
         let chosen = chosen_id(cx).as_deref().and_then(setup::model_index).unwrap_or(recommended);
         let rest_pose = self.reduce_motion || crate::driven::on();
@@ -786,15 +732,6 @@ impl SetupLive {
             let dt = t0.elapsed().as_secs_f64();
             (dt < 1.15).then_some(dt)
         });
-        let mut stamped_elapsed = [None; 5];
-        for i in 0..5 {
-            if let Some(t0) = self.stamped_at[i] {
-                let dt = t0.elapsed().as_secs_f64();
-                if dt < 0.5 {
-                    stamped_elapsed[i] = Some(dt);
-                }
-            }
-        }
         let light_mode = s.light_mode_active();
         SetupState {
             id: "live",
@@ -805,6 +742,7 @@ impl SetupLive {
                 chosen,
                 recommended,
                 on_disk,
+                model_sizes,
                 open_trigger: s.open_shortcut,
                 quick_trigger: s.quick_fix_shortcut,
                 launch_at_login: self.launch_at_login(),
@@ -820,24 +758,15 @@ impl SetupLive {
                 demo_elapsed: self.demo_at.elapsed().as_secs_f64(),
                 hovered_model: self.hovered_model,
                 model_pick_elapsed: self.model_pick_at.elapsed().as_secs_f64(),
-                stamped_elapsed,
-                placement_pos: self.current_placement_pos(),
                 finale_elapsed: self.finale_at.map(|t0| t0.elapsed().as_secs_f64()),
-                excluded_apps: s.excluded_apps,
-                glossary: s.glossary,
-                placement: s.placement,
-                word_field: Some(crate::text_field::Field::of(&self.word_field, window, cx)),
                 yours_elapsed: self.yours_tour_at.elapsed().as_secs_f64(),
                 yours_manual: self.yours_manual_idx.map(|idx| (idx, self.yours_prev_idx, self.yours_switch_at.elapsed().as_secs_f64())),
                 yours_tone: self.yours_tone.map(|(ti, t0)| (ti, t0.elapsed().as_secs_f64())),
-                yours_place_pinned: self.yours_place_pinned,
                 rest_pose,
                 prev_sky_station: self.prev_sky_station,
                 hover_start_cta: self.hover_start_cta,
                 hover_cta_elapsed: self.hover_cta_at.elapsed().as_secs_f64(),
                 session_max_open: self.session_max_open,
-                download_paused: self.download_paused,
-                download_pause_elapsed: self.download_pause_at.map(|t0| t0.elapsed().as_secs_f64()),
                 light_mode,
             }),
         }
@@ -886,7 +815,8 @@ impl Render for SetupLive {
         let desk_h = (viewport.1 - crate::settings::TITLE_BAR).max(200.0);
 
         let mut state = self.state(window, cx);
-        let step = Progress(state.facts).current();
+        let prog = Progress(state.facts.clone());
+        let step = prog.current();
         if self.shown_step.is_some_and(|s| s != step) {
             self.scroll.set_offset(point(px(0.0), px(0.0)));
             self.anim.borrow_mut().reset();
@@ -920,18 +850,13 @@ impl Render for SetupLive {
                 self.finale_at = Some(Instant::now());
             }
         }
-        // Hold Chapter 03 (`Words I keep`) automatically while the user is typing in the word field!
-        if st == Station::Downloading && self.word_field.read(cx).focus_handle().is_focused(window) {
-            self.yours_manual_idx = Some(2);
-            self.yours_prev_idx = None;
-        }
         self.shown_station = Some(st);
         self.shown_sky_station = Some(sky_st);
 
         // Track monotonic session max bloom openness (`iris_open` never decreases within a session).
         let open_now = match sky_st {
             crate::setup_storyboard::SkyStation::Hello => 0.0,
-            crate::setup_storyboard::SkyStation::Allow => if self.allow_granted_at.is_some() || Progress(state.facts).is_returning() { 0.70 } else { 0.0 },
+            crate::setup_storyboard::SkyStation::Allow => if self.allow_granted_at.is_some() || prog.is_returning() { 0.70 } else { 0.0 },
             crate::setup_storyboard::SkyStation::Model => 0.70,
             crate::setup_storyboard::SkyStation::Downloading => match state.facts.activity {
                 Activity::Downloading(f) => (0.70 + 0.25 * f as f32).clamp(0.70, 0.95),
@@ -1000,10 +925,8 @@ impl Render for SetupLive {
         let burst_live = !rest_pose && self.burst_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(1180));
         let demo_swipe_live = !rest_pose && st == Station::Hello && self.demo_at.elapsed() < Duration::from_millis(750);
         let model_pick_live = !rest_pose && st == Station::Model && self.model_pick_at.elapsed() < Duration::from_millis(750);
-        let spotlight_live = !rest_pose && st == Station::Allow && !self.trusted && !self.back_untrusted;
+        let spotlight_live = !rest_pose && st == Station::Allow && !self.is_trusted() && !self.back_untrusted;
         let grant_live = !rest_pose && self.allow_granted_at.is_some();
-        let stamp_live = !rest_pose && self.stamped_at.iter().any(|t| t.is_some_and(|t0| t0.elapsed() < Duration::from_millis(420)));
-        let place_live = !rest_pose && self.place_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(450));
         // The Done flock (`setup_storyboard::FLOCK`) keeps circling the menu bar flower for as long
         // as Done is open, so frames run the whole time (never under Reduce Motion: it rests still).
         let finale_live = !rest_pose && st == Station::Done && self.finale_at.is_some();
@@ -1018,14 +941,12 @@ impl Render for SetupLive {
             || model_pick_live
             || spotlight_live
             || grant_live
-            || stamp_live
-            || place_live
             || finale_live
         {
             window.request_animation_frame();
         }
 
-        if step.is_none() && self.tried && !crate::app::settings().onboarded {
+        if step.is_none() && self.tried && !crate::app::with_settings(|s| s.onboarded) {
             crate::app::change(|s| s.onboarded = true);
         }
         let t = if rest_pose {
@@ -1040,6 +961,9 @@ impl Render for SetupLive {
         let scroll_step = (viewport.1 - crate::settings::TITLE_BAR - 190.0).max(160.0);
         div().size_full().track_focus(&self.focus)
             .on_mouse_move(cx.listener(move |v, e: &MouseMoveEvent, _, cx| {
+                if v.reduce_motion || crate::driven::on() {
+                    return;
+                }
                 let (mx, my) = (f32::from(e.position.x), f32::from(e.position.y));
                 let gx = (((mx / viewport.0.max(1.0)) - 0.5) * 2.0).clamp(-1.0, 1.0) as f64;
                 let gy = (((my / viewport.1.max(1.0)) - 0.5) * 2.0).clamp(-1.0, 1.0) as f64;
@@ -1050,12 +974,11 @@ impl Render for SetupLive {
             }))
             .on_key_down(cx.listener(move |v, e: &KeyDownEvent, window, cx| {
                 if v.practice.read(cx).focus_handle().is_focused(window)
-                    || v.word_field.read(cx).focus_handle().is_focused(window)
                     || e.keystroke.modifiers.platform || e.keystroke.modifiers.control || e.keystroke.modifiers.alt
                 {
                     return;
                 }
-                if crate::settings_kit::scroll_key(e.keystroke.key.as_str(), &v.scroll, scroll_step) {
+                if crate::parts::scroll_key(e.keystroke.key.as_str(), &v.scroll, scroll_step) {
                     cx.notify();
                 }
             }))

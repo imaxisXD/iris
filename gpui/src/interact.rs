@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use gpui::*;
 
-use crate::parts::{at, sized, with_zoom, z, zoom};
+use crate::parts::{at, sized, with_zoom, zoom};
 
 /// What a control does when it's used.
 pub type Act = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -272,15 +272,23 @@ impl DemoClock {
 
     /// The clip on the stage and how far into it, `length` seconds a clip, `count` clips.
     pub fn playing(&self, now: Instant, length: f64, count: usize, still: Option<&dyn Fn(usize) -> f64>) -> (usize, f64) {
+        if count == 0 {
+            return (0, 0.0);
+        }
         if let Some(landed) = still {
-            let n = self.held.unwrap_or(self.first);
+            let n = self.held.unwrap_or(self.first).min(count - 1);
             return (n, landed(n));
         }
-        let elapsed = now.duration_since(self.start).as_secs_f64() / crate::parts::slow() as f64;
+        if !(length.is_finite() && length > 0.0) {
+            let n = self.held.unwrap_or(self.first) % count;
+            return (n, 0.0);
+        }
+        let slow = (crate::parts::slow() as f64).max(1e-6);
+        let elapsed = now.saturating_duration_since(self.start).as_secs_f64() / slow;
         let local = elapsed % length;
         match self.held {
-            Some(h) => (h, local),
-            None => ((self.first + (elapsed / length) as usize) % count, local),
+            Some(h) => (h.min(count - 1), local),
+            None => ((self.first.wrapping_add((elapsed / length) as usize)) % count, local),
         }
     }
 }
@@ -295,10 +303,13 @@ pub struct Interaction {
 }
 
 impl Interaction {
+    #[cfg(feature = "tooling")]
     pub const REST: Interaction = Interaction { hover: 0.0, pressed: 0.0, focused: false };
     pub const HOVER: Interaction = Interaction { hover: 1.0, pressed: 0.0, focused: false };
     /// Pressed is under the pointer too, as Swift's sheet draws it.
+    #[cfg(feature = "tooling")]
     pub const PRESSED: Interaction = Interaction { hover: 1.0, pressed: 1.0, focused: false };
+    #[cfg(feature = "tooling")]
     pub const FOCUSED: Interaction = Interaction { hover: 0.0, pressed: 0.0, focused: true };
 }
 
@@ -307,6 +318,7 @@ thread_local! {
 }
 
 /// Builds with every control drawn in `state` (`\.forcedInteraction`).
+#[cfg(feature = "tooling")]
 pub fn forcing<R>(state: Interaction, f: impl FnOnce() -> R) -> R {
     let before = FORCED.replace(Some(state));
     let r = f();
@@ -617,11 +629,6 @@ pub fn pressable_hearing(live: &Live, id: &str, w: f32, h: f32, squeeze: f32, ac
             });
     }
     el
-}
-
-/// `z` for a whole box, for callers that lay out by hand.
-pub fn zbox(w: f32, h: f32) -> Size<Pixels> {
-    size(z(w), z(h))
 }
 
 /// Two colours mixed, `k` of the way from `a` to `b`.

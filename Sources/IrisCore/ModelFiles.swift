@@ -4,13 +4,38 @@ import Foundation
 /// (`models--org--name`: `snapshots/<commit>/` holds links to `blobs/`).
 ///
 /// A download in progress, or one that stopped, writes `blobs/<etag>.incomplete` and links
-/// the file into the snapshot only once it's whole. So the model counts as on disk only when
-/// a snapshot has every weight file: `model.safetensors`, or every file its
-/// `model.safetensors.index.json` names, each non-empty. Counting bytes in the folder, as
-/// before, called a download that stopped past halfway "downloaded".
+/// each file into the snapshot only once it's whole. Because Hugging Face downloads files
+/// concurrently (largest first), a weight file can finish and link while `tokenizer.json`,
+/// `config.json`, or another snapshot file is still downloading or failed. So the model
+/// counts as on disk only when a snapshot has:
+/// - every required weight file (`model.safetensors`, or every shard in a valid
+///   `model.safetensors.index.json`), each resolving to a non-empty file;
+/// - valid `config.json`, `tokenizer_config.json`, and a tokenizer vocabulary/model file; and
+/// - when Hugging Face's snapshot manifest (`.metadata/<repo>/<commit>.json`) is present,
+///   every matching model/config/template file (`*.safetensors`, `*.json`, `*.jinja`) linked
+///   and matching its recorded size.
 public enum ModelFiles {
-    /// Returns true once every required weight file for `revision` (or any snapshot when
-    /// `revision` is nil) is linked and non-empty on disk.
+    private struct SnapshotMetadata: Decodable {
+        struct Entry: Decodable {
+            struct LFS: Decodable { let size: Int64? }
+            let path: String
+            let type: String?
+            let size: Int64?
+            let lfs: LFS?
+        }
+        let entries: [Entry]
+    }
+
+    private static let tokenizerModelCandidates = [
+        "tokenizer.json",
+        "tokenizer.model",
+        "vocab.json",
+        "sentencepiece.bpe.model",
+    ]
+
+    /// Returns true once every required model, config, and tokenizer file for `revision` (or
+    /// any snapshot when `revision` is nil) is linked, non-empty, and matches any recorded
+    /// Hugging Face snapshot manifest on disk.
     public static func complete(in repoFolder: URL, revision: String? = nil) -> Bool {
         let fm = FileManager.default
         let snapshots = repoFolder.appendingPathComponent("snapshots")
@@ -26,13 +51,75 @@ public enum ModelFiles {
             candidates = commits
         }
         return candidates.contains { snapshot in
-            weightFiles(in: snapshot).map { names in
-                !names.isEmpty && names.allSatisfy { name in
-                    // Follows the link into blobs/; a dangling link has no size.
-                    let size = (try? fm.attributesOfItem(atPath: snapshot.appendingPathComponent(name).resolvingSymlinksInPath().path))?[.size] as? Int64
-                    return (size ?? 0) > 0
-                }
-            } ?? false
+            snapshotComplete(snapshot, in: repoFolder, fm: fm)
+        }
+    }
+
+    private static func snapshotComplete(_ snapshot: URL, in repoFolder: URL, fm: FileManager) -> Bool {
+        guard let weights = weightFiles(in: snapshot, fm: fm), !weights.isEmpty else { return false }
+        guard weights.allSatisfy({ resolvedFileSize(snapshot.appendingPathComponent($0), fm: fm).map { $0 > 0 } ?? false }) else {
+            return false
+        }
+        guard validJSONObject(at: snapshot.appendingPathComponent("config.json"), fm: fm),
+              validJSONObject(at: snapshot.appendingPathComponent("tokenizer_config.json"), fm: fm),
+              tokenizerModelCandidates.contains(where: {
+                  resolvedFileSize(snapshot.appendingPathComponent($0), fm: fm).map { $0 > 0 } ?? false
+              })
+        else {
+            return false
+        }
+        return manifestComplete(for: snapshot, in: repoFolder, fm: fm)
+    }
+
+    /// Follows symlinks into `blobs/` and returns the resolved regular file's byte size,
+    /// or `nil` for missing files, dangling symlinks, or directories.
+    private static func resolvedFileSize(_ url: URL, fm: FileManager) -> Int64? {
+        let resolved = url.resolvingSymlinksInPath()
+        guard let attrs = try? fm.attributesOfItem(atPath: resolved.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular
+        else { return nil }
+        return (attrs[.size] as? NSNumber)?.int64Value
+    }
+
+    private static func validJSONObject(at url: URL, fm: FileManager) -> Bool {
+        guard let size = resolvedFileSize(url, fm: fm), size > 0,
+              let data = try? Data(contentsOf: url.resolvingSymlinksInPath()),
+              (try? JSONSerialization.jsonObject(with: data)) is [String: Any]
+        else { return false }
+        return true
+    }
+
+    /// Mirrors `MLXLMCommon.modelDownloadPatterns` (`["*.safetensors", "*.json", "*.jinja"]`).
+    private static func matchesModelDownloadPattern(_ path: String) -> Bool {
+        path.hasSuffix(".safetensors") || path.hasSuffix(".json") || path.hasSuffix(".jinja")
+    }
+
+    /// If `swift-huggingface` saved a commit manifest under `<hub>/.metadata/<repo>/<commit>.json`,
+    /// verify every downloaded model/config/template entry is linked and matches its recorded size.
+    private static func manifestComplete(for snapshot: URL, in repoFolder: URL, fm: FileManager) -> Bool {
+        let commit = snapshot.lastPathComponent
+        let manifestURL = repoFolder.deletingLastPathComponent()
+            .appendingPathComponent(".metadata")
+            .appendingPathComponent(repoFolder.lastPathComponent)
+            .appendingPathComponent("\(commit).json")
+        guard fm.fileExists(atPath: manifestURL.path) else { return true }
+        guard let data = try? Data(contentsOf: manifestURL),
+              let metadata = try? JSONDecoder().decode(SnapshotMetadata.self, from: data)
+        else { return false }
+        let required = metadata.entries.filter { entry in
+            (entry.type ?? "file") == "file"
+                && !entry.path.split(separator: "/").contains("..")
+                && matchesModelDownloadPattern(entry.path)
+        }
+        guard !required.isEmpty else { return false }
+        return required.allSatisfy { entry in
+            guard let actual = resolvedFileSize(snapshot.appendingPathComponent(entry.path), fm: fm) else {
+                return false
+            }
+            if let expected = entry.lfs?.size ?? entry.size, expected > 0 {
+                return actual == expected
+            }
+            return actual > 0
         }
     }
 
@@ -51,7 +138,7 @@ public enum ModelFiles {
         }
         // Collect every blob filename still referenced by the kept snapshot.
         let kept = snapshots.appendingPathComponent(revision)
-        let blobsDir = repoFolder.appendingPathComponent("blobs").standardizedFileURL
+        let blobsDir = repoFolder.appendingPathComponent("blobs").resolvingSymlinksInPath().standardizedFileURL
         var referencedBlobs: Set<String> = []
         if let items = fm.enumerator(at: kept, includingPropertiesForKeys: nil) {
             for case let url as URL in items {
@@ -73,16 +160,20 @@ public enum ModelFiles {
         }
     }
 
-    /// The weight files a snapshot needs, or nil when it has no weights at all.
-    static func weightFiles(in snapshot: URL) -> [String]? {
+    /// The weight files a snapshot needs, or nil when it has no weights at all (or its shard
+    /// index exists on disk but is corrupt/unreadable).
+    static func weightFiles(in snapshot: URL, fm: FileManager = .default) -> [String]? {
         let index = snapshot.appendingPathComponent("model.safetensors.index.json")
-        if let data = try? Data(contentsOf: index),
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let map = json["weight_map"] as? [String: String]
-        {
+        let indexExists = fm.fileExists(atPath: index.path) || (try? fm.attributesOfItem(atPath: index.path)) != nil
+        if indexExists {
+            guard let data = try? Data(contentsOf: index.resolvingSymlinksInPath()),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let map = json["weight_map"] as? [String: String],
+                  !map.isEmpty
+            else { return nil }
             return Array(Set(map.values)).sorted()
         }
         let single = snapshot.appendingPathComponent("model.safetensors")
-        return FileManager.default.fileExists(atPath: single.path) ? ["model.safetensors"] : nil
+        return fm.fileExists(atPath: single.path) ? ["model.safetensors"] : nil
     }
 }

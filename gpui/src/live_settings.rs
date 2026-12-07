@@ -96,10 +96,8 @@ impl SettingsView {
                         if v.page != Page::Model {
                             return None;
                         }
-                        let light = crate::app::settings().light_mode_active();
-                        let working = crate::brain::get(cx).is_some_and(|b| {
-                            matches!(b.read(cx).engine, crate::brain::Engine::Downloading(_) | crate::brain::Engine::Loading)
-                        });
+                        let light = crate::app::with_settings(|s| s.light_mode_active());
+                        let working = crate::brain::get(cx).is_some_and(|b| b.read(cx).engine.is_working());
                         if working || !light {
                             Some(crate::garden::frame_interval(light))
                         } else {
@@ -153,80 +151,93 @@ impl Drop for SettingsView {
 fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App) -> Values {
     let brain = crate::brain::get(cx).map(|b| b.read(cx));
     use crate::pages::notes::{self, NOTES};
-    let s = crate::app::settings();
-    let mut v = Values::default();
-    v.placement = match s.placement {
-        crate::store::Placement::AboveField => 0,
-        crate::store::Placement::BelowField => 1,
-        crate::store::Placement::NearPointer => 2,
-    };
-    let tones = crate::tones::ToneList::from_settings(&s);
-    v.modes = tones.shown().iter().map(|m| (m.id.clone(), m.label.clone())).collect();
-    v.starts_in = v.modes.iter().position(|m| m.0 == tones.default_id).unwrap_or(0);
-    v.show_changes = s.show_changes;
-    v.panel_when_clean = s.show_panel_when_clean;
-    v.answer_cache = match s.answer_cache {
-        crate::store::AnswerCache::Off => 0,
-        crate::store::AnswerCache::WhileOpen => 1,
-        crate::store::AnswerCache::Recent => 2,
-    };
-    v.notes = std::array::from_fn(|i| s.shows(settings::NOTE_NAMES[i]));
-    // Asking macOS whether Iris opens at login takes about 20 ms: only General shows it, and
-    // About and Updates draw every frame while they move.
-    v.open_at_login = page == Page::General && crate::login_item::enabled();
-    v.login_problem = crate::login_item::problem();
-    v.hide_menu_bar_icon = s.hide_menu_bar_icon;
-    let landed = |i: usize| notes::landed(NOTES[i]);
-    let quiet = reduce_motion || s.light_mode_active();
-    let (i, t) = anim.demo.playing(Instant::now(), notes::LENGTH, NOTES.len(), if quiet { Some(&landed) } else { None });
-    v.demo = Some((NOTES[i], t));
-    let demo_trig = s.quick_fix_shortcut.unwrap_or(s.open_shortcut);
-    v.demo_keys = crate::tones::trigger_caps(demo_trig);
-    v.demo_gesture = match demo_trig {
-        crate::store::Trigger::Keys(_) => notes::DemoGesture::Keys,
-        crate::store::Trigger::TapTwice(_) => notes::DemoGesture::TapTwice,
-        crate::store::Trigger::Hold(_) => notes::DemoGesture::Hold,
-    };
-    v.open_shortcut = s.open_shortcut;
-    v.quick_fix = s.quick_fix_shortcut;
-    v.tones = settings::tone_rows(&s);
-    v.style_rules = s.style_rules.clone();
-    v.glossary = s.glossary.clone();
-    v.excluded = s.excluded_apps.iter().map(|a| (a.bundle_id.clone(), a.name.clone())).collect();
-    v.per_app = tones.per_app.clone();
-    v.idle_minutes = s.idle_minutes;
-    v.load_at_launch = s.load_at_launch;
-    v.light_mode = s.light_mode_active();
-    v.auto_check_updates = s.auto_check_updates;
-    v.install_phase = Some(crate::update_install::phase(cx));
-    v.last_install_error = crate::update_watch::last_install_error(cx);
-    MOMENT.with(|m| {
-        let m = m.borrow();
-        v.recording = m.recording.clone();
-        v.bench = m.bench.clone();
-        // Check for Updates, as the app's one check has it (or a known background verdict when idle).
-        v.update_check = m.update_check.or_else(|| {
-            let phase = crate::updater::phase(cx);
-            if matches!(phase, crate::updater::Phase::Idle)
-                && let Some(st) = crate::updater::Status::from_verdict(&crate::update_watch::verdict(cx))
-                && !matches!(st, crate::updater::Status::UpToDate)
-            {
-                Some(crate::pages::updates::from_watch_status(st))
-            } else {
-                Some(crate::pages::updates::from_phase(&phase))
-            }
+    crate::app::with_settings(|s| {
+        let placement = match s.placement {
+            crate::store::Placement::AboveField => 0,
+            crate::store::Placement::BelowField => 1,
+            crate::store::Placement::NearPointer => 2,
+        };
+        let tones = crate::tones::ToneList::from_settings(s);
+        let modes: Vec<(String, String)> = tones.shown().into_iter().map(|m| (m.id, m.label)).collect();
+        let starts_in = modes.iter().position(|m| m.0 == tones.default_id).unwrap_or(0);
+        let answer_cache = match s.answer_cache {
+            crate::store::AnswerCache::Off => 0,
+            crate::store::AnswerCache::WhileOpen => 1,
+            crate::store::AnswerCache::Recent => 2,
+        };
+        let notes = std::array::from_fn(|i| s.shows(settings::NOTE_NAMES[i]));
+        let light_mode = s.light_mode_active();
+        let landed = |i: usize| notes::landed(NOTES[i]);
+        let quiet = reduce_motion || light_mode;
+        let (i, t) = anim.demo.playing(Instant::now(), notes::LENGTH, NOTES.len(), if quiet { Some(&landed) } else { None });
+        let demo_trig = s.quick_fix_shortcut.unwrap_or(s.open_shortcut);
+        let demo_gesture = match demo_trig {
+            crate::store::Trigger::Keys(_) => notes::DemoGesture::Keys,
+            crate::store::Trigger::TapTwice(_) => notes::DemoGesture::TapTwice,
+            crate::store::Trigger::Hold(_) => notes::DemoGesture::Hold,
+        };
+        let tone_rows = if page == Page::Tones { settings::tone_rows_from(&tones) } else { vec![] };
+        let (recording, bench, update_check, model) = MOMENT.with(|m| {
+            let m = m.borrow();
+            // Check for Updates, as the app's one check has it (or a known background verdict when idle).
+            let update_check = m.update_check.or_else(|| {
+                let phase = crate::updater::phase(cx);
+                if matches!(phase, crate::updater::Phase::Idle)
+                    && let Some(st) = crate::updater::Status::from_verdict(&crate::update_watch::verdict(cx))
+                    && !matches!(st, crate::updater::Status::UpToDate)
+                {
+                    Some(crate::pages::updates::from_watch_status(st))
+                } else {
+                    Some(crate::pages::updates::from_phase(&phase))
+                }
+            });
+            let dynamic_rec = crate::model_compare::recommended(crate::model_compare::mac_memory_gb());
+            let model = brain.map(|b| crate::pages::model::Live {
+                engine: b.engine.clone(),
+                chosen: s.model.clone().or_else(|| b.chosen.clone()).unwrap_or_else(|| b.recommended.clone().unwrap_or_else(|| dynamic_rec.into())),
+                models: b.models.clone(),
+                recommended: b.recommended.clone().unwrap_or_else(|| dynamic_rec.into()),
+                crossing: m.crossing.clone(),
+                garden_t,
+            });
+            (m.recording.clone(), m.bench.clone(), update_check, model)
         });
-        let dynamic_rec = crate::model_compare::recommended(crate::model_compare::mac_memory_gb());
-        v.model = brain.map(|b| crate::pages::model::Live {
-            engine: b.engine.clone(),
-            chosen: s.model.clone().or_else(|| b.chosen.clone()).unwrap_or_else(|| b.recommended.clone().unwrap_or_else(|| dynamic_rec.into())),
-            models: b.models.iter().map(|m| (m.id.clone(), m.download_size.clone(), m.downloaded)).collect(),
-            recommended: b.recommended.clone().unwrap_or_else(|| dynamic_rec.into()),
-            crossing: m.crossing.clone(),
-            garden_t,
-        });
-    });
-    v
+        Values {
+            placement,
+            modes,
+            starts_in,
+            show_changes: s.show_changes,
+            panel_when_clean: s.show_panel_when_clean,
+            answer_cache,
+            notes,
+            // Asking macOS whether Iris opens at login takes about 20 ms: only General shows it, and
+            // About and Updates draw every frame while they move.
+            open_at_login: page == Page::General && crate::login_item::enabled(),
+            login_problem: crate::login_item::problem(),
+            hide_menu_bar_icon: s.hide_menu_bar_icon,
+            demo: Some((NOTES[i], t)),
+            demo_keys: crate::keys::labelled_trigger_caps(demo_trig),
+            demo_gesture,
+            open_shortcut: s.open_shortcut,
+            quick_fix: s.quick_fix_shortcut,
+            recording,
+            bench,
+            tones: tone_rows,
+            style_rules: s.style_rules.clone(),
+            glossary: s.glossary.clone(),
+            excluded: s.excluded_apps.iter().map(|a| (a.bundle_id.clone(), a.name.clone())).collect(),
+            per_app: tones.per_app,
+            model,
+            idle_minutes: s.idle_minutes,
+            load_at_launch: s.load_at_launch,
+            light_mode,
+            fields: None,
+            update_check,
+            auto_check_updates: s.auto_check_updates,
+            install_phase: Some(crate::update_install::phase(cx)),
+            last_install_error: crate::update_watch::last_install_error(cx),
+        }
+    })
 }
 
 impl Render for SettingsView {
@@ -242,7 +253,7 @@ impl Render for SettingsView {
             crate::menu_panel::close_now(window, cx);
             self.anim.borrow_mut().reset();
             crate::pages::about::reset();
-            self.scroll.set_offset(point(px(0.0), px(0.0)));
+            self.scroll = ScrollHandle::new();
             self.last_max_scroll.set(-1.0);
             // Unmounted fields stop blinking instead of waking Settings every 530 ms.
             for f in &self.fields {
@@ -250,10 +261,8 @@ impl Render for SettingsView {
             }
             self.shown = self.page;
         }
-        let light = crate::app::settings().light_mode_active();
-        let model_working = crate::brain::get(cx).is_some_and(|b| {
-            matches!(b.read(cx).engine, crate::brain::Engine::Downloading(_) | crate::brain::Engine::Loading)
-        });
+        let light = crate::app::with_settings(|s| s.light_mode_active());
+        let model_working = crate::brain::get(cx).is_some_and(|b| b.read(cx).engine.is_working());
         let garden_t = if self.reduce_motion || crate::driven::on() || (light && !model_working) {
             1000.0
         } else {
@@ -295,10 +304,11 @@ impl Render for SettingsView {
             if (now - seen.get()).abs() > 1.0 {
                 seen.set(now);
                 window.refresh();
+                window.request_animation_frame();
             }
         }).absolute().size_0();
         // `IRIS_TRACE`: the main thread's time for this frame, building to painting.
-        let trace = std::env::var("IRIS_TRACE").is_ok().then(|| canvas(|_, _, _| (), move |_, _, _, _| {
+        let trace = crate::trace_enabled().then(|| canvas(|_, _, _| (), move |_, _, _, _| {
             eprintln!("settings frame cpu_ms={:.3} values={t_values:.2} built={t_build:.2}", began.elapsed().as_secs_f64() * 1000.0);
         }).absolute().size_0());
         let scroll_step = (viewport.1 - settings::TITLE_BAR).max(160.0);
@@ -326,7 +336,7 @@ impl Render for SettingsView {
                 if typing || crate::menu_panel::is_up(window) || k.modifiers.platform || k.modifiers.control || k.modifiers.alt {
                     return;
                 }
-                if crate::settings_kit::scroll_key(k.key.as_str(), &v.scroll, scroll_step) {
+                if crate::parts::scroll_key(k.key.as_str(), &v.scroll, scroll_step) {
                     cx.notify();
                 }
             }))
@@ -339,7 +349,24 @@ impl Render for SettingsView {
     }
 }
 
+/// Brings the open Settings window forward at `page`, or opens one using `make_bounds` if none is open.
+pub fn open_or_focus(page: Page, make_bounds: impl FnOnce(&mut App) -> Bounds<Pixels>, cx: &mut App) {
+    let reused = WINDOW.with(|w| *w.borrow()).is_some_and(|h| {
+        h.update(cx, |v, window, cx| {
+            v.page = page;
+            window.activate_window();
+            cx.notify();
+        })
+        .is_ok()
+    });
+    if !reused {
+        let bounds = make_bounds(cx);
+        let _ = open_bounds(bounds, page, cx);
+    }
+}
+
 /// Opens Settings at `page`, its top left at `origin` (screen points) at the preferred size.
+#[cfg(feature = "tooling")]
 pub fn open(origin: Point<Pixels>, page: Page, cx: &mut App) -> Option<WindowHandle<SettingsView>> {
     open_bounds(Bounds { origin, size: size(px(settings::WIDTH), px(settings::TITLE_BAR + settings::LIVE_H)) }, page, cx)
 }
@@ -402,15 +429,7 @@ pub fn key(keystroke: &str, cx: &mut App) -> bool {
 /// For a test: types `text` into Settings, a key at a time, through its own key handling.
 pub fn type_text(text: &str, cx: &mut App) -> bool {
     let Some(h) = WINDOW.with(|w| *w.borrow()) else { return false };
-    cx.update_window(h.into(), |_, window, cx| {
-        let mut took = true;
-        for ch in text.chars() {
-            let key = if ch == ' ' { "space".to_string() } else { ch.to_lowercase().to_string() };
-            let k = Keystroke { modifiers: Modifiers { shift: ch.is_uppercase(), ..Default::default() }, key, key_char: Some(ch.to_string()) };
-            took &= window.dispatch_keystroke(k, cx);
-        }
-        took
-    }).unwrap_or(false)
+    cx.update_window(h.into(), |_, window, cx| crate::text_field::type_into(window, text, cx)).unwrap_or(false)
 }
 
 /// Refreshes the open Settings window (called by Try Bench's local modifier/gesture monitor).
@@ -455,14 +474,4 @@ pub fn bench_command(arg: &str, cx: &mut App) -> bool {
         cx.notify();
         true
     }).unwrap_or(false)
-}
-
-/// A page by the name the scenes use (`general`, `model`…).
-pub fn page_named(name: &str) -> Option<Page> {
-    Page::from_slug(name)
-}
-
-/// Open setup (`irisShowOnboarding`): the setup window, at the step that isn't done.
-pub fn open_setup(cx: &mut App) {
-    crate::live_setup::show(cx);
 }

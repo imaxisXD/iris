@@ -97,6 +97,7 @@ pub struct Look<'a> {
     pub act: Option<crate::interact::Act>,
 }
 
+#[cfg(feature = "tooling")]
 pub fn panel(p: &Panel, look: &Look) -> Div {
     panel_with_body_h(p, look, None)
 }
@@ -328,82 +329,21 @@ thread_local! {
 /// is of the whole, where it is. Always there while the answer scrolls (you read the panel once:
 /// the sign of more can't wait to be found). The grey pen wash under the pointer; drag the stroke,
 /// or press the line to jump there. Drawn the same on the Mac and on Windows.
-fn scrollbar(p: &Panel, selected: usize, l: &crate::interact::Live, scale: f32) -> Option<AnyElement> {
+fn scrollbar(p: &Panel, selected: usize, _l: &crate::interact::Live, scale: f32) -> Option<AnyElement> {
     let room = viewport();
     let whole = natural_height(p);
     if !room.is_finite() || whole <= room + 0.5 {
         return None;
     }
-    const W: f32 = 10.0;
     let travel = whole - room;
     // Where it is: the answer's own scroll while it shows this answer, the top otherwise (a
     // new answer coming in).
-    let shown = SCROLL.with(|s| {
+    let (handle, shown) = SCROLL.with(|s| {
         let s = s.borrow();
-        (s.1 == body_swap_key(p, selected)).then(|| (-f32::from(s.0.offset().y) / zoom()).clamp(0.0, travel)).unwrap_or(0.0)
+        let shown = (s.1 == body_swap_key(p, selected)).then(|| (-f32::from(s.0.offset().y) / zoom()).clamp(0.0, travel)).unwrap_or(0.0);
+        (s.0.clone(), shown)
     });
-    let len = (room * room / whole).max(28.0).min(room);
-    let top = shown / travel * (room - len);
-    let hv = if l.view.is_some() { l.hover("answer-scrollbar") } else { 0.0 };
-    let track = drawn(W, room, crate::pen::hand_line_vertical(53, 0.5, W / 2.0, 0.0, room), Some(1.0), over(hue::I12, 0.3, ink::PAPER));
-    let stroke = scroll_stroke(len, scale);
-    let mut bar = div().id("answer-scrollbar").relative().w(z(W)).h(z(room))
-        .child(at(crate::controls::wash(59, W, room, hv, false), 0.0, 0.0))
-        .child(at(track, 0.0, 0.0))
-        .child(at(stroke, W / 2.0 - 3.0, top));
-    if l.view.is_some() {
-        bar = bar.on_hover(l.hover_handler("answer-scrollbar", None));
-    }
-    // Press, drag and let go, followed wherever the pointer goes once pressed.
-    let (grab_len, grab_travel) = (len, travel);
-    let drag = gpui::canvas(|_, _, _| (), move |b, _, window, _| {
-        let k = zoom();
-        let (y0, h) = (f32::from(b.origin.y) / k, f32::from(b.size.height) / k);
-        let to = move |y: f32, grab: f32| {
-            let t = ((y - y0 - grab) / (h - grab_len)).clamp(0.0, 1.0);
-            SCROLL.with(|s| s.borrow().0.set_offset(point(z(0.0), z(-t * grab_travel))));
-        };
-        window.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, window, _| {
-            if phase != gpui::DispatchPhase::Bubble || e.button != gpui::MouseButton::Left || !b.contains(&e.position) {
-                return;
-            }
-            let y = f32::from(e.position.y) / k;
-            // On the stroke: hold it where it was taken; on the line: its middle jumps there.
-            let grab = if y >= y0 + top && y <= y0 + top + grab_len { y - y0 - top } else { grab_len / 2.0 };
-            DRAG.set(Some(grab));
-            to(y, grab);
-            window.refresh();
-        });
-        window.on_mouse_event(move |e: &gpui::MouseMoveEvent, _, window, _| {
-            if let (Some(grab), true) = (DRAG.get(), e.dragging()) {
-                to(f32::from(e.position.y) / k, grab);
-                window.refresh();
-            }
-        });
-        window.on_mouse_event(|_: &gpui::MouseUpEvent, _, _, _| DRAG.set(None));
-    }).absolute().top_0().left_0().size_full();
-    Some(bar.role(Role::ScrollBar).aria_label("Scroll the answer").child(drag).into_any_element())
-}
-
-thread_local! {
-    /// Where the scrollbar's stroke was taken, from its top, while it's held.
-    static DRAG: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
-}
-
-/// The scrollbar's stroke, `len` points: an ink ribbon pressed in at the top and lifted off,
-/// frayed, at the bottom, printed through the riso screen.
-fn scroll_stroke(len: f32, scale: f32) -> AnyElement {
-    let (w, len) = (6.0, len.round());
-    let plate = Plate { w, h: len, scale };
-    let img = riso::cached(format!("scroll-stroke-{len}"), &plate, || {
-        let line: Vec<[f32; 2]> = (0..=12).map(|i| {
-            let t = i as f32 / 12.0;
-            [w / 2.0 + 0.35 * (t * 5.0).sin(), 1.5 + t * (len - 5.0)]
-        }).collect();
-        let mask = plate.fill(&crate::settings_kit::ribbon(&line, 3.4, 0.55, 0.35, true).skia().unwrap());
-        riso::print(&plate, ink::INK, 61, &mask, 0.85)
-    });
-    printed(w, len, &img)
+    ink_scrollbar_at("answer-scrollbar", "Scroll the answer", &handle, room, travel, shown, scale)
 }
 
 /// Scrolls the answer `dy` points (down when positive), when it scrolls (↑ ↓ in the panel).
@@ -608,22 +548,6 @@ fn runs(p: &Panel) -> Vec<(String, Ink)> {
         }
     }
     out
-}
-
-/// True when `g` is a CJK/ideographic grapheme that can wrap without surrounding spaces.
-fn is_cjk_grapheme(g: &str) -> bool {
-    let Some(c) = g.chars().next() else { return false };
-    let cp = c as u32;
-    (0x3040..=0x30FF).contains(&cp)
-        || (0x3400..=0x4DBF).contains(&cp)
-        || (0x4E00..=0x9FFF).contains(&cp)
-        || (0xAC00..=0xD7A3).contains(&cp)
-        || (0xF900..=0xFAFF).contains(&cp)
-        || (0x20000..=0x2FA1F).contains(&cp)
-}
-
-fn is_ws_grapheme(g: &str) -> bool {
-    !g.is_empty() && g.chars().all(char::is_whitespace)
 }
 
 /// Splits runs into grapheme clusters (normalizing `\r\n` and `\r` to `\n`) and wraps them to
@@ -929,7 +853,7 @@ fn content(p: &Panel, scale: f32) -> Div {
                 // `WaitingText`: breathe gently (1.0 ↔ 0.45 over 0.8 s each way) while waiting
                 // for the first word; still in snapshots and under Reduce Motion.
                 let waiting = paragraph(&plain(&draft), hue::I9, scale);
-                if let Some(l) = crate::interact::get().filter(|l| l.view.is_some() && !l.reduce_motion && !crate::app::settings().light_mode_active()) {
+                if let Some(l) = crate::interact::get().filter(|l| l.view.is_some() && !l.reduce_motion && !crate::app::with_settings(|s| s.light_mode_active())) {
                     let t = l.pulse_elapsed();
                     let wave = 0.5 + 0.5 * (std::f32::consts::PI * t / 0.8).cos();
                     waiting.opacity(0.45 + 0.55 * wave)

@@ -61,18 +61,18 @@ fn build(scale: f32) -> Div {
         caps = caps.child(keycap(k, scale));
     }
     let labeled = div().flex().flex_row().gap(z(5.0)).items_end()
-        .child(crate::pages::shortcuts::labeled_keycap("control", Some("⌃"), 70, false, scale))
-        .child(crate::pages::shortcuts::labeled_keycap("option", Some("⌥"), 77, true, scale))
-        .child(crate::pages::shortcuts::labeled_keycap("G", None, 84, true, scale))
-        .child(crate::pages::shortcuts::labeled_keycap("Ctrl", None, 91, false, scale))
-        .child(crate::pages::shortcuts::bare_keycap("control", Some("⌃"), 95, scale))
-        .child(crate::pages::shortcuts::bare_keycap("…", None, 97, scale));
+        .child(crate::keycap::labeled("control", Some("⌃"), 70, crate::keycap::Face::Rest, scale))
+        .child(crate::keycap::labeled("option", Some("⌥"), 77, crate::keycap::Face::Chosen, scale))
+        .child(crate::keycap::labeled("G", None, 84, crate::keycap::Face::Chosen, scale))
+        .child(crate::keycap::labeled("Ctrl", None, 91, crate::keycap::Face::Rest, scale))
+        .child(crate::keycap::labeled("control", Some("⌃"), 95, crate::keycap::Face::Bare, scale))
+        .child(crate::keycap::labeled("…", None, 97, crate::keycap::Face::Bare, scale));
     let demo = div().flex().flex_row().gap(z(6.0)).items_end()
-        .child(crate::pages::notes::drawn_keycap((Some("⌃"), "control"), 0.0, 70, scale))
-        .child(crate::pages::notes::drawn_keycap((Some("⌥"), "option"), 0.5, 79, scale))
-        .child(crate::pages::notes::drawn_keycap((None, "G"), 1.0, 88, scale))
-        .child(crate::pages::notes::drawn_keycap((None, "Alt"), 0.0, 93, scale))
-        .child(crate::pages::notes::drawn_keycap((None, "Space"), 0.0, 97, scale));
+        .child(crate::keycap::demo((Some("⌃"), "control"), 0.0, 70, scale))
+        .child(crate::keycap::demo((Some("⌥"), "option"), 0.5, 79, scale))
+        .child(crate::keycap::demo((None, "G"), 1.0, 88, scale))
+        .child(crate::keycap::demo((None, "Alt"), 0.0, 93, scale))
+        .child(crate::keycap::demo((None, "Space"), 0.0, 97, scale));
     let keycaps = div().flex().flex_col().gap(z(14.0))
         .child(div().flex().flex_row().gap(z(22.0)).items_end()
             .child(cell(caps, "Keycaps · chip"))
@@ -93,17 +93,8 @@ fn build(scale: f32) -> Div {
             .child(controls::checkbox(false, 1.0, "Off", scale, Some(nothing())))
             .into_any_element()), "Check"));
     let field = div().flex().flex_row().gap(z(14.0))
-        .child(cell(crate::settings_kit::well_field("Add a word or phrase", 260.0), "Field · rest"))
+        .child(cell(well_field("Add a word or phrase", 260.0), "Field · rest"))
         .child(cell(crate::text_field::sheet_face("Northwind", 260.0), "Field · typing"));
-    use crate::store::{KeyCombo, Trigger};
-    let rec = |listening: bool, problem: Option<crate::tones::Problem>| {
-        let r = controls::Recorder { keys: Some(Trigger::Keys(KeyCombo::QUICK_FIX)), action: 2, listening, allows_clear: true, pending: problem.is_some(), problem };
-        rest(&|| controls::recorder(&r, scale, None).0)
-    };
-    let recorders = div().flex().flex_row().gap(z(26.0)).items_start()
-        .child(cell(rec(false, None), "Recorder · rest"))
-        .child(cell(rec(true, None), "listening"));
-    let warning = div().flex().flex_row().child(cell(rec(false, Some(crate::tones::Problem::CommonConflict("Bold in Slack and most editors"))), "Recorder · warning"));
     // The panel's tone tabs (`ToneTabs`): another tone at rest, under the pointer, held.
     let tab = |st: Interaction| -> AnyElement {
         live::forcing(st, || {
@@ -116,6 +107,7 @@ fn build(scale: f32) -> Div {
         .child(cell(tab(Interaction::REST), "Tone · rest"))
         .child(cell(tab(Interaction::HOVER), "hover"))
         .child(cell(tab(Interaction::PRESSED), "pressed"));
+    let star_row = div().flex().flex_row().child(cell(crate::star::specimen_row(scale), "Star · headline, echo, ticker, edge, seal"));
     div().w(z(700.0)).p(z(24.0)).bg(col(hue::I1)).flex().flex_col().gap(z(18.0))
         .child(state_row("Primary", &primary))
         .child(state_row("Secondary", &secondary))
@@ -124,9 +116,8 @@ fn build(scale: f32) -> Div {
         .child(focus_row)
         .child(plain)
         .child(field)
-        .child(recorders)
-        .child(warning)
         .child(tabs)
+        .child(star_row)
 }
 
 // MARK: - Live

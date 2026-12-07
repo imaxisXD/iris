@@ -36,7 +36,7 @@ pub fn contains(text: &str, word: &str) -> bool {
         if !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric) {
             return true;
         }
-        from = at + word.len();
+        from = at + text[at..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -104,14 +104,7 @@ fn size(word: &str) -> (f32, f32) {
 impl Render for KeepView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::riso::let_go_of_last_frame(window);
-        let slow = slow();
-        let alpha = match self.leaving {
-            Some(l) => 1.0 - ds_curve(l.elapsed().as_secs_f32() / slow / 0.12),
-            None => ds_curve(self.born.elapsed().as_secs_f32() / slow / 0.15),
-        };
-        if self.leaving.is_some() || self.born.elapsed().as_secs_f32() < 0.2 * slow {
-            window.request_animation_frame();
-        }
+        let alpha = crate::notes_live::fade_alpha(self.born, self.leaving, window);
         let scale = window.scale_factor();
         let (w, h) = size(&self.word);
         let (word, near) = (self.word.clone(), self.near);
@@ -154,15 +147,7 @@ impl Render for KeepView {
 /// Lets the question go (fading out).
 pub fn close(cx: &mut App) {
     let Some(h) = SHOWN.with(|s| s.borrow_mut().take()) else { return };
-    let _ = h.update(cx, |v, _, cx| {
-        v.leaving = Some(Instant::now());
-        cx.notify();
-    });
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(Duration::from_secs_f32(0.13 * slow())).await;
-        let _ = cx.update(|cx| h.update(cx, |_, window, _| window.remove_window()));
-    })
-    .detach();
+    crate::notes_live::fade_out(h, |v| v.leaving = Some(Instant::now()), cx);
 }
 
 /// Asks whether to keep `word`, in the message's place by the box at `near`.
@@ -173,28 +158,37 @@ pub fn ask(word: &str, near: Option<[f64; 4]>, cx: &mut App) {
     let (w, h) = size(word);
     let (ww, wh) = (w + 2.0 * ROOM, h + 2.0 * ROOM);
     // `FloatingNote.origin`: its right edge 14 past the box's, its bottom 4 into the box's top.
+    let pointer = if near.is_none() {
+        Some(
+            crate::test_display()
+                .filter(|_| textbridge::under_test())
+                .map(|(x, y)| (x + 960.0, y + 540.0))
+                .unwrap_or_else(crate::menubar::pointer),
+        )
+    } else {
+        None
+    };
     let origin = match near {
         Some([x, y, bw, _]) => (x + bw - ww as f64 + ROOM as f64, y + 4.0 - wh as f64),
         None => {
-            let (px_, py) = crate::test_display().filter(|_| textbridge::under_test()).map(|(x, y)| (x + 960.0, y + 540.0)).unwrap_or_else(crate::menubar::pointer);
+            let (px_, py) = pointer.unwrap_or_default();
             (px_ - ww as f64 / 2.0, py - 8.0 - wh as f64)
         }
     };
+    let anchor = match (near, pointer) {
+        (Some([x, y, bw, bh]), _) => Some((x + bw / 2.0, y + bh / 2.0)),
+        (None, Some(p)) => Some(p),
+        _ => None,
+    };
+    let origin = match anchor {
+        Some((ax, ay)) => crate::notes_live::clamp_note_origin(origin, ww, wh, ROOM, crate::visible_frame_at(ax, ay)),
+        None => (origin.0, origin.1.max(25.0)),
+    };
     let origin = match crate::test_display() {
         Some((dx, dy)) if textbridge::under_test() && !crate::on_test_display(origin.0, origin.1) => (dx + 960.0 - ww as f64 / 2.0, dy + 540.0),
-        _ => (origin.0, origin.1.max(25.0)),
+        _ => origin,
     };
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(origin.0 as f32), px(origin.1 as f32)), size: size_(ww, wh) })),
-        titlebar: None,
-        focus: false,
-        show: true,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
-    };
+    let options = crate::notes_live::popup_options(point(px(origin.0 as f32), px(origin.1 as f32)), gpui::size(px(ww), px(wh)));
     let word = word.to_string();
     let Ok(handle) = cx.open_window(options, |window, cx| {
         crate::no_system_shadow(window);
@@ -212,10 +206,6 @@ pub fn ask(word: &str, near: Option<[f64; 4]>, cx: &mut App) {
         });
     })
     .detach();
-}
-
-fn size_(w: f32, h: f32) -> Size<Pixels> {
-    gpui::size(px(w), px(h))
 }
 
 #[cfg(test)]

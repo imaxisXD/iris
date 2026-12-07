@@ -67,6 +67,11 @@ impl GestureDetector {
     }
 
     pub fn on_modifier_down(&mut self, key: SingleKey, at: Instant, other_mods_down: bool, watch_hold: bool) -> GestureOutcome {
+        // OS key auto-repeat (e.g. Windows WH_KEYBOARD_LL WM_KEYDOWN while holding a modifier):
+        // ignore duplicate downs for the already-held key so Hold and TapTwice aren't cancelled.
+        if !other_mods_down && self.down.is_some_and(|(k, _, _)| k == key) {
+            return GestureOutcome::None;
+        }
         self.generation = self.generation.wrapping_add(1);
         if other_mods_down || self.down.is_some() {
             self.dirty = true;
@@ -571,7 +576,7 @@ mod win {
     use super::{Action, APP_CX, GestureDetector, GestureOutcome, HOLD_DURATION, dispatch};
     use crate::store::{carbon, KeyCombo, SingleKey, Trigger};
     use std::sync::{Mutex, OnceLock};
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
     use std::time::Instant;
     use windows::core::w;
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
@@ -591,7 +596,6 @@ mod win {
     const SHOW_SETTINGS: u32 = WM_APP + 7;
     const GESTURE_OPEN: u32 = WM_APP + 8;
     const GESTURE_QUICK: u32 = WM_APP + 9;
-    const HOLD_TIMER_ID: usize = 701;
 
     thread_local! {
         static WINDOW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
@@ -601,7 +605,16 @@ mod win {
     static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
     static HOOK_HOLD_GEN: AtomicU64 = AtomicU64::new(0);
+    /// Actual timer ID returned by `SetTimer(None, 0, ...)` (Win32 ignores caller-supplied IDs when `hWnd` is `None`).
+    static HOOK_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
     static HOOK_STATE: OnceLock<Mutex<(Trigger, Option<Trigger>, GestureDetector)>> = OnceLock::new();
+
+    fn disarm_hold_timer() {
+        let id = HOOK_TIMER_ID.swap(0, Ordering::SeqCst);
+        if id != 0 {
+            unsafe { let _ = KillTimer(None, id); }
+        }
+    }
 
     fn hook_state() -> &'static Mutex<(Trigger, Option<Trigger>, GestureDetector)> {
         HOOK_STATE.get_or_init(|| Mutex::new((Trigger::Keys(KeyCombo::OPEN), Some(crate::keys::quick_fix_default_trigger()), GestureDetector::new())))
@@ -723,6 +736,7 @@ mod win {
                         let watch_hold = open == Trigger::Hold(key) || quick == Some(Trigger::Hold(key));
                         st.2.on_modifier_down(key, now, other_mods_down(info.vkCode), watch_hold)
                     } else {
+                        disarm_hold_timer();
                         st.2.on_modifier_up(key, now)
                     };
                     match outcome {
@@ -736,10 +750,15 @@ mod win {
                         }
                         GestureOutcome::ArmHold { generation, .. } => {
                             HOOK_HOLD_GEN.store(generation, Ordering::SeqCst);
-                            unsafe { let _ = SetTimer(None, HOLD_TIMER_ID, HOLD_DURATION.as_millis() as u32, None); }
+                            disarm_hold_timer();
+                            let id = unsafe { SetTimer(None, 0, HOLD_DURATION.as_millis() as u32, None) };
+                            if id != 0 {
+                                HOOK_TIMER_ID.store(id, Ordering::SeqCst);
+                            }
                         }
                     }
                 } else if is_down {
+                    disarm_hold_timer();
                     st.2.on_other_key_down();
                 }
             }
@@ -764,8 +783,9 @@ mod win {
                 };
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    if msg.message == WM_TIMER && msg.wParam.0 == HOLD_TIMER_ID {
-                        let _ = KillTimer(None, HOLD_TIMER_ID);
+                    let active_timer = HOOK_TIMER_ID.load(Ordering::SeqCst);
+                    if msg.message == WM_TIMER && active_timer != 0 && msg.wParam.0 == active_timer {
+                        disarm_hold_timer();
                         if HOOK_ACTIVE.load(Ordering::Relaxed) {
                             let gen_id = HOOK_HOLD_GEN.load(Ordering::SeqCst);
                             let mut st = hook_state().lock().unwrap();
@@ -789,7 +809,7 @@ mod win {
     }
 
     fn vk(k: KeyCombo) -> Option<u32> {
-        let name = crate::app::key_name(k.key_code);
+        let name = crate::keys::key_name(k.key_code);
         let mut chars = name.chars();
         match (chars.next(), chars.next()) {
             (Some(c), None) if c.is_ascii_uppercase() || c.is_ascii_digit() => Some(c as u32),

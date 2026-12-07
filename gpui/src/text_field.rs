@@ -19,7 +19,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::interact::{self as live, Act, Curve, Live, alpha};
 use crate::parts::*;
 use crate::riso::{col, hue, ink};
-use crate::settings_kit::row;
 
 actions!(iris_text_field, [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, SelectHome, SelectEnd,
     WordLeft, WordRight, DeleteWordLeft, DeleteToStart, Paste, Cut, Copy, Submit, Cancel, Up, Down, SelectUp, SelectDown, NextField, PreviousField]);
@@ -179,10 +178,6 @@ impl TextField {
         cx.notify();
     }
 
-    pub fn selection(&self) -> Range<usize> {
-        self.selected.clone()
-    }
-
     fn cursor(&self) -> usize {
         if self.reversed { self.selected.start } else { self.selected.end }
     }
@@ -223,7 +218,8 @@ impl TextField {
     /// Puts `text` in place of the selection (typing, pasting, deleting).
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         self.moved = std::time::Instant::now();
-        let r = self.marked.take().unwrap_or(self.selected.clone());
+        let raw_range = self.marked.take().unwrap_or_else(|| self.selected.clone());
+        let r = self.clamp_range(raw_range);
         // One line: a pasted line break becomes a space.
         let text = if self.multiline { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.replace(['\n', '\r'], " ") };
         self.content.replace_range(r.clone(), &text);
@@ -303,18 +299,20 @@ impl TextField {
 
     /// Several lines: where index `i` is drawn, from the box's top left (scrolled), if laid out.
     fn area_position(&self, i: usize) -> Option<Point<Pixels>> {
+        let lh = self.line_height.max(px(1.0));
         let (start, line, top) = self.paragraphs.iter().rev().find(|(start, _, _)| *start <= i)?;
-        let p = line.position_for_index((i - start).min(line.len()), self.line_height)?;
+        let p = line.position_for_index((i - start).min(line.len()), lh)?;
         Some(point(p.x, p.y + *top - self.scroll_y))
     }
 
     /// Several lines: the index nearest a point given from the box's top left.
     fn area_index(&self, p: Point<Pixels>) -> usize {
+        let lh = self.line_height.max(px(1.0));
         let y = p.y + self.scroll_y;
         let Some((start, line, top)) = self.paragraphs.iter().rev().find(|(_, _, top)| *top <= y).or(self.paragraphs.first()) else { return 0 };
         let local = point(p.x.max(px(0.0)), (y - *top).max(px(0.0)));
-        let i = match line.closest_index_for_position(local, self.line_height) { Ok(i) | Err(i) => i };
-        (start + i).min(self.content.len())
+        let i = match line.closest_index_for_position(local, lh) { Ok(i) | Err(i) => i };
+        self.clamp_boundary(start + i)
     }
 
     /// ↑ or ↓ a line (several lines only; one line: to the start or the end).
@@ -369,14 +367,16 @@ impl TextField {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() {
-            write_clipboard(&self.content[self.selected.clone()], cx);
+        let sel = self.clamp_range(self.selected.clone());
+        if !sel.is_empty() {
+            write_clipboard(&self.content[sel], cx);
         }
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() {
-            write_clipboard(&self.content[self.selected.clone()], cx);
+        let sel = self.clamp_range(self.selected.clone());
+        if !sel.is_empty() {
+            write_clipboard(&self.content[sel], cx);
             self.insert("", cx);
         }
     }
@@ -454,12 +454,29 @@ impl TextField {
         u16_
     }
 
+    fn clamp_boundary(&self, offset: usize) -> usize {
+        let mut i = offset.min(self.content.len());
+        while i > 0 && !self.content.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+
+    fn clamp_range(&self, r: Range<usize>) -> Range<usize> {
+        let a = self.clamp_boundary(r.start);
+        let b = self.clamp_boundary(r.end);
+        if a <= b { a..b } else { b..a }
+    }
+
     fn range_to_utf16(&self, r: &Range<usize>) -> Range<usize> {
+        let r = self.clamp_range(r.clone());
         self.to_utf16(r.start)..self.to_utf16(r.end)
     }
 
     fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        self.from_utf16(r.start)..self.from_utf16(r.end)
+        let a = self.from_utf16(r.start);
+        let b = self.from_utf16(r.end);
+        self.clamp_range(a..b)
     }
 }
 
@@ -502,13 +519,17 @@ impl EntityInputHandler for TextField {
     }
 
     fn replace_and_mark_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, new_selected: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
-        let r = r.as_ref().map(|r| self.range_from_utf16(r)).or(self.marked.clone()).unwrap_or(self.selected.clone());
+        let r = self.clamp_range(r.as_ref().map(|r| self.range_from_utf16(r)).or(self.marked.clone()).unwrap_or(self.selected.clone()));
         self.content.replace_range(r.clone(), text);
         self.marked = (!text.is_empty()).then(|| r.start..r.start + text.len());
         let start16 = self.to_utf16(r.start);
         let len16 = text.encode_utf16().count();
         self.selected = new_selected
-            .map(|s| self.range_from_utf16(&(start16 + s.start.min(len16)..start16 + s.end.min(len16))))
+            .map(|s| {
+                let lo = s.start.min(s.end).min(len16);
+                let hi = s.start.max(s.end).min(len16);
+                self.range_from_utf16(&(start16 + lo..start16 + hi))
+            })
             .unwrap_or_else(|| r.start + text.len()..r.start + text.len());
         self.reversed = false;
         cx.notify();
@@ -756,6 +777,7 @@ fn well(w: f32, h: f32, k: f32) -> Div {
 }
 
 /// The field as the component sheet draws it, with the keyboard: `text` typed, the caret after it.
+#[cfg(feature = "tooling")]
 pub fn sheet_face(text: &str, w: f32) -> Div {
     let h = 32.0;
     let caret = div().flex_none().w(z(1.5)).h(z(17.0)).bg(col(hue::I12));
@@ -884,9 +906,16 @@ pub fn key_into(window: &mut Window, keystroke: &str, cx: &mut App) -> bool {
     }
 }
 
-/// Every field's action handlers in one place, for a caller that builds its own drawing.
-pub fn actions(el: Stateful<Div>, e: &Entity<TextField>, submit: Act) -> Stateful<Div> {
-    with_actions(el, e, submit)
+/// For a test, which can't type into a window that isn't in front: dispatches `text` one keystroke
+/// at a time through `window`'s own key handling. True if every character was taken.
+pub fn type_into(window: &mut Window, text: &str, cx: &mut App) -> bool {
+    let mut took = true;
+    for ch in text.chars() {
+        let key = if ch == ' ' { "space".to_string() } else { ch.to_lowercase().to_string() };
+        let k = Keystroke { modifiers: Modifiers { shift: ch.is_uppercase(), ..Default::default() }, key, key_char: Some(ch.to_string()) };
+        took &= window.dispatch_keystroke(k, cx);
+    }
+    took
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 use crate::riso::Img as Pixels;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
-use crate::riso::{self, Plate, Rgb8, ink, print_icon, str_seed};
+use crate::riso::{self, Rgb8, ink, print_icon, str_seed};
 
 /// A plate being drawn: grey on white, in the 80-point canvas (`CGContext` in Swift).
 pub struct Draw<'a> {
@@ -105,12 +105,16 @@ pub enum Icon {
     Privacy,
     About,
     Bug,
+    Clock,
+    Hand,
+    PaperPlane,
 }
 
 impl Icon {
     /// Every icon in `Icon`, in Swift's `RisoIcon.allCases` order.
-    pub const ALL: [Icon; 12] = [Icon::General, Icon::Shortcuts, Icon::Tones, Icon::Words, Icon::Apps, Icon::Model,
-        Icon::Privacy, Icon::Updates, Icon::About, Icon::Tray, Icon::Bug, Icon::Wand];
+    #[cfg(feature = "tooling")]
+    pub const ALL: [Icon; 15] = [Icon::General, Icon::Shortcuts, Icon::Tones, Icon::Words, Icon::Apps, Icon::Model,
+        Icon::Privacy, Icon::Updates, Icon::About, Icon::Clock, Icon::Hand, Icon::PaperPlane, Icon::Tray, Icon::Bug, Icon::Wand];
 
     pub fn raw(self) -> &'static str {
         match self {
@@ -126,6 +130,9 @@ impl Icon {
             Icon::Privacy => "privacy",
             Icon::About => "about",
             Icon::Bug => "bug",
+            Icon::Clock => "clock",
+            Icon::Hand => "hand",
+            Icon::PaperPlane => "paperPlane",
         }
     }
 
@@ -325,24 +332,68 @@ impl Icon {
                     }
                 },
             ],
+            Icon::Clock => [
+                |d| d.fill(&circle(41.0, 47.0, 25.0), 150),
+                |d| {
+                    d.fill(&circle(40.0, 45.0, 24.0), 120);
+                    d.fill(&ellipse(19.0, 17.5, 18.0, 15.0), 30);
+                    d.fill(&ellipse(61.0, 17.5, 18.0, 15.0), 30);
+                },
+                |d| {
+                    d.pen(4.8);
+                    d.stroke(&ellipse(19.0, 17.5, 18.0, 15.0));
+                    d.stroke(&ellipse(61.0, 17.5, 18.0, 15.0));
+                    d.fill(&circle(40.0, 45.0, 24.0), 255);
+                    d.stroke(&circle(40.0, 45.0, 24.0));
+                    d.stroke(&line(27.0, 65.0, 21.0, 73.0));
+                    d.stroke(&line(53.0, 65.0, 59.0, 73.0));
+                    d.stroke(&line(40.0, 45.0, 40.0, 30.0));
+                    d.stroke(&line(40.0, 45.0, 51.0, 51.0));
+                    d.fill(&circle(40.0, 45.0, 4.0), 0);
+                },
+            ],
+            Icon::Hand => [
+                |d| for p in palm(0.0) { d.fill(&p.transform(Transform::from_translate(1.0, 2.0)).unwrap(), 150) },
+                |d| for p in palm(0.0) { d.fill(&p, 85) },
+                |d| {
+                    // Swift strokes the union of the pieces: stroke each, then paper over the inside.
+                    d.pen(4.2);
+                    for p in palm(0.0) { d.stroke(&p) }
+                    for p in palm(2.1) { d.fill(&p, 255) }
+                },
+            ],
+            Icon::PaperPlane => [
+                |d| d.fill(&ellipse(34.0, 70.0, 40.0, 8.0), 140),
+                |d| {
+                    d.fill(&plane_outline(), 170);
+                    d.fill(&near_wing(), 30);
+                },
+                |d| {
+                    d.pen(4.8);
+                    d.stroke(&plane_outline());
+                    d.pen(3.6);
+                    d.stroke(&line(68.0, 14.0, 32.0, 45.0));
+                    d.stroke(&line(8.0, 56.0, 18.0, 52.0));
+                    d.stroke(&line(14.0, 64.0, 24.0, 60.0));
+                },
+            ],
         }
+    }
+
+    /// Prints this icon at `pixels` square with custom crema/pink plate registration offsets.
+    pub fn print_rgba(self, pixels: u32, crema: (i32, i32), pink: (i32, i32)) -> Vec<u8> {
+        let [shade, pink_art, inked] = self.art();
+        print(
+            pixels,
+            str_seed(self.raw(), 11),
+            &[(ink::CREMA, crema.0, crema.1, shade), (ink::PINK, pink.0, pink.1, pink_art), (ink::ESPRESSO, 0, 0, inked)],
+        )
     }
 
     /// `RisoIcon.image()`: printed at 44 pixels (shown at 22 points, a pixel a dot at 2×).
     /// The icon `points` square, crisp (`RisoIconView`: the 44-pixel print, `.interpolation(.none)`).
     pub fn image_at(self, points: f32, scale: f32) -> Pixels {
-        riso::cached_crisp(format!("icon-{}", self.raw()), 44, || {
-            let [shade, pink, inked] = self.art();
-            print(44, str_seed(self.raw(), 11), &[(ink::CREMA, 2, 2, shade), (ink::PINK, -1, -1, pink), (ink::ESPRESSO, 0, 0, inked)])
-        }, points, scale)
-    }
-
-    pub fn image(self) -> Pixels {
-        let plate = Plate { w: 44.0, h: 44.0, scale: 1.0 };
-        riso::cached(format!("icon-{}", self.raw()), &plate, || {
-            let [shade, pink, inked] = self.art();
-            print(44, str_seed(self.raw(), 11), &[(ink::CREMA, 2, 2, shade), (ink::PINK, -1, -1, pink), (ink::ESPRESSO, 0, 0, inked)])
-        })
+        riso::cached_crisp(format!("icon-{}", self.raw()), 44, || self.print_rgba(44, (2, 2), (-1, -1)), points, scale)
     }
 }
 
@@ -417,20 +468,36 @@ fn nib(whole: bool, d: f32) -> Path {
     b.finish().unwrap()
 }
 
-/// Every riso icon Iris draws, by Swift's names (`RisoIcon.allCases` order), at `points` square:
-/// the rail's, and the ones single pages draw (the clock, the hand, the paper plane).
+/// The palm, four fingers and the thumb, each pulled in by `inset`.
+fn palm(inset: f32) -> Vec<Path> {
+    let r = |x: f32, y: f32, w: f32, h: f32, rad: f32| rounded(x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset, (rad - inset).max(0.1));
+    let mut parts = vec![r(22.0, 38.0, 36.0, 30.0, 11.0)];
+    for (x, top) in [(23.0, 22.0), (32.0, 15.0), (41.0, 17.0), (50.0, 23.0)] {
+        parts.push(r(x, top, 8.5, 50.0 - top, 4.25));
+    }
+    let turn = Transform::from_translate(16.0, 40.0).pre_concat(Transform::from_rotate((-0.6f32).to_degrees()));
+    parts.push(r(0.0, 0.0, 9.0, 22.0, 4.5).transform(turn).unwrap());
+    parts
+}
+
+fn plane_outline() -> Path {
+    poly(&[(68.0, 14.0), (10.0, 38.0), (32.0, 45.0), (40.0, 64.0), (68.0, 14.0)], true)
+}
+
+fn near_wing() -> Path {
+    poly(&[(68.0, 14.0), (32.0, 45.0), (40.0, 64.0)], true)
+}
+
+/// Every riso icon Iris draws, by Swift's names (`RisoIcon.allCases` order), at `points` square.
+#[cfg(feature = "tooling")]
 pub fn every(points: f32, scale: f32) -> Vec<(&'static str, Pixels)> {
-    let mut out: Vec<(&'static str, Pixels)> = Icon::ALL[..9].iter().map(|i| (i.raw(), i.image_at(points, scale))).collect();
-    out.push(("clock", crate::pages::model::clock(points, scale)));
-    out.push(("hand", crate::pages::privacy::hand(points, scale)));
-    out.push(("paperPlane", crate::pages::privacy::paper_plane(points, scale)));
-    out.extend(Icon::ALL[9..].iter().map(|i| (i.raw(), i.image_at(points, scale))));
-    out
+    Icon::ALL.iter().map(|i| (i.raw(), i.image_at(points, scale))).collect()
 }
 
 /// Swift's icon sheet (`after-icons`, Snapshot.swift): each icon at 72 points with its name
 /// under it, 18 apart, then each at 24, 26 apart, on the panel's paper, 24 of padding. Laid out
 /// as Swift's so `gpui/scripts/compare-icons.py` can find each icon in both and compare them.
+#[cfg(feature = "tooling")]
 pub fn sheet(scale: f32) -> gpui::Div {
     use gpui::{ParentElement, Styled, div};
     use crate::parts::{printed, t, caption, z};

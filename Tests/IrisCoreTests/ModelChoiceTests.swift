@@ -13,10 +13,22 @@ import MLX
         #expect(ModelChoice.offered(onDisk: { _ in false }) == [.best, .fast, .tiny])
     }
 
+    /// 0.9.4 shipped Fast and Tiny naming `Qwen3_5Tokenizer`, which the strict loader refuses, so
+    /// neither opened on any Mac.
+    @Test func fastAndTinyTokenizerOpens() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("iris-tokenizer-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data(#"{"model_type": "qwen3_5"}"#.utf8).write(to: folder.appendingPathComponent("config.json"))
+        try Data(#"{"tokenizer_class": "Qwen3_5Tokenizer"}"#.utf8).write(to: folder.appendingPathComponent("tokenizer_config.json"))
+        try Data(#"{"model": {"type": "BPE", "vocab": {"h": 0, "i": 1, "hi": 2}, "merges": ["h i"]}, "added_tokens": []}"#.utf8)
+            .write(to: folder.appendingPathComponent("tokenizer.json"))
+        let tokenizer = try await Engine.LanguageModelTokenizerLoader().load(from: folder)
+        #expect(tokenizer.encode(text: "hi", addSpecialTokens: false) == [2])
+    }
+
     @Test func anEarlierModelOnDiskStaysListed() {
         #expect(ModelChoice.offered(onDisk: { $0 == .lighter }) == [.best, .fast, .tiny, .lighter])
-        #expect(ModelChoice.offered(onDisk: { $0 == .e4b }) == [.best, .fast, .tiny, .e4b])
-        #expect(ModelChoice.offered(onDisk: { $0 == .e2b || $0 == .best }) == [.best, .fast, .tiny, .e2b])
     }
 
     @Test func recommendationFollowsMemory() {
@@ -28,44 +40,24 @@ import MLX
     @Test func someoneNewStartsOnTheOneThatSuitsTheirMac() {
         #expect(ModelChoice.starting(setUpBefore: false, onDisk: { _ in false }, memoryGB: 8) == .fast)
         #expect(ModelChoice.starting(setUpBefore: false, onDisk: { _ in false }, memoryGB: 32) == .best)
-        // Not set up yet, even with an old download lying around: the new list, the new pick.
-        #expect(ModelChoice.starting(setUpBefore: false, onDisk: { $0 == .e4b }, memoryGB: 32) == .best)
+        // Not set up yet, even with an earlier download lying around: the current pick.
+        #expect(ModelChoice.starting(setUpBefore: false, onDisk: { $0 == .lighter }, memoryGB: 32) == .best)
     }
 
     /// The update must not take away the model they have: they keep their earlier download until they choose.
     @Test func someoneSetUpBeforeKeepsTheModelOnTheirMac() {
         #expect(ModelChoice.starting(setUpBefore: true, onDisk: { $0 == .lighter }, memoryGB: 8) == .lighter)
-        #expect(ModelChoice.starting(setUpBefore: true, onDisk: { $0 == .e4b }, memoryGB: 32) == .e4b)
-        #expect(ModelChoice.starting(setUpBefore: true, onDisk: { $0 == .e2b }, memoryGB: 16) == .e2b)
-        // They'd switched to the other size at some point and that's the one on disk.
-        #expect(ModelChoice.starting(setUpBefore: true, onDisk: { $0 == .e2b }, memoryGB: 32) == .e2b)
         // Nothing on disk any more: no point holding on to a model they'd have to fetch again.
         #expect(ModelChoice.starting(setUpBefore: true, onDisk: { _ in false }, memoryGB: 8) == .fast)
     }
 
-    @Test func trainedModelsAreAskedTheWayTheyWereTaught() {
-        #expect(ModelChoice.best.promptStyle == .trained)
-        #expect(ModelChoice.fast.promptStyle == .trained)
-        #expect(ModelChoice.tiny.promptStyle == .trained)
-        #expect(ModelChoice.lighter.promptStyle == .trained)
-        #expect(ModelChoice.e4b.promptStyle == .taught)
-        #expect(ModelChoice.e2b.promptStyle == .taught)
-    }
-
-    /// Iris's own Gemma models and Google's earlier ones share drafters. Deleting one must leave the
-    /// drafter for the other, or the model left behind loses its speed-up. Qwen models have no drafter.
-    @Test func deletingKeepsADrafterAnotherModelUses() {
-        let best = ModelChoice.best.cacheDirectories(keepingFor: { $0 == .e4b })
-        #expect(best.count == 1)
-        #expect(best[0].lastPathComponent == "models--ImAXISOG--iris-gemma-4-e4b-it-mlx")
-        #expect(ModelChoice.e4b.cacheDirectories(keepingFor: { $0 == .best }).count == 1)
-        // Nothing else uses it: the drafter goes too.
-        #expect(ModelChoice.best.cacheDirectories(keepingFor: { _ in false }).count == 2)
-        // Lighter's drafter is E2B's, not E4B's.
-        #expect(ModelChoice.lighter.cacheDirectories(keepingFor: { $0 == .e4b }).count == 2)
-        // Fast and Tiny have no separate drafter.
-        #expect(ModelChoice.fast.cacheDirectories(keepingFor: { _ in false }).count == 1)
-        #expect(ModelChoice.tiny.cacheDirectories(keepingFor: { _ in false }).count == 1)
+    /// Gemma models include their MTP drafter folder; Qwen models have no separate drafter.
+    @Test func cacheDirectoriesIncludeOwnDrafterOnly() {
+        #expect(ModelChoice.best.cacheDirectories.count == 2)
+        #expect(ModelChoice.best.cacheDirectories[0].lastPathComponent == "models--ImAXISOG--iris-gemma-4-e4b-it-mlx")
+        #expect(ModelChoice.lighter.cacheDirectories.count == 2)
+        #expect(ModelChoice.fast.cacheDirectories.count == 1)
+        #expect(ModelChoice.tiny.cacheDirectories.count == 1)
         #expect(ModelChoice.tiny.downloadSize == "444 MB")
         #expect(ModelChoice.fast.downloadSize == "1.1 GB")
     }
@@ -95,7 +87,7 @@ import MLX
     @Test func v08QwenModelsUseCalibratedHybridEditProtocol() {
         #expect(ModelChoice.fast.fixProtocol == .hybridEdit(.qwen35Fast))
         #expect(ModelChoice.tiny.fixProtocol == .hybridEdit(.qwen35Tiny))
-        for gemma in [ModelChoice.best, .lighter, .e4b, .e2b] {
+        for gemma in [ModelChoice.best, .lighter] {
             #expect(gemma.fixProtocol == .plain)
         }
         #expect(EditFixConfig.qwen35Fast.deltaSingle == 5.0)
@@ -120,43 +112,74 @@ import MLX
         store.store(entry, forKey: "fix:abc", ifGeneration: store.currentGeneration())
         #expect(store["fix:abc"]?.tokens == [1, 2, 3])
     }
+
+    @Test func switchingPreferredModelClearsPreviousModelFailure() async {
+        final class Recorded: @unchecked Sendable {
+            private let lock = NSLock()
+            var events: [(EngineState, ModelChoice?)] = []
+            func append(_ state: EngineState, _ choice: ModelChoice?) {
+                lock.withLock { events.append((state, choice)) }
+            }
+        }
+        let engine = Engine()
+        let recorded = Recorded()
+        await engine.observeWithModel { state, choice in
+            recorded.append(state, choice)
+        }
+
+        await engine.setPreferred(.fast)
+        await engine.reportNotDownloaded(for: .fast)
+        #expect(await engine.state == .failed(.notDownloaded))
+        #expect(await engine.stateChoice == .fast)
+
+        // Clearing an unrelated model's failure must leave `.fast`'s failure intact.
+        await engine.clearFailure(for: .tiny)
+        #expect(await engine.state == .failed(.notDownloaded))
+        #expect(await engine.stateChoice == .fast)
+
+        // Switching to another model must clear the previous model's failure even when residency is empty.
+        await engine.setPreferred(.best)
+        #expect(await engine.state == .idle)
+        #expect(await engine.stateChoice == nil)
+        #expect(recorded.events.last?.0 == .idle)
+        #expect(recorded.events.last?.1 == nil)
+    }
 }
 
 @Suite struct TrainedPromptTests {
     @Test func trainedFixIsShortWithNoExamplesOrHints() {
-        let turns = Prompts.fixTurns(for: "then favourism", hints: [SpellingHint("favourism", ["favouritism"])], style: .trained)
+        let turns = Prompts.fixTurns(for: "then favourism")
         #expect(turns.count == 2)
         #expect(turns[0].content.hasPrefix("Proofread the message between <message> and </message>."))
         #expect(turns[1].content == "<message>\nthen favourism\n</message>")
     }
 
     @Test func trainedToneIsShortWithNoExamples() {
-        let turns = Prompts.toneTurns(for: "hey", mode: .friendly, style: .trained)
+        let turns = Prompts.toneTurns(for: "hey", mode: .friendly)
         #expect(turns.count == 2)
         #expect(turns[0].content.hasPrefix("Rewrite the message in a friendly tone."))
         // The writer's own style rules still reach a trained model.
-        #expect(Prompts.toneSystem(.friendly, styleRules: ["keep my lowercase"], style: .trained).contains("keep my lowercase"))
+        #expect(Prompts.toneSystem(.friendly, styleRules: ["keep my lowercase"]).contains("keep my lowercase"))
+        for kept in ["a complaint", "a refusal", "an apology", "thanks", "a courtesy"] {
+            #expect(Mode.professional.instruction.contains(kept), "\(kept)")
+        }
     }
 
-    @Test func taughtPromptsAreUnchangedByDefault() {
-        #expect(Prompts.toneTurns(for: "hey", mode: .friendly).count > 2)
-        #expect(Prompts.fixTurns(for: "hey").count > 2)
-    }
-
-    /// Trained models were judged with tones at temperature 0; Google's keep 0.7.
+    /// Trained models were judged with tones at temperature 0.
     @Test func trainedTonesStartAtZeroTemperature() async throws {
         final class Recorder: TextGenerator, @unchecked Sendable {
             var temperatures: [Float] = []
-            func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
+            func stream(
+                _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
+                logitBiases: [(Int, Float)], sectionTokenId: Int?
+            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
                 temperatures.append(temperature)
-                return AsyncThrowingStream { $0.yield("Hey there, how are you?"); $0.finish() }
+                return AsyncThrowingStream { $0.yield(.text("Hey there, how are you?")); $0.finish() }
             }
         }
-        for (style, expected) in [(PromptStyle.trained, Float(0)), (.taught, Float(0.7))] {
-            let recorder = Recorder()
-            _ = try await Rewriter(generator: recorder, promptStyle: style).perform("hey how are you", mode: .friendly) { _ in }
-            #expect(recorder.temperatures.first == expected)
-        }
+        let recorder = Recorder()
+        _ = try await Rewriter(generator: recorder).perform("hey how are you", mode: .friendly) { _ in }
+        #expect(recorder.temperatures.first == 0)
     }
 }
 

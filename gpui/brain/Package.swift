@@ -27,15 +27,24 @@ let package = Package(
                 .product(name: "MLXLLM", package: "mlx-swift-lm"),
                 .product(name: "MLXVLM", package: "mlx-swift-lm"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-                .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
                 .product(name: "Tokenizers", package: "swift-transformers"),
             ]
         ),
-        .target(name: "IrisSpelling", dependencies: ["IrisCore"]),
-        // Windows' engine (llama.cpp's server). Built here too, so a debug brain can try it on a
-        // Mac (IRIS_ENGINE=llama); a release brain never runs it (`Engines.swift`).
-        .target(name: "IrisLlama", dependencies: ["IrisCore"]),
+        .target(name: "IrisSpelling"),
+        // Iris's C ABI over llama.cpp (`Sources/CIrisLlama`), always in stub mode here: the Mac's
+        // brain runs MLX, so it links no llama.cpp at all (no IRIS_HAVE_LLAMA, no libllama; check
+        // with `nm iris-brain | grep llama_`). Every model call in it returns IRIS_E_UNAVAILABLE.
+        // Windows' brain is built from its own manifest (gpui/windows/build-brain.ps1).
+        .target(
+            name: "CIrisLlama",
+            exclude: ["llama-include/LICENSE"],
+            cxxSettings: [.headerSearchPath("llama-include"), .unsafeFlags(["-std=c++17"])]
+        ),
+        // Windows' engine (llama.cpp in process). Built here too, so a debug brain can try it on a
+        // Mac (IRIS_ENGINE=llama, with IRIS_LLAMA_ENGINE=server for llama-server, since this
+        // brain's llama.cpp is a stub); a release brain never runs it (`Engines.swift`).
+        .target(name: "IrisLlama", dependencies: ["IrisCore", "CIrisLlama"]),
         .executableTarget(name: "IrisBrain", dependencies: ["IrisCore", "IrisEngine", "IrisSpelling", "IrisLlama"]),
     ],
     swiftLanguageModes: [.v5]

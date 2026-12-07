@@ -20,7 +20,6 @@ use tiny_skia::Mask;
 use crate::parts::*;
 use crate::pen::Pen;
 use crate::riso::{self, Plate, Rgb8, col, hue, ink, over};
-use crate::settings_kit::martian_path;
 
 /// What the key is printed as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +207,57 @@ pub fn chip(key: &str, face: Face, scale: f32) -> Div {
 
 pub fn chip_size(key: &str) -> (f32, f32) {
     ((10.0 + key.chars().count() as f32 * 7.0).max(20.0), 19.0)
+}
+
+fn lone_letter(key: &str, symbol: Option<&str>) -> bool {
+    symbol.is_none() && key.chars().count() <= 2
+}
+
+/// Width of a 32 pt labeled key (`Keycap(size: .labeled)`).
+pub fn labeled_w(key: &str, symbol: Option<&str>) -> f32 {
+    if lone_letter(key, symbol) { 30.0 } else { (14.0 + key.chars().count() as f32 * 6.6).max(40.0) }
+}
+
+/// `Keycap(size: .labeled)`, 32 pt: the symbol small at the top left and the word along the
+/// bottom; a lone letter sits large in the middle.
+pub fn labeled(key: &str, sym: Option<&str>, seed: i64, face: Face, scale: f32) -> Div {
+    let label = if lone_letter(key, sym) { Label::Centre(key) } else { Label::Key(sym, key) };
+    keycap(label, labeled_w(key, sym), 32.0, face, 0.0, seed, scale)
+}
+
+const DEMO_H: f32 = 37.0;
+
+fn demo_lone(key: (Option<&str>, &str)) -> bool {
+    key.0.is_none() && key.1.chars().count() <= 3 && key.1 != "esc"
+}
+
+/// Size of a 37 pt demo key (`DrawnKeycap`).
+pub fn demo_size(key: (Option<&str>, &str)) -> (f32, f32) {
+    let (symbol, word) = key;
+    if symbol.is_some() {
+        return (46.0, DEMO_H);
+    }
+    if demo_lone(key) {
+        return (DEMO_H, DEMO_H);
+    }
+    ((22.0 + word.chars().count() as f32 * 7.5).max(46.0), DEMO_H)
+}
+
+/// `DrawnKeycap`: the demo's key, 37 pt. `down` 0 up … 1 all the way down: the cap sinks into
+/// its rim and prints pink.
+pub fn demo(key: (Option<&str>, &str), down: f32, seed: i64, scale: f32) -> Div {
+    let (w, h) = demo_size(key);
+    let (symbol, word) = key;
+    let lower = word.to_lowercase();
+    // A letter or an F-key sits large in the middle; a key with a name (ctrl, Alt, space) has
+    // its name along the bottom, like the modifiers beside it.
+    let f_key = word.len() > 1 && word.starts_with('F') && word[1..].chars().all(|c| c.is_ascii_digit());
+    let label = match symbol {
+        Some(sym) => Label::Key(Some(sym), word),
+        None if demo_lone(key) && (word.chars().count() == 1 || f_key) => Label::Centre(word),
+        None => Label::Key(None, &lower),
+    };
+    keycap(label, w, h, Face::Rest, down, seed, scale)
 }
 
 #[cfg(test)]

@@ -137,25 +137,25 @@ The signing step gives your builds a stable identity, so the Accessibility permi
 
 ## For developers
 
-Iris is two programs in one app. Its interface is written in Rust with [GPUI](https://www.gpui.rs) (`gpui/`): the panel, the menu bar slip, setup, Settings and every message, the shortcuts, reading and pasting text. The model runs in a small Swift helper beside it (`gpui/brain`), which is the Swift engine below; the two talk in lines of JSON. The earlier SwiftUI interface (`Sources/Iris`) is deprecated: it gets no changes and is kept only as a reference until it's removed.
+Iris is two programs in one app. Its interface is written in Rust with [GPUI](https://www.gpui.rs) (`gpui/`): the panel, the menu bar slip, setup, Settings and every message, the shortcuts, reading and pasting text. The model runs in a small Swift helper beside it (`gpui/brain`), which wraps the Swift engine and rewriter below; the two talk in lines of JSON.
 
 | Part | What it does |
 |---|---|
-| `TextBridge` | Reads the focused text box through Accessibility, off the main thread with a 250 ms timeout, and pastes back through a temporary clipboard lease. |
-| `Protector` | Swaps @mentions, links, code and your words for placeholders before the model sees the text, and refuses an answer that dropped one. |
-| `Rewriter` | Protect, generate, restore, guard: one pipeline for Fix and every tone, each attempt under a time limit. |
-| `Engine` | Iris's models (Gemma 4, trained for Iris's jobs) on MLX: one shared load, a prefilled prompt cache per tone (Fix in about 0.3 s instead of 0.8 s), unloading when idle or under memory pressure, and a drafter model that writes answers about twice as fast. |
-| `SetupProgress`, `QuickFixLanding`, `ProblemNote` | The rules for setup, Quick Fix and error messages, kept free of windows so they're unit-tested. |
+| `gpui/src/` | The cross-platform GPUI app: panel, menu bar slip, setup, Settings (`store.rs`, `tones.rs`, `keys.rs`, `settings.rs`, `pages/`), `textbridge*.rs` (reads the focused box through Accessibility / UIA with a 250 ms timeout and pastes via a temporary clipboard lease), and signed update verification (`update_*.rs`). |
+| `Protector` | Swaps @mentions, links, code and your words for placeholders before the model sees the text, and refuses an answer that dropped one (`Sources/IrisCore`). |
+| `Rewriter` | Protect, generate, restore, guard: one pipeline for Fix and every tone, each attempt under a time limit (`Sources/IrisCore`). |
+| `Engine` | Iris's models (Gemma 4 & Qwen 3.5, trained for Iris's jobs) on MLX (`Sources/IrisEngine`, run by `gpui/brain`): one shared load, a prefilled prompt cache per tone, unloading when idle or under memory pressure, and a drafter model for fast replies. |
 
 ```bash
-swift test                                        # the rules, no windows
-(cd gpui && cargo test)                           # the interface's rules
-scripts/build-app.sh                              # build build/Iris.app without installing it
-gpui/scripts/build-app.sh                         # a development copy (Iris GPUI, on ⌃⌥I) beside the installed Iris
-(cd gpui && cargo run --features tooling -- --snap <dir>)   # render the panel's states
+(cd gpui && cargo test)                                   # interface, settings, tones, shortcuts & update rules
+(cd gpui && cargo check --no-default-features)            # release build without snapshot tooling
+swift test                                                # Swift engine/rewriter/protector rules
+scripts/build-app.sh                                      # build build/Iris.app without installing it
+gpui/scripts/build-app.sh                                 # a development copy (Iris GPUI, on ⌃⌥I) beside the installed Iris
+(cd gpui && cargo run -- --snap <dir>)                    # render all 32 panel states headlessly
 ```
 
-Build through the scripts rather than `swift build` or `cargo build` alone: only Xcode's build system compiles MLX's Metal shaders, and the app needs its helper beside it. The look follows a risograph zine: printed paper, pen lines, a pink plate printed off register, brush lettering. The README's pictures come from `Iris --readme-images <dir>` (the SwiftUI app), and the Settings ones from the interface's scenes (`--scene readme-words`, `--scene settings-tones`).
+Build through the scripts rather than `swift build` or `cargo build` alone: only Xcode's build system compiles MLX's Metal shaders, and the app needs its helper beside it. The look follows a risograph zine: printed paper, pen lines, a pink plate printed off register, brush lettering. The README's pictures come from the interface's headless scenes (`--scene readme-words`, `--scene settings-tones`, etc.).
 
 ## Credits
 

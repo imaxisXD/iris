@@ -14,8 +14,6 @@
 //! CoreGraphics draws them, and `Grain.tile`'s colour above its alpha kept, as CoreGraphics
 //! keeps it (it lightens the pink a little where the grain is clear).
 
-#![allow(dead_code)]
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -44,20 +42,16 @@ pub struct RigClock {
 }
 
 impl RigClock {
-    pub fn new(now: f64) -> RigClock {
-        RigClock { now, arrived: None, bloomed: None, wilted: None, full: true, replaced: true, bloom_open: None }
-    }
     fn since(&self, t: Option<f64>) -> Option<f64> {
         t.map(|t| self.now - t)
     }
 }
 
-/// `RisoArt.Crop`: the whole plant on its ground, the head alone, or the head centred for a tile.
+/// `RisoArt.Crop`: the whole plant on its ground, or the head alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Crop {
     Whole,
     Bloom,
-    Icon,
 }
 
 // MARK: - Curves
@@ -198,12 +192,6 @@ struct Rect {
     y: f64,
     w: f64,
     h: f64,
-}
-
-impl Rect {
-    fn inset(self, d: f64) -> Rect {
-        Rect { x: self.x + d, y: self.y + d, w: self.w - 2.0 * d, h: self.h - 2.0 * d }
-    }
 }
 
 impl P {
@@ -489,50 +477,21 @@ struct Tile {
     pitch: f64,
 }
 
-/// How tiles are sampled: 0 nearest, 1 bilinear wrapping across tiles, 2 bilinear with each
-/// tile clamped at its edges. 2 is what CoreGraphics does with `.tiledImage` (measured against
-/// `Iris --rig-frames`: mean residual 0.316 against 0.330 and 0.426, and no specks along the
-/// seams); the others stay for measuring.
-pub static TILE_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-
 impl Tile {
-    fn at(&self, x: i64, y: i64) -> [f32; 4] {
-        let tx = x.rem_euclid(self.w as i64) as usize;
-        let ty = y.rem_euclid(self.h as i64) as usize;
-        self.px[ty * self.w + tx]
-    }
-    /// The tile at (`u`, `v`) in its own pixels, with caller-hoisted filter mode.
+    /// The tile at (`u`, `v`) in its own pixels: bilinear clamped at each tile's edges, matching
+    /// CoreGraphics' `.tiledImage` without blending across tile seams.
     #[inline(always)]
-    fn sample_with_filter(&self, u: f64, v: f64, filter: u8) -> [f32; 4] {
-        if filter == 0 {
-            return self.at(u.floor() as i64, v.floor() as i64);
-        }
+    fn sample(&self, u: f64, v: f64) -> [f32; 4] {
         let (w, h) = (self.w as f64, self.h as f64);
-        if filter == 2 {
-            // Each tile smoothed on its own, clamped at its edges: the seams don't blend.
-            // Coordinates are already in [0, w-1] × [0, h-1], so index directly without rem_euclid.
-            let (lu, lv) = (u - (u / w).floor() * w - 0.5, v - (v / h).floor() * h - 0.5);
-            let (lu, lv) = (lu.clamp(0.0, w - 1.0), lv.clamp(0.0, h - 1.0));
-            let (x0f, y0f) = (lu.floor(), lv.floor());
-            let (fx, fy) = ((lu - x0f) as f32, (lv - y0f) as f32);
-            let (x0, y0) = (x0f as usize, y0f as usize);
-            let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
-            let r0 = y0 * self.w;
-            let r1 = y1 * self.w;
-            let (a, b, c, d) = (self.px[r0 + x0], self.px[r0 + x1], self.px[r1 + x0], self.px[r1 + x1]);
-            let mut out = [0f32; 4];
-            for i in 0..4 {
-                let top = a[i] + (b[i] - a[i]) * fx;
-                let bottom = c[i] + (d[i] - c[i]) * fx;
-                out[i] = top + (bottom - top) * fy;
-            }
-            return out;
-        }
-        let (u, v) = (u - 0.5, v - 0.5);
-        let (x0, y0) = (u.floor(), v.floor());
-        let (fx, fy) = ((u - x0) as f32, (v - y0) as f32);
-        let (x0, y0) = (x0 as i64, y0 as i64);
-        let (a, b, c, d) = (self.at(x0, y0), self.at(x0 + 1, y0), self.at(x0, y0 + 1), self.at(x0 + 1, y0 + 1));
+        let (lu, lv) = (u - (u / w).floor() * w - 0.5, v - (v / h).floor() * h - 0.5);
+        let (lu, lv) = (lu.clamp(0.0, w - 1.0), lv.clamp(0.0, h - 1.0));
+        let (x0f, y0f) = (lu.floor(), lv.floor());
+        let (fx, fy) = ((lu - x0f) as f32, (lv - y0f) as f32);
+        let (x0, y0) = (x0f as usize, y0f as usize);
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let r0 = y0 * self.w;
+        let r1 = y1 * self.w;
+        let (a, b, c, d) = (self.px[r0 + x0], self.px[r0 + x1], self.px[r1 + x0], self.px[r1 + x1]);
         let mut out = [0f32; 4];
         for i in 0..4 {
             let top = a[i] + (b[i] - a[i]) * fx;
@@ -653,7 +612,6 @@ impl Canvas {
         }
         let w = pm.width() as usize;
         let data = pm.data_mut();
-        let filter = TILE_FILTER.load(std::sync::atomic::Ordering::Relaxed);
         let inv_pitch = 1.0 / tile.pitch;
         let du_dx = inv.a * inv_pitch;
         let dv_dx = inv.b * inv_pitch;
@@ -670,7 +628,7 @@ impl Canvas {
                         cov = ((cov as u32 * cd[row + x] as u32 + 127) / 255) as u8;
                     }
                     if cov != 0 {
-                        let s = tile.sample_with_filter(u, v, filter);
+                        let s = tile.sample(u, v);
                         if !(s[3] == 0.0 && s[0] == 0.0 && s[1] == 0.0 && s[2] == 0.0) {
                             let k = cov as f32 * op_scale;
                             let sa = s[3] / 255.0 * k;
@@ -1854,15 +1812,6 @@ pub fn draw_rig_at(clock: &RigClock, size: f32, scale: f32, w: u32, h: u32, dx: 
     straight(&cv.pm)
 }
 
-/// RGBA (straight alpha, sRGB bytes) of `IrisRig.canvas` (180×200 pt) × size/92, at `scale`
-/// pixels per point: the flower posed for `clock` (`FlowerRig`).
-pub fn draw_rig(clock: &RigClock, size: f32, scale: f32) -> (u32, u32, Vec<u8>) {
-    let k = size as f64 / 92.0;
-    let w = (CANVAS.0 * k * scale as f64).round() as u32;
-    let h = (CANVAS.1 * k * scale as f64).round() as u32;
-    (w, h, draw_rig_at(clock, size, scale, w, h, 0.0, 0.0))
-}
-
 /// Same as `draw_rig_gazed`, into an exact `w`×`h` pixel canvas (safe for `riso::cached` plates).
 pub fn draw_rig_gazed_at(clock: &RigClock, gaze: (f64, f64), burst_elapsed: Option<f64>, size: f32, scale: f32, w: u32, h: u32) -> Vec<u8> {
     let k = size as f64 / 92.0;
@@ -1922,7 +1871,6 @@ pub fn flower(points: f32, crop: Crop, open: bool, scale: f32) -> (u32, u32, Vec
     let (x, y, side) = match crop {
         Crop::Whole => (29.0, 53.0, 122.0),
         Crop::Bloom => (48.0, 50.0, 84.0),
-        Crop::Icon => (36.0, 50.0, 108.0),
     };
     let s = scale as f64 * points as f64 / side;
     let px = (side * s).round() as u32;

@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,8 +27,8 @@ struct Drawn {
     seq: u64,
     t: f64,
     img: Img,
-    /// When it was asked for.
-    asked: Instant,
+    /// Actual CPU raster duration on the worker thread (never polluted by wait-timer pickup delay).
+    draw_secs: f64,
 }
 
 struct Job {
@@ -36,78 +36,82 @@ struct Job {
     t: f64,
     script: Script,
     scale: f32,
-    asked: Instant,
 }
 
-/// Draws the flower on background threads, a frame or two ahead of the screen.
+/// Draws the flower on a background worker thread, a single frame ahead of the screen, and wakes
+/// the view the moment a picture lands so waiting and bloom frames never sit in the buffer.
 pub struct RigFeed {
     jobs: Sender<Job>,
     done: Arc<Mutex<Option<Drawn>>>,
     in_flight: Arc<AtomicUsize>,
-    threads: usize,
+    wake: Arc<crate::brain::WakeSignal>,
     seq: u64,
     shown: Option<Drawn>,
-    /// How long a picture takes from asking to ready (smoothed), so it's asked for the moment
-    /// it will be shown.
+    /// Smoothed CPU draw duration (clamped to 4..=50 ms), so each active frame is asked for the
+    /// moment it will land without wait-cadence inflation.
     lead: f64,
-    /// The time between frames (smoothed), and when the last one was asked for.
-    interval: f64,
-    last_frame: Option<Instant>,
+    /// Whether the last render was in a display-rate active transition (arrival, bloom, leaving).
+    was_active: bool,
+}
+
+impl Drop for RigFeed {
+    fn drop(&mut self) {
+        // Wake the view's listener task so it sees the dropped entity and exits cleanly.
+        self.wake.notify();
+    }
 }
 
 impl RigFeed {
-    pub fn new(threads: usize) -> RigFeed {
-        let threads = threads.max(1);
+    pub fn new() -> RigFeed {
         let (jobs, rx) = channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
         let done = Arc::new(Mutex::new(None::<Drawn>));
         let in_flight = Arc::new(AtomicUsize::new(0));
-        let trace = std::env::var("IRIS_TRACE").is_ok();
-        for n in 0..threads {
-            let (rx, done, in_flight): (Arc<Mutex<Receiver<Job>>>, _, _) = (rx.clone(), done.clone(), in_flight.clone());
-            std::thread::Builder::new().name(format!("iris-rig-{n}")).spawn(move || loop {
-                let job = match rx.lock().unwrap().recv() {
-                    Ok(j) => j,
-                    Err(_) => return,
-                };
+        let wake = Arc::new(crate::brain::WakeSignal::new());
+        let trace = crate::trace_enabled();
+        let (done_w, in_flight_w, wake_w) = (done.clone(), in_flight.clone(), wake.clone());
+        std::thread::Builder::new().name("iris-rig-0".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
                 let began = Instant::now();
                 let (w, h, rgba) = opening::rig_rgba(job.t, &job.script, job.scale);
                 let img = crate::riso::image(w, h, rgba);
+                let draw_secs = began.elapsed().as_secs_f64();
                 if trace {
-                    eprintln!("rig draw_ms={:.2} thread={n}", began.elapsed().as_secs_f64() * 1000.0);
+                    eprintln!("rig draw_ms={:.2}", draw_secs * 1000.0);
                 }
-                let mut d = done.lock().unwrap();
+                let mut d = done_w.lock().unwrap();
                 if d.as_ref().is_none_or(|old| old.seq < job.seq) {
-                    *d = Some(Drawn { seq: job.seq, t: job.t, img, asked: job.asked });
+                    *d = Some(Drawn { seq: job.seq, t: job.t, img, draw_secs });
                 }
-                in_flight.fetch_sub(1, Ordering::SeqCst);
-            }).unwrap();
-        }
-        RigFeed { jobs, done, in_flight, threads, seq: 0, shown: None, lead: 0.03, interval: 1.0 / 60.0, last_frame: None }
+                drop(d);
+                in_flight_w.fetch_sub(1, Ordering::SeqCst);
+                wake_w.notify();
+            }
+        }).unwrap();
+        RigFeed { jobs, done, in_flight, wake, seq: 0, shown: None, lead: 0.015, was_active: true }
+    }
+
+    fn wake_signal(&self) -> Arc<crate::brain::WakeSignal> {
+        self.wake.clone()
     }
 
     fn ask(&mut self, t: f64, script: &Script, scale: f32) {
         self.seq += 1;
         self.in_flight.fetch_add(1, Ordering::SeqCst);
-        let _ = self.jobs.send(Job { seq: self.seq, t, script: *script, scale, asked: Instant::now() });
+        let _ = self.jobs.send(Job { seq: self.seq, t, script: *script, scale });
     }
 
-    /// The picture to show at `t`. Fast transitions (arriving, blooming, leaving) keep frames on
-    /// the way at display rate; while waiting/streaming after arrival, paces to 8 Hz (matching
-    /// the riso line boil) or holds the settled bud still when `quiet` or `!waiting_active`.
+    /// The picture to show at `t`. Fast transitions (arriving, blooming, leaving) dispatch one
+    /// worker frame at a time at display rate; while waiting/streaming after arrival, paces to
+    /// ~30 fps on normal machines (keeping the continuous pose smooth while the rig's pen boil
+    /// stays 8 Hz) or 8 Hz on <=4-core machines, and holds the settled bud still when `quiet` or
+    /// `!waiting_active`.
     fn at(&mut self, t: f64, script: &Script, scale: f32, window: &mut Window, waiting_active: bool, quiet: bool) -> Option<Img> {
-        let now = Instant::now();
-        if let Some(last) = self.last_frame.replace(now) {
-            let gap = (now - last).as_secs_f64();
-            if gap < 0.1 {
-                self.interval = self.interval * 0.9 + gap * 0.1;
-            }
-        }
         if let Some(d) = self.done.lock().unwrap().take()
             && self.shown.as_ref().is_none_or(|s| s.seq < d.seq)
         {
-            let took = d.asked.elapsed().as_secs_f64();
-            self.lead = self.lead * 0.8 + took * 0.2;
+            if d.draw_secs < 0.1 {
+                self.lead = (self.lead * 0.8 + d.draw_secs * 0.2).clamp(0.004, 0.050);
+            }
             // The old picture leaves GPUI's texture atlas, or every frame would stay in memory.
             if let Some(old) = self.shown.replace(d) {
                 let _ = window.drop_image(old.img);
@@ -115,16 +119,24 @@ impl RigFeed {
         }
         if self.shown.is_none() {
             // The first picture is drawn here, so the window never opens without its flower.
+            let began = Instant::now();
             let (w, h, rgba) = opening::rig_rgba(t, script, scale);
+            let draw_secs = began.elapsed().as_secs_f64();
+            if draw_secs < 0.1 {
+                self.lead = draw_secs.clamp(0.004, 0.050);
+            }
             self.seq += 1;
-            self.shown = Some(Drawn { seq: self.seq, t, img: crate::riso::image(w, h, rgba), asked: Instant::now() });
+            self.shown = Some(Drawn { seq: self.seq, t, img: crate::riso::image(w, h, rgba), draw_secs });
         }
-        if opening::rig_active(t, script) {
-            // Fast transitions (arrival, bloom, leaving): keep up with the display, capped by thread count.
-            let want = ((self.lead / self.interval).ceil() as usize).clamp(1, self.threads.min(2));
-            while self.in_flight.load(Ordering::SeqCst) < want {
-                let ahead = self.lead + self.interval * self.in_flight.load(Ordering::SeqCst) as f64;
-                self.ask(t + ahead, script, scale);
+        let active = opening::rig_active(t, script);
+        if active {
+            if !self.was_active {
+                // Re-entering an active transition (e.g. bloom after a long cold wait): keep
+                // lookahead tightly bounded so the bloom never skips its gather or steps backward.
+                self.lead = self.lead.clamp(0.004, 0.025);
+            }
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
+                self.ask(t + self.lead, script, scale);
             }
         } else if script.bloom.is_finite() {
             // Bloom settled: draw the still open flower once.
@@ -134,9 +146,10 @@ impl RigFeed {
                 self.ask(still, script, scale);
             }
         } else if waiting_active && !quiet {
-            // Waiting / streaming on a normal machine: gentle 8 Hz reading nod (matches 8 Hz boil)
-            // on a single worker slot so we never starve the local model.
-            let stale = self.shown.as_ref().is_none_or(|s| (t - s.t) >= 0.12);
+            // Waiting / streaming: ~30 fps on normal machines so the continuous stem/bud pose
+            // curves never alias (the rig's pen boil remains 8 Hz), 8 Hz on <=4-core CPUs.
+            let cadence = waiting_cadence_secs();
+            let stale = self.shown.as_ref().is_none_or(|s| (t - s.t) >= cadence);
             if stale && self.in_flight.load(Ordering::SeqCst) == 0 {
                 self.ask(t, script, scale);
             }
@@ -148,15 +161,24 @@ impl RigFeed {
                 self.ask(still_bud, script, scale);
             }
         }
+        self.was_active = active;
         self.shown.as_ref().map(|s| s.img.clone())
     }
 }
 
-/// Worker thread count for `RigFeed`: one thread on ≤ 4-core CPUs or in light mode so background
-/// rasterization never competes with local CPU inference.
-fn rig_threads() -> usize {
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    if cores <= 4 || crate::app::settings().light_mode_active() { 1 } else { 2 }
+/// Low-core machines (<=4 logical CPUs) pace the waiting flower to 8 Hz so rasterization never
+/// competes with local CPU inference; normal machines run ~30 fps for smooth pose curves.
+fn is_low_core_machine() -> bool {
+    static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOW.get_or_init(|| std::thread::available_parallelism().is_ok_and(|n| n.get() <= 4))
+}
+
+fn waiting_cadence_secs() -> f64 {
+    if is_low_core_machine() { 0.12 } else { 0.033 }
+}
+
+fn waiting_tick_duration() -> Duration {
+    Duration::from_millis(if is_low_core_machine() { 125 } else { 33 })
 }
 
 /// The live moment.
@@ -197,6 +219,8 @@ pub struct OpeningView {
     pub asked_h: f32,
     /// Whether an 8 Hz waiting tick is already scheduled (prevents 60 FPS spin while streaming).
     pub tick_scheduled: bool,
+    /// Cached `(window.bounds(), origin, visible_frame)` so `room()` avoids 60fps `NSScreen` queries.
+    pub cached_screen: Option<(Bounds<Pixels>, (f64, f64), [f64; 4])>,
 }
 
 const MEMO_LIMIT: usize = 32;
@@ -266,19 +290,13 @@ thread_local! {
 
 /// Whether this arrival of the flower plays in full (`BudShow.next`), counted on this Mac: the
 /// first five ever, the first each day, and now and then after (`opening::arrival_is_full`).
-/// An Iris that moved over from the Swift app carries on from that app's count.
 pub fn next_arrival() -> bool {
-    let s = crate::app::settings();
-    if s.light_mode_active() {
+    let (light, count, last_day) = crate::app::with_settings(|s| {
+        (s.light_mode_active(), s.bud_arrivals.unwrap_or(0), s.bud_last_day)
+    });
+    if light {
         return false;
     }
-    let (count, last_day) = match s.bud_arrivals {
-        Some(n) => (n, s.bud_last_day),
-        None => {
-            let (n, day) = crate::store::swift_bud_arrivals();
-            (n.unwrap_or(0), day)
-        }
-    };
     let today = local_midnight();
     let first_today = last_day != Some(today);
     crate::app::change(|s| {
@@ -344,6 +362,15 @@ impl OpeningView {
     }
 
     fn new_blank(cx: &mut Context<Self>) -> OpeningView {
+        let feed = RigFeed::new();
+        let wake = feed.wake_signal();
+        cx.spawn(async move |this, cx| loop {
+            wake.wait().await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        })
+        .detach();
         OpeningView {
             start: Instant::now(),
             panel: opening::panel_state(),
@@ -354,7 +381,7 @@ impl OpeningView {
             copied_gen: 0,
             focus: cx.focus_handle(),
             paper_h: Rc::new(Cell::new(173.0)),
-            feed: RigFeed::new(rig_threads()),
+            feed,
             check: None,
             captured: None,
             anim: Default::default(),
@@ -365,6 +392,7 @@ impl OpeningView {
             readable: None,
             asked_h: 0.0,
             tick_scheduled: false,
+            cached_screen: None,
         }
     }
 
@@ -427,7 +455,7 @@ impl OpeningView {
             crate::brain::cancel(old);
         }
         let b = brain.read(cx);
-        let mode = self.modes.get(tone).cloned().or_else(|| b.tones.get(tone).cloned()).unwrap_or_else(crate::brain::Mode::fix);
+        let mode = self.modes.get(tone).cloned().unwrap_or_else(crate::brain::Mode::fix);
         let s = crate::app::settings();
         let model_id = b.chosen.as_deref().or(s.model.as_deref()).unwrap_or("");
         let key = memo_key(&self.panel.original, &mode, &s.glossary, &s.style_rules, model_id);
@@ -452,19 +480,28 @@ impl OpeningView {
                 return;
             }
         }
-        self.panel.phase = if matches!(b.engine, crate::brain::Engine::Ready(_)) { Phase::Generating(String::new()) } else { Phase::Preparing };
+        let ready_for_chosen = matches!(&b.engine, crate::brain::Engine::Ready(m) if model_id.is_empty() || m == model_id);
+        self.panel.phase = if ready_for_chosen { Phase::Generating(String::new()) } else { Phase::Preparing };
         if matches!(self.panel.phase, Phase::Preparing) {
-            // The panel explains the wait (downloading, waking up).
-            self.read_now();
+            // The model is waking up: unroll at once (even on first-of-day full arrival) so the
+            // panel can explain the wait right away.
+            self.read_immediately();
         }
         let mode_id = mode.id.clone();
         let this = cx.entity().downgrade();
         let id = crate::brain::check(&self.panel.original, &mode, retry, move |event, cx| {
             let _ = this.update(cx, |v, cx| {
                 match event {
-                    crate::brain::Event::Partial(p) => v.panel.phase = Phase::Generating(p),
+                    crate::brain::Event::Partial(p) => {
+                        if !p.is_empty() && v.bloomed.is_none() {
+                            // First streamed token: open the panel after `bud_moment` instead of
+                            // holding behind the bud for the full 1.1 s UNFOLD_ANYWAY delay.
+                            v.read_now();
+                        }
+                        v.panel.phase = Phase::Generating(p);
+                    }
                     crate::brain::Event::Finished(a, _) => {
-                        let policy = crate::app::settings().answer_cache;
+                        let policy = crate::app::with_settings(|s| s.answer_cache);
                         if policy != AnswerCache::Off {
                             v.results.insert(mode_id.clone(), a.clone());
                         }
@@ -496,10 +533,17 @@ impl OpeningView {
         self.start.elapsed().as_secs_f64()
     }
 
-    /// Something to read with the flower shut, now (the first time counts).
+    /// Model waking up: unroll immediately (`0.0`) with the flower shut.
+    fn read_immediately(&mut self) {
+        if self.readable.is_none() {
+            self.readable = Some(0.0);
+        }
+    }
+
+    /// Something to read with the flower shut (first streamed token or failure), after `bud_moment`.
     fn read_now(&mut self) {
         if self.readable.is_none() {
-            self.readable = Some(self.t());
+            self.readable = Some(self.t().max(1e-4));
         }
     }
 
@@ -533,7 +577,7 @@ impl OpeningView {
             return;
         }
         let key = tone.to_string();
-        if crate::app::settings().answer_cache != AnswerCache::Off
+        if crate::app::with_settings(|s| s.answer_cache) != AnswerCache::Off
             && let Some(cached) = self.results.get(&key).cloned()
         {
             self.due = None;
@@ -550,7 +594,7 @@ impl OpeningView {
                 if v.due == Some(due) {
                     v.due = None;
                     let answer = opening::answer(v.panel.selected);
-                    if crate::app::settings().answer_cache != AnswerCache::Off {
+                    if crate::app::with_settings(|s| s.answer_cache) != AnswerCache::Off {
                         v.results.insert(v.panel.selected.to_string(), answer.clone());
                     }
                     v.panel.phase = Phase::Done(answer);
@@ -564,8 +608,8 @@ impl OpeningView {
 
     /// Replace (the panel closes at once, a petal stamps the box) or put away (it folds back
     /// into the flower); the flower folds and sinks, and the window goes.
-    /// Once the flower has sunk, the window goes (the app stays: in `--menubar` the flower and
-    /// the slip live on; `--live-panel` quits when its only window goes).
+    /// Once the flower has sunk, the window goes (the app stays running; `--live-panel` quits
+    /// when its only window goes).
     fn go(&mut self, replaced: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.went.is_some() || (replaced && self.due.is_some()) {
             return;
@@ -691,17 +735,11 @@ impl OpeningView {
 
 /// The tones the panel should display right now: from settings (or `mock::tones()` under mock mode),
 /// always keeping Fix first and never returning an empty list.
-pub fn current_modes(cx: &App) -> Vec<crate::brain::Mode> {
+pub fn current_modes(_cx: &App) -> Vec<crate::brain::Mode> {
     if crate::mock::on() {
-        if let Some(b) = crate::brain::get(cx) {
-            let tones = b.read(cx).tones.clone();
-            if !tones.is_empty() {
-                return tones;
-            }
-        }
         return crate::mock::tones();
     }
-    let shown = crate::tones::ToneList::from_settings(&crate::app::settings()).shown();
+    let shown = crate::app::with_settings(|s| crate::tones::ToneList::from_settings(s).shown());
     if shown.is_empty() { vec![crate::brain::Mode::fix()] } else { shown }
 }
 
@@ -713,7 +751,7 @@ impl Render for OpeningView {
         let script = self.script();
         let scale = window.scale_factor();
         let reduce = crate::live_slip::reduce_motion();
-        let quiet = reduce || crate::app::settings().light_mode_active();
+        let quiet = reduce || crate::app::with_settings(|s| s.light_mode_active());
         let working = matches!(self.panel.phase, Phase::Preparing | Phase::Generating(_));
         let rig = self.feed.at(t, &script, scale, window, working && self.went.is_none(), quiet);
         if self.went.is_none() && opening::unroll(t, &script).0 > 0.0
@@ -754,8 +792,9 @@ impl Render for OpeningView {
             window.request_animation_frame();
         } else if working && !quiet && !self.tick_scheduled {
             self.tick_scheduled = true;
+            let tick = waiting_tick_duration();
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(125)).await;
+                cx.background_executor().timer(tick).await;
                 let _ = this.update(cx, |v, cx| {
                     v.tick_scheduled = false;
                     if matches!(v.panel.phase, Phase::Preparing | Phase::Generating(_)) && v.went.is_none() {
@@ -765,8 +804,7 @@ impl Render for OpeningView {
             })
             .detach();
         }
-        static TRACE_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let trace = *TRACE_ENV.get_or_init(|| std::env::var("IRIS_TRACE").is_ok());
+        let trace = crate::trace_enabled();
         let done = canvas(|_, _, _| (), move |_, _, _, _| {
             if trace {
                 eprintln!("frame cpu_ms={:.3} t={t:.3}", frame_began.elapsed().as_secs_f64() * 1000.0);
@@ -802,8 +840,16 @@ impl OpeningView {
         let b = window.bounds();
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
         let grown = (h - opening::SCENE.1).max(0.0);
-        let (ox, oy) = crate::window_origin(window).unwrap_or((f32::from(b.origin.x) as f64, f32::from(b.origin.y) as f64));
-        let [_, vy, vw, vh] = crate::visible_frame_at(ox + w as f64 / 2.0, oy + h as f64 / 2.0);
+        let ((_ox, oy), visible) = match self.cached_screen {
+            Some((prev, origin, vis)) if prev == b => (origin, vis),
+            _ => {
+                let origin = crate::window_origin(window).unwrap_or((f32::from(b.origin.x) as f64, f32::from(b.origin.y) as f64));
+                let vis = crate::visible_frame_at(origin.0 + w as f64 / 2.0, origin.1 + h as f64 / 2.0);
+                self.cached_screen = Some((b, origin, vis));
+                (origin, vis)
+            }
+        };
+        let [_, vy, vw, vh] = visible;
         let (oy, vy, vw, vh) = (oy as f32, vy as f32, vw as f32, vh as f32);
         let below = opening::below();
         let sy = self.shift.1;

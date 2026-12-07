@@ -1,5 +1,5 @@
 // The model behind the brain, whichever runs it: Gemma on MLX on the Mac (`IrisEngine`), Gemma
-// through llama.cpp's server on Windows (`IrisLlama`). main.swift speaks only to `BrainEngine`,
+// and Qwen through llama.cpp in this process on Windows (`IrisLlama`). main.swift speaks only to `BrainEngine`,
 // shaped like the JSON it sends the app; each adapter keeps its engine's own types to itself.
 //
 // The Mac's shipped brain always runs MLX. A debug build can run llama.cpp instead
@@ -28,15 +28,14 @@ struct ModelInfo {
 
 enum BrainState {
     case idle
-    case downloading(Double)
-    case loading
+    case downloading(model: String, fraction: Double)
+    case loading(model: String)
     case ready(String)
-    case failed(ModelFailure)
+    case failed(model: String, failure: ModelFailure)
 }
 
 protocol BrainEngine: Sendable {
     var generator: any TextGenerator { get }
-    func promptStyle() async -> PromptStyle
     func fixProtocol() async -> FixProtocol
     /// The model chosen in Settings (or the one Iris starts on).
     func chosen() async -> String
@@ -54,15 +53,14 @@ protocol BrainEngine: Sendable {
     func unload() async
     /// Lets go of a model and its files (Settings' Delete).
     func delete(_ id: String) async
-    func models() -> [ModelInfo]
+    func models() async -> [ModelInfo]
     var recommended: String { get }
     func observe(_ f: @escaping @Sendable (BrainState) -> Void) async
     func problem(_ error: Error, draft: String) -> ProblemNote
     /// Whether the engine has a process of its own to stop before the brain exits.
     var stopsBeforeExit: Bool { get }
-    /// Whether a draft is mostly another language, and the spelling hints for it.
+    /// Whether a draft is mostly another language.
     func looksForeign(_ text: String) async -> Bool
-    func spellingHints(_ text: String) async -> [SpellingHint]
 }
 
 /// The engine this brain runs.
@@ -77,13 +75,26 @@ let engine: any BrainEngine = {
     #endif
 }()
 
+/// The brain's `selftest` answer: llama.cpp's shim and CPU backend (and a model file's tokenizer,
+/// given `modelPath`). On a brain without IrisLlama, a plain "no".
+func engineSelftest(forceVariant: String?, modelPath: String?) async -> [String: Any] {
+    #if canImport(IrisLlama)
+    let result = await LlamaEngine.selftest(forceVariant: forceVariant, modelPath: modelPath)
+    var out: [String: Any] = ["event": "selftest", "ok": result.ok, "abi": result.abi,
+                              "hasLlama": result.hasLlama, "backend": result.backend]
+    if let error = result.error { out["error"] = error }
+    return out
+    #else
+    return ["event": "selftest", "ok": false, "abi": 0, "hasLlama": false, "backend": "",
+            "error": "this brain has no llama.cpp"]
+    #endif
+}
+
 // MARK: - The Mac: Gemma on MLX
 
 #if canImport(IrisEngine)
 struct MLXBrainEngine: BrainEngine {
     var generator: any TextGenerator { Engine.shared }
-
-    func promptStyle() async -> PromptStyle { await Engine.shared.preferredChoice.promptStyle }
 
     func fixProtocol() async -> FixProtocol { await Engine.shared.preferredChoice.fixProtocol }
 
@@ -108,7 +119,12 @@ struct MLXBrainEngine: BrainEngine {
     func load(_ id: String?, allowDownload: Bool) async throws {
         let preferred = await Engine.shared.preferredChoice
         let choice = id.flatMap(ModelChoice.init(rawValue:)) ?? preferred
-        try await Engine.shared.load(choice, allowDownload: allowDownload)
+        do {
+            try await Engine.shared.load(choice, allowDownload: allowDownload)
+        } catch EngineError.notDownloaded {
+            await Engine.shared.reportNotDownloaded(for: choice)
+            throw EngineError.notDownloaded
+        }
     }
 
     func isNotDownloaded(_ error: Error) -> Bool {
@@ -122,30 +138,36 @@ struct MLXBrainEngine: BrainEngine {
     // its drafter's, unless another model on disk still needs it) are removed.
     func delete(_ id: String) async {
         guard let choice = ModelChoice(rawValue: id) else { return }
-        if await Engine.shared.preferredChoice == choice { await Engine.shared.unload() }
+        if await Engine.shared.preferredChoice == choice {
+            await Engine.shared.unload()
+        } else {
+            await Engine.shared.clearFailure(for: choice)
+        }
         for folder in choice.cacheDirectories {
             do { try FileManager.default.removeItem(at: folder) } catch CocoaError.fileNoSuchFile {
             } catch { log("delete: couldn't remove \(folder.path): \(error)") }
         }
     }
 
-    func models() -> [ModelInfo] {
-        ModelChoice.offered.map {
+    func models() async -> [ModelInfo] {
+        let downloading = await Engine.shared.isDownloadingChoice
+        return ModelChoice.offered.map {
             ModelInfo(id: $0.rawValue, downloadSize: $0.downloadSize, downloadBytes: $0.downloadBytes,
-                      modelBytes: $0.modelBytes, downloaded: $0.isDownloaded)
+                      modelBytes: $0.modelBytes, downloaded: downloading != $0 && $0.isDownloaded)
         }
     }
 
     var recommended: String { ModelChoice.recommended.rawValue }
 
     func observe(_ f: @escaping @Sendable (BrainState) -> Void) async {
-        await Engine.shared.observe { state in
+        await Engine.shared.observeWithModel { state, choice in
+            let modelID = choice?.rawValue ?? ""
             switch state {
             case .idle: f(.idle)
-            case .downloading(let x): f(.downloading(x))
-            case .loading: f(.loading)
+            case .downloading(let x): f(.downloading(model: modelID, fraction: x))
+            case .loading: f(.loading(model: modelID))
             case .ready(let m): f(.ready(m.rawValue))
-            case .failed(let failure): f(.failed(failure))
+            case .failed(let failure): f(.failed(model: modelID, failure: failure))
             }
         }
     }
@@ -155,19 +177,14 @@ struct MLXBrainEngine: BrainEngine {
     var stopsBeforeExit: Bool { false }
 
     func looksForeign(_ text: String) async -> Bool { await LanguageCheck.looksNonEnglish(text) }
-
-    func spellingHints(_ text: String) async -> [SpellingHint] { await SpellCheck.hints(for: text) }
 }
 #endif
 
-// MARK: - Windows: Gemma through llama.cpp's server
+// MARK: - Windows: llama.cpp in this process
 
-#if canImport(IrisLlama)
+#if !canImport(IrisEngine) || (DEBUG && canImport(IrisLlama))
 struct LlamaBrainEngine: BrainEngine {
     var generator: any TextGenerator { LlamaGenerator() }
-
-    // The same trained models as the Mac's Best and Lighter.
-    func promptStyle() async -> PromptStyle { .trained }
 
     func fixProtocol() async -> FixProtocol { await LlamaEngine.shared.preferredModel.fixProtocol }
 
@@ -202,47 +219,44 @@ struct LlamaBrainEngine: BrainEngine {
         if let m = LlamaModel(rawValue: id) { await LlamaEngine.shared.delete(m) }
     }
 
-    func models() -> [ModelInfo] {
-        LlamaModel.allCases.map {
+    func models() async -> [ModelInfo] {
+        let downloading = await LlamaEngine.shared.isDownloadingModel
+        return LlamaModel.allCases.map {
+            // On Windows there is no separate drafter: the single GGUF file is both the total
+            // download size and what download progress `fraction` scales against (whereas
+            // `LlamaModel.modelBytes` is llama-server's RAM working set).
             ModelInfo(id: $0.rawValue, downloadSize: $0.downloadSize, downloadBytes: $0.downloadBytes,
-                      modelBytes: $0.modelBytes, downloaded: $0.isDownloaded)
+                      modelBytes: $0.downloadBytes, downloaded: downloading != $0 && $0.isDownloaded)
         }
     }
 
     var recommended: String { LlamaModel.recommended.rawValue }
 
     func observe(_ f: @escaping @Sendable (BrainState) -> Void) async {
-        await LlamaEngine.shared.observe { state in
+        await LlamaEngine.shared.observeWithModel { state, model in
+            let modelID = model?.rawValue ?? ""
             switch state {
             case .idle: f(.idle)
-            case .downloading(let x): f(.downloading(x))
-            case .loading: f(.loading)
+            case .downloading(let x): f(.downloading(model: modelID, fraction: x))
+            case .loading: f(.loading(model: modelID))
             case .ready(let m): f(.ready(m.rawValue))
-            case .failed(let failure): f(.failed(failure))
+            case .failed(let failure): f(.failed(model: modelID, failure: failure))
             }
         }
     }
 
     func problem(_ error: Error, draft: String) -> ProblemNote { ProblemNote(llama: error, draft: draft) }
 
-    // llama-server is a process of its own: stopped here, and by the app's Job Object on Windows.
+    // The model is freed on its own thread before the brain exits (main.swift, at most 2 s), so
+    // no decode is in flight when the process ends.
     var stopsBeforeExit: Bool { true }
 
-    // Windows' own spelling and language checks come with the app's request (later); until then
-    // a draft is taken as English and Fix gets no hints.
+    // Windows' own language check comes with the app's request; without IrisSpelling, treat as English.
     func looksForeign(_ text: String) async -> Bool {
         #if canImport(IrisSpelling)
         await LanguageCheck.looksNonEnglish(text)
         #else
         false
-        #endif
-    }
-
-    func spellingHints(_ text: String) async -> [SpellingHint] {
-        #if canImport(IrisSpelling)
-        await SpellCheck.hints(for: text)
-        #else
-        []
         #endif
     }
 }

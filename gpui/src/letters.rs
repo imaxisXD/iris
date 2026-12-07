@@ -3,11 +3,12 @@
 //! letters with the pink plate printed off register inside, fat ones in printed ink.
 
 use gpui::{Div, IntoElement, ParentElement, Styled, div};
-use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::outline::DrawSettings;
 use skrifa::{FontRef, MetadataProvider, instance::{LocationRef, Size}};
 use tiny_skia::{FillRule, FilterQuality, Mask, Paint, Pattern, PathBuilder, Pixmap, SpreadMode, Stroke, LineJoin, Transform};
 
 use crate::parts::at;
+use crate::raster::{AffineOutline, GlyphOutline};
 use crate::riso::{self, Plate, Rgb8, Rng, col, hue, ink};
 
 pub const KNEWAVE: &[u8] = include_bytes!("../../Sources/Iris/Resources/Fonts/Knewave-Regular.ttf");
@@ -26,43 +27,6 @@ pub enum Style {
 
 /// After the first fat letter, the rest take turns, so no two neighbours are drawn alike.
 const TURNS: [Style; 7] = [Style::Sketch, Style::Fat, Style::Hollow, Style::Scribble, Style::Fat, Style::Sketch, Style::Fat];
-
-/// A glyph outline as a tiny-skia path, through `transform` from font units already scaled
-/// to points (y up), the way `CTFontCreatePathForGlyph` hands it over.
-struct Outline {
-    b: PathBuilder,
-    m: [f32; 6],
-}
-impl Outline {
-    fn p(&self, x: f32, y: f32) -> (f32, f32) {
-        let m = self.m;
-        (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
-    }
-}
-impl OutlinePen for Outline {
-    fn move_to(&mut self, x: f32, y: f32) {
-        let (x, y) = self.p(x, y);
-        self.b.move_to(x, y);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        let (x, y) = self.p(x, y);
-        self.b.line_to(x, y);
-    }
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        let (cx, cy) = self.p(cx, cy);
-        let (x, y) = self.p(x, y);
-        self.b.quad_to(cx, cy, x, y);
-    }
-    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
-        let (a, b) = self.p(a, b);
-        let (c, d) = self.p(c, d);
-        let (x, y) = self.p(x, y);
-        self.b.cubic_to(a, b, c, d, x, y);
-    }
-    fn close(&mut self) {
-        self.b.close();
-    }
-}
 
 struct Letter {
     path: tiny_skia::Path,
@@ -110,7 +74,7 @@ fn layout(word: &str, size: f32, seed: i64, pattern: &[Style]) -> (Vec<Letter>, 
         let drop = (rng.f() - 0.5) * size * 0.08;
         // Knewave leans right; take the lean out (x − 0.2y). Then flip onto the page at the baseline.
         let shear = if style == Style::Sketch { 0.0 } else { -0.2 };
-        let mut pen = Outline { b: PathBuilder::new(), m: [grow, 0.0, shear * grow, -grow, x, baseline + drop] };
+        let mut pen = AffineOutline { b: PathBuilder::new(), m: [grow, 0.0, shear * grow, -grow, x, baseline + drop] };
         let _ = glyph.draw(DrawSettings::unhinted(Size::new(fsize), LocationRef::default()), &mut pen);
         let Some(path) = pen.b.finish() else { continue };
         let bx = path.bounds();
@@ -184,82 +148,6 @@ pub fn hand_word(word: &str, size: f32, seed: i64, pattern: &[Style], weight: f3
             }
         }
         // Straight alpha out.
-        pm.pixels().iter().flat_map(|p| { let c = p.demultiply(); [c.red(), c.green(), c.blue(), c.alpha()] }).collect()
-    });
-    (px, w, h)
-}
-
-/// Setup margin-note `HandWord`: obeys DESIGN.md's single-special-letter rule strictly —
-/// exactly ONE letter in the note is `Style::Hollow` carrying an off-register riso pink fill
-/// (never paper-white) inside a bold espresso outline (`>= 1.45pt` on tinted blush surfaces),
-/// and every other letter is solid printed espresso (`Style::Fat` / lowercase `Style::Small`),
-/// so no thin `Sketch`/`Scribble` outline vanishes or competes as a second hollow letter.
-#[allow(dead_code)]
-pub fn hand_note_word(word: &str, size: f32, seed: i64, on_tinted_bg: bool, scale: f32) -> (crate::riso::Img, f32, f32) {
-    // Pick one prominent non-first, non-'i', non-space character for the single hollow-pink letter.
-    let chars: Vec<char> = word.chars().collect();
-    let candidates: Vec<usize> = chars
-        .iter()
-        .enumerate()
-        .filter(|&(i, &c)| i > 0 && c != ' ' && c.to_ascii_lowercase() != 'i')
-        .map(|(i, _)| i)
-        .collect();
-    let hollow_idx = if candidates.is_empty() {
-        None
-    } else {
-        // Prefer wide bowl letters (O, M, X, H) so the off-register pink fill reads unmistakably!
-        candidates
-            .iter()
-            .copied()
-            .find(|&i| matches!(chars[i].to_ascii_uppercase(), 'O' | 'M' | 'X' | 'A' | 'D'))
-            .or_else(|| Some(candidates[(seed.rem_euclid(candidates.len() as i64)) as usize]))
-    };
-    let pattern: Vec<Style> = chars
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| {
-            if Some(i) == hollow_idx {
-                Style::Hollow
-            } else if c.to_ascii_lowercase() == 'i' && i > 0 {
-                Style::Small
-            } else {
-                Style::Fat
-            }
-        })
-        .collect();
-    let (letters, w, h) = layout(word, size, seed, &pattern);
-    let plate = Plate { w, h, scale };
-    let tinted_tag = if on_tinted_bg { "tinted" } else { "paper" };
-    let px = riso::cached(format!("hand-note-{word}-{size}-{seed}-{tinted_tag}"), &plate, || {
-        let (pw, ph) = plate.px();
-        let mut pm = Pixmap::new(pw, ph).unwrap();
-        let ink_tile = tile(ink::INK, seed + 3, 0.22, 0.35);
-        // Stronger pink drum pass on blush surfaces so the hollow fill reads vividly as pink, never paper.
-        let pink_rgb = if on_tinted_bg { (236, 110, 176) } else { ink::PINK };
-        let pink_tile = tile(pink_rgb, seed + 5, 0.35, 0.25);
-        fn shader(t: &Pixmap) -> tiny_skia::Shader<'_> {
-            Pattern::new(t.as_ref(), SpreadMode::Repeat, FilterQuality::Nearest, 1.0, Transform::identity())
-        }
-        for l in &letters {
-            let turn = Transform::from_scale(scale, scale).pre_concat(Transform::from_rotate_at(l.tilt, l.center.0, l.center.1));
-            match l.style {
-                Style::Hollow => {
-                    let off = turn.pre_translate(size * 0.06, size * 0.045);
-                    let paint = Paint { shader: shader(&pink_tile), anti_alias: true, ..Default::default() };
-                    pm.fill_path(&l.path, &paint, FillRule::Winding, off, None);
-                    let mut pen = Paint::default();
-                    pen.set_color_rgba8(ink::INK.0, ink::INK.1, ink::INK.2, 255);
-                    pen.anti_alias = true;
-                    let stroke_w = (size * 0.085).max(if on_tinted_bg { 1.48 } else { 1.32 });
-                    let st = Stroke { width: stroke_w, line_join: LineJoin::Round, ..Default::default() };
-                    pm.stroke_path(&l.path, &pen, &st, turn, None);
-                }
-                _ => {
-                    let paint = Paint { shader: shader(&ink_tile), anti_alias: true, ..Default::default() };
-                    pm.fill_path(&l.path, &paint, FillRule::Winding, turn, None);
-                }
-            }
-        }
         pm.pixels().iter().flat_map(|p| { let c = p.demultiply(); [c.red(), c.green(), c.blue(), c.alpha()] }).collect()
     });
     (px, w, h)
@@ -367,7 +255,7 @@ pub fn ghost_word(word: &str, size: f32, ink: Ghost, scale: f32) -> (crate::riso
             let mut b = PathBuilder::new();
             for (gid, x) in glyphs {
                 if let Some(o) = outlines.get(skrifa::GlyphId::new(*gid)) {
-                    let mut pen = Outline { b, m: [1.0, 0.0, 0.0, -1.0, *x, baseline] };
+                    let mut pen = GlyphOutline { b, x: *x, y: baseline };
                     let _ = o.draw(DrawSettings::unhinted(Size::new(size), LocationRef::default()), &mut pen);
                     b = pen.b;
                 }
@@ -404,7 +292,7 @@ pub fn martian_glyph_into(mask: &mut Mask, plate: &Plate, c: char, size: f32, wg
     let loc = font.axes().location([("wght", wght), ("wdth", wdth)]);
     let Some(gid) = font.charmap().map(c) else { return };
     let Some(g) = font.outline_glyphs().get(gid) else { return };
-    let mut pen = Outline { b: PathBuilder::new(), m: [1.0, 0.0, 0.0, -1.0, x, base] };
+    let mut pen = GlyphOutline { b: PathBuilder::new(), x, y: base };
     let _ = g.draw(DrawSettings::unhinted(Size::new(size), LocationRef::from(&loc)), &mut pen);
     if let Some(p) = pen.b.finish() {
         mask.fill_path(&p, FillRule::Winding, true, plate.transform());
@@ -419,37 +307,6 @@ pub fn martian_advance(size: f32, wght: f32, wdth: f32) -> f32 {
     font.glyph_metrics(Size::new(size), LocationRef::from(&loc)).advance_width(gid).unwrap_or(size * 0.65)
 }
 
-/// "✻" as Core Text falls back for it (Zapf Dingbats; Martian has none): six teardrop spokes,
-/// thin at the hub, round where they end, reaching `r` from the centre. Setup's headlines, the
-/// words up Settings' rule and the Model page's faint lettering all set this one.
-pub fn star_into(mask: &mut Mask, plate: &Plate, cx: f32, cy: f32, r: f32) {
-    // Measured from the glyph at 38 points, where it reaches 12 (`k` scales from there).
-    let k = r / 12.0;
-    let (reach, bulb) = (9.2 * k, 2.8 * k);
-    for i in 0..6 {
-        let a = i as f32 * std::f32::consts::PI / 3.0 - std::f32::consts::FRAC_PI_2;
-        let (dx, dy) = (a.cos(), a.sin());
-        let (nx, ny) = (-dy, dx);
-        let at = |d: f32, n: f32| (cx + dx * d + nx * n, cy + dy * d + ny * n);
-        // The neck, from the hub out to the bulb's sides, and the bulb: each filled on its own,
-        // as they wind opposite ways (as one path the bulbs would cut holes in the necks).
-        let mut b = PathBuilder::new();
-        let (a0, a1) = (at(0.3 * k, 0.6 * k), at(0.3 * k, -0.6 * k));
-        let (b0, b1) = (at(reach - 0.6 * k, bulb * 0.98), at(reach - 0.6 * k, -bulb * 0.98));
-        let (c0, c1) = (at(reach * 0.6, 1.5 * k), at(reach * 0.6, -1.5 * k));
-        b.move_to(a0.0, a0.1);
-        b.quad_to(c0.0, c0.1, b0.0, b0.1);
-        b.line_to(b1.0, b1.1);
-        b.quad_to(c1.0, c1.1, a1.0, a1.1);
-        b.close();
-        let c = at(reach, 0.0);
-        let parts = [b.finish(), PathBuilder::from_circle(c.0, c.1, bulb)];
-        for p in parts.into_iter().flatten() {
-            mask.fill_path(&p, FillRule::Winding, true, plate.transform());
-        }
-    }
-}
-
 /// The doodle I from Rubik Doodle Shadow's outline, its baseline at `base` in a `w`×`h` box.
 fn doodle_i(s: f32, w: f32, h: f32, base: f32, scale: f32) -> riso::Img {
     let plate = Plate { w, h, scale };
@@ -458,7 +315,7 @@ fn doodle_i(s: f32, w: f32, h: f32, base: f32, scale: f32) -> riso::Img {
         let mut pm = Pixmap::new(pw, ph).unwrap();
         let f = FontRef::new(RUBIK).unwrap();
         if let Some(g) = f.charmap().map('I').and_then(|gid| f.outline_glyphs().get(gid)) {
-            let mut pen = Outline { b: PathBuilder::new(), m: [1.0, 0.0, 0.0, -1.0, 0.0, base] };
+            let mut pen = GlyphOutline { b: PathBuilder::new(), x: 0.0, y: base };
             let _ = g.draw(DrawSettings::unhinted(Size::new(s), LocationRef::default()), &mut pen);
             if let Some(path) = pen.b.finish() {
                 let mut paint = Paint::default();

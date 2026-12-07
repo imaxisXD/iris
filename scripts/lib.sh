@@ -1,12 +1,11 @@
 # What the scripts in this folder share, in one place. Source it, don't run it; it works in
 # zsh and in bash (build-app.sh). Paths without a leading / are from the checkout's root.
 
-# Iris's own flags, spelled as in Sources/IrisCore/LaunchMode.swift.
+# Iris's own flags.
 IRIS_FLAG_MOCK_ANSWERS=--mock-answers
-IRIS_FLAG_SELF_CHECK=--self-check
 IRIS_FLAG_PRACTICE_BOX=--practice-box
 
-# Sources/Iris/Updater.swift reads these too (the lock and its age, and the log it writes
+# gpui/src/updater.rs reads these too (the lock and its age, and the log it writes
 # update.sh's output to): change them there as well.
 IRIS_UPDATE_LOCK=.build/update.lock
 IRIS_UPDATE_LOCK_STALE_MINUTES=15
@@ -142,8 +141,8 @@ iris_quit() { pkill -x Iris || true; iris_wait_until_quit; }
 
 # Build settings a script may have in its environment. `open` hands the script's environment
 # to the app, and Iris hands its own to update.sh, so none of these may reach Iris: one left
-# over made every "Update & reopen" rebuild the version already installed. Updater.swift
-# strips the same ones (IrisCore's UpdateEnvironment).
+# over made every "Update & reopen" rebuild the version already installed. gpui/src/updater.rs
+# strips the same ones.
 IRIS_BUILD_VARS=(IRIS_COMMIT IRIS_SOURCE_PATH SIGN_IDENTITY)
 
 # open "$@" without the build settings above, retried: Launch Services can refuse right after a

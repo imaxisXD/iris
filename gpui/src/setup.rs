@@ -23,6 +23,9 @@
 //!     overlapping the plate's edge by 24pt, linked to the menu bar mark by an orange butterfly's
 //!     dotted pen flight path.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+
 use gpui::{
     AnyElement, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
     StatefulInteractiveElement, Styled, div,
@@ -36,10 +39,8 @@ use crate::pen::{self, Pen};
 use crate::raster::Sheet;
 use crate::rig::{self, RigClock, curve};
 use crate::riso::{self, Img, Plate, Rgb8, col, hue, ink, over, str_seed};
-use crate::settings_kit::{dry_brush_x_rgba, ink_label, martian_line};
 use crate::setup_sky;
 use crate::setup_storyboard as sb;
-use crate::store::{AppRef, Placement};
 
 /// Default setup desk content size (plus `settings::TITLE_BAR` = 28pt on top → `960 × 628`).
 pub const WIDTH: f32 = 960.0;
@@ -58,9 +59,9 @@ pub const GARDEN_T: f64 = 1000.0;
 // MARK: - The rules (IrisCore `SetupProgress`, `SetupWords`, `ModelFailure`, `ProblemNote`)
 
 /// Why getting the model failed (`ModelFailure`).
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Failure {
-    NoRoom { needed: &'static str, free: &'static str },
+    NoRoom { needed: Cow<'static, str>, free: Cow<'static, str> },
     Offline,
     NotDownloaded,
     Other,
@@ -68,7 +69,7 @@ pub enum Failure {
 
 impl Failure {
     /// What to do, after a lead that already says what happened.
-    pub fn next_step(self) -> String {
+    pub fn next_step(&self) -> String {
         match self {
             Failure::NoRoom { needed, free } => crate::words::ws(format!(
                 "The model needs {needed} free, and this Mac has {free}. Free up some space."
@@ -86,7 +87,7 @@ impl Failure {
     }
 
     /// `ProblemNote(failure).lead`: the short brush lead.
-    pub fn lead(self) -> &'static str {
+    pub fn lead(&self) -> &'static str {
         match self {
             Failure::NotDownloaded => "i need my model first",
             Failure::NoRoom { .. } => "no room for my model",
@@ -97,7 +98,7 @@ impl Failure {
 }
 
 /// What the chosen model is doing.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Activity {
     None,
     Downloading(f64),
@@ -107,7 +108,7 @@ pub enum Activity {
 }
 
 /// What setup reads from the Mac.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Facts {
     pub trusted: bool,
     pub model_on_disk: bool,
@@ -180,7 +181,7 @@ pub enum GardenStage {
 }
 
 /// `SetupProgress`: where setup stands, from the facts.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Progress(pub Facts);
 
 impl Progress {
@@ -228,12 +229,6 @@ impl Progress {
             Step::Model => if matches!(self.0.activity, Activity::Failed(_)) { Status::Stuck } else { Status::Now },
             Step::TryIt => Status::Now,
         }
-    }
-
-    /// A way to leave unfinished only on a stuck step.
-    #[allow(dead_code)]
-    pub fn offers_set_up_later(&self) -> bool {
-        self.current().is_some_and(|c| self.status(c) == Status::Stuck)
     }
 
     /// The garden follows setup, never ahead of it.
@@ -285,6 +280,8 @@ pub struct Live {
     pub chosen: usize,
     pub recommended: usize,
     pub on_disk: [bool; 3],
+    /// Live `(model_bytes, download_bytes)` per current model from `iris-brain`, `(0, 0)` for fallback.
+    pub model_sizes: [(u64, u64); 3],
     pub open_trigger: crate::store::Trigger,
     pub quick_trigger: Option<crate::store::Trigger>,
     pub launch_at_login: bool,
@@ -309,22 +306,12 @@ pub struct Live {
     pub hovered_model: Option<usize>,
     /// Seconds since the user hovered or clicked a model (re-swipes the live "same sentence" strip!).
     pub model_pick_elapsed: f64,
-    /// Seconds since each Make-It-Yours app was stamped (spring stamp animation).
-    pub stamped_elapsed: [Option<f64>; 5],
-    /// Live animated placement transition progress (`0.0 = above`, `1.0 = below`).
-    pub placement_pos: f32,
     /// Seconds since Act 4 (Done) entered (staggered scrap rise + butterfly flight onto mark).
     pub finale_elapsed: Option<f64>,
-    /// Live Make-It-Yours settings values.
-    pub excluded_apps: Vec<AppRef>,
-    pub glossary: Vec<String>,
-    pub placement: Placement,
-    pub word_field: Option<crate::text_field::Field>,
     /// Live `MAKE IT ✻ YOURS` feature-highlight tour state.
     pub yours_elapsed: f64,
     pub yours_manual: Option<(usize, Option<usize>, f64)>,
     pub yours_tone: Option<(usize, f64)>,
-    pub yours_place_pinned: bool,
     /// True when Reduce Motion or driven snapshot mode pins everything to rest pose.
     pub rest_pose: bool,
     /// Previous sky station (drives `PLATE_SPRING` sun/beam transitions and the live torn-paper peel!).
@@ -334,9 +321,6 @@ pub struct Live {
     pub hover_cta_elapsed: f64,
     /// Highest `iris_open` reached in this session (monotonic bloom growth).
     pub session_max_open: f32,
-    /// True when download was stopped/paused mid-flight.
-    pub download_paused: bool,
-    pub download_pause_elapsed: Option<f64>,
     /// Light mode flag (15fps, dust & petals off, beams frozen at mean).
     pub light_mode: bool,
 }
@@ -360,12 +344,7 @@ pub enum Act {
     PickYoursFeature(usize),
     ToggleYoursTour,
     PickYoursTone(usize),
-    ToggleQuietApp(&'static str, &'static str, usize),
-    AddKeptWord,
-    RemoveKeptWord(String),
-    SetPlacement(Placement),
     ChangeShortcut,
-    OpenSettings,
     Done,
     Later,
     LaunchAtLogin,
@@ -424,7 +403,7 @@ pub fn states() -> Vec<SetupState> {
         s("2-model", f(true, false)),
         s("2-downloading", Facts { activity: Activity::Downloading(0.37), ..f(true, false) }),
         s("2-loading", Facts { activity: Activity::Loading, ..f(true, false) }),
-        s("2-no-room", Facts { activity: Activity::Failed(Failure::NoRoom { needed: "6.2 GB", free: "3.1 GB" }), ..f(true, false) }),
+        s("2-no-room", Facts { activity: Activity::Failed(Failure::NoRoom { needed: Cow::Borrowed("6.2 GB"), free: Cow::Borrowed("3.1 GB") }), ..f(true, false) }),
         s("2-offline", Facts { activity: Activity::Failed(Failure::Offline), ..f(true, false) }),
         s("2-returning", Facts { finished_before: true, ..f(true, false) }),
         s("3-try", Facts { activity: Activity::Ready, ..f(true, true) }),
@@ -446,6 +425,7 @@ pub fn states() -> Vec<SetupState> {
 }
 
 /// The headless scene for the state named `id` (`setup-<id>`).
+#[cfg(feature = "tooling")]
 pub fn scene(id: &str, scale: f32) -> Option<Div> {
     let state = states().into_iter().find(|s| s.id == id)?;
     Some(window(&state, crate::settings::asked_height(), scale))
@@ -453,29 +433,8 @@ pub fn scene(id: &str, scale: f32) -> Option<Div> {
 
 // MARK: - Models & Triggers
 
-struct Model {
-    id: &'static str,
-    name: &'static str,
-    #[allow(dead_code)]
-    best_for: &'static str,
-    model_bytes: f64,
-    download_bytes: f64,
-}
-
-const MODELS: [Model; 3] = [
-    Model { id: "best", name: "Best quality", best_for: "16 GB+ Macs", model_bytes: 4.58e9, download_bytes: 4.78e9 },
-    Model { id: "fast", name: "Fast", best_for: "8 GB Macs", model_bytes: 1.08e9, download_bytes: 1.08e9 },
-    Model { id: "tiny", name: "Tiny", best_for: "Lightest memory", model_bytes: 4.44e8, download_bytes: 4.44e8 },
-];
-
-const WINDOWS_MODELS: [Model; 3] = [
-    Model { id: "best", name: "Best quality", best_for: "16 GB+ PCs", model_bytes: 4.58e9, download_bytes: 4.58e9 },
-    Model { id: "fast", name: "Fast", best_for: "8 GB+ PCs", model_bytes: 1.21e9, download_bytes: 1.21e9 },
-    Model { id: "tiny", name: "Tiny", best_for: "4 GB PCs", model_bytes: 4.71e8, download_bytes: 4.71e8 },
-];
-
-fn models() -> &'static [Model; 3] {
-    if crate::keys::is_mac() { &MODELS } else { &WINDOWS_MODELS }
+fn models() -> &'static [crate::model_compare::ModelSpec] {
+    crate::model_compare::current_models()
 }
 
 fn default_model() -> usize {
@@ -490,27 +449,11 @@ pub fn model_id(i: usize) -> &'static str {
     models()[i.min(models().len() - 1)].id
 }
 
-impl Model {
-    fn figure_and_unit(&self) -> (String, &'static str) {
-        if self.download_bytes < 1e9 {
-            (format!("{:.0}", self.download_bytes / 1e6), "MB")
-        } else {
-            (format!("{:.1}", self.download_bytes / 1e9), "GB")
-        }
-    }
-
-    fn download_size(&self) -> String {
-        let (v, u) = self.figure_and_unit();
-        format!("{v} {u}")
-    }
-
-    fn downloaded(&self, f: f64) -> String {
-        if self.download_bytes < 1e9 {
-            format!("{:.0} of {:.0} MB", self.model_bytes * f / 1e6, self.download_bytes / 1e6)
-        } else {
-            format!("{:.1} of {:.1} GB", self.model_bytes * f / 1e9, self.download_bytes / 1e9)
-        }
-    }
+fn model_bytes_for(state: &SetupState, i: usize) -> (u64, u64) {
+    let idx = i.min(models().len() - 1);
+    let spec = &models()[idx];
+    let (mb, db) = state.live.as_ref().map_or((0, 0), |l| l.model_sizes[idx]);
+    crate::model_compare::resolve_bytes(spec, mb, db)
 }
 
 fn open_trigger(state: &SetupState) -> crate::store::Trigger {
@@ -533,7 +476,7 @@ fn quick_trigger(state: &SetupState) -> Option<crate::store::Trigger> {
 }
 
 fn trigger_labeled_keys(t: crate::store::Trigger) -> Vec<(Option<String>, String)> {
-    crate::app::shortcut_caps(t).into_iter().map(crate::keys::labelled).collect()
+    crate::keys::trigger_caps(t).into_iter().map(crate::keys::labelled).collect()
 }
 
 fn key_refs(v: &[(Option<String>, String)]) -> Vec<(Option<&str>, &str)> {
@@ -542,19 +485,6 @@ fn key_refs(v: &[(Option<String>, String)]) -> Vec<(Option<&str>, &str)> {
 
 fn return_key() -> Vec<(Option<&'static str>, &'static str)> {
     if crate::keys::is_mac() { vec![(Some("↩"), "return")] } else { vec![(None, "Enter")] }
-}
-
-/// Plain-words side caption after keycaps (never repeating "twice" next to two caps or printing `^`).
-#[allow(dead_code)]
-fn keycap_side_caption(t: crate::store::Trigger) -> Option<String> {
-    match t {
-        crate::store::Trigger::Keys(_) => None,
-        crate::store::Trigger::TapTwice(k) => k.side().map(|side| format!("{side} side")),
-        crate::store::Trigger::Hold(k) => Some(match k.side() {
-            Some(side) => format!("hold, {side} side"),
-            None => "hold".into(),
-        }),
-    }
 }
 
 fn chosen(state: &SetupState) -> usize {
@@ -578,7 +508,7 @@ pub(crate) fn station_of(state: &SetupState) -> Station {
     if state.id == "0-hello" {
         return Station::Hello;
     }
-    let p = Progress(state.facts);
+    let p = Progress(state.facts.clone());
     if let Some(live) = &state.live {
         if !live.intro_done && !p.is_returning() && !p.is_complete() {
             let at_start = if crate::keys::is_mac() {
@@ -622,7 +552,7 @@ pub(crate) fn sky_station_of(state: &SetupState) -> sb::SkyStation {
 
 /// Builds a deterministic scrubbed `Live` state at `at` seconds into an act's Interface Craft storyboard
 /// (used by `--scene setup-story-<id> --at <seconds>` to inspect any storyboard beat frame-by-frame).
-#[allow(dead_code)]
+#[cfg(feature = "tooling")]
 pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
     let at = at.max(0.0);
     let is_grant = id == "1-allow-grant";
@@ -631,6 +561,7 @@ pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
         chosen: 0,
         recommended: 0,
         on_disk: [false; 3],
+        model_sizes: [(0, 0); 3],
         open_trigger: crate::store::Trigger::Keys(crate::store::KeyCombo {
             key_code: 5,
             modifiers: crate::store::carbon::CONTROL | crate::store::carbon::OPTION,
@@ -649,20 +580,10 @@ pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
         demo_elapsed: (if is_hover { at.max(1.4) } else { at } - 0.33).max(0.0),
         hovered_model: if id == "2-model" && at >= 0.9 { Some(1) } else { None },
         model_pick_elapsed: if id == "2-model" && at >= 0.9 { at - 0.9 } else { at },
-        stamped_elapsed: [None; 5],
-        placement_pos: 1.0,
         finale_elapsed: if id == "done" { Some(at) } else { None },
-        excluded_apps: vec![AppRef {
-            bundle_id: quiet_apps_catalog()[0].0.into(),
-            name: quiet_apps_catalog()[0].1.into(),
-        }],
-        glossary: vec!["Northwind".into(), "Figma".into()],
-        placement: Placement::BelowField,
-        word_field: None,
         yours_elapsed: at,
         yours_manual: None,
         yours_tone: None,
-        yours_place_pinned: false,
         rest_pose: false,
         prev_sky_station: match id {
             "1-allow" => Some(sb::SkyStation::Hello),
@@ -676,8 +597,6 @@ pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
         hover_start_cta: is_hover,
         hover_cta_elapsed: if is_hover { at.max(0.4) } else { 10.0 },
         session_max_open: 0.0,
-        download_paused: false,
-        download_pause_elapsed: None,
         light_mode: false,
     }
 }
@@ -757,7 +676,7 @@ fn render_page(
     scale: f32,
     scroll: Option<&gpui::ScrollHandle>,
 ) -> Div {
-    let p = Progress(state.facts);
+    let p = Progress(state.facts.clone());
     let st = station_of(state);
     let compact = win_w < 780.0 || desk_h < 480.0;
     let rest = is_rest_pose(state, time);
@@ -783,29 +702,17 @@ fn render_page(
             Activity::Downloading(f) => f as f32,
             _ => 0.0,
         },
-        download_paused: live.is_some_and(|l| l.download_paused),
         granted: live.is_some_and(|l| l.allow_just_granted),
         stuck: state.facts.back_from_settings_untrusted,
         returning: p.is_returning(),
-        model_failed: st == Station::Model && matches!(state.facts.activity, Activity::Failed(_)),
         loading_failed: state.facts.model_on_disk && matches!(state.facts.activity, Activity::Failed(_)),
-        model_on_disk: state.facts.model_on_disk,
         tried: state.facts.tried,
-        shortcut_taken: state.shortcut_taken,
         hover_start_cta: live.is_some_and(|l| l.hover_start_cta),
         hover_cta_elapsed: live.map_or(10.0, |l| l.hover_cta_elapsed),
         session_max_open: live.map_or(0.0, |l| l.session_max_open),
     };
     let act_elapsed = live.map_or(10.0, |l| l.act_elapsed);
-    let sub_elapsed = live.and_then(|l| {
-        if l.allow_just_granted {
-            l.grant_elapsed
-        } else if l.download_paused {
-            l.download_pause_elapsed
-        } else {
-            None
-        }
-    });
+    let sub_elapsed = live.filter(|l| l.allow_just_granted).and_then(|l| l.grant_elapsed);
     let live_t = if rest { 0.0 } else { (time - GARDEN_T).max(0.0) };
     let sky = sb::sky(&sky_facts, act_elapsed, sub_elapsed, live_t, rest);
     let peel = sb::peel(act_elapsed, sky_facts.prev_station.is_some(), rest);
@@ -854,62 +761,74 @@ fn render_page(
 
     let total_h = desk_h.max(plate_h + body_h);
     let spray_el = crate::setup_proof::plate_spray_layer(win_w, col_x, col_w, scale);
-
-    if total_h > desk_h + 2.0 {
-        if let Some(sh) = scroll {
-            // DESIGN.md: "the plate stays put while the page scrolls under it" — so the ink
-            // scrollbar lives strictly inside the warm paper area below `plate_h`!
-            let view_h = (desk_h - plate_h).max(120.0);
-            let scroll_h = body_h.max(act.content_bottom_in_body + 32.0);
-            let proof_spec = crate::setup_proof::ProofSpec {
+    let make_proof = |sheet_bottom, content_bottom, y_origin| {
+        crate::setup_proof::paper_layer(
+            &crate::setup_proof::ProofSpec {
                 win_w,
                 col_x,
                 col_w,
                 plate_h,
-                sheet_bottom: plate_h + scroll_h,
-                content_bottom: plate_h + act.content_bottom_in_body,
+                sheet_bottom,
+                content_bottom,
                 keep_outs: act.keep_outs,
                 allow_left_rise: st != Station::TryIt,
                 left_keep_out_pad: if st == Station::TryIt { 64.0 } else { 48.0 },
-            };
-            let proof_el = crate::setup_proof::paper_layer(&proof_spec, plate_h, scale);
-            let scroll_sheet = sized(win_w, scroll_h)
-                .child(at(proof_el, 0.0, 0.0))
-                .child(at(body_el, 0.0, 0.0));
-            let scroller = div()
-                .id("setup-page")
-                .absolute()
-                .left_0()
-                .top(z(plate_h))
-                .w(z(win_w))
-                .h(z(view_h))
-                .overflow_y_scroll()
-                .track_scroll(sh)
-                .child(scroll_sheet.flex_none());
-            let travel = (scroll_h - view_h).max(0.0);
-            let mut wrap = sized(win_w, desk_h)
+            },
+            y_origin,
+            scale,
+        )
+    };
+    let attach_overlays = |mut base: Div| {
+        base = base
+            .child(at(meadow.living_plate, 0.0, 0.0))
+            .child(at(combined_plate_over, 0.0, 0.0));
+        if let Some(lens) = meadow.lens_overlay {
+            base = base.child(at(lens, 0.0, 0.0));
+        }
+        if let Some(fo) = front_overlay {
+            base = base.child(at(fo, 0.0, 0.0));
+        }
+        if let Some(peel_el) = meadow.peel_overlay {
+            base = base.child(at(peel_el, 0.0, 0.0));
+        }
+        base
+    };
+
+    if total_h > desk_h + 2.0
+        && let Some(sh) = scroll
+    {
+        // DESIGN.md: "the plate stays put while the page scrolls under it" — so the ink
+        // scrollbar lives strictly inside the warm paper area below `plate_h`!
+        let view_h = (desk_h - plate_h).max(120.0);
+        let scroll_h = body_h.max(act.content_bottom_in_body + 32.0);
+        let proof_el = make_proof(plate_h + scroll_h, plate_h + act.content_bottom_in_body, plate_h);
+        let scroll_sheet = sized(win_w, scroll_h)
+            .child(at(proof_el, 0.0, 0.0))
+            .child(at(body_el, 0.0, 0.0));
+        let scroller = div()
+            .id("setup-page")
+            .absolute()
+            .left_0()
+            .top(z(plate_h))
+            .w(z(win_w))
+            .h(z(view_h))
+            .overflow_y_scroll()
+            .track_scroll(sh)
+            .child(scroll_sheet.flex_none());
+        let travel = (scroll_h - view_h).max(0.0);
+        let mut wrap = attach_overlays(
+            sized(win_w, desk_h)
                 .bg(col(ink::PAPER))
                 .overflow_hidden()
                 .child(at(spray_el, 0.0, plate_h))
-                .child(scroller)
-                .child(at(meadow.living_plate, 0.0, 0.0))
-                .child(at(combined_plate_over, 0.0, 0.0));
-            if let Some(lens) = meadow.lens_overlay {
-                wrap = wrap.child(at(lens, 0.0, 0.0));
-            }
-            if let Some(fo) = front_overlay {
-                wrap = wrap.child(at(fo, 0.0, 0.0));
-            }
-            if let Some(peel_el) = meadow.peel_overlay {
-                wrap = wrap.child(at(peel_el, 0.0, 0.0));
-            }
-            if travel > 2.0
-                && let Some(sb_el) = setup_scrollbar(sh, (view_h - 16.0).max(0.0), travel, scale)
-            {
-                wrap = wrap.child(at(sb_el, win_w - 12.0, plate_h + 8.0));
-            }
-            return wrap;
+                .child(scroller),
+        );
+        if travel > 2.0
+            && let Some(sb_el) = setup_scrollbar(sh, (view_h - 16.0).max(0.0), travel, scale)
+        {
+            wrap = wrap.child(at(sb_el, win_w - 12.0, plate_h + 8.0));
         }
+        return wrap;
     }
 
     // S2 (refined): Gently settle the editorial block on tall wide sheets, capped at 32pt so no dead
@@ -920,34 +839,14 @@ fn render_page(
     } else {
         0.0
     };
-    let proof_spec = crate::setup_proof::ProofSpec {
-        win_w,
-        col_x,
-        col_w,
-        plate_h,
-        sheet_bottom: total_h,
-        content_bottom: plate_h + body_push + act.content_bottom_in_body,
-        keep_outs: act.keep_outs,
-        allow_left_rise: st != Station::TryIt,
-        left_keep_out_pad: if st == Station::TryIt { 64.0 } else { 48.0 },
-    };
-    let proof_el = crate::setup_proof::paper_layer(&proof_spec, 0.0, scale);
-    let mut content = sized(win_w, total_h)
-        .bg(col(ink::PAPER))
-        .child(at(proof_el, 0.0, 0.0))
-        .child(at(spray_el, 0.0, plate_h))
-        .child(at(body_el, 0.0, plate_h + body_push))
-        .child(at(meadow.living_plate, 0.0, 0.0))
-        .child(at(combined_plate_over, 0.0, 0.0));
-    if let Some(lens) = meadow.lens_overlay {
-        content = content.child(at(lens, 0.0, 0.0));
-    }
-    if let Some(fo) = front_overlay {
-        content = content.child(at(fo, 0.0, 0.0));
-    }
-    if let Some(peel_el) = meadow.peel_overlay {
-        content = content.child(at(peel_el, 0.0, 0.0));
-    }
+    let proof_el = make_proof(total_h, plate_h + body_push + act.content_bottom_in_body, 0.0);
+    let content = attach_overlays(
+        sized(win_w, total_h)
+            .bg(col(ink::PAPER))
+            .child(at(proof_el, 0.0, 0.0))
+            .child(at(spray_el, 0.0, plate_h))
+            .child(at(body_el, 0.0, plate_h + body_push)),
+    );
     sized(win_w, desk_h).overflow_hidden().child(at(content, 0.0, 0.0))
 }
 
@@ -994,7 +893,7 @@ fn setup_scrollbar(
                     [2.0 + 0.2 * (t * 4.0).sin(), 1.0 + t * (len_r - 2.0)]
                 })
                 .collect();
-            let mask = plate.fill(&crate::settings_kit::ribbon(&line, 2.0, 0.7, 0.7, false).skia().unwrap());
+            let mask = plate.fill(&ribbon(&line, 2.0, 0.7, 0.7, false).skia().unwrap());
             riso::print(&plate, thumb_rgb, 63, &mask, 1.0)
         });
         bar = bar.child(at(div().opacity(thumb_alpha).child(printed(4.0, len_r, &img)), 3.0, top));
@@ -1075,11 +974,52 @@ fn plate_iris_rig(
         riso::cached(format!("meadow-iris-ground-{cache_tag}-o{open_q}-{}-{}", rw as i32, rh as i32), &plate, || {
             rig::draw_rig_meadow_at(&clock, (0.0, 0.0), None, None, rig_size, scale, pw, ph)
         })
+    } else if !breeze && burst_elapsed.is_none() && arrived_age >= 1.5 {
+        // Hold-state bloom (`bloom_open = Some`) depends only on bloom, size, gaze, scale, and the
+        // 8 Hz pen-boil bucket (capped at 8016 in `rig.rs`); 1-slot cache skips redundant live redraws.
+        type LiveRigKey = (i32, i32, i32, i32, i32, u32, i64);
+        thread_local! {
+            static LAST: RefCell<Option<(LiveRigKey, Img)>> = const { RefCell::new(None) };
+        }
+        let boil = ((time * 8.0).floor() as i64).min(8016);
+        let key: LiveRigKey = (
+            (bloom_open * 1000.0).round() as i32,
+            (rig_size * 10.0).round() as i32,
+            (gaze.0 * 100.0).round() as i32,
+            (gaze.1 * 100.0).round() as i32,
+            rw as i32,
+            scale.to_bits(),
+            boil,
+        );
+        LAST.with(|slot| {
+            if let Some((prev, img)) = slot.borrow().as_ref()
+                && *prev == key
+            {
+                return img.clone();
+            }
+            let (pw, ph, rgba) = rig::draw_rig_meadow(&clock, gaze, None, None, rig_size, scale);
+            let img = riso::frame_image(pw, ph, rgba);
+            *slot.borrow_mut() = Some((key, img.clone()));
+            img
+        })
     } else {
         let (pw, ph, rgba) = rig::draw_rig_meadow(&clock, gaze, burst_elapsed, breeze.then_some(time), rig_size, scale);
         riso::frame_image(pw, ph, rgba)
     };
     (img, flower_x, flower_y, rw, rh)
+}
+
+/// Renders one cached `marker_swipe` at `full_w` and clip-reveals it horizontally while animating
+/// (`reveal < 0.999`) so sweeps never thrash `riso::PRINTS`, bypassing `.overflow_hidden()` at rest.
+fn marker_swipe_reveal(full_w: f32, h: f32, seed: i64, reveal: f32, scale: f32) -> (Div, f32) {
+    let (m, mpad) = marker_swipe(full_w, h, seed, 0.0, scale);
+    if reveal >= 0.999 {
+        (m, mpad)
+    } else {
+        let vis_w = (full_w * reveal.clamp(0.0, 1.0)).max(2.0);
+        let box_h = h + 2.0 + 2.0 * mpad;
+        (sized(vis_w, box_h).overflow_hidden().child(at(m, 0.0, 0.0)), mpad)
+    }
 }
 
 /// Zine running head across the top of the paper: `01 Allow · 02 Get the model · 03 Try it`.
@@ -1268,17 +1208,26 @@ fn act_welcome(
     let head_sz = if compact { 23.0 } else { 38.0 };
     let (h1, h1_w) = riso_display("FIX YOUR GRAMMAR.", head_sz, story.line1, scale);
     let (h2, h2_w) = riso_display("KEEP YOUR VOICE.", head_sz, story.line2, scale);
+    let (st_ink, sm) = crate::star::headline(head_sz, hue::I12, scale);
     let head_y = if compact { 46.0 } else { (plate_h * 0.22).clamp(72.0, 92.0) };
     let stair = if compact { 14.0 } else { 30.0 };
     let line_step = head_sz * 1.12;
+    plate_over = plate_over.child(at(h1, col_x, head_y));
+    if story.line2.reg_alpha > 0.01 {
+        let (st_pink, _) = crate::star::headline(head_sz, ink::PINK, scale);
+        plate_over = plate_over.child(at(
+            div().opacity(story.line2.reg_alpha).child(st_pink),
+            col_x + stair + story.line2.reg_dx,
+            head_y + line_step + sm.top + story.line2.dy + story.line2.reg_dy,
+        ));
+    }
     plate_over = plate_over
-        .child(at(h1, col_x, head_y))
         .child(at(
-            div().opacity(story.line2.opacity).child(star(head_sz, scale)),
+            div().opacity(story.line2.opacity).child(st_ink),
             col_x + stair,
-            head_y + line_step + head_sz * 0.24 + story.line2.dy,
+            head_y + line_step + sm.top + story.line2.dy,
         ))
-        .child(at(h2, col_x + stair + STAR_ADVANCE * head_sz + 8.0, head_y + line_step));
+        .child(at(h2, col_x + stair + sm.width + sm.gap, head_y + line_step));
 
     let sub = crate::words::w("Grammar and tone in every app on your Mac.");
     let sub_sz = if compact { 10.5 } else { 13.0 };
@@ -1290,7 +1239,7 @@ fn act_welcome(
     ));
 
     let hl_w = h1_w
-        .max(stair + STAR_ADVANCE * head_sz + 8.0 + h2_w)
+        .max(stair + sm.width + sm.gap + h2_w)
         .max(mono_w(sub, sub_sz, 0.0));
     let hl_bottom = sub_y + sub_sz * MONO_LINE;
     let headline_reserve = Some(setup_sky::Reserve::new(col_x - 8.0, head_y - 8.0, hl_w + 20.0, (hl_bottom - head_y) + 18.0));
@@ -1412,7 +1361,7 @@ fn welcome_tone_demo(tone: usize, elapsed: f64, w: f32, scale: f32, rest: bool) 
         let tw = if active { brush_w(name, 20.0) + 8.0 } else { mono_w(name, 12.0, 0.0) + 8.0 };
         let tab = if active {
             let swipe_p = if rest { 1.0 } else { curve::ease_out(elapsed / 0.22) as f32 };
-            let (m, mpad) = marker_swipe(((tw - 2.0) * swipe_p).max(10.0), 6.5, 310 + i as i64, 0.0, scale);
+            let (m, mpad) = marker_swipe_reveal((tw - 2.0).max(10.0), 6.5, 310 + i as i64, swipe_p, scale);
             sized(tw, tab_h)
                 .child(at(m, 0.0, 17.0 - mpad))
                 .child(at(t(name, brush_px(20.0, scale), hue::I12), 2.0, 0.0))
@@ -1497,8 +1446,7 @@ fn swiped_sentence(
                 curve::ease_out(dt / 0.24) as f32
             };
             if reveal > 0.02 {
-                let sw = (nw + 3.0) * reveal;
-                let (m, mpad) = marker_swipe(sw.max(8.0), 11.5, seed + i as i64, 0.0, scale);
+                let (m, mpad) = marker_swipe_reveal((nw + 3.0).max(8.0), 11.5, seed + i as i64, reveal, scale);
                 d = d.child(at(m, nx - 1.5, ny + 4.0 - mpad));
             }
         }
@@ -1569,16 +1517,7 @@ fn petal_burst_img(bt: f64, w: f32, h: f32, scale: f32) -> Img {
             pm.stroke_path(&path, &ink_p, &st, local, None);
         }
     }
-    let mut out = pm.take();
-    for px in out.chunks_exact_mut(4) {
-        let a = px[3] as u32;
-        if a > 0 && a < 255 {
-            for ch in &mut px[..3] {
-                *ch = ((*ch as u32 * 255 + a / 2) / a).min(255) as u8;
-            }
-        }
-    }
-    riso::frame_image(pw, ph, out)
+    riso::frame_image(pw, ph, crate::meadow_kit::straight(&pm))
 }
 
 // MARK: - Act 1: Allow Iris (Editorial split + animated Accessibility spotlight + live grant bloom!)
@@ -1806,7 +1745,7 @@ fn compact_allow_spotlight(w: f32, granted: bool, stuck: bool, story: &sb::Allow
     let sw_el: AnyElement = if rest {
         crate::controls::toggle_if(sw_on, "Iris in Accessibility", scale, false, on(Act::OpenSystemSettings))
     } else {
-        spring_spotlight_toggle(story.switch_t, scale).into_any_element()
+        spring_spotlight_toggle(story.switch_t).into_any_element()
     };
     let mut inner = sized(card_w, card_h)
         .child(at(
@@ -1877,7 +1816,7 @@ fn allow_spotlight(w: f32, granted: bool, stuck: bool, story: &sb::AllowFrame, s
     let sw_el: AnyElement = if rest {
         crate::controls::toggle_if(sw_on, "Iris in Accessibility", scale, false, on(Act::OpenSystemSettings))
     } else {
-        spring_spotlight_toggle(story.switch_t, scale).into_any_element()
+        spring_spotlight_toggle(story.switch_t).into_any_element()
     };
     let mut iris_row = sized(win_w - 18.0, 46.0)
         .rounded(z(7.0))
@@ -1906,7 +1845,7 @@ fn allow_spotlight(w: f32, granted: bool, stuck: bool, story: &sb::AllowFrame, s
     if !granted && !stuck && !rest && story.tap_ripple > 0.01 && story.tap_ripple < 0.99 {
         let side = (26.0 + story.tap_ripple * 32.0).round();
         let alpha = (1.0 - story.tap_ripple).powf(1.25) * 0.85;
-        let ring = crate::pages::model::ring(460, side, side, side * 0.5, side * 0.5, scale);
+        let ring = crate::pages::model::ring_scaled(460, 58.0, 58.0, side / 58.0, side * 0.5, side * 0.5, scale);
         let cx = sw_x + 22.0;
         let cy = 97.0;
         pane = pane.child(at(div().opacity(alpha).child(ring), cx - side * 0.5, cy - side * 0.5));
@@ -1966,7 +1905,7 @@ fn iris_app_tile(mark: &Img, side: f32, scale: f32) -> Div {
 }
 
 /// Smooth spring-driven toggle rendered inside the live Accessibility spotlight loop.
-fn spring_spotlight_toggle(t_on: f32, scale: f32) -> Div {
+fn spring_spotlight_toggle(t_on: f32) -> Div {
     let w = 46.0;
     let h = 26.0;
     let knob = 18.0;
@@ -1987,28 +1926,6 @@ fn spring_spotlight_toggle(t_on: f32, scale: f32) -> Div {
         .child(at(hand_outline(462, 0.35, 0.0, w, h, col(hue::I12), 1.2), 0.0, 0.0))
         .child(at(hand_fill(463, 0.3, knob, knob, col(knob_rgb)), kx, 4.0))
         .child(at(hand_outline(464, 0.3, 0.0, knob, knob, col(hue::I12), 1.0), kx, 4.0))
-        .child(at(div().opacity(0.0).w(z(scale.min(1.0))), 0.0, 0.0))
-}
-
-#[allow(dead_code)]
-fn pen_dots(seed: i64, scale: f32) -> Div {
-    let w = 32.0;
-    let h = 10.0;
-    let plate = Plate { w, h, scale };
-    let img = riso::cached(format!("setup-pen-dots-{seed}"), &plate, || {
-        let mut sh = Sheet::new(plate, 0.0, 0.0, 0.0);
-        let cols = [hue::RED_TEXT, (214, 156, 62), (96, 152, 92)];
-        for (i, c) in cols.into_iter().enumerate() {
-            let cx = 5.0 + i as f32 * 11.0;
-            let p = pen::hand_ellipse(seed + i as i64 * 7, 0.0, 7.2, 7.2).translated(cx - 3.6, 1.4);
-            if let Some(sk) = p.skia() {
-                sh.fill(&sk, c, 0.85);
-                sh.stroke(&sk, 0.9, hue::I12);
-            }
-        }
-        sh.rgba()
-    });
-    sized(w, h).child(at(printed(w, h, &img), 0.0, 0.0))
 }
 
 fn pen_cursor(scale: f32) -> Div {
@@ -2094,9 +2011,9 @@ fn act_model(
         .child(at(headline_el, col_x, y_head));
 
     let y_cols;
-    match p.0.activity {
+    match &p.0.activity {
         Activity::Failed(reported) => {
-            let failure = if reported == Failure::NotDownloaded { Failure::Other } else { reported };
+            let failure = if *reported == Failure::NotDownloaded { &Failure::Other } else { reported };
             let (prob, prob_h) = problem_line(failure.lead(), scale);
             let next = if let Failure::NoRoom { .. } = failure {
                 format!("{} Iris tries again by itself once there's room.", failure.next_step())
@@ -2160,13 +2077,12 @@ fn act_model(
         let mut fig = sized(80.0, 70.0)
             .child(at(crate::pages::model::chip(chip_sz, chip_ang, scale), (80.0 - sz_f) / 2.0, (70.0 - sz_f) / 2.0));
         if is_sel {
-            let rw = (76.0 * story.ring_scale).round();
-            let rh = (68.0 * story.ring_scale).round();
-            let ring_el = crate::pages::model::ring(13 + i as i64, rw, rh, rw * 0.5, rh * 0.5, scale);
-            fig = fig.child(at(ring_el, (80.0 - rw) * 0.5, (70.0 - rh) * 0.5));
+            let ring_el = crate::pages::model::ring_scaled(13 + i as i64, 76.0, 68.0, story.ring_scale, 40.0, 35.0, scale);
+            fig = fig.child(ring_el);
         }
         let (lbl, lbl_w) = ink_label(m.name, 10.5, scale);
-        let (fig_v, unit) = m.figure_and_unit();
+        let (_, download_bytes) = model_bytes_for(state, i);
+        let (fig_v, unit) = crate::model_compare::figure_and_unit(download_bytes);
         let fig_el = crate::pages::model::stacked_figure_sized(
             &fig_v,
             unit,
@@ -2193,9 +2109,7 @@ fn act_model(
         // honest answer speed (zero repeated GB/RAM size in onboarding!).
         if let Some(st) = crate::model_compare::Strengths::of(m.id) {
             let overall = (st.english + st.hindi) / 2;
-            let spd = if st.seconds < 0.1 {
-                format!("{:.2}s", st.seconds)
-            } else if st.seconds < 0.25 {
+            let spd = if st.seconds < 0.25 {
                 format!("{:.2}s", st.seconds)
             } else {
                 format!("{:.1}s", st.seconds)
@@ -2309,26 +2223,6 @@ fn model_feel_strip(model_idx: usize, swipe_elapsed: f64, w: f32, scale: f32, re
 
 // MARK: - Act 2b: Downloading & Loading (Big living garden hero + `MAKE IT ✻ YOURS` studio!)
 
-const MAC_QUIET_APPS: [(&str, &str, &str, Rgb8); 5] = [
-    ("com.1password.1password", "1Password", "1P", SKY),
-    ("com.apple.Terminal", "Terminal", ">_", ink::INK),
-    ("com.apple.Notes", "Notes", "Nt", TAN),
-    ("com.tinyspeck.slackmacgap", "Slack", "Sl", ink::PINK_TEXT),
-    ("com.apple.Safari", "Safari", "Sf", SKY),
-];
-
-const WIN_QUIET_APPS: [(&str, &str, &str, Rgb8); 5] = [
-    ("1password.exe", "1Password", "1P", SKY),
-    ("windowsterminal.exe", "Terminal", ">_", ink::INK),
-    ("notepad.exe", "Notepad", "Np", TAN),
-    ("slack.exe", "Slack", "Sl", ink::PINK_TEXT),
-    ("msedge.exe", "Edge", "Ed", SKY),
-];
-
-fn quiet_apps_catalog() -> &'static [(&'static str, &'static str, &'static str, Rgb8); 5] {
-    if crate::keys::is_mac() { &MAC_QUIET_APPS } else { &WIN_QUIET_APPS }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn act_downloading(
     p: &Progress,
@@ -2345,7 +2239,6 @@ fn act_downloading(
     compact: bool,
     rest: bool,
 ) -> ActOutput {
-    let m = &models()[chosen(state)];
     let act_elapsed = state.live.as_ref().map_or(10.0, |l| l.act_elapsed);
     let story = sb::download(act_elapsed, rest);
     let prog = match state.facts.activity {
@@ -2393,7 +2286,8 @@ fn act_downloading(
     let head_y = if compact { 50.0 } else { 72.0 };
     let (pl_head, pl_head_h) = riso_stacked_headline(lead_line.0, lead_line.1, head_sz, story.headline, scale);
     plate_over = plate_over.child(at(pl_head, col_x, head_y));
-    let est_w = head_sz * 0.65 + STAR_ADVANCE * head_sz + 8.0 + mono_w(lead_line.1, head_sz * 0.85, 0.0);
+    let sm = crate::star::headline_metrics(head_sz);
+    let est_w = head_sz * 0.65 + sm.width + sm.gap + mono_w(lead_line.1, head_sz * 0.85, 0.0);
     let headline_reserve = Some(setup_sky::Reserve::new(col_x - 8.0, head_y - 8.0, est_w.max(240.0) + 20.0, pl_head_h + 18.0));
 
     // Paper below: Row 1 = progress strip on warm paper;
@@ -2416,7 +2310,8 @@ fn act_downloading(
             let (stop, sw) = secondary_button("Stop download", 30.0, Act::StopDownload, "stop", scale);
             let label = t("getting the model", brush_px(20.0, scale), hue::I12);
             let lw = brush_w("getting the model", 20.0);
-            let fig = m.downloaded(prog);
+            let (mb, db) = model_bytes_for(state, chosen(state));
+            let fig = crate::model_compare::format_downloaded(mb, db, prog);
             let fw = mono_w(&fig, 11.0, 0.0);
             let track_w = (col_w - lw - fw - sw - 48.0).clamp(96.0, 340.0);
             prog_row = prog_row
@@ -2862,7 +2757,7 @@ fn yours_settings_page(
                     let xs = (bs * bounce).round();
                     let plate = Plate { w: bs, h: bs, scale };
                     let x_img = riso::cached(format!("setup-yours-x-{seed}-{}", bs as i32), &plate, || {
-                        dry_brush_x_rgba(ink::INK, seed, 0.14, &plate, Transform::identity())
+                        crate::toast::dry_brush_x_rgba(ink::INK, seed, 0.14, 0.0, &plate, Transform::identity())
                     });
                     icon = icon.child(at(printed(xs, xs, &x_img), (bs - xs) / 2.0, (bs - xs) / 2.0));
                 }
@@ -2953,33 +2848,6 @@ fn yours_settings_page(
     }
 
     page
-}
-
-#[allow(dead_code)]
-fn placement_mini_preview(w: f32, pos: f32, scale: f32) -> Div {
-    let h = 98.0;
-    let box_y = 38.0;
-    let box_h = 24.0;
-    let panel_h = 30.0;
-    let panel_y = 3.0 + pos * (box_y + box_h + 5.0 - 3.0);
-
-    let text_well = sized(w - 12.0, box_h)
-        .child(at(hand_fill(660, 0.35, w - 12.0, box_h, col(I3)), 0.0, 0.0))
-        .child(at(hand_outline(661, 0.35, 0.0, w - 12.0, box_h, over(hue::I12, 0.45, ink::PAPER), 1.0), 0.0, 0.0))
-        .child(at(t("hey, its look fine...", martian(10.0, 450), hue::I10), 9.0, 5.0));
-
-    let (sw, spad) = marker_swipe(44.0, 6.0, 662, 0.0, scale);
-    let (rep, rep_w) = ink_label("Replace ↵", 8.5, scale);
-    let mini_panel = sized(w - 20.0, panel_h)
-        .bg(col(ink::PAPER))
-        .child(at(sw, 8.0, 14.0 - spad))
-        .child(at(t("it looks fine.", martian(10.0, 560), hue::I12), 9.0, 8.0))
-        .child(at(rep, (w - 20.0 - rep_w - 8.0).max(118.0), 7.0))
-        .child(at(hand_outline(663, 0.4, 0.0, w - 20.0, panel_h, col(ink::PINK_TEXT), 1.25), 0.0, 0.0));
-
-    sized(w, h)
-        .child(at(text_well, 6.0, box_y))
-        .child(at(mini_panel, 10.0, panel_y))
 }
 
 // MARK: - Act 3: Try It Once (Quiet plate + ONE watching rig bud perched right beside the practice box!)
@@ -3212,7 +3080,8 @@ fn act_done(
             sub_y,
         ));
 
-    let hl_w = mono_w("ALL", head_sz * 0.85, 0.0) + STAR_ADVANCE * head_sz + 16.0 + mono_w("SET", head_sz * 0.85, 0.0);
+    let sm = crate::star::headline_metrics(head_sz);
+    let hl_w = mono_w("ALL", head_sz * 0.85, 0.0) + sm.gap * 2.0 + sm.width + mono_w("SET", head_sz * 0.85, 0.0);
     let hl_w = hl_w.max(mono_w(sub_str, sub_sz, 0.0) + 4.0);
     let headline_reserve = Some(setup_sky::Reserve::new(
         col_x - 8.0,
@@ -3355,7 +3224,7 @@ fn act_done(
             loop_k: 0.62,
         };
         let body = sized(win_w, total_body_h)
-            .child(at(enter_wrap(sheet, story.scraps[0]), col_x, y))
+            .child(at(enter_wrap(sheet, story.sheet), col_x, y))
             .child(at(flock_overlay(&stage, &sb::FLOCK_COMPACT, finale_t, scale, rest), 0.0, 0.0));
         return ActOutput {
             body,
@@ -3383,7 +3252,7 @@ fn act_done(
     };
     let all: Vec<usize> = (0..sb::FLOCK.len()).collect();
     let front = sized(win_w, stage_h)
-        .child(at(enter_wrap(sheet, story.scraps[0]), col_x, sy))
+        .child(at(enter_wrap(sheet, story.sheet), col_x, sy))
         .child(at(flock_overlay(&stage, &all, finale_t, scale, rest), 0.0, 0.0));
 
     let content_bottom = sheet_h - overlap + 10.0;
@@ -3478,14 +3347,10 @@ fn menu_bar_scene(w: f32, h: f32, is_mac: bool, ring_p: f32, scale: f32) -> (Div
 /// sit behind the sharp ones. Decoration: no ids, no hit areas, so clicks go to the sheet under it.
 fn flock_overlay(stage: &sb::FlockStage, which: &[usize], finale_t: f64, scale: f32, rest: bool) -> Div {
     let mut poses: Vec<(usize, sb::FlockPose)> = which.iter().map(|&i| (i, sb::flock_pose(i, stage, finale_t, rest))).collect();
-    let rank = |p: sb::FlockPlane| match p {
-        sb::FlockPlane::Back => 0,
-        sb::FlockPlane::Mid => 1,
-        sb::FlockPlane::Front => 2,
-    };
     poses.sort_by(|a, b| {
-        rank(sb::FLOCK[a.0].plane)
-            .cmp(&rank(sb::FLOCK[b.0].plane))
+        sb::FLOCK[a.0]
+            .plane
+            .cmp(&sb::FLOCK[b.0].plane)
             .then(a.1.depth_scale.partial_cmp(&b.1.depth_scale).unwrap_or(std::cmp::Ordering::Equal))
     });
     let mut layer = sized(stage.w, stage.h);
@@ -3550,29 +3415,31 @@ fn enter_wrap(e: impl IntoElement, s: sb::EnterSample) -> Div {
 }
 
 /// Two-line stair-indented display headline (`LET IRIS` / `✻ IN`) with optional 2-drum Risograph
-/// registration snap (pink echo settles `(+4.5pt, +2.0pt) → 0pt` onto espresso ink!).
+/// registration snap (pink echo settles `(+4.5pt, +2.0pt) → 0pt` onto espresso ink, star included!).
 fn riso_stacked_headline(top: &str, bottom: &str, sz: f32, snap: sb::HeadlineSample, scale: f32) -> (AnyElement, f32) {
     let up_top = top.to_uppercase();
     let up_bot = bottom.to_uppercase();
     let (t_el, tw) = display_col(&up_top, sz, hue::I12, scale);
     let (b_el, bw) = display_col(&up_bot, sz, hue::I12, scale);
+    let (st_ink, sm) = crate::star::headline(sz, hue::I12, scale);
     let stair = sz * 0.65;
-    let star_w = STAR_ADVANCE * sz;
     let step = sz * 1.14;
-    let total_w = tw.max(stair + star_w + 8.0 + bw);
+    let total_w = tw.max(stair + sm.width + sm.gap + bw);
     let total_h = step + line_box(sz, MONO_LINE);
     let mut e = sized(total_w + 8.0, total_h + 12.0);
     if snap.reg_alpha > 0.01 {
         let (pt, _) = display_col(&up_top, sz, ink::PINK, scale);
         let (pb, _) = display_col(&up_bot, sz, ink::PINK, scale);
+        let (st_pink, _) = crate::star::headline(sz, ink::PINK, scale);
         e = e
             .child(at(div().opacity(snap.reg_alpha).child(pt), snap.reg_dx, snap.dy + snap.reg_dy))
-            .child(at(div().opacity(snap.reg_alpha).child(pb), stair + star_w + 8.0 + snap.reg_dx, step + snap.dy + snap.reg_dy));
+            .child(at(div().opacity(snap.reg_alpha).child(st_pink), stair + snap.reg_dx, step + sm.top + snap.dy + snap.reg_dy))
+            .child(at(div().opacity(snap.reg_alpha).child(pb), stair + sm.width + sm.gap + snap.reg_dx, step + snap.dy + snap.reg_dy));
     }
     e = e
         .child(at(div().opacity(snap.opacity).child(t_el), 0.0, snap.dy))
-        .child(at(div().opacity(snap.opacity).child(star(sz, scale)), stair, step + sz * 0.24 + snap.dy))
-        .child(at(div().opacity(snap.opacity).child(b_el), stair + star_w + 8.0, step + snap.dy));
+        .child(at(div().opacity(snap.opacity).child(st_ink), stair, step + sm.top + snap.dy))
+        .child(at(div().opacity(snap.opacity).child(b_el), stair + sm.width + sm.gap, step + snap.dy));
     let label = format!("{top} {bottom}");
     (labelled(e, format!("setup-headline-{label}"), Role::Heading, label), total_h)
 }
@@ -3583,21 +3450,23 @@ fn riso_inline_headline(left: &str, right: &str, sz: f32, snap: sb::HeadlineSamp
     let up_r = right.to_uppercase();
     let lh = line_box(sz, MONO_LINE);
     let (l_el, lw) = display_col(&up_l, sz, hue::I12, scale);
-    let star_w = STAR_ADVANCE * sz;
+    let (st_ink, sm) = crate::star::headline(sz, hue::I12, scale);
     let (r_el, rw) = display_col(&up_r, sz, hue::I12, scale);
-    let total_w = lw + 8.0 + star_w + 8.0 + rw;
+    let total_w = lw + sm.gap + sm.width + sm.gap + rw;
     let mut e = sized(total_w + 8.0, lh + 10.0);
     if snap.reg_alpha > 0.01 {
         let (pl, _) = display_col(&up_l, sz, ink::PINK, scale);
         let (pr, _) = display_col(&up_r, sz, ink::PINK, scale);
+        let (st_pink, _) = crate::star::headline(sz, ink::PINK, scale);
         e = e
             .child(at(div().opacity(snap.reg_alpha).child(pl), snap.reg_dx, snap.dy + snap.reg_dy))
-            .child(at(div().opacity(snap.reg_alpha).child(pr), lw + 8.0 + star_w + 8.0 + snap.reg_dx, snap.dy + snap.reg_dy));
+            .child(at(div().opacity(snap.reg_alpha).child(st_pink), lw + sm.gap + snap.reg_dx, sm.top + snap.dy + snap.reg_dy))
+            .child(at(div().opacity(snap.reg_alpha).child(pr), lw + sm.gap + sm.width + sm.gap + snap.reg_dx, snap.dy + snap.reg_dy));
     }
     e = e
         .child(at(div().opacity(snap.opacity).child(l_el), 0.0, snap.dy))
-        .child(at(div().opacity(snap.opacity).child(star(sz, scale)), lw + 8.0, sz * 0.24 + snap.dy))
-        .child(at(div().opacity(snap.opacity).child(r_el), lw + 8.0 + star_w + 8.0, snap.dy));
+        .child(at(div().opacity(snap.opacity).child(st_ink), lw + sm.gap, sm.top + snap.dy))
+        .child(at(div().opacity(snap.opacity).child(r_el), lw + sm.gap + sm.width + sm.gap, snap.dy));
     let label = format!("{left} {right}");
     (labelled(e, format!("setup-headline-{label}"), Role::Heading, label), lh)
 }
@@ -3636,20 +3505,6 @@ fn spoken_trigger(t: crate::store::Trigger) -> String {
         crate::store::Trigger::TapTwice(k) => format!("{} twice", crate::keys::single_key_side_word(k)),
         crate::store::Trigger::Hold(k) => format!("Hold {}", crate::keys::single_key_side_word(k)),
     }
-}
-
-const STAR_ADVANCE: f32 = 0.579;
-
-fn star(size: f32, scale: f32) -> Div {
-    let k = size / 38.0;
-    let side = 24.0 * k;
-    let plate = Plate { w: side, h: side, scale };
-    let img = riso::cached(format!("setup-star-{}", size as i32), &plate, || {
-        let mut mask = plate.mask();
-        letters::star_into(&mut mask, &plate, 12.0 * k, 12.0 * k, 12.0 * k);
-        riso::flat(&plate, hue::I12, &mask, 1.0)
-    });
-    sized(side, side).child(at(printed(side, side, &img), (1.0 - 1.5) * k, 0.0))
 }
 
 fn brush_line_h(size: f32, scale: f32) -> f32 {
@@ -3745,14 +3600,6 @@ fn secondary_button(title: &str, h: f32, a: Act, id: &str, scale: f32) -> (AnyEl
     crate::controls::button(&b, scale, on(a))
 }
 
-fn rgba_of(img: &Img) -> Vec<u8> {
-    let mut v = img.as_bytes(0).map(|b| b.to_vec()).unwrap_or_default();
-    for px in v.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    v
-}
-
 /// Editorial handwritten `Caveat Brush` margin note paired with the single authoritative
 /// `pen::hand_arrow` component (barbs computed mathematically from the curve's arrival tangent),
 /// matching `iris.imabhishek.fyi`'s modern editorial callouts (`click a tone to try it`, `Inside Settings`).
@@ -3834,14 +3681,14 @@ fn numbered_steps(items: &[&str], w: f32) -> (Div, f32) {
 }
 
 fn key_row(keys: &[(Option<&str>, &str)], scale: f32) -> (AnyElement, f32) {
-    use crate::pages::shortcuts::{labeled_keycap, labeled_w};
+    use crate::keycap::{Face, labeled, labeled_w};
     let mut r = div();
     let mut x = 0.0;
     for (i, (symbol, word)) in keys.iter().enumerate() {
         if i > 0 {
             x += 5.0;
         }
-        r = r.child(at(labeled_keycap(word, *symbol, str_seed(word, 7), false, scale), x, 0.0));
+        r = r.child(at(labeled(word, *symbol, str_seed(word, 7), Face::Rest, scale), x, 0.0));
         x += labeled_w(word, *symbol);
     }
     let spoken = keys.iter().map(|(_, w)| *w).collect::<Vec<_>>().join(" ");
@@ -3879,7 +3726,7 @@ fn key_line(before: &str, keys: &[(Option<&str>, &str)], after: Option<&str>, me
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{KeyCombo, SingleKey, Trigger};
+    use crate::store::{KeyCombo, Trigger};
 
     #[test]
     fn canonical_states_cover_all_stations() {
@@ -3905,28 +3752,12 @@ mod tests {
     }
 
     #[test]
-    fn keycap_side_caption_uses_plain_words() {
-        assert_eq!(keycap_side_caption(Trigger::Keys(KeyCombo::OPEN)), None);
-        assert_eq!(
-            keycap_side_caption(Trigger::TapTwice(SingleKey::LeftControl)),
-            Some("left side".to_string())
-        );
-        assert_eq!(
-            keycap_side_caption(Trigger::Hold(SingleKey::RightOption)),
-            Some("hold, right side".to_string())
-        );
-        assert_eq!(
-            keycap_side_caption(Trigger::Hold(SingleKey::Fn)),
-            Some("hold".to_string())
-        );
-    }
-
-    #[test]
     fn live_hello_only_shows_for_brand_new_users() {
         let base_live = Live {
             chosen: 0,
             recommended: 0,
             on_disk: [false; 3],
+            model_sizes: [(0, 0); 3],
             open_trigger: Trigger::Keys(KeyCombo::OPEN),
             quick_trigger: None,
             launch_at_login: false,
@@ -3942,29 +3773,20 @@ mod tests {
             demo_elapsed: 0.0,
             hovered_model: None,
             model_pick_elapsed: 10.0,
-            stamped_elapsed: [None; 5],
-            placement_pos: 1.0,
             finale_elapsed: None,
-            excluded_apps: vec![],
-            glossary: vec![],
-            placement: Placement::BelowField,
-            word_field: None,
             yours_elapsed: 0.0,
             yours_manual: None,
             yours_tone: None,
-            yours_place_pinned: false,
             rest_pose: false,
             prev_sky_station: None,
             hover_start_cta: false,
             hover_cta_elapsed: 10.0,
             session_max_open: 0.0,
-            download_paused: false,
-            download_pause_elapsed: None,
             light_mode: false,
         };
         let fresh = SetupState {
             id: "live",
-            facts: Facts::new(false, false),
+            facts: if crate::keys::is_mac() { Facts::new(false, false) } else { Facts::new(true, false) },
             shortcut_taken: false,
             practice: None,
             live: Some(base_live.clone()),
@@ -3973,12 +3795,16 @@ mod tests {
 
         let returning = SetupState {
             id: "live",
-            facts: Facts { finished_before: true, ..Facts::new(false, true) },
+            facts: if crate::keys::is_mac() {
+                Facts { finished_before: true, ..Facts::new(false, true) }
+            } else {
+                Facts { finished_before: true, ..Facts::new(true, false) }
+            },
             shortcut_taken: false,
             practice: None,
             live: Some(base_live.clone()),
         };
-        assert_eq!(station_of(&returning), Station::Allow);
+        assert_eq!(station_of(&returning), if crate::keys::is_mac() { Station::Allow } else { Station::Model });
 
         let granted_beat = SetupState {
             id: "live",
@@ -3987,6 +3813,6 @@ mod tests {
             practice: None,
             live: Some(Live { intro_done: true, allow_just_granted: true, ..base_live }),
         };
-        assert_eq!(station_of(&granted_beat), Station::Allow);
+        assert_eq!(station_of(&granted_beat), if crate::keys::is_mac() { Station::Allow } else { Station::Model });
     }
 }

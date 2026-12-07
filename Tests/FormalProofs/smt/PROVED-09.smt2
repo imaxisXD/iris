@@ -1,0 +1,10 @@
+(set-logic QF_LRA)
+(define-const foldShrink Real 0.18)
+(define-const foldFadeDelay Real 0.08)
+(define-const foldFadeDuration Real 0.12)
+(define-fun rmax ((a Real) (b Real)) Real (ite (>= a b) a b))
+(define-const foldDuration Real (rmax foldShrink (+ foldFadeDelay foldFadeDuration)))
+
+(assert (not (and (>= foldDuration foldShrink)
+                  (>= foldDuration (+ foldFadeDelay foldFadeDuration)))))
+(check-sat)

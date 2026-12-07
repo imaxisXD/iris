@@ -12,11 +12,10 @@
 //! paper's soft shadow is a GPUI box shadow, the words GPUI's text.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::f32::consts::PI;
 
 use gpui::{BoxShadow, Div, InteractiveElement, ParentElement, Role, StatefulInteractiveElement, Styled, div, point};
-use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Stroke};
+use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::parts::*;
 use crate::pen::{self, Pen};
@@ -64,7 +63,6 @@ impl Message {
     }
 
     /// How long it stays, in seconds.
-    #[allow(dead_code)]
     pub fn stays(&self) -> f32 {
         if self.kind == Kind::Warning { 60.0 } else { self.hold }
     }
@@ -122,6 +120,7 @@ impl Message {
     }
 
     /// The shortcut where there's no text box to read; `keys` open Iris.
+    #[cfg(any(test, feature = "tooling"))]
     pub fn nothing_to_read(keys: &[&str]) -> Message {
         Message { keys: keys.iter().map(|k| k.to_string()).collect(),
             ..Self::new("nothing to read", Some("Click in a text box or select text, then press"), Kind::Warning) }
@@ -153,6 +152,7 @@ impl Message {
 }
 
 /// Every state `Iris --toast-states` draws, by its name there.
+#[cfg(any(test, feature = "tooling"))]
 pub fn states() -> Vec<(&'static str, Message)> {
     let (app, icon) = turned_off_app();
     vec![
@@ -178,13 +178,10 @@ pub fn states() -> Vec<(&'static str, Message)> {
     ]
 }
 
-/// The design check's app: 1Password when it's installed, else Notes, with its real icon.
+/// The design check's app: Notes with its real icon (deterministic across machines).
+#[cfg(any(test, feature = "tooling"))]
 fn turned_off_app() -> (&'static str, Option<Pixels>) {
-    if std::path::Path::new("/Applications/1Password.app").exists() {
-        ("1Password", app_icon("/Applications/1Password.app"))
-    } else {
-        ("Notes", app_icon("/System/Applications/Notes.app"))
-    }
+    ("Notes", app_icon("/System/Applications/Notes.app"))
 }
 
 /// An app's icon from its path, drawn once at 64 pixels (`NSImage.flattened`: 32 points at 2×).
@@ -232,36 +229,6 @@ pub fn brush_line(size: f32, line_height: f32) -> Ts {
     brush(size).line(line_height)
 }
 
-/// The width of brush words as Core Text sets them: their shaped advances (Caveat swaps in
-/// contextual alternates, so the raw advances `brush_w` adds up are off by a point or two),
-/// widened as `brush_w` widens them for ink overhanging the ends.
-pub fn shaped_brush_w(s: &str, size: f32) -> f32 {
-    thread_local! { static K: RefCell<HashMap<(String, u32), f32>> = RefCell::new(HashMap::new()); }
-    let key = (s.to_string(), size.to_bits());
-    if let Some(w) = K.with(|m| m.borrow().get(&key).copied()) {
-        return w;
-    }
-    let face = rustybuzz::Face::from_slice(CAVEAT, 0).unwrap();
-    let mut buf = rustybuzz::UnicodeBuffer::new();
-    buf.push_str(s);
-    let out = rustybuzz::shape(&face, &[], buf);
-    let shaped = out.glyph_positions().iter().map(|p| p.x_advance as f32).sum::<f32>() * size / face.units_per_em() as f32;
-    let font = skrifa::FontRef::new(CAVEAT).unwrap();
-    use skrifa::MetadataProvider;
-    let gm = font.glyph_metrics(skrifa::instance::Size::new(size), skrifa::instance::LocationRef::default());
-    let cm = font.charmap();
-    let raw: f32 = s.chars().filter_map(|c| cm.map(c)).map(|g| gm.advance_width(g).unwrap_or(0.0)).sum();
-    let w = brush_w(s, size) + shaped - raw;
-    K.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.len() >= 512 {
-            m.clear();
-        }
-        m.insert(key, w);
-    });
-    w
-}
-
 /// Past this the detail wraps instead of running off a small screen.
 const DETAIL_W: f32 = 460.0;
 const BODY_LINE: f32 = 12.5 * MONO_LINE;
@@ -302,7 +269,7 @@ fn px_ceil(v: f32) -> f32 {
 }
 
 fn lead_w(s: &str) -> f32 {
-    px_ceil(shaped_brush_w(s, LEAD_SIZE))
+    px_ceil(brush_w(s, LEAD_SIZE))
 }
 
 fn label_size(name: &str) -> (f32, f32) {
@@ -479,23 +446,8 @@ pub fn ink_label(name: &str, size: f32, scale: f32) -> Div {
 
 /// `InkRibbon(.loop)`: the brush loop's ribbon in a `w`×`h` box, `drawn` of it (0…1).
 fn ribbon_loop(seed: i64, w: f32, h: f32, width: f32, start_taper: f32, end_taper: f32, fray: bool, drawn: f32) -> Option<Pen> {
-    let (ix, iy) = (w * 0.05 + width, h * 0.05 + width);
-    let (rw, rh) = (w - 2.0 * ix, h - 2.0 * iy);
-    let (mx, my) = (ix + rw / 2.0, iy + rh / 2.0);
-    let mut rng = Rng::new(seed);
-    let start = -2.5 + rng.next() * 0.3;
-    let sweep = 2.0 * std::f64::consts::PI + 0.55;
-    let phase = rng.next() * 6.3;
-    let all: Vec<[f32; 2]> = (0..=60).map(|i| {
-        let t = i as f64 / 60.0;
-        let a = start + sweep * t;
-        let grow = 1.0 + 0.1 * t;
-        let o = (a * 3.0 + phase).sin();
-        let rx = rw as f64 / 2.0 * grow + o;
-        let ry = rh as f64 / 2.0 * grow + o;
-        [(mx as f64 + rx * a.cos()) as f32, (my as f64 + ry * a.sin()) as f32]
-    }).collect();
-    let keep = ((all.len() as f32 * drawn.clamp(0.0, 1.0)).round() as usize).max(0);
+    let all = loop_line(seed, w, h, width);
+    let keep = (all.len() as f32 * drawn.clamp(0.0, 1.0)).round() as usize;
     let c = &all[..keep.min(all.len())];
     if c.len() <= 2 {
         return None;
@@ -591,69 +543,84 @@ fn dry_stroke(seed: i64, a: [f32; 2], b: [f32; 2], width: f32) -> Pen {
     Pen::poly(&pts)
 }
 
-/// `DryBrushX`: two dry-brush strokes printed through the screen, with bristle streaks and
-/// pits cut out of them where the brush ran dry.
-pub fn dry_brush_x(rgb: Rgb8, seed: i64, width: f32, dryness: f32, w: f32, h: f32, scale: f32) -> Div {
+/// `DryBrushX` as straight RGBA on `plate`, drawn through `t`. When `dryness > 0`, cuts bristle
+/// streaks and pits out of the stroke; when `0`, prints solid through the riso screen.
+pub fn dry_brush_x_rgba(rgb: Rgb8, seed: i64, width: f32, dryness: f32, plate: &Plate, t: Transform) -> Vec<u8> {
     const STROKES: [([f32; 2], [f32; 2]); 2] = [([0.03, 0.08], [0.97, 0.95]), ([0.96, 0.03], [0.05, 0.93])];
-    let plate = Plate { w, h, scale };
-    let px = riso::cached(format!("brush-x-{seed}-{rgb:?}-{width}-{dryness}"), &plate, || {
-        let at = |u: [f32; 2]| [u[0] * w, u[1] * h];
-        let mut shape = plate.mask();
-        for (k, (f, to)) in STROKES.iter().enumerate() {
-            let p = dry_stroke(seed + k as i64 * 7, at(*f), at(*to), width);
-            shape.fill_path(&p.skia().unwrap(), FillRule::Winding, true, plate.transform());
-        }
-        let mut pm = riso::opaque(&plate, 4.0);
-        if dryness > 0.0 {
-            let mut rng = Rng::new(seed * 31 + 5);
-            let cut = |pm: &mut Pixmap, path: &tiny_skia::Path, alpha: f32, width: Option<f32>| {
-                let mut paint = Paint::default();
-                paint.set_color(tiny_skia::Color::from_rgba(0.0, 0.0, 0.0, alpha.clamp(0.0, 1.0)).unwrap());
-                paint.blend_mode = tiny_skia::BlendMode::DestinationOut;
-                paint.anti_alias = true;
-                match width {
-                    Some(width) => {
-                        let st = Stroke { width, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
-                        pm.stroke_path(path, &paint, &st, plate.transform(), None);
-                    }
-                    None => pm.fill_path(path, &paint, FillRule::Winding, plate.transform(), None),
+    let (w, h) = (plate.w, plate.h);
+    let at = |u: [f32; 2]| [u[0] * w, u[1] * h];
+    let tf = plate.transform().pre_concat(t);
+    let mut shape = plate.mask();
+    for (k, (f, to)) in STROKES.iter().enumerate() {
+        let p = dry_stroke(seed + k as i64 * 7, at(*f), at(*to), width);
+        shape.fill_path(&p.skia().unwrap(), FillRule::Winding, true, tf);
+    }
+    let mask = if dryness > 0.0 {
+        let mut pm = riso::opaque(plate, 4.0);
+        let mut rng = Rng::new(seed * 31 + 5);
+        let cut = |pm: &mut Pixmap, path: &tiny_skia::Path, alpha: f32, width: Option<f32>| {
+            let mut paint = Paint::default();
+            paint.set_color(tiny_skia::Color::from_rgba(0.0, 0.0, 0.0, alpha.clamp(0.0, 1.0)).unwrap());
+            paint.blend_mode = tiny_skia::BlendMode::DestinationOut;
+            paint.anti_alias = true;
+            match width {
+                Some(width) => {
+                    let st = Stroke { width, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
+                    pm.stroke_path(path, &paint, &st, tf, None);
                 }
-            };
-            for (f, to) in STROKES {
-                let (a, b) = (at(f), at(to));
-                let len = (b[0] - a[0]).hypot(b[1] - a[1]);
-                let d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
-                let n = [-d[1], d[0]];
-                let sw = len * width;
-                for _ in 0..(6.0 + dryness * 10.0) as i32 {
-                    let across = (rng.f() - 0.5) * sw * 0.9;
-                    let start = if rng.f() < 0.7 { 0.45 + rng.f() * 0.4 } else { rng.f() * 0.7 };
-                    let end = (start + 0.08 + rng.f() * (0.15 + dryness * 0.25)).min(1.03);
-                    let mut p = Pen::new();
-                    p.m(a[0] + d[0] * len * start + n[0] * across, a[1] + d[1] * len * start + n[1] * across);
-                    p.l(a[0] + d[0] * len * end + n[0] * across, a[1] + d[1] * len * end + n[1] * across);
-                    let open = rng.f() < 0.3;
-                    let alpha = if open { 0.9 } else { 0.25 + rng.f() * 0.3 };
-                    let lw = (sw * if open { 0.05 } else { 0.035 + rng.f() * 0.03 }).max(0.4);
-                    if let Some(path) = p.skia() {
-                        cut(&mut pm, &path, alpha, Some(lw));
-                    }
+                None => pm.fill_path(path, &paint, FillRule::Winding, tf, None),
+            }
+        };
+        for (f, to) in STROKES {
+            let (a, b) = (at(f), at(to));
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+            let n = [-d[1], d[0]];
+            let sw = len * width;
+            for _ in 0..(6.0 + dryness * 10.0) as i32 {
+                let across = (rng.f() - 0.5) * sw * 0.9;
+                let start = if rng.f() < 0.7 { 0.45 + rng.f() * 0.4 } else { rng.f() * 0.7 };
+                let end = (start + 0.08 + rng.f() * (0.15 + dryness * 0.25)).min(1.03);
+                let mut p = Pen::new();
+                p.m(a[0] + d[0] * len * start + n[0] * across, a[1] + d[1] * len * start + n[1] * across);
+                p.l(a[0] + d[0] * len * end + n[0] * across, a[1] + d[1] * len * end + n[1] * across);
+                let open = rng.f() < 0.3;
+                let alpha = if open { 0.9 } else { 0.25 + rng.f() * 0.3 };
+                let lw = (sw * if open { 0.05 } else { 0.035 + rng.f() * 0.03 }).max(0.4);
+                if let Some(path) = p.skia() {
+                    cut(&mut pm, &path, alpha, Some(lw));
                 }
-                for _ in 0..(10.0 + dryness * 40.0) as i32 {
-                    let along = rng.f();
-                    let across = (rng.f() - 0.5) * sw * 0.85;
-                    let c = [a[0] + d[0] * len * along + n[0] * across, a[1] + d[1] * len * along + n[1] * across];
-                    let r = (sw * (0.02 + rng.f() * 0.03)).max(0.35);
-                    let alpha = 0.5 + rng.f() * 0.5;
-                    if let Some(path) = PathBuilder::from_circle(c[0], c[1], r) {
-                        cut(&mut pm, &path, alpha, None);
-                    }
+            }
+            for _ in 0..(10.0 + dryness * 40.0) as i32 {
+                let along = rng.f();
+                let across = (rng.f() - 0.5) * sw * 0.85;
+                let c = [a[0] + d[0] * len * along + n[0] * across, a[1] + d[1] * len * along + n[1] * across];
+                let r = (sw * (0.02 + rng.f() * 0.03)).max(0.35);
+                let alpha = 0.5 + rng.f() * 0.5;
+                if let Some(path) = PathBuilder::from_circle(c[0], c[1], r) {
+                    cut(&mut pm, &path, alpha, None);
                 }
             }
         }
-        let mask = riso::intersect(&shape, &riso::alpha_mask(&pm));
-        riso::print_with(&plate, rgb, seed + 40, 1.0, 1.0, &mask, 1.0, |c| c)
-    });
+        riso::intersect(&shape, &riso::alpha_mask(&pm))
+    } else {
+        shape
+    };
+    riso::print_with(plate, rgb, seed + 40, 1.0, 1.0, &mask, 1.0, |c| c)
+}
+
+/// `DryBrushX` as a cached `Pixels` image.
+pub fn dry_brush_x_img(rgb: Rgb8, seed: i64, width: f32, dryness: f32, w: f32, h: f32, scale: f32) -> Pixels {
+    let plate = Plate { w, h, scale };
+    riso::cached(format!("brush-x-{seed}-{rgb:?}-{width}-{dryness}-{w}-{h}"), &plate, || {
+        dry_brush_x_rgba(rgb, seed, width, dryness, &plate, Transform::identity())
+    })
+}
+
+/// `DryBrushX`: two dry-brush strokes printed through the screen, with bristle streaks and
+/// pits cut out of them where the brush ran dry.
+pub fn dry_brush_x(rgb: Rgb8, seed: i64, width: f32, dryness: f32, w: f32, h: f32, scale: f32) -> Div {
+    let px = dry_brush_x_img(rgb, seed, width, dryness, w, h, scale);
     sized(w, h).child(printed(w, h, &px))
 }
 
@@ -699,7 +666,7 @@ pub fn faint_line(key: &str, pen: &Pen, w: f32, h: f32, width: f32, rgb: Rgb8, a
 
 /// Every message as `Iris --toast-states` draws it: each over a dark app and a light one, 16
 /// points round it, at least 520 wide, one under another.
-#[allow(dead_code)]
+#[cfg(feature = "tooling")]
 pub fn sheet(scale: f32) -> Div {
     let mut c = div().flex().flex_col().items_start();
     for (_, m) in states() {
@@ -709,6 +676,7 @@ pub fn sheet(scale: f32) -> Div {
 }
 
 /// One state as its Swift PNG has it.
+#[cfg(feature = "tooling")]
 pub fn state_block(m: &Message, scale: f32) -> Div {
     let (w, _) = size(m);
     let width = (w + 28.0 + 60.0).max(520.0);
@@ -723,7 +691,7 @@ pub fn state_block(m: &Message, scale: f32) -> Div {
 
 /// The note under the menu bar flower as the Swift snapshot `after-menubar-hint` draws it: a
 /// strip of menu bar over a desktop gradient, 520 wide, the note's tail under x = 382.
-#[allow(dead_code)]
+#[cfg(feature = "tooling")]
 pub fn hint_sheet(scale: f32) -> Div {
     let (w, h) = hint_size(&HINT_KEYS, "find me up here", "In any text box, press");
     let ground = gpui::linear_gradient(180.0, gpui::linear_color_stop(col((0x6A, 0x4F, 0x8C)), 0.0), gpui::linear_color_stop(col((0x1F, 0x6F, 0x78)), 1.0));
@@ -745,51 +713,6 @@ pub fn hint_sheet(scale: f32) -> Div {
 
 const TAIL: f32 = 11.0;
 
-/// `NoteShape`: a hand-cut slip with a tail at the top pointing at the flower.
-fn note_shape(w: f32, h: f32, tail_offset: f32, seed: i64) -> Pen {
-    let mut rng = Rng::new(seed);
-    let p1 = rng.f() * 6.3;
-    let p2 = rng.f() * 6.3;
-    let (bx, by, bw, bh) = (0.0, TAIL, w, h - TAIL);
-    let cx = (bx + bw / 2.0 + tail_offset).clamp(bx + 22.0, bx + bw - 22.0);
-    let wob = |d: f32| 0.9 * ((d * 0.045 + p1).sin() * 0.6 + (d * 0.13 + p2).sin() * 0.4);
-    let mut pts = Vec::new();
-    let mut d = 0.0f32;
-    let mut x = bx + 3.0;
-    while x < bx + bw - 3.0 {
-        if x > cx - 12.0 && x < cx + 12.0 {
-            pts.push([cx - 11.0, by]);
-            pts.push([cx - 2.0, 1.5]);
-            pts.push([cx + 1.5, 0.5]);
-            pts.push([cx + 11.0, by]);
-            x = cx + 14.0;
-            continue;
-        }
-        pts.push([x, by + wob(d)]);
-        x += 7.0;
-        d += 7.0;
-    }
-    let mut y = by + 3.0;
-    while y < by + bh - 3.0 {
-        pts.push([bx + bw + wob(d), y]);
-        y += 7.0;
-        d += 7.0;
-    }
-    x = bx + bw - 3.0;
-    while x > bx + 3.0 {
-        pts.push([x, by + bh + wob(d)]);
-        x -= 7.0;
-        d += 7.0;
-    }
-    y = by + bh - 3.0;
-    while y > by + 3.0 {
-        pts.push([bx + wob(d), y]);
-        y -= 7.0;
-        d += 7.0;
-    }
-    Pen::catmull_rom(&pts, true)
-}
-
 /// `MenuBarHintView`'s size: (width, height), its tail included.
 pub fn hint_size(keys: &[&str], lead: &str, detail: &str) -> (f32, f32) {
     let lw = lead_w(lead);
@@ -800,10 +723,12 @@ pub fn hint_size(keys: &[&str], lead: &str, detail: &str) -> (f32, f32) {
 
 /// `MenuBarHintView` as setup's end shows it: "find me up here", and the keys that open Iris
 /// (⌃ G, as the Swift snapshot has them), the tail in the middle.
+#[cfg(feature = "tooling")]
 pub fn hint(scale: f32) -> Div {
     hint_with(&HINT_KEYS, None, None, 0.0, scale)
 }
 
+#[cfg(feature = "tooling")]
 const HINT_KEYS: [&str; 2] = ["⌃", "G"];
 
 /// `MenuBarHintView`: where Iris lives, said once when setup finishes. `lead` and `detail` are
@@ -840,14 +765,15 @@ fn hint_paper(w: f32, h: f32, tail_offset: f32, scale: f32) -> (Pixels, f32) {
     let px = riso::cached(format!("hint-{w}-{h}-{tail_offset}"), &plate, || {
         let (pw, ph) = plate.px();
         let n = (pw * ph) as usize;
-        let shape = note_shape(w, h, tail_offset, 23);
+        let tail = crate::slip::Tail { edge: crate::slip::TailEdge::Top, offset: tail_offset };
+        let shape = crate::slip::note_shape_seeded(w, h, tail, true, 23);
         let cover = |path: &Pen, dx: f32, dy: f32| -> Vec<f32> {
             let mut m = Mask::new(pw, ph).unwrap();
             m.fill_path(&path.translated(pad + dx, pad + dy).skia().unwrap(), FillRule::Winding, true, plate.transform());
             m.data().iter().map(|v| *v as f32 / 255.0).collect()
         };
         let note = cover(&shape, 0.0, 0.0);
-        let shadow = blur(&cover(&note_shape(w - 20.0, h, tail_offset, 23), 10.0, 9.0), pw as usize, ph as usize, 9.0 * scale);
+        let shadow = blur(&cover(&crate::slip::note_shape_seeded(w - 20.0, h, tail, true, 23), 10.0, 9.0), pw as usize, ph as usize, 9.0 * scale);
         let mut line = Pixmap::new(pw, ph).unwrap();
         let mut paint = Paint::default();
         paint.set_color_rgba8(0, 0, 0, 255);
@@ -895,6 +821,9 @@ mod tests {
     /// PNGs at 2×): within a point.
     #[test]
     fn sizes_match_swift() {
+        if !crate::keys::is_mac() {
+            return;
+        }
         let swift = [("replaced", 272.0, 50.0), ("replaced-no-undo", 134.5, 50.0), ("fixed-1", 301.0, 50.0), ("fixed-4", 312.5, 50.0),
             ("looks-good", 282.5, 50.0), ("copied", 398.5, 50.0), ("kept", 405.0, 50.0), ("checking", 384.0, 50.0),
             ("turned-off-app", 476.0, 57.0), ("turned-off-unknown", 499.0, 52.0), ("left-alone", 645.5, 50.0), ("password", 394.5, 50.0),
@@ -903,10 +832,6 @@ mod tests {
         for ((id, m), (sid, sw, sh)) in states().iter().zip(swift) {
             assert_eq!(*id, sid);
             let (w, h) = size(m);
-            // The Notes app's name is what the Swift check printed; 1Password's label is wider.
-            if *id == "turned-off-app" && m.label.as_deref() != Some("Notes") {
-                continue;
-            }
             assert!((w - sw).abs() <= 1.0 && (h - sh).abs() <= 0.5, "{id}: {w}×{h} against Swift's {sw}×{sh}");
         }
     }

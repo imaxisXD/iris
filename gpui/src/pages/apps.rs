@@ -14,11 +14,10 @@ use crate::menu_panel::{Item, Picture};
 use crate::riso::hue;
 use crate::store::AppRef;
 
-use crate::icons::{self, Draw, rounded};
+use crate::icons::Icon;
 use crate::parts::*;
 use crate::riso::{self, Plate, ink};
 use crate::settings::{Ctx, Values};
-use crate::settings_kit::*;
 
 /// The page's sections, `w` points wide.
 pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
@@ -101,7 +100,7 @@ fn pick_app(i: usize, cx: &mut gpui::App, apply: impl Fn(String, String) + 'stat
         return;
     }
     cx.spawn(async move |cx| {
-        if let Some((id, name)) = crate::native_menu::choose_app() {
+        if let Some((id, name)) = crate::appicon::choose_app() {
             apply(id, name);
             let _ = cx.update(|cx| crate::live_settings::notify(cx));
         }
@@ -174,7 +173,7 @@ fn turned_off(i: usize, bundle: &str, name: &str, w: f32, scale: f32) -> gpui::S
             }
         }
         let plate = Plate { w: 56.0, h: 56.0, scale };
-        sh.picture(&dry_brush_x_rgba(ink::INK, seed, 0.12, &plate, tiny_skia::Transform::identity()), 56.0, 56.0, 0.0, 0.0);
+        sh.picture(&crate::toast::dry_brush_x_rgba(ink::INK, seed, 0.12, 0.0, &plate, tiny_skia::Transform::identity()), 56.0, 56.0, 0.0, 0.0);
     });
     let (label, _) = ink_label(name, 10.5, scale);
     column().w(z(w)).gap(z(9.0)).items_center()
@@ -190,16 +189,7 @@ fn turned_off(i: usize, bundle: &str, name: &str, w: f32, scale: f32) -> gpui::S
 /// `RisoIcon.apps` (44 pixels) blown up to `side` pixels without smoothing
 /// (`.interpolation(.none)`), for an app that isn't on this Mac or "Choose another app…".
 pub(crate) fn faded_apps_icon(side: u32) -> Vec<u8> {
-    const TILES: [(f32, f32); 4] = [(12.0, 12.0), (44.0, 12.0), (12.0, 44.0), (44.0, 44.0)];
-    let art: [fn(&mut Draw); 3] = [
-        |d| for (x, y) in TILES { d.fill(&rounded(x + 1.0, y + 1.0, 24.0, 24.0, 6.0), 150) },
-        |d| for (i, (x, y)) in TILES.iter().enumerate() { d.fill(&rounded(*x, *y, 24.0, 24.0, 6.0), if i == 1 { 25 } else { 180 }) },
-        |d| {
-            d.pen(4.8);
-            for (x, y) in TILES { d.stroke(&rounded(x, y, 24.0, 24.0, 6.0)) }
-        },
-    ];
-    let small = icons::print(44, riso::str_seed("apps", 11), &[(ink::CREMA, 2, 2, art[0]), (ink::PINK, -1, -1, art[1]), (ink::ESPRESSO, 0, 0, art[2])]);
+    let small = Icon::Apps.print_rgba(44, (2, 2), (-1, -1));
     let mut out = vec![0u8; (side * side * 4) as usize];
     for y in 0..side {
         for x in 0..side {

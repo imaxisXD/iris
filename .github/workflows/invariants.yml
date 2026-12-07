@@ -1,0 +1,82 @@
+# Continuous verification of Iris's formal Z3 invariants, historical bug property tests,
+# and cross-platform Swift + Rust GPUI unit/release checks on macOS and Windows.
+name: invariants
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: invariants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  z3-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Z3
+        run: sudo apt-get update && sudo apt-get install -y z3
+      - name: Verify all 40 formal Z3 SMT-LIB2 invariants
+        run: python3 Tests/FormalProofs/verify_invariants.py
+
+  rust-macos:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gpui
+      - name: Run Rust GPUI test suite (macOS)
+        working-directory: gpui
+        run: cargo test
+      - name: Check release/no-default-features build (macOS)
+        working-directory: gpui
+        run: cargo check --no-default-features
+
+  rust-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gpui
+      - name: Run Rust GPUI test suite (Windows)
+        working-directory: gpui
+        run: cargo test
+      - name: Check release/no-default-features build (Windows)
+        working-directory: gpui
+        run: cargo check --no-default-features
+
+  swift-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: .build/ci-tests
+          key: swift-ci-${{ runner.os }}-${{ hashFiles('Package.resolved', 'Package.swift') }}
+          restore-keys: swift-ci-${{ runner.os }}-
+      - name: Select newest installed Xcode
+        run: |
+          XCODE_APP="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$XCODE_APP" ]]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          swift --version
+      - name: Run Swift Core, Spelling, Engine & Invariant property tests
+        # Skip Metal-only MLX GPU tests on headless macOS VMs without GPU hardware.
+        run: swift test --scratch-path .build/ci-tests --skip "QwenGDNReplayTests|wordTableRowCacheDoesNotCorruptHitEvictedInSameLookup|suppressTokensClampsOutOfRangeIDsWithoutTrapping"

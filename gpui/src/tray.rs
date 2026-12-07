@@ -450,11 +450,13 @@ fn tooltip(cx: &App) -> String {
     if verdict.is_hard() {
         return "Iris: update needed".into();
     }
+    let chosen = crate::live_setup::chosen_id(cx);
     let state = match crate::brain::get(cx).map(|b| b.read(cx).engine.clone()) {
+        Some(ref e) if !e.applies_to(chosen.as_deref()) => "resting",
         Some(crate::brain::Engine::Ready(_)) => "ready",
-        Some(crate::brain::Engine::Loading) => "waking up",
-        Some(crate::brain::Engine::Downloading(_)) => "getting the model",
-        Some(crate::brain::Engine::Failed(_)) => "the model needs a look",
+        Some(crate::brain::Engine::Loading(_)) => "waking up",
+        Some(crate::brain::Engine::Downloading { .. }) => "getting the model",
+        Some(crate::brain::Engine::Failed { .. }) => "the model needs a look",
         _ => "resting",
     };
     if let crate::update_policy::Verdict::Available { .. } = verdict {
@@ -574,26 +576,6 @@ fn compute_placement(
     }
 }
 
-fn current_slip_width(cx: &App) -> f32 {
-    let setup_complete = crate::live_setup::progress(cx).is_complete();
-    let ready = crate::brain::get(cx).is_some_and(|b| matches!(b.read(cx).engine, crate::brain::Engine::Ready(_)));
-    let posture = crate::update_watch::posture(cx);
-    let groups = slip::rows_with_update(crate::app::shortcut_taken(), setup_complete, ready, posture.slip_command.as_deref());
-    let probe = slip::Slip {
-        engine: slip::Engine::Idle,
-        groups,
-        highlighted: None,
-        busy: vec![],
-        setup_line: None,
-        setup_garden: None,
-        update_line: posture.slip_header_line,
-        problem_line: None,
-        updating: None,
-        page: None,
-    };
-    slip::width_for(&probe)
-}
-
 fn display_for_point(x_pt: f32, y_pt: f32, cx: &App) -> Option<DisplayId> {
     for d in cx.displays() {
         let b = d.bounds();
@@ -626,7 +608,7 @@ fn place_for_tray(icon_rect: Option<[i32; 4]>, cursor: (i32, i32), cx: &App) -> 
         }
     };
 
-    let slip_w = current_slip_width(cx);
+    let slip_w = crate::live_slip::current_slip_width(cx);
     // Estimate matches typical resting/ready slip height (~382 pt), refined cleanly on frame 1.
     let est_h = if crate::live_setup::progress(cx).is_complete() { 396.0 } else { 310.0 };
     let c = compute_placement(icon_rect, cursor, mon, work, scale, slip_w, est_h);

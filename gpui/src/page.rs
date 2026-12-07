@@ -89,22 +89,6 @@ pub fn header(scale: f32) -> Div {
         .child(logo)
 }
 
-/// True when `g` is a CJK/ideographic grapheme that can wrap without surrounding spaces.
-fn is_cjk_grapheme(g: &str) -> bool {
-    let Some(c) = g.chars().next() else { return false };
-    let cp = c as u32;
-    (0x3040..=0x30FF).contains(&cp)
-        || (0x3400..=0x4DBF).contains(&cp)
-        || (0x4E00..=0x9FFF).contains(&cp)
-        || (0xAC00..=0xD7A3).contains(&cp)
-        || (0xF900..=0xFAFF).contains(&cp)
-        || (0x20000..=0x2FA1F).contains(&cp)
-}
-
-fn is_ws_grapheme(g: &str) -> bool {
-    !g.is_empty() && g.chars().all(char::is_whitespace)
-}
-
 fn measure_text(ts: Ts, s: &str) -> f32 {
     if s.is_empty() {
         return 0.0;
@@ -308,14 +292,6 @@ pub fn has_action_button(p: &Page) -> bool {
 /// What a press on the page's button does (`"page-action"`), when the slip is live.
 pub type Press<'a> = Option<&'a dyn Fn(&'static str) -> Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>>;
 
-pub fn view(p: &Page, scale: f32) -> Div {
-    view_live(p, None, scale)
-}
-
-pub fn view_live(p: &Page, press: Press, scale: f32) -> Div {
-    view_live_w(p, press, crate::slip::WIDTH, scale)
-}
-
 /// How many lines the page's lead may take beside the letter before it ends in `…`: every message
 /// Iris writes there (the longest, a 120-character failure, wraps to 10 in the 130 pt column) shows
 /// whole; only a runaway one is cut.
@@ -434,13 +410,13 @@ const A: f64 = 1.4;
 /// `Date(timeIntervalSince1970: 3).timeIntervalSinceReferenceDate`, for the wings' slow beat.
 const NOW_REF: f64 = 3.0 - 978_307_200.0;
 
-fn seg(t: f64, start: f64, length: f64) -> f64 {
+pub(crate) fn seg(t: f64, start: f64, length: f64) -> f64 {
     if length <= 0.0 { if t >= start { 1.0 } else { 0.0 } } else { ((t - start) / length).clamp(0.0, 1.0) }
 }
-fn ease_out(x: f64) -> f64 {
+pub(crate) fn ease_out(x: f64) -> f64 {
     1.0 - (1.0 - x).powi(3)
 }
-fn ease_in_out(x: f64) -> f64 {
+pub(crate) fn ease_in_out(x: f64) -> f64 {
     if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (-2.0 * x + 2.0).powi(3) / 2.0 }
 }
 
@@ -478,7 +454,7 @@ fn scene(outcome: &Outcome, scale: f32) -> Img {
         let mut sh = Sheet::new(plate, 0.0, 0.0, 0.0);
         let id = Transform::identity();
         let (sw, shh) = (SKY.2, SKY.3);
-        let sky_rgba = sky(clears, sun_up, drift, scale);
+        let sky_rgba = sky_patch(sw, shh, clears, sun_up, drift, scale);
         let (spw, sph) = Plate { w: sw, h: shh, scale }.px();
         sh.picture_at(&sky_rgba, spw, sph, sw, shh, id.pre_translate(SKY.0, SKY.1), 1.0);
 
@@ -515,8 +491,7 @@ fn scene(outcome: &Outcome, scale: f32) -> Img {
 
 /// The patch of sky: the plate, the sun coming up, the cloud drifting off, thinning into the
 /// paper from round the flower (an elliptical fade, no edge).
-fn sky(clears: f64, sun_up: f64, drift: f64, scale: f32) -> Vec<u8> {
-    let (w, h) = (SKY.2, SKY.3);
+pub(crate) fn sky_patch(w: f32, h: f32, clears: f64, sun_up: f64, drift: f64, scale: f32) -> Vec<u8> {
     let plate = Plate { w, h, scale };
     let (pw, ph) = plate.px();
     let dots = riso::screen(w as usize, h as usize, (120, 162, 220), 23, 1.0, 1.0);
@@ -871,14 +846,8 @@ fn seal_into(sh: &mut Sheet, at_: Transform, w: f32, h: f32, wide: bool, scale: 
     let pink = riso::print(&plate, ink::PINK, 65, &mask, 1.0);
     let (pw, ph) = plate.px();
     sh.picture_at(&pink, pw, ph, sw, shh, turn, 1.0);
-    // ✻: three strokes crossing.
-    let r = if wide { 3.6 } else { 2.6 };
-    let (cx, cy) = (sw / 2.0, shh / 2.0);
-    for k in 0..3 {
-        let a = std::f32::consts::PI * k as f32 / 3.0 + 0.3;
-        let (dx, dy) = (a.cos() * r, a.sin() * r);
-        sh.stroke_at(&crate::icons::line(cx - dx, cy - dy, cx + dx, cy + dy), turn, if wide { 1.4 } else { 1.0 }, ink::PAPER);
-    }
+    // The one canonical brand star (`crate::star::fill_sheet`), upright on the tilted seal.
+    crate::star::fill_sheet(sh, turn, sw / 2.0, shh / 2.0, crate::star::seal_radius(wide), ink::PAPER, 1.0);
 }
 
 /// The scene at moment `m`: a picture `ROOM` bigger round the stage (the flight goes past
@@ -1145,7 +1114,7 @@ pub fn set_phase(phase: &crate::updater::Phase) {
 fn compact_scene(outcome: &Outcome, live: &crate::interact::Live, m: &Moment, scale: f32) -> Div {
     let outcome = outcome.clone();
     let key = format!("compact-{outcome:?}");
-    let sky_ = move |clears: f64, sun_up: f64, drift: f64| sky(clears, sun_up, drift, scale);
+    let sky_ = move |clears: f64, sun_up: f64, drift: f64| sky_patch(SKY.2, SKY.3, clears, sun_up, drift, scale);
     let o1 = outcome.clone();
     let bottom = move |sh: &mut Sheet, at_: Transform| letter_bottom(sh, at_, &o1, scale, false);
     let top = move |sh: &mut Sheet, at_: Transform| letter_top(sh, at_, scale);

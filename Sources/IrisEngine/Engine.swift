@@ -2,7 +2,6 @@ import Foundation
 import IrisCore
 import HuggingFace
 import MLX
-import MLXHuggingFace
 import MLXLLM
 import MLXLMCommon
 import MLXVLM
@@ -10,41 +9,32 @@ import Tokenizers
 import os
 
 /// The models Iris can use. `best`, `fast` and `tiny` are Iris's current trained models,
-/// published on Hugging Face. `lighter` is Iris's earlier trained Gemma 4 E2B, and `e4b`/`e2b`
-/// are Google's untrained Gemma 4; people who already downloaded an earlier model keep it until
-/// they switch, and new Macs are only offered the current three (`offered`).
+/// published on Hugging Face. `lighter` is Iris's earlier trained Gemma 4 E2B; people who already
+/// downloaded it keep it until they switch, and new Macs are only offered the current three (`offered`).
 public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     case best
     case fast
     case tiny
     case lighter
-    case e4b
-    case e2b
 
     public var id: String { rawValue }
 
-    /// Iris's own trained models, asked with the short prompts they learned with.
-    public var isTrained: Bool { self == .best || self == .fast || self == .tiny || self == .lighter }
-
     /// The current models offered to every Mac; earlier ones stay listed only while on disk.
     public var isOffered: Bool { self == .best || self == .fast || self == .tiny }
-
-    /// How the model is asked (`Prompts`): trained models already know the jobs.
-    public var promptStyle: PromptStyle { isTrained ? .trained : .taught }
 
     /// Fix wire protocol: `.hybridEdit` for v0.8.0 Qwen 3.5 `Fast` and `Tiny`; `.plain` for Gemma.
     public var fixProtocol: FixProtocol {
         switch self {
         case .fast: .hybridEdit(.qwen35Fast)
         case .tiny: .hybridEdit(.qwen35Tiny)
-        case .best, .lighter, .e4b, .e2b: .plain
+        case .best, .lighter: .plain
         }
     }
 
     /// Gemma 4 models load through `VLMModelFactory` (for `Gemma4` text-only + MTP drafter hooks);
     /// Qwen 3.5 models load through `LLMModelFactory` (text-only, stripped vision).
     var usesVLMFactory: Bool {
-        self == .best || self == .lighter || self == .e4b || self == .e2b
+        self == .best || self == .lighter
     }
 
     /// The weights, and how to read their chat template. Every shipped model and drafter is
@@ -59,24 +49,17 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
                                        revision: "e3e0106d2a79f1725643f2fb5e968e74951f8d76", extraEOSTokens: ["<|im_end|>"])
         case .lighter: ModelConfiguration(id: "ImAXISOG/iris-gemma-4-e2b-it-mlx",
                                           revision: "b0a6390530ea4580ef7607967d1134e1b2ada58e", extraEOSTokens: ["<turn|>"])
-        case .e4b: ModelConfiguration(id: "mlx-community/gemma-4-e4b-it-4bit",
-                                      revision: "475b9088d29754a3379866cf5aeb6b41acd313c2", extraEOSTokens: ["<turn|>"])
-        // Google's quantization-aware build: in our side-by-side tests it beat the plain
-        // 4-bit E2B on Fix (76% vs 72% acceptable) and tones (76% vs 68% sendable).
-        case .e2b: ModelConfiguration(id: "mlx-community/gemma-4-E2B-it-qat-4bit",
-                                      revision: "42f62737af7a9fd8c1d55d79666c1a217be4e2e2", extraEOSTokens: ["<turn|>"])
         }
     }
 
-    /// Google's MTP drafter trained for Gemma 4 weights (see `Engine.drafter`). Trained Gemma 4
-    /// models share the drafter of the Gemma they were trained from; Qwen 3.5 models decode
-    /// fast natively without a separate drafter.
+    /// Google's MTP drafter trained for Gemma 4 weights (see `Engine.drafter`). Qwen 3.5 models
+    /// decode fast natively without a separate drafter.
     var drafter: ModelConfiguration? {
         switch self {
-        case .best, .e4b: ModelConfiguration(id: "mlx-community/gemma-4-E4B-it-assistant-bf16",
-                                             revision: "844e008e06ef5562bdb89428d851d0634d119dcd")
-        case .lighter, .e2b: ModelConfiguration(id: "mlx-community/gemma-4-E2B-it-qat-assistant-bf16",
-                                                revision: "52e23b80eba4a664562ccd71ddc47984aee294fe")
+        case .best: ModelConfiguration(id: "mlx-community/gemma-4-E4B-it-assistant-bf16",
+                                       revision: "844e008e06ef5562bdb89428d851d0634d119dcd")
+        case .lighter: ModelConfiguration(id: "mlx-community/gemma-4-E2B-it-qat-assistant-bf16",
+                                          revision: "52e23b80eba4a664562ccd71ddc47984aee294fe")
         case .fast, .tiny: nil
         }
     }
@@ -89,8 +72,6 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
         case .fast: 1_080_000_000
         case .tiny: 444_000_000
         case .lighter: 3_770_000_000
-        case .e4b: 5_180_000_000
-        case .e2b: 4_360_000_000
         }
     }
     private static let drafterBytes: Int64 = 200_000_000
@@ -129,16 +110,13 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     public static var offered: [ModelChoice] { offered(onDisk: \.isDownloaded) }
 
     /// The model to use when none was ever chosen. Someone who set Iris up before keeps the
-    /// earlier model already on disk until they choose another; everyone else starts on the one
-    /// that suits this Mac.
+    /// earlier trained model already on disk until they choose another; everyone else starts on
+    /// the one that suits this Mac.
     public static func starting(setUpBefore: Bool, onDisk: (ModelChoice) -> Bool, memoryGB: Int) -> ModelChoice {
         let rec = recommended(memoryGB: memoryGB)
         if setUpBefore {
             if onDisk(rec) { return rec }
             if onDisk(.lighter) { return .lighter }
-            let earlier: ModelChoice = memoryGB >= 24 ? .e4b : .e2b
-            if onDisk(earlier) { return earlier }
-            if let other = [ModelChoice.e4b, .e2b].first(where: onDisk) { return other }
         }
         return rec
     }
@@ -146,16 +124,13 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     /// Where the Hugging Face client keeps these weights.
     public var cacheDirectory: URL { Self.cacheDirectory(for: configuration.name) }
 
-    /// Every folder deleting this model frees: the model, and its drafter unless another
-    /// model on this Mac still needs it (an earlier model and Iris's own share one).
-    public func cacheDirectories(keepingFor onDisk: (ModelChoice) -> Bool) -> [URL] {
+    /// Every folder deleting this model frees: the model, and its drafter if it has one.
+    public var cacheDirectories: [URL] {
         guard let drafter else { return [cacheDirectory] }
-        let drafterShared = Self.allCases.contains { $0 != self && $0.drafter?.name == drafter.name && onDisk($0) }
-        return drafterShared ? [cacheDirectory] : [cacheDirectory, Self.cacheDirectory(for: drafter.name)]
+        return [cacheDirectory, Self.cacheDirectory(for: drafter.name)]
     }
-    public var cacheDirectories: [URL] { cacheDirectories(keepingFor: \.isDownloaded) }
 
-    private static func cacheDirectory(for repoID: String) -> URL {
+    static func cacheDirectory(for repoID: String) -> URL {
         HubCache.default.cacheDirectory.appendingPathComponent("models--" + repoID.replacingOccurrences(of: "/", with: "--"))
     }
 
@@ -172,16 +147,15 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     /// Where Iris's Gemma 4 trained models keep their weights once downloaded: the pinned
     /// commit's `model.safetensors`. Loaded text-only from it (`Gemma4TextOnly`): the per-layer
     /// word table is read from this file row by row and the picture encoder left out, about 1.6
-    /// to 1.9 GB less memory with the same answers. Nil for Qwen 3.5 and Google's earlier models.
+    /// to 1.9 GB less memory with the same answers. Nil for Qwen 3.5.
     var wordTableFile: URL? {
         guard (self == .best || self == .lighter), case .id(_, let revision) = configuration.id else { return nil }
         return cacheDirectory.appendingPathComponent("snapshots/\(revision)/model.safetensors")
     }
 
-    /// MLX's buffer cache while this model is loaded. Iris's own models were measured with
-    /// 128 MB: the same answers, 0.2 to 0.4 GB less memory. Google's keep the 512 MB they
-    /// always had.
-    var cacheLimitBytes: Int { (isTrained ? 128 : 512) * 1024 * 1024 }
+    /// MLX's buffer cache while this model is loaded: 128 MB gives the same answers with
+    /// 0.2 to 0.4 GB less memory.
+    var cacheLimitBytes: Int { 128 * 1024 * 1024 }
 }
 
 public enum EngineState: Equatable, Sendable {
@@ -247,6 +221,10 @@ public struct GenerationStats: Sendable, Equatable {
     /// Prompt tokens served from the prefix cache instead of being prefilled again.
     public var reusedTokens = 0
     public var generatedTokens = 0
+    public var usedDrafter = false
+    public var proposedDraftTokens = 0
+    public var acceptedDraftTokens = 0
+    public var passthroughReason: String?
     public var prefillMs = 0
     public var firstTokenMs = 0
     public var totalMs = 0
@@ -277,7 +255,7 @@ public actor Engine: TextGenerator {
     /// load is ignored), or a loaded model. One value, so a model can't be both.
     private enum Residency {
         case empty
-        case loading(ModelChoice, Task<ModelContainer, Error>, id: UUID)
+        case loading(ModelChoice, Task<ModelContainer, Error>, id: UUID, allowsDownload: Bool)
         case loaded(ModelChoice, ModelContainer, id: UUID)
     }
     private var residency = Residency.empty
@@ -287,16 +265,30 @@ public actor Engine: TextGenerator {
         return false
     }
 
+    /// Whether the loaded model is the one stamped `id`.
+    private func isLoaded(id: UUID) -> Bool {
+        if case .loaded(_, _, let current) = residency { return current == id }
+        return false
+    }
+
     /// Whether the load stamped `id` is still the one under way.
     private func isCurrentLoad(_ id: UUID) -> Bool {
-        if case .loading(_, _, let current) = residency { return current == id }
+        if case .loading(_, _, let current, _) = residency { return current == id }
         return false
+    }
+
+    /// The model currently downloading, if any (never reported as complete on disk until finished).
+    public var isDownloadingChoice: ModelChoice? {
+        guard case .loading(let choice, _, _, let allowsDownload) = residency,
+              allowsDownload, case .downloading = state
+        else { return nil }
+        return choice
     }
 
     /// Transitions `.downloading` -> `.loading` once weights are on disk and shader warmup starts.
     private func markLoadingIfCurrent(_ id: UUID) {
-        if isCurrentLoad(id) {
-            state = .loading
+        if case .loading(let choice, _, let current, _) = residency, current == id {
+            setState(.loading, for: choice)
         }
     }
 
@@ -333,9 +325,16 @@ public actor Engine: TextGenerator {
     private(set) var lastStats: GenerationStats?
 
     // State fan-out
-    private var stateObservers: [UUID: @Sendable (EngineState) -> Void] = [:]
-    public private(set) var state: EngineState = .idle {
-        didSet { for observer in stateObservers.values { observer(state) } }
+    private var stateModelObservers: [UUID: @Sendable (EngineState, ModelChoice?) -> Void] = [:]
+    public private(set) var state: EngineState = .idle
+    /// The model `state` describes (explicitly scoped so a failure, load, or download never
+    /// bleeds onto another model after switching).
+    public private(set) var stateChoice: ModelChoice?
+
+    private func setState(_ newState: EngineState, for choice: ModelChoice?) {
+        state = newState
+        stateChoice = choice
+        for observer in stateModelObservers.values { observer(newState, choice) }
     }
 
     /// Off makes every request prefill its whole prompt. Always on in the app.
@@ -349,6 +348,10 @@ public actor Engine: TextGenerator {
     /// The drafter load under way, stamped with the model load it belongs to.
     var drafterTask: Task<Void, Never>?
     private var drafterLoad: UUID?
+    /// Which load ID completed full speculative + lookup shader warmup, and whether warmup was
+    /// deferred because a user check was already running when the model/drafter finished loading.
+    private var shadersWarmedLoad: UUID?
+    private var needsShaderWarmup = false
     /// Switch for speculative decoding with the drafter. Off loads Gemma as before.
     var speculativeDecoding = true
 
@@ -379,10 +382,29 @@ public actor Engine: TextGenerator {
 
     @discardableResult
     public func observe(_ observer: @escaping @Sendable (EngineState) -> Void) -> UUID {
+        observeWithModel { state, _ in observer(state) }
+    }
+
+    @discardableResult
+    public func observeWithModel(_ observer: @escaping @Sendable (EngineState, ModelChoice?) -> Void) -> UUID {
         let id = UUID()
-        stateObservers[id] = observer
-        observer(state)
+        stateModelObservers[id] = observer
+        observer(state, stateChoice)
         return id
+    }
+
+    /// Clears a lingering failure that belonged to `choice` (e.g. after deleting it from disk).
+    public func clearFailure(for choice: ModelChoice) {
+        if case .failed = state, stateChoice == nil || stateChoice == choice {
+            setState(.idle, for: nil)
+        }
+    }
+
+    /// Records a `.notDownloaded` failure through `Engine.state` itself when an explicit `load`
+    /// request finds `choice` missing on disk, keeping observers and `Engine.state` in sync.
+    public func reportNotDownloaded(for choice: ModelChoice) {
+        guard case .empty = residency, preferredChoice == choice else { return }
+        setState(.failed(.notDownloaded), for: choice)
     }
 
     public func setIdleUnload(minutes: Int) {
@@ -403,13 +425,101 @@ public actor Engine: TextGenerator {
     public func setPreferred(_ choice: ModelChoice) {
         guard choice != preferredChoice else { return }
         preferredChoice = choice
-        // Another model chosen (Settings, setup): let go of the one in memory or on its way, as
-        // llama.cpp's engine does, so it isn't kept, and shown ready, until the next check.
+        // Another model chosen (Settings, setup): let go of the one in memory or on its way,
+        // and clear any failure that belonged to the previous model so it never sticks across
+        // switches.
         switch residency {
-        case .empty: break
+        case .empty:
+            if case .failed = state {
+                setState(.idle, for: nil)
+            }
         case .loaded(let loaded, _, _) where loaded == choice: break
-        case .loading(let loading, _, _) where loading == choice: break
+        case .loading(let loading, _, _, _) where loading == choice: break
         default: unload()
+        }
+    }
+
+    /// Bridges `HuggingFace.HubClient` to `MLXLMCommon.Downloader` while honoring `localFilesOnly`
+    /// so checks and prewarms (`allowDownload == false`) never reach out to the network.
+    private struct HubDownloader: MLXLMCommon.Downloader {
+        let upstream: HubClient
+        let localFilesOnly: Bool
+
+        func download(
+            id: String,
+            revision: String?,
+            matching patterns: [String],
+            useLatest: Bool,
+            progressHandler: @Sendable @escaping (Progress) -> Void
+        ) async throws -> URL {
+            guard let repoID = Repo.ID(rawValue: id) else {
+                throw ModelFactoryError.invalidConfiguration("Invalid repository ID: \(id)")
+            }
+            return try await upstream.downloadSnapshot(
+                of: repoID,
+                revision: revision ?? "main",
+                matching: patterns,
+                localFilesOnly: localFilesOnly,
+                progressHandler: { @MainActor progress in
+                    progressHandler(progress)
+                }
+            )
+        }
+    }
+
+    /// Bridges `Tokenizers.Tokenizer` to `MLXLMCommon.Tokenizer` directly, avoiding the
+    /// `MLXHuggingFace` macro package (which otherwise pulls in `MLXFoundationModels`,
+    /// `MLXCXGrammar`, and `swift-syntax` macro plugins).
+    private struct TokenizerBridge: MLXLMCommon.Tokenizer {
+        private let upstream: any Tokenizers.Tokenizer
+
+        init(_ upstream: any Tokenizers.Tokenizer) {
+            self.upstream = upstream
+        }
+
+        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+            upstream.encode(text: text, addSpecialTokens: addSpecialTokens)
+        }
+
+        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+            upstream.decode(tokens: tokenIds, skipSpecialTokens: skipSpecialTokens)
+        }
+
+        func convertTokenToId(_ token: String) -> Int? {
+            upstream.convertTokenToId(token)
+        }
+
+        func convertIdToToken(_ id: Int) -> String? {
+            upstream.convertIdToToken(id)
+        }
+
+        var bosToken: String? { upstream.bosToken }
+        var eosToken: String? { upstream.eosToken }
+        var unknownToken: String? { upstream.unknownToken }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]],
+            tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?
+        ) throws -> [Int] {
+            do {
+                return try upstream.applyChatTemplate(
+                    messages: messages, tools: tools, additionalContext: additionalContext)
+            } catch Tokenizers.TokenizerError.missingChatTemplate {
+                throw MLXLMCommon.TokenizerError.missingChatTemplate
+            }
+        }
+    }
+
+    /// Fast and Tiny name a tokenizer class swift-transformers doesn't list (`Qwen3_5Tokenizer`), and
+    /// its strict loader refuses the whole model for it. It's the byte-level BPE of the listed
+    /// `Qwen2Tokenizer`, which is what a loader that isn't strict uses.
+    struct LanguageModelTokenizerLoader: MLXLMCommon.TokenizerLoader {
+        var strict: Bool = false
+
+        func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
+            let upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: directory, strict: strict)
+            return TokenizerBridge(upstream)
         }
     }
 
@@ -423,28 +533,42 @@ public actor Engine: TextGenerator {
     public func load(_ choice: ModelChoice, allowDownload: Bool = false) async throws -> ModelContainer {
         switch residency {
         case .loaded(let loaded, let container, _) where loaded == choice: return container
-        case .loading(let loading, _, let id) where loading == choice: return try await join(load: id)
+        case .loading(let loading, _, let id, let loadAllowsDownload) where loading == choice:
+            // Refused only while files are still coming down: once they're on disk (weights being
+            // read, shaders warming up) a check waits for this load like any other.
+            if !allowDownload, loadAllowsDownload, case .downloading = state { throw EngineError.notDownloaded }
+            return try await join(load: id)
         default: break
         }
 
-        if configurationOverride == nil, !allowDownload, !choice.isDownloaded { throw EngineError.notDownloaded }
+        let alreadyOnDisk = configurationOverride != nil || choice.isDownloaded
+        if !allowDownload, !alreadyOnDisk { throw EngineError.notDownloaded }
         if configurationOverride == nil {
             do { try checkDiskSpace(for: choice) } catch {
-                state = .failed(ModelFailure(error))
+                setState(.failed(ModelFailure(error)), for: choice)
                 throw error
             }
         }
-        unload()
+        resetResidency(notify: false)
         // Keep MLX's buffer cache modest; the weights themselves are not affected.
         // Set here, not in init, so creating the engine never touches the GPU.
         MLX.Memory.cacheLimit = lightMode ? 64 * 1024 * 1024 : choice.cacheLimitBytes
 
         let id = UUID()
-        state = configurationOverride != nil || choice.isDownloaded ? .loading : .downloading(0)
+        let loadAllowsDownload = !alreadyOnDisk && allowDownload
+        setState(alreadyOnDisk ? .loading : .downloading(0), for: choice)
+        let downloader = HubDownloader(upstream: HubClient(), localFilesOnly: !loadAllowsDownload && configurationOverride == nil)
         let configuration = configurationOverride ?? choice.configuration
         // The drafter only works with Gemma loaded through MLXVLM, whose Gemma 4 hands the
         // drafter its hidden state and K/V; other models load as plain language models.
         let drafterConfiguration = speculativeDecoding ? Self.drafterConfiguration(for: configuration.name) : nil
+        let drafterCachedOnDisk: Bool = {
+            guard let cfg = drafterConfiguration, case .id(_, let rev) = cfg.id else { return false }
+            return ModelFiles.complete(in: ModelChoice.cacheDirectory(for: cfg.name), revision: rev)
+        }()
+        if drafterConfiguration != nil {
+            drafterLoad = id
+        }
         let useVLM = configurationOverride == nil ? choice.usesVLMFactory : (drafterConfiguration != nil)
         let wordTableFile = configurationOverride == nil ? choice.wordTableFile : nil
         // Optional so it can be let go of: a finished task keeps its container alive.
@@ -453,29 +577,72 @@ public actor Engine: TextGenerator {
                 let fraction = progress.fractionCompleted
                 Task { await self.reportDownload(fraction, load: id) }
             }
+            // When the MTP drafter is already cached on disk (~190 MB bf16), load it concurrently
+            // with the main weights so `.ready` already includes it and the first check gets full
+            // speculative speed without losing a post-ready race. First-time network downloads
+            // still happen in the background after `.ready` so offline/first use never stalls.
+            let concurrentDrafterTask: Task<Void, Never>? = (drafterConfiguration != nil && drafterCachedOnDisk)
+                ? Task {
+                    await Gemma4AssistantRegistration.register()
+                    do {
+                        var context: MTPDrafterContext? = try await MTPDrafterModelFactory.shared.load(
+                            from: HubDownloader(upstream: HubClient(), localFilesOnly: true),
+                            using: LanguageModelTokenizerLoader(strict: true),
+                            configuration: drafterConfiguration!)
+                        if let loaded = context {
+                            let attached = self.attachPreloadedDrafter(loaded.model, load: id)
+                            if !attached {
+                                context = nil
+                                MLX.Memory.clearCache()
+                            } else {
+                                Self.log.notice("drafter ready (concurrent): \(drafterConfiguration!.name, privacy: .public)")
+                            }
+                        }
+                    } catch {
+                        MLX.Memory.clearCache()
+                        Self.log.error("concurrent drafter load failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+                : nil
+
             let container: ModelContainer
-            if useVLM {
-                // Scoped to this load task so overlapping loads can't clobber each other.
-                container = try await Gemma4TextOnly.withWordTableFile(wordTableFile) {
-                    try await VLMModelFactory.shared.loadContainer(
-                        from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
+            do {
+                if useVLM {
+                    // Scoped to this load task so overlapping loads can't clobber each other.
+                    container = try await Gemma4TextOnly.withWordTableFile(wordTableFile) {
+                        try await VLMModelFactory.shared.loadContainer(
+                            from: downloader, using: LanguageModelTokenizerLoader(strict: true),
+                            configuration: configuration, progressHandler: progressHandler)
+                    }
+                    // Prepare fused Gemma 4 projections immediately instead of lazily on first forward.
+                    await container.perform { context in
+                        (context.model as? Gemma4)?.prepareFusedProjections()
+                    }
+                } else {
+                    // Text-only language models (Qwen 3.5, etc.): load explicitly through LLMModelFactory
+                    // so VLMModelFactory never claims `model_type: "qwen3_5"` looking for stripped vision weights.
+                    container = try await LLMModelFactory.shared.loadContainer(
+                        from: downloader, using: LanguageModelTokenizerLoader(),
                         configuration: configuration, progressHandler: progressHandler)
                 }
-            } else {
-                // Text-only language models (Qwen 3.5, etc.): load explicitly through LLMModelFactory
-                // so VLMModelFactory never claims `model_type: "qwen3_5"` looking for stripped vision weights.
-                container = try await LLMModelFactory.shared.loadContainer(
-                    from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-                    configuration: configuration, progressHandler: progressHandler)
+            } catch {
+                concurrentDrafterTask?.cancel()
+                throw error
+            }
+            if let concurrentDrafterTask {
+                await withTaskCancellationHandler {
+                    await concurrentDrafterTask.value
+                } onCancel: {
+                    concurrentDrafterTask.cancel()
+                }
             }
             // Reclaim superseded snapshot folders and orphaned blobs after an upgrade completes.
             if self.configurationOverride == nil, let rev = choice.pinnedRevision {
                 ModelFiles.pruneSupersededSnapshots(in: choice.cacheDirectory, keeping: rev)
             }
-            // For non-drafter models (Qwen Fast/Tiny), compile Metal decode & PLD verify shaders
-            // while still in `.loading` ("Waking up") so `.ready` is honest and concurrent
-            // `ensureReady()`/`join()` callers wait here instead of timing out behind the GPU gate.
-            if drafterConfiguration == nil {
+            // Compile Metal decode, speculative, and L=32 lookup verify kernels while still in
+            // `.loading` ("Waking up") whenever no live check is waiting on this cold load.
+            if drafterConfiguration == nil || drafterCachedOnDisk {
                 self.markLoadingIfCurrent(id)
                 if self.shouldWarmDuringLoad(id) {
                     let warmTask = Task {
@@ -493,7 +660,7 @@ public actor Engine: TextGenerator {
             }
             return container
         }
-        residency = .loading(choice, task!, id: id)
+        residency = .loading(choice, task!, id: id, allowsDownload: loadAllowsDownload)
         do {
             var loaded: ModelContainer? = try await task!.value
             task = nil
@@ -502,29 +669,50 @@ public actor Engine: TextGenerator {
                 throw CancellationError()
             }
             residency = .loaded(choice, container, id: id)
-            state = .ready(choice)
+            setState(.ready(choice), for: choice)
             lastActivity = Date()
             scheduleIdleUnload()
-            if let drafterConfiguration {
+            if let drafterConfiguration, self.drafter == nil {
                 loadDrafter(drafterConfiguration, load: id)
             }
-            Self.log.info("loaded \(choice.rawValue, privacy: .public)")
+            if shadersWarmedLoad != id {
+                needsShaderWarmup = true
+                scheduleDeferredWarmupIfNeeded()
+            }
+            Self.log.notice("loaded \(choice.rawValue, privacy: .public) drafter=\(self.drafter != nil) warmed=\(self.shadersWarmedLoad == id)")
             return container
         } catch {
             task = nil
+            // If a local-only load failed because model files disappeared or are incomplete,
+            // surface `.notDownloaded` rather than a generic failure. Not for a load that was let go
+            // of (its model deleted meanwhile): that isn't trouble to show anyone.
+            let resolvedError: Error = (isCurrentLoad(id) && !loadAllowsDownload && configurationOverride == nil && !(error is CancellationError) && !choice.isDownloaded)
+                ? EngineError.notDownloaded
+                : error
             if isCurrentLoad(id) {
                 residency = .empty
-                if error is CancellationError {
-                    state = .idle
+                if drafterLoad == id {
+                    drafterTask?.cancel()
+                    drafterTask = nil
+                    drafterLoad = nil
+                    drafter = nil
+                }
+                if resolvedError is CancellationError {
+                    setState(.idle, for: nil)
                 } else {
                     Self.log.error("load failed: \(error.localizedDescription, privacy: .public)")
-                    state = .failed(ModelFailure(error))
+                    setState(.failed(ModelFailure(resolvedError)), for: choice)
                 }
+            } else if drafterLoad == id {
+                drafterTask?.cancel()
+                drafterTask = nil
+                drafterLoad = nil
+                drafter = nil
             }
             // This load failed, or was unloaded or switched for another while in flight: its
             // tensors have unwound now, so give their buffers back (whatever is loading next).
             MLX.Memory.clearCache()
-            throw error
+            throw resolvedError
         }
     }
 
@@ -533,7 +721,7 @@ public actor Engine: TextGenerator {
     /// handed out: the caller hears it was cancelled, as the load's own caller does.
     private func join(load id: UUID) async throws -> ModelContainer {
         var task: Task<ModelContainer, Error>?
-        if case .loading(_, let running, let current) = residency, current == id { task = running }
+        if case .loading(_, let running, let current, _) = residency, current == id { task = running }
         guard task != nil else { throw CancellationError() }
         var container: ModelContainer?
         do {
@@ -551,6 +739,27 @@ public actor Engine: TextGenerator {
         return container
     }
 
+    /// Attaches a concurrently preloaded drafter if load `id` is still current or resident.
+    private func attachPreloadedDrafter(_ model: any MTPDrafterModel, load id: UUID) -> Bool {
+        guard !Task.isCancelled, isCurrentLoad(id) || isLoaded(id: id) else { return false }
+        drafter = model
+        drafterLoad = id
+        return true
+    }
+
+    /// Schedules deferred shader warmup once no user generation is active and the drafter (if any) is in.
+    private func scheduleDeferredWarmupIfNeeded() {
+        guard needsShaderWarmup, activeGenerations == 0,
+            case .loaded(let choice, _, let loadedID) = residency,
+            shadersWarmedLoad != loadedID
+        else { return }
+        if choice.drafter != nil && speculativeDecoding && drafter == nil {
+            return
+        }
+        needsShaderWarmup = false
+        Task { await self.warmUpShaders(load: loadedID) }
+    }
+
     /// Fetches (first time) and loads the drafter after Gemma is ready, so it never delays
     /// the first request; requests use it from the moment it's in.
     private func loadDrafter(_ configuration: ModelConfiguration, load id: UUID) {
@@ -559,15 +768,21 @@ public actor Engine: TextGenerator {
             await Gemma4AssistantRegistration.register()
             do {
                 var context: MTPDrafterContext? = try await MTPDrafterModelFactory.shared.load(
-                    from: #hubDownloader(), using: #huggingFaceTokenizerLoader(), configuration: configuration)
-                guard drafterLoad == id, let loaded = context else {
+                    from: HubDownloader(upstream: HubClient(), localFilesOnly: false),
+                    using: LanguageModelTokenizerLoader(strict: true),
+                    configuration: configuration)
+                guard !Task.isCancelled, drafterLoad == id, isLoaded(id: id), let loaded = context else {
                     context = nil
                     MLX.Memory.clearCache()
                     return
                 }
                 drafter = loaded.model
-                Self.log.info("drafter ready: \(configuration.name, privacy: .public)")
-                await self.warmUpShaders(load: id)
+                Self.log.notice("drafter ready: \(configuration.name, privacy: .public)")
+                if activeGenerations == 0 {
+                    await self.warmUpShaders(load: id)
+                } else {
+                    needsShaderWarmup = true
+                }
             } catch {
                 MLX.Memory.clearCache()
                 Self.log.error("drafter unavailable, decoding normally: \(error.localizedDescription, privacy: .public)")
@@ -575,60 +790,68 @@ public actor Engine: TextGenerator {
         }
     }
 
-    /// Compiles Metal shaders for a non-drafter model while `load()` is still in `.loading`.
+    /// Compiles Metal shaders while `load()` is still in `.loading`.
     private func warmUpLoadedContainer(
         _ initialContainer: ModelContainer, choice: ModelChoice, load id: UUID
     ) async {
-        var container: ModelContainer? = initialContainer
-        await gate.acquire()
-        defer {
-            gate.release()
-            let stale = !isCurrentLoad(id) && !isResident(container)
-            container = nil
-            if stale { MLX.Memory.clearCache() }
-        }
-        guard isCurrentLoad(id), activeGenerations == 0, !Task.isCancelled else { return }
-        let warmed = await Self.runShaderWarmup(
-            container: container!, choice: choice, drafter: nil, blockSize: Self.mtpBlockSize)
-        if warmed {
-            Self.log.info("shaders warmed for \(choice.rawValue, privacy: .public)")
-        }
+        await performShaderWarmup(initialContainer, choice: choice, load: id, duringLoad: true)
     }
 
-    /// Compiles Metal shaders, prepares fused projections, and primes the drafter path in the
-    /// background after Gemma's drafter finishes loading.
+    /// Compiles Metal shaders, prepares fused projections, and primes speculative + L=32 lookup
+    /// paths in the background (after drafter load or once a blocking cold first check completes).
     private func warmUpShaders(load id: UUID) async {
-        // Bindings from `residency` are scoped in `do` blocks, as in `run` and `prewarm`, so the
-        // only reference this holds is `container`, let go of before the cache is cleared.
+        // Bindings from `residency` are scoped in `do` blocks so the only reference held is `container`.
         let choice: ModelChoice
-        var container: ModelContainer?
+        let container: ModelContainer
         do {
-            guard drafterLoad == id, activeGenerations == 0,
-                case .loaded(let loadedChoice, let initialContainer, let loadedID) = residency, loadedID == id
-            else { return }
+            guard activeGenerations == 0,
+                case .loaded(let loadedChoice, let initialContainer, let loadedID) = residency, loadedID == id,
+                shadersWarmedLoad != id
+            else {
+                if case .loaded(_, _, let loadedID) = residency, loadedID == id, shadersWarmedLoad != id {
+                    needsShaderWarmup = true
+                }
+                return
+            }
             choice = loadedChoice
             container = initialContainer
         }
-        nonisolated(unsafe) var drafter = self.drafter
-        let blockSize = Self.mtpBlockSize
-        await gate.acquire()
+        await performShaderWarmup(container, choice: choice, load: id, duringLoad: false)
+    }
+
+    private func performShaderWarmup(
+        _ initialContainer: ModelContainer, choice: ModelChoice, load id: UUID, duringLoad: Bool
+    ) async {
+        var container: ModelContainer? = initialContainer
+        nonisolated(unsafe) var activeDrafter = drafterLoad == id ? self.drafter : nil
         defer {
-            gate.release()
-            drafter = nil
-            let stale = !isResident(container)
+            activeDrafter = nil
+            let stale = duringLoad ? (!isCurrentLoad(id) && !isResident(container)) : !isResident(container)
             container = nil
             if stale { MLX.Memory.clearCache() }
         }
-        do {
-            guard drafterLoad == id, activeGenerations == 0,
+        guard await gate.acquire() else { return }
+        defer { gate.release() }
+        if duringLoad {
+            guard isCurrentLoad(id), activeGenerations == 0, !Task.isCancelled else { return }
+        } else {
+            guard activeGenerations == 0,
                 case .loaded(_, let liveContainer, let liveID) = residency,
                 liveID == id, liveContainer === container
-            else { return }
+            else {
+                if case .loaded(_, _, let liveID) = residency, liveID == id, shadersWarmedLoad != id {
+                    needsShaderWarmup = true
+                }
+                return
+            }
         }
         let warmed = await Self.runShaderWarmup(
-            container: container!, choice: choice, drafter: drafter, blockSize: blockSize)
+            container: container!, choice: choice, drafter: activeDrafter, blockSize: Self.mtpBlockSize)
         if warmed {
-            Self.log.info("shaders warmed for \(choice.rawValue, privacy: .public)")
+            shadersWarmedLoad = id
+            needsShaderWarmup = false
+            let phase = duringLoad ? "during load " : ""
+            Self.log.notice("shaders warmed \(phase, privacy: .public)for \(choice.rawValue, privacy: .public) drafter=\(activeDrafter != nil)")
         }
     }
 
@@ -637,56 +860,84 @@ public actor Engine: TextGenerator {
         drafter: (any MTPDrafterModel)?, blockSize: Int
     ) async -> Bool {
         nonisolated(unsafe) let activeDrafter = drafter
-        // Tiny prompt compiles every decode & verify Metal kernel without paying a 200-token prefill.
+        // Tiny prompt compiles every decode & verify Metal kernel without paying a long prefill.
         let turns: [PromptTurn] = activeDrafter != nil
-            ? Prompts.fixTurns(for: "ok", style: choice.promptStyle)
+            ? Prompts.fixTurns(for: "hello world")
             : [PromptTurn(.user, "ok")]
         do {
             return try await container.perform { context in
                 (context.model as? Gemma4)?.prepareFusedProjections()
                 let prepared = try await context.processor.prepare(
                     input: Self.input(Self.messages(turns)))
-                let params = GenerateParameters(maxTokens: 2, temperature: 0)
+                // Give MTP at least `blockSize + 2` tokens so `maxRemainingDraft >= blockSize - 1`
+                // and `draftBlock` + multi-token verify actually execute during warmup.
+                let pass1Max = activeDrafter != nil ? blockSize + 2 : 2
+                let params = GenerateParameters(maxTokens: pass1Max, temperature: 0)
                 let (tokens, workerTask) = try activeDrafter.map {
                     try generateTokenBatchesTask(
                         input: prepared, parameters: params, context: context,
                         mtpDrafter: $0, blockSize: blockSize)
                 } ?? generateTokenBatchesTask(input: prepared, parameters: params, context: context)
                 var firstToken: Int?
+                var pass1Emitted = 0
                 for await generation in tokens {
                     if Task.isCancelled { break }
-                    if firstToken == nil, case .tokens(let batch) = generation {
-                        firstToken = batch.first
+                    if case .tokens(let batch) = generation {
+                        if firstToken == nil { firstToken = batch.first }
+                        pass1Emitted += batch.count
+                        // One prefill token + one speculative round is enough to compile both kernels.
+                        if activeDrafter != nil, pass1Emitted >= 2 { break }
                     }
                 }
                 workerTask.cancel()
                 await workerTask.value
-                // Also warm the exact S=32 chunked-WY verify + recurrent GDN replay rewind
-                // kernels for hybrid models so the very first Fix check runs fully compiled.
-                if !Task.isCancelled, activeDrafter == nil, let firstToken,
-                    (context.model as? any SpeculativeCacheRewindModel)?
-                        .supportsSpeculativeReplayStash == true
-                {
+                // Also warm the L=32 verify kernel for both Gemma MTP+PLD and Qwen GDN+PLD so the
+                // very first Fix check runs fully compiled with no first-hit NAX shader stall.
+                if !Task.isCancelled, let firstToken {
                     let mismatch = firstToken == 0 ? 1 : 0
                     let lookup = [firstToken] + Array(repeating: mismatch, count: Self.promptLookupMaxDraft)
-                    let (pldTokens, pldWorker) = try generateTokenBatchesTask(
-                        input: prepared,
-                        parameters: GenerateParameters(
-                            maxTokens: Self.promptLookupMaxDraft + 3, temperature: 0),
-                        context: context,
-                        promptLookupTokens: lookup,
-                        promptLookupMaxDraft: Self.promptLookupMaxDraft)
-                    var emitted = 0
-                    for await generation in pldTokens {
-                        if Task.isCancelled { break }
-                        if case .tokens(let batch) = generation {
-                            emitted += batch.count
-                            // Token 1 is prefill; token 2 triggers one full S=32 verify + rewind.
-                            if emitted >= 2 { break }
+                    if let activeDrafter {
+                        let (pldTokens, pldWorker) = try generateTokenBatchesTask(
+                            input: prepared,
+                            parameters: GenerateParameters(
+                                maxTokens: Self.promptLookupMaxDraft + 3, temperature: 0),
+                            context: context,
+                            mtpDrafter: activeDrafter,
+                            blockSize: blockSize,
+                            promptLookupTokens: lookup,
+                            promptLookupMaxDraft: Self.promptLookupMaxDraft)
+                        var emitted = 0
+                        for await generation in pldTokens {
+                            if Task.isCancelled { break }
+                            if case .tokens(let batch) = generation {
+                                emitted += batch.count
+                                if emitted >= 2 { break }
+                            }
                         }
+                        pldWorker.cancel()
+                        await pldWorker.value
+                    } else if (context.model as? any SpeculativeCacheRewindModel)?
+                        .supportsSpeculativeReplayStash == true
+                    {
+                        let (pldTokens, pldWorker) = try generateTokenBatchesTask(
+                            input: prepared,
+                            parameters: GenerateParameters(
+                                maxTokens: Self.promptLookupMaxDraft + 3, temperature: 0),
+                            context: context,
+                            promptLookupTokens: lookup,
+                            promptLookupMaxDraft: Self.promptLookupMaxDraft)
+                        var emitted = 0
+                        for await generation in pldTokens {
+                            if Task.isCancelled { break }
+                            if case .tokens(let batch) = generation {
+                                emitted += batch.count
+                                // Token 1 is prefill; token 2 triggers one full S=32 verify + rewind.
+                                if emitted >= 2 { break }
+                            }
+                        }
+                        pldWorker.cancel()
+                        await pldWorker.value
                     }
-                    pldWorker.cancel()
-                    await pldWorker.value
                 }
                 return !Task.isCancelled
             }
@@ -753,9 +1004,14 @@ public actor Engine: TextGenerator {
     private static let promptLookupMaxDraft = 31
 
     private func reportDownload(_ fraction: Double, load id: UUID) {
-        guard isCurrentLoad(id) else { return }
+        guard case .loading(let choice, _, let current, let allowsDownload) = residency, current == id else { return }
+        guard allowsDownload else { return }
+        let clamped = fraction.isFinite ? min(max(fraction, 0), 1) : 0
+        // Progress tasks arrive asynchronously; never regress backwards or flip `.loading` back to `.downloading`.
+        if case .loading = state { return }
+        if case .downloading(let previous) = state, clamped < previous { return }
         // The last stretch is reading weights into memory, shown as "loading".
-        state = fraction >= 0.999 ? .loading : .downloading(fraction)
+        setState(clamped >= 0.999 ? .loading : .downloading(clamped), for: choice)
     }
 
     private func checkDiskSpace(for choice: ModelChoice) throws {
@@ -770,22 +1026,28 @@ public actor Engine: TextGenerator {
         }
     }
 
-    /// Frees the model. Waits for nothing: callers that need it simply load again.
-    public func unload() {
+    private func resetResidency(notify: Bool) {
         unloads.bump()
         idleTask?.cancel()
         idleTask = nil
         // A load still in flight is cancelled, and no longer current when it returns.
-        if case .loading(_, let task, _) = residency { task.cancel() }
-        let hadModel = isLoaded
+        if case .loading(_, let task, _, _) = residency { task.cancel() }
+        let hadModel = isLoaded || drafter != nil
         residency = .empty
         drafterTask?.cancel()
         drafterTask = nil
         drafterLoad = nil
         drafter = nil
+        shadersWarmedLoad = nil
+        needsShaderWarmup = false
         prefixes.clear()
         if hadModel { MLX.Memory.clearCache() }
-        state = .idle
+        if notify { setState(.idle, for: nil) }
+    }
+
+    /// Frees the model. Waits for nothing: callers that need it simply load again.
+    public func unload() {
+        resetResidency(notify: true)
     }
 
     /// Makes sure the preferred model is loaded; one that isn't on disk throws `notDownloaded`.
@@ -812,7 +1074,7 @@ public actor Engine: TextGenerator {
                 if stale { MLX.Memory.clearCache() }
             }
             guard activeGenerations == 0 else { return }
-            await gate.acquire()
+            guard await gate.acquire() else { return }
             defer { gate.release() }
             let scopedKey: String
             do {
@@ -832,27 +1094,6 @@ public actor Engine: TextGenerator {
     }
 
     // MARK: Generate
-
-    public nonisolated func stream(
-        _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?
-    ) -> AsyncThrowingStream<String, Error> {
-        let events = stream(turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey, logitBiases: [], sectionTokenId: nil)
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    for try await event in events {
-                        if case .text(let piece) = event {
-                            continuation.yield(piece)
-                        }
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
 
     public nonisolated func stream(
         _ turns: [PromptTurn],
@@ -890,15 +1131,15 @@ public actor Engine: TextGenerator {
         defer {
             activeGenerations = max(0, activeGenerations - 1)
             endActivity()
+            if activeGenerations == 0 {
+                scheduleDeferredWarmupIfNeeded()
+            }
         }
 
         var container: ModelContainer? = try await load(preferredChoice)
         nonisolated(unsafe) var activeDrafter: (any MTPDrafterModel)? = nil
         let blockSize = Self.mtpBlockSize
-        // One generation on the GPU at a time; real checks jump ahead of queued background prewarms.
-        await gate.acquire(urgent: true)
         defer {
-            gate.release()
             activeDrafter = nil
             // If `unload()` or a model switch ran while this generation held strong references to
             // the container/drafter, release the Metal buffer cache now that they have dropped.
@@ -906,6 +1147,9 @@ public actor Engine: TextGenerator {
             container = nil
             if stale { MLX.Memory.clearCache() }
         }
+        // One generation on the GPU at a time; real checks jump ahead of queued background prewarms.
+        guard await gate.acquire(urgent: true) else { throw CancellationError() }
+        defer { gate.release() }
         try Task.checkCancellation()
 
         // Re-check residency after the gate wait so a model switch never cross-wires caches or drafters.
@@ -976,6 +1220,7 @@ public actor Engine: TextGenerator {
             let pldMax = isFixMode ? Self.promptLookupMaxDraft : 0
             let (tokens, workerTask): (AsyncStream<TokenBatchGeneration>, Task<Void, Never>)
             if let drafter, parameters.tokenLogitBiases.isEmpty {
+                stats.usedDrafter = true
                 (tokens, workerTask) = try generateTokenBatchesTask(
                     input: input, cache: cache, parameters: parameters, context: context,
                     mtpDrafter: drafter, blockSize: blockSize,
@@ -1007,10 +1252,16 @@ public actor Engine: TextGenerator {
                     if let text = decoder.appendBatch(batch) { onEvent(.text(text)) }
                 case .info(let info):
                     stats.generatedTokens = info.generationTokenCount
+                    stats.proposedDraftTokens = info.proposedDraftTokens ?? 0
+                    stats.acceptedDraftTokens = info.acceptedDraftTokens ?? 0
+                    stats.passthroughReason = info.passthroughReason
                     if info.stopReason == .length {
                         onEvent(.truncated)
                     }
                 }
+            }
+            if !Task.isCancelled, unloads.count == unloadsAtStart, let tail = decoder.flush() {
+                onEvent(.text(tail))
             }
             // Wait for the worker to unwind before releasing the GPU gate.
             workerTask.cancel()
@@ -1023,8 +1274,9 @@ public actor Engine: TextGenerator {
         }()
         try Task.checkCancellation()
         lastStats = stats
-        Self.log.info(
-            "gen prompt=\(stats.promptTokens) reused=\(stats.reusedTokens) first=\(stats.firstTokenMs)ms total=\(stats.totalMs)ms")
+        let passthrough = stats.passthroughReason ?? "none"
+        Self.log.notice(
+            "gen model=\(loadedChoice.rawValue, privacy: .public) prompt=\(stats.promptTokens) reused=\(stats.reusedTokens) gen=\(stats.generatedTokens) drafter=\(stats.usedDrafter) draft=\(stats.acceptedDraftTokens)/\(stats.proposedDraftTokens) first=\(stats.firstTokenMs)ms total=\(stats.totalMs)ms passthrough=\(passthrough, privacy: .public)")
     }
 
     /// Finds or builds the cached prefill for the fixed part of these messages.
@@ -1170,6 +1422,24 @@ struct ScalarStreamDecoder {
         }
         return String(text)
     }
+
+    /// Flushes any remaining unemitted scalars at end-of-stream (e.g. a token ending in U+FFFD
+    /// that was deferred waiting for continuation bytes which never arrived), omitting trailing U+FFFD.
+    mutating func flush() -> String? {
+        guard !tokens.isEmpty else { return nil }
+        let scalars = Array(tokenizer.decode(tokenIds: tokens).unicodeScalars)
+        guard scalars.count > emitted else { return nil }
+        let start = emitted
+        var end = scalars.count
+        while end > start && scalars[end - 1] == "\u{FFFD}" {
+            end -= 1
+        }
+        emitted = scalars.count
+        guard end > start else { return nil }
+        var text = String.UnicodeScalarView()
+        text.append(contentsOf: scalars[start..<end])
+        return String(text)
+    }
 }
 
 /// Prefilled KV caches for the fixed part of each mode's prompt. Read and filled inside
@@ -1239,44 +1509,74 @@ final class PrefixStore: @unchecked Sendable {
     }
 }
 
-/// A one-at-a-time async lock, so two generations never share the GPU.
+/// A one-at-a-time cancellation-aware async lock, so two generations never share the GPU and
+/// cancelled waiters wake immediately instead of blocking until the active generation ends.
 final class AsyncGate: @unchecked Sendable {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
     private let lock = NSLock()
     private var busy = false
-    private var urgentWaiters: [CheckedContinuation<Void, Never>] = []
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var urgentWaiters: [Waiter] = []
+    private var waiters: [Waiter] = []
 
-    func acquire(urgent: Bool = false) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            lock.lock()
-            if busy {
-                if urgent {
-                    urgentWaiters.append(continuation)
-                } else {
-                    waiters.append(continuation)
+    /// Acquires the gate, returning `false` immediately if the task is cancelled while waiting.
+    /// Callers must call `release()` if and only if `acquire` returns `true`.
+    func acquire(urgent: Bool = false) async -> Bool {
+        if Task.isCancelled { return false }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(returning: false)
+                    return
                 }
-                lock.unlock()
-            } else {
-                busy = true
-                lock.unlock()
-                continuation.resume()
+                if busy {
+                    let waiter = Waiter(id: waiterID, continuation: continuation)
+                    if urgent {
+                        urgentWaiters.append(waiter)
+                    } else {
+                        waiters.append(waiter)
+                    }
+                    lock.unlock()
+                } else {
+                    busy = true
+                    lock.unlock()
+                    continuation.resume(returning: true)
+                }
             }
+        } onCancel: {
+            lock.lock()
+            let removed: CheckedContinuation<Bool, Never>?
+            if let idx = urgentWaiters.firstIndex(where: { $0.id == waiterID }) {
+                removed = urgentWaiters.remove(at: idx).continuation
+            } else if let idx = waiters.firstIndex(where: { $0.id == waiterID }) {
+                removed = waiters.remove(at: idx).continuation
+            } else {
+                removed = nil
+            }
+            lock.unlock()
+            removed?.resume(returning: false)
         }
     }
 
     func release() {
         lock.lock()
-        let next: CheckedContinuation<Void, Never>?
+        let next: CheckedContinuation<Bool, Never>?
         if !urgentWaiters.isEmpty {
-            next = urgentWaiters.removeFirst()
+            next = urgentWaiters.removeFirst().continuation
         } else if !waiters.isEmpty {
-            next = waiters.removeFirst()
+            next = waiters.removeFirst().continuation
         } else {
             next = nil
             busy = false
         }
         lock.unlock()
-        next?.resume()
+        next?.resume(returning: true)
     }
 }
 

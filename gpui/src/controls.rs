@@ -1,15 +1,13 @@
-//! Settings' controls as the pages use them: each one draws exactly as its snapshot picture in
-//! `settings_kit` when there's no live window (`interact::get()` is none), and in the live
-//! window works and moves as its Swift counterpart in Components.swift and Overlays.swift does.
+//! Settings' controls as the pages use them: each one draws static when there's no live window
+//! (`interact::get()` is none), and in the live window works and moves as its Swift counterpart.
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, App, Div, Rgba, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, Toggled, Window, div};
+use gpui::{AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, Toggled, div};
 
-use crate::parts::*;
+use crate::parts::{self as kit, *};
 use crate::pen::Pen;
-use crate::riso::{self, Img, Rgb8, col, hue, ink, over};
-use crate::settings_kit::{self as kit, faded, grow, row};
+use crate::riso::{self, Img, Rgb8, col, hue, ink};
 use crate::interact::{self as live, Act, Curve, Interaction, Live, alpha, mix, pressable};
 
 fn name(el: gpui::Stateful<Div>, role: Role, label: &str) -> gpui::Stateful<Div> {
@@ -186,17 +184,6 @@ pub fn wash(seed: i64, w: f32, h: f32, hover: f32, current: bool) -> AnyElement 
     }
 }
 
-/// A row that takes the hover wash under the pointer (`TableRow`, a held note row): `content`
-/// `w`×`h`, the wash `inset` wider each side.
-pub fn hover_row(l: &Live, id: &str, seed: i64, w: f32, inset: f32, h: f32, content: impl IntoElement) -> gpui::Stateful<Div> {
-    let hv = l.hover(id);
-    div().flex_none().relative().w(z(w))
-        .child(at(wash(seed, w + 2.0 * inset, h, hv, false), -inset, 0.0))
-        .child(content)
-        .id(gpui::SharedString::from(format!("row-{id}")))
-        .on_hover(l.hover_handler(id, None))
-}
-
 /// `TableRow`: the snapshot's `kit::table_row`, or live: its own hover wash (`penWash`, seed
 /// `211 + seed × 37`) fading in under the pointer on `DS.easeOut`, at `dim` (a hidden tone's
 /// row is at half).
@@ -220,7 +207,7 @@ fn seed_of(title: &str) -> i64 {
 }
 
 /// `TactileButton(role: .secondary)`, as Settings uses it (`plus`: led by a pen plus).
-pub fn secondary(title: &str, plus: bool, h: f32, enabled: bool, scale: f32, act: Act) -> Option<(AnyElement, f32)> {
+pub fn secondary(title: &str, plus: bool, h: f32, enabled: bool, scale: f32, act: Act) -> (AnyElement, f32) {
     let mut b = Button::secondary(title).enabled(enabled);
     if plus {
         b = b.icon("plus");
@@ -228,25 +215,16 @@ pub fn secondary(title: &str, plus: bool, h: f32, enabled: bool, scale: f32, act
     if h < 30.0 {
         b = b.compact();
     }
-    Some(button(&b, scale, act))
+    button(&b, scale, act)
 }
 
 /// `TactileButton(role: .primary)`, as Settings uses it.
-pub fn primary(title: &str, plus: bool, enabled: bool, scale: f32, act: Act) -> Option<(AnyElement, f32)> {
+pub fn primary(title: &str, plus: bool, enabled: bool, scale: f32, act: Act) -> (AnyElement, f32) {
     let mut b = Button::primary(title).enabled(enabled);
     if plus {
         b = b.icon("plus");
     }
-    Some(button(&b, scale, act))
-}
-
-/// `TactileButton(role: .ghost)`, as Settings uses it.
-pub fn ghost(title: &str, h: f32, label: &str, act: Act) -> Option<(AnyElement, f32)> {
-    let mut b = Button::ghost(title).label(label).id(format!("ghost-{label}"));
-    if h < 30.0 {
-        b = b.compact();
-    }
-    Some(button(&b, 2.0, act))
+    button(&b, scale, act)
 }
 
 /// `ActionMenuButton`: a button that opens Iris's printed `MenuList` of `items()` under it
@@ -342,11 +320,11 @@ pub fn checkbox(on: bool, a: f32, label: &str, scale: f32, act: Option<Act>) -> 
 /// `CrossOutButton` live: the small red brush X and the word in the red pen, its wash fading in
 /// under the pointer (and `on_hover` told, so the page can cross out what would go); squeezed
 /// to 0.97 while held. Always asks first (`act` opens the confirm).
-pub fn cross_out(title: &str, id: &str, scale: f32, on_hover: Rc<dyn Fn(bool, &mut App)>, act: Act) -> Option<AnyElement> {
+pub fn cross_out(title: &str, id: &str, scale: f32, on_hover: Rc<dyn Fn(bool, &mut App)>, act: Act) -> AnyElement {
     let l = live::get().unwrap_or_else(Live::still);
     let w = 6.0 + 15.0 + 7.0 + mono_w(title, 12.5, -0.12) + 6.0;
     let h = 25.0;
-    let x = kit::dry_brush_x(ink::RED, 2, 0.17, 0.0, 15.0, 15.0, scale);
+    let x = crate::toast::dry_brush_x_img(ink::RED, 2, 0.17, 0.0, 15.0, 15.0, scale);
     let ts = title.to_string();
     let seed = title.chars().count() as i64 * 5 + 1;
     let el = live::pressable_hearing(&l, id, w, h, 0.97, Some(act), Some(on_hover), move |hover| {
@@ -356,7 +334,7 @@ pub fn cross_out(title: &str, id: &str, scale: f32, on_hover: Rc<dyn Fn(bool, &m
                 .child(t(ts.clone(), body().tracked(-0.12), hue::RED_TEXT)), 0.0, 0.0))
             .into_any_element()
     });
-    Some(name(el, Role::Button, title).into_any_element())
+    name(el, Role::Button, title).into_any_element()
 }
 
 /// Opens `url` in the browser (`NSWorkspace.open`). Under test (`IRIS_CONTROL`) nothing opens on
@@ -378,7 +356,23 @@ pub fn open_url(url: &str) {
             });
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // Only pass http(s) URLs to ShellExecute/FileProtocolHandler so unexpected schemes can't launch executables.
+        if url.starts_with("https://") || url.starts_with("http://") {
+            use std::os::windows::process::CommandExt;
+            if let Ok(mut child) = std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", url])
+                .creation_flags(0x0800_0000)
+                .spawn()
+            {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = url;
     }
@@ -393,6 +387,7 @@ pub enum Kind {
     Primary,
     Secondary,
     Ghost,
+    #[cfg(feature = "tooling")]
     DestructiveConfirm,
 }
 
@@ -521,6 +516,7 @@ impl Button {
             Kind::Primary => hue::I1,
             Kind::Secondary => if self.enabled { hue::I12 } else { hue::I10 },
             Kind::Ghost => mix(hue::I10, hue::I12, hover),
+            #[cfg(feature = "tooling")]
             Kind::DestructiveConfirm => (255, 255, 255),
         }
     }
@@ -554,21 +550,6 @@ pub fn secondary_stroke(w: f32, h: f32, active: f32, enabled: bool, scale: f32) 
 /// A secondary that can't act: warm grey between the off switch's i3 and i9, so the stroke still
 /// reads under the button's 0.6 fade.
 const SECONDARY_GREY: Rgb8 = (0xD6, 0xCC, 0xC4);
-
-/// The pen glyphs a button can lead with.
-fn button_glyph(name: &str, size: f32) -> Pen {
-    if name == "arrow.down" {
-        let s = size;
-        let mut p = Pen::new();
-        p.m(0.5 * s, 0.04 * s);
-        p.q(0.46 * s, 0.5 * s, 0.52 * s, 0.9 * s);
-        p.m(0.16 * s, 0.58 * s);
-        p.l(0.52 * s, 0.94 * s);
-        p.l(0.86 * s, 0.56 * s);
-        return p;
-    }
-    kit::pen_glyph(name, size)
-}
 
 /// `focusRing`: a pen ring 4 points outside the control, in i10.
 pub fn focus_ring(w: f32, h: f32) -> AnyElement {
@@ -617,10 +598,11 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
             // The one hover in Iris: a pen-drawn grey ink wash.
             face = face.child(at(hand_fill(seed, 0.5, w, h, alpha(col(hue::I3), hover)), 0.0, 0.0));
         }
+        #[cfg(feature = "tooling")]
         Kind::DestructiveConfirm => {
             face = face
                 .child(at(hand_printed(seed, 0.45, w, h, ink::RED, seed, scale), 0.0, 0.0))
-                .child(at(hand_fill(seed, 0.45, w, h, Rgba { a: 0.05 * hover, ..col((0, 0, 0)) }), 0.0, 0.0));
+                .child(at(hand_fill(seed, 0.45, w, h, gpui::Rgba { a: 0.05 * hover, ..col((0, 0, 0)) }), 0.0, 0.0));
         }
     }
     let mut words = row().h(z(h)).pl(z(b.lead())).gap(z(6.0)).items_center();
@@ -628,7 +610,7 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
         words = words.child(ink_dots(text, 4.0));
     } else if let Some(icon) = b.icon {
         let ink_c = if b.kind == Kind::Secondary { if b.enabled { hue::I11 } else { hue::I10 } } else { text };
-        words = words.child(drawn(10.0, 10.0, button_glyph(icon, 10.0), Some(1.5), col(ink_c)));
+        words = words.child(drawn(10.0, 10.0, kit::pen_glyph(icon, 10.0), Some(1.5), col(ink_c)));
     }
     // Tracked mono is set a letter a cell, and GPUI rounds each cell to whole pixels, so a 3%
     // squeeze would leave the words their full size: squeezed, they're set untracked (the
@@ -686,137 +668,6 @@ pub fn button(b: &Button, scale: f32, act: Act) -> (AnyElement, f32) {
     });
     let el = name(el, Role::Button, &label);
     (faded(el, if b.enabled { 1.0 } else { 0.6 }).into_any_element(), w)
-}
-
-// MARK: - Shortcut recorder
-
-/// What a `ShortcutRecorder` shows: its keys (none: off), which shortcut it is (seeds its caps),
-/// whether it's listening, whether ⌫ turns it off, and what's wrong with the keys last pressed
-/// (`pending`: they only drew a warning, and Use anyway would save them).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Recorder {
-    pub keys: Option<crate::store::Trigger>,
-    pub action: i64,
-    pub listening: bool,
-    pub allows_clear: bool,
-    pub problem: Option<crate::tones::Problem>,
-    pub pending: bool,
-}
-
-/// What the recorder does: pressed (start or stop listening), a key while it listens, Use anyway.
-pub struct RecorderActs {
-    pub focus: Option<gpui::FocusHandle>,
-    pub press: Act,
-    pub key: Rc<dyn Fn(&gpui::KeyDownEvent, &mut Window, &mut App)>,
-    pub use_anyway: Act,
-}
-
-/// `ShortcutRecorder`: the keys printed in the pink plate like a Mac's, and under them what a
-/// click does; listening, the keys go back to bare paper waiting for new ones (the last a
-/// "…"), with what to press and the way out as keycaps; a problem shows as a badge with its
-/// words. Squeezed to 0.98 while held. Returns it and its width.
-pub fn recorder(r: &Recorder, scale: f32, acts: Option<RecorderActs>) -> (AnyElement, f32) {
-    use crate::pages::shortcuts::{labeled_keycap, labeled_w};
-    let l = live::get().unwrap_or_else(Live::still);
-    // The caps: (symbol, word, seed, printed).
-    let mut caps: Vec<(Option<&'static str>, &'static str, i64, bool)> = vec![];
-    if r.listening {
-        let mut waiting: Vec<_> = r.keys.map(crate::tones::trigger_caps).unwrap_or_default();
-        waiting.pop();
-        if r.keys.is_none() {
-            // The default's modifiers (⌃ ⌥ on the Mac, Ctrl Alt on Windows).
-            waiting = crate::tones::caps(crate::keys::open_default());
-            waiting.pop();
-        }
-        for (i, (sym, word)) in waiting.into_iter().enumerate() {
-            caps.push((sym, word, 70 + i as i64 * 7, false));
-        }
-        caps.push((None, "…", 97, false));
-    } else if let Some(k) = r.keys {
-        for (i, (sym, word)) in crate::tones::trigger_caps(k).into_iter().enumerate() {
-            caps.push((sym, word, 11 + i as i64 * 13 + r.action * 5, true));
-        }
-    }
-    let (face_w, face) = if caps.is_empty() {
-        (8.0 + mono_w("Off", 12.5, 0.0), row().px(z(4.0)).py(z(4.0)).child(row().h(z(32.0)).items_center().child(t("Off", body(), hue::I10))))
-    } else {
-        let mut f = row().gap(z(5.0)).px(z(4.0)).py(z(4.0));
-        let mut fw = 8.0 + 5.0 * (caps.len() as f32 - 1.0);
-        for (sym, word, seed, printed_) in &caps {
-            f = f.child(labeled_keycap(word, *sym, *seed, *printed_, scale));
-            fw += labeled_w(word, *sym);
-        }
-        (fw, f)
-    };
-    let id = format!("recorder-{}", r.action);
-    let face_h = 40.0;
-    let press = acts.as_ref().map(|a| a.press.clone());
-    let face = std::cell::Cell::new(Some(face));
-    let mut el = pressable(&l, &id, face_w, face_h, 0.98, press, move |_| face.take().unwrap_or_else(row).into_any_element());
-    let spoken = r.keys.map(|k| format!("Shortcut {}. Click to change.", crate::tones::spoken_trigger(k).replace(" + ", " "))).unwrap_or_else(|| "No shortcut. Click to set.".into());
-    el = el.role(Role::Button).aria_label(spoken);
-    if let Some(a) = &acts {
-        if let Some(f) = &a.focus {
-            el = el.track_focus(f);
-        }
-        let key = a.key.clone();
-        el = el.on_key_down(move |e, window, cx| key(e, window, cx));
-    }
-    let mut col_ = kit::column().items_end().gap(z(6.0)).child(el);
-    let mut w = face_w;
-    if r.listening {
-        // The example: the default's modifiers with K (⌃⌥K on the Mac, Ctrl+Alt+K on Windows).
-        let example = crate::keys::caps(crate::store::KeyCombo { key_code: 40, modifiers: crate::keys::open_default().modifiers });
-        let mut line1 = row().gap(z(4.0)).items_center()
-            .child(t("Now press your new keys, like", caption(), ink::PINK_TEXT));
-        let mut w1 = mono_w("Now press your new keys, like", 11.0, 0.0);
-        for cap in &example {
-            line1 = line1.child(keycap(cap, scale));
-            w1 += 4.0 + (10.0 + cap.chars().count() as f32 * 7.0).max(20.0);
-        }
-        let mut line2 = row().gap(z(4.0)).items_center().child(keycap(&crate::keys::key("esc"), scale)).child(t("keeps the old ones", caption(), hue::I10));
-        let mut w2 = 31.0 + 4.0 + mono_w("keeps the old ones", 11.0, 0.0);
-        if r.allows_clear {
-            line2 = line2.child(t("·", caption(), hue::I9)).child(keycap(&crate::keys::key("⌫"), scale)).child(t("turns it off", caption(), hue::I10));
-            w2 += 3.0 * 4.0 + mono_w("·", 11.0, 0.0) + 20.0 + mono_w("turns it off", 11.0, 0.0);
-        }
-        w = w.max(w1).max(w2);
-        let spoken = format!("Now press your new keys. Escape keeps the old ones.{}", if r.allows_clear { " Delete turns it off." } else { "" });
-        col_ = col_.child(kit::column().items_end().gap(z(5.0)).child(line1).child(line2)
-            .id(gpui::SharedString::from(format!("{id}-how"))).aria_label(spoken));
-    } else {
-        let hint = if r.keys.is_none() { "Click to choose keys" } else { "Click to set your own keys" };
-        w = w.max(mono_w(hint, 11.0, 0.0));
-        col_ = col_.child(t(hint, caption(), hue::I10));
-    }
-    if let Some(p) = &r.problem {
-        let (badge, badge_w) = problem_badge(if p.is_blocking() { "Can't use" } else { "Heads up" }, p.is_blocking());
-        let msg = p.message();
-        let msg_w = mono_w(&msg, 11.0, 0.0).min(200.0);
-        let mut line = row().gap(z(8.0)).items_center().child(badge).child(kit::para_out(&msg, caption(), hue::I11, msg_w));
-        let mut pw = badge_w + 8.0 + msg_w;
-        if r.pending && !p.is_blocking() {
-            let ua = acts.as_ref().map(|a| a.use_anyway.clone()).unwrap_or_else(|| live::act(|_, _| {}));
-            let (b, bw) = button(&Button::ghost("Use anyway").compact().id(format!("use-anyway-{}", r.action)), scale, ua);
-            line = line.child(b);
-            pw += 8.0 + bw;
-        }
-        w = w.max(pw);
-        col_ = col_.child(line);
-    }
-    (col_.w(z(w)).into_any_element(), w)
-}
-
-/// `Badge`: a tinted label with a pen outline, red for what can't be used, warm for a warning.
-fn problem_badge(words: &str, red: bool) -> (Div, f32) {
-    let (text, tint) = if red { (hue::RED_TEXT, (0xFB, 0xE6, 0xE1)) } else { (hue::WARN_TEXT, hue::WARN_TINT) };
-    let seed = riso::str_seed(words, 13);
-    let (w, h) = (16.0 + mono_w(words, 11.0, 0.0), 20.0);
-    let b = sized(w, h)
-        .child(at(hand_fill(seed + 3, 0.35, w, h, col(tint)), 0.0, 0.0))
-        .child(at(hand_outline(seed, 0.4, 2.0, w, h, over(text, 0.45, tint), 1.0), 0.0, 0.0))
-        .child(at(row().w(z(w)).h(z(h)).px(z(8.0)).items_center().child(t(words, caption(), text)), 0.0, 0.0));
-    (b, w)
 }
 
 // MARK: - Links

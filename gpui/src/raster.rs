@@ -9,17 +9,42 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use crate::riso::{Plate, Rgb8};
 
-struct Outline {
-    b: PathBuilder,
-    m: [f32; 6],
+/// Glyph outline builder flipping font Y-up coordinates into page Y-down coordinates at `(x, y)`.
+pub struct GlyphOutline {
+    pub b: PathBuilder,
+    pub x: f32,
+    pub y: f32,
 }
-impl Outline {
+impl OutlinePen for GlyphOutline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.b.move_to(self.x + x, self.y - y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.b.line_to(self.x + x, self.y - y);
+    }
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.b.quad_to(self.x + cx, self.y - cy, self.x + x, self.y - y);
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        self.b.cubic_to(self.x + a, self.y - b, self.x + c, self.y - d, self.x + x, self.y - y);
+    }
+    fn close(&mut self) {
+        self.b.close();
+    }
+}
+
+/// Glyph outline builder transforming font coordinates through an arbitrary 2×3 affine matrix.
+pub struct AffineOutline {
+    pub b: PathBuilder,
+    pub m: [f32; 6],
+}
+impl AffineOutline {
     fn p(&self, x: f32, y: f32) -> (f32, f32) {
         let m = self.m;
         (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
     }
 }
-impl OutlinePen for Outline {
+impl OutlinePen for AffineOutline {
     fn move_to(&mut self, x: f32, y: f32) {
         let (x, y) = self.p(x, y);
         self.b.move_to(x, y);
@@ -68,12 +93,12 @@ pub fn has_all_glyphs(font: &[u8], s: &str) -> bool {
 pub fn text_path(font: &[u8], size: f32, s: &str, x: f32, base: f32, tracking: f32) -> Option<tiny_skia::Path> {
     let f = FontRef::new(font).ok()?;
     let glyphs = f.outline_glyphs();
-    let mut pen = Outline { b: PathBuilder::new(), m: [1.0, 0.0, 0.0, -1.0, x, base] };
+    let mut pen = GlyphOutline { b: PathBuilder::new(), x, y: base };
     for (gid, adv) in shape(font, s, size) {
         if let Some(g) = glyphs.get(gid) {
             let _ = g.draw(DrawSettings::unhinted(Size::new(size), LocationRef::default()), &mut pen);
         }
-        pen.m[4] += adv + tracking;
+        pen.x += adv + tracking;
     }
     pen.b.finish()
 }

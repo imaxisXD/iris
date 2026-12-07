@@ -3,12 +3,53 @@
 //! message stays, never taking the keyboard. A message whose switch is off in Settings
 //! (`hidden_notes`) still clears the one before it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::*;
 
 use crate::live::news;
 use crate::toast::{self, Message};
+
+/// Non-activating transparent popup options shared by floating notes, menu bar hints, and Keep-word prompts.
+pub(crate) fn popup_options(origin: Point<Pixels>, size: Size<Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    }
+}
+
+/// `FloatingNote.fadeIn` / `fadeOut`: fades in over 0.15 s, out over 0.12 s, scheduling frames while active.
+pub(crate) fn fade_alpha(born: Instant, leaving: Option<Instant>, window: &mut Window) -> f32 {
+    let slow = crate::parts::slow();
+    let alpha = match leaving {
+        Some(l) => 1.0 - crate::parts::ds_curve(l.elapsed().as_secs_f32() / slow / 0.12),
+        None => crate::parts::ds_curve(born.elapsed().as_secs_f32() / slow / 0.15),
+    };
+    if leaving.is_some() || born.elapsed().as_secs_f32() < 0.2 * slow {
+        window.request_animation_frame();
+    }
+    alpha
+}
+
+/// Starts a floating popup's fade-out and removes its window once the fade finishes.
+pub(crate) fn fade_out<V: Render + 'static>(handle: WindowHandle<V>, mark_leaving: impl FnOnce(&mut V), cx: &mut App) {
+    let _ = handle.update(cx, |v, _, cx| {
+        mark_leaving(v);
+        cx.notify();
+    });
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_secs_f32(0.13 * crate::parts::slow())).await;
+        let _ = cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()));
+    })
+    .detach();
+}
 
 thread_local! {
     static SHOWN: std::cell::RefCell<Option<(AnyWindowHandle, u64)>> = const { std::cell::RefCell::new(None) };
@@ -28,14 +69,7 @@ struct NoteView {
 impl Render for NoteView {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         crate::riso::let_go_of_last_frame(window);
-        // `FloatingNote.fadeIn` / `fadeOut`: in over `DS.Motion.fast.enter`, out one step quicker.
-        let alpha = match self.leaving {
-            Some(l) => 1.0 - crate::parts::ds_curve(l.elapsed().as_secs_f32() / crate::parts::slow() / 0.12),
-            None => crate::parts::ds_curve(self.born.elapsed().as_secs_f32() / crate::parts::slow() / 0.15),
-        };
-        if self.leaving.is_some() || self.born.elapsed().as_secs_f32() < 0.2 * crate::parts::slow() {
-            window.request_animation_frame();
-        }
+        let alpha = fade_alpha(self.born, self.leaving, window);
         div().size_full().opacity(alpha).child(div().p(px(PAD)).child(toast::toast(&self.message, window.scale_factor())))
     }
 }
@@ -51,20 +85,25 @@ pub fn dismiss(cx: &mut App) {
         crate::monitor::stop(id);
     }
     if let Some((h, _)) = SHOWN.with(|s| s.borrow_mut().take()) {
-        let Some(view) = h.downcast::<NoteView>() else {
-            let _ = h.update(cx, |_, window, _| window.remove_window());
-            return;
-        };
-        let _ = view.update(cx, |v, _, cx| {
-            v.leaving = Some(std::time::Instant::now());
-            cx.notify();
-        });
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(Duration::from_secs_f32(0.13 * crate::parts::slow())).await;
-            let _ = cx.update(|cx| h.update(cx, |_, window, _| window.remove_window()));
-        })
-        .detach();
+        match h.downcast::<NoteView>() {
+            Some(view) => fade_out(view, |v| v.leaving = Some(Instant::now()), cx),
+            None => {
+                let _ = h.update(cx, |_, window, _| window.remove_window());
+            }
+        }
     }
+}
+
+/// Clamps a floating note window's origin to the anchor display's visible frame `[vx, vy, vw, vh]`.
+/// Keeps the note's paper on screen horizontally (allowing shadow `pad` overhang) and keeps its top
+/// below the display's menu bar / top edge `vy` even on displays stacked above the primary (`vy < 0`).
+pub fn clamp_note_origin(origin: (f64, f64), ww: f32, wh: f32, pad: f32, visible: [f64; 4]) -> (f64, f64) {
+    let [vx, vy, vw, vh] = visible;
+    let (x_lo, x_hi) = (vx - pad as f64, vx + vw - ww as f64 + pad as f64);
+    let x = if x_hi >= x_lo { origin.0.clamp(x_lo, x_hi) } else { x_lo };
+    let (y_lo, y_hi) = (vy, vy + vh - wh as f64);
+    let y = if y_hi >= y_lo { origin.1.clamp(y_lo, y_hi) } else { y_lo };
+    (x, y)
 }
 
 /// Shows `message` by the text box at `near` (screen points, top-left origin), or by the
@@ -74,7 +113,7 @@ pub fn show(message: Message, note: Option<&str>, near: Option<[f64; 4]>, cx: &m
     dismiss(cx);
     news(&format!("note {}", toast::spoken(&message)));
     if let Some(n) = note
-        && !crate::app::settings().shows(n)
+        && !crate::app::with_settings(|s| s.shows(n))
     {
         return;
     }
@@ -95,22 +134,16 @@ pub fn show(message: Message, note: Option<&str>, near: Option<[f64; 4]>, cx: &m
             (px_ - ww as f64 / 2.0, py - 8.0 - wh as f64)
         }
     };
-    let origin = (origin.0, origin.1.max(25.0));
-    // Kept on its screen sideways too: beside a narrow box near the screen's edge, or by the
-    // pointer there, most of it fell off the screen (seen on a Mac and on Windows). Its shadow's
-    // margin may hang over the edge, never the paper.
+    // Kept on its screen both sideways and vertically (supporting displays above the primary
+    // where `vy < 0`). Its shadow's margin may hang over the left/right edge, never the paper.
     let anchor = match (near, pointer) {
         (Some([x, y, bw, bh]), _) => Some((x + bw / 2.0, y + bh / 2.0)),
         (None, Some(p)) => Some(p),
         _ => None,
     };
     let origin = match anchor {
-        Some((ax, ay)) => {
-            let [vx, _, vw, _] = crate::visible_frame_at(ax, ay);
-            let (lo, hi) = (vx - PAD as f64, vx + vw - ww as f64 + PAD as f64);
-            (if hi > lo { origin.0.clamp(lo, hi) } else { origin.0 }, origin.1)
-        }
-        None => origin,
+        Some((ax, ay)) => clamp_note_origin(origin, ww, wh, PAD, crate::visible_frame_at(ax, ay)),
+        None => (origin.0, origin.1.max(25.0)),
     };
     // Under test nothing opens on someone's screen: a place off the test display becomes its middle.
     let origin = match crate::test_display() {
@@ -121,21 +154,11 @@ pub fn show(message: Message, note: Option<&str>, near: Option<[f64; 4]>, cx: &m
     };
     let stays = message.stays();
     let warning = message.kind == toast::Kind::Warning;
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(origin.0 as f32), px(origin.1 as f32)), size: size(px(ww), px(wh)) })),
-        titlebar: None,
-        focus: false,
-        show: true,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
-    };
+    let options = popup_options(point(px(origin.0 as f32), px(origin.1 as f32)), size(px(ww), px(wh)));
     let Ok(handle) = cx.open_window(options, |window, cx| {
         crate::no_system_shadow(window);
         crate::host_level::raise(window, None, near);
-        cx.new(|_| NoteView { message, born: std::time::Instant::now(), leaving: None })
+        cx.new(|_| NoteView { message, born: Instant::now(), leaving: None })
     }) else { return };
     let id = NEXT.with(|n| {
         n.set(n.get() + 1);
@@ -146,25 +169,13 @@ pub fn show(message: Message, note: Option<&str>, near: Option<[f64; 4]>, cx: &m
     // A problem stays until the next click or key (watched, never swallowed); never under test,
     // where those clicks and keys are someone's work.
     if warning && !crate::textbridge::under_test() {
-        let hit = std::rc::Rc::new(std::cell::Cell::new(false));
-        let h2 = hit.clone();
-        WATCH.with(|w| w.set(Some(crate::monitor::watch(crate::monitor::Watch::ClicksAndKeys, move || h2.set(true)))));
-        cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(40)).await;
-                let done = cx.update(|cx| {
-                    let current = SHOWN.with(|s| s.borrow().as_ref().map(|x| x.1)) == Some(id);
-                    if current && hit.get() {
-                        dismiss(cx);
-                    }
-                    !current || hit.get()
-                });
-                if done {
-                    return;
+        WATCH.with(|w| {
+            w.set(Some(crate::monitor::watch_once(crate::monitor::Watch::ClicksAndKeys, cx, move |cx| {
+                if SHOWN.with(|s| s.borrow().as_ref().map(|x| x.1)) == Some(id) {
+                    dismiss(cx);
                 }
-            }
-        })
-        .detach();
+            })));
+        });
     }
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_secs_f32(stays)).await;

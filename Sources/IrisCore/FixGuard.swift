@@ -57,14 +57,18 @@ public enum FixGuard {
     /// but small models still add them; the writer's own emoji (and :shortcodes:) stay.
     public static func removingAddedEmoji(from output: String, keeping input: String) -> String {
         func isEmoji(_ c: Character) -> Bool {
-            guard let first = c.unicodeScalars.first, first.properties.isEmoji else { return false }
-            // Digits, #, *, © and ® are "emoji" only with a presentation selector or keycap.
-            return first.properties.isEmojiPresentation || first.value > 0x238C || c.unicodeScalars.count > 1
+            let scalars = c.unicodeScalars
+            guard let first = scalars.first, first.properties.isEmoji else { return false }
+            // Explicit text-presentation selector (U+FE0E) always stays text.
+            if scalars.contains("\u{FE0E}") { return false }
+            if first.properties.isEmojiPresentation { return true }
+            // Text-default characters (digits, #, *, ©, ®, ▪) count as emoji only with FE0F or keycap U+20E3.
+            return scalars.contains("\u{FE0F}") || scalars.contains("\u{20E3}")
         }
         let allowed = Set(input.filter(isEmoji))
         guard output.contains(where: { isEmoji($0) && !allowed.contains($0) }) else { return output }
         // Tidy only the gap each emoji leaves (a doubled space, a space before punctuation):
-        // spacing anywhere else is the writer's.
+        // leading indentation and spacing anywhere else belong to the writer.
         let characters = Array(output)
         var kept = ""
         var inGap = false
@@ -81,7 +85,10 @@ public enum FixGuard {
             }
             kept.append(c)
         }
-        return kept.trimmingCharacters(in: .whitespaces)
+        if inGap {
+            while kept.last == " " || kept.last == "\t" { kept.removeLast() }
+        }
+        return kept
     }
 
     private static let emDashRegex = try! NSRegularExpression(pattern: #"[ \t]*—[ \t]*"#)
@@ -94,9 +101,9 @@ public enum FixGuard {
     /// text; prompts alone don't stop it. A dash the writer typed stays, and so does a range
     /// like "9–5" or "Mon–Fri" (an en dash with no spaces around it).
     public static func replacingAddedDashes(in output: String, keeping input: String) -> String {
-        if input.contains("—") { return output }
         // "word — word", "word—word", "word – word" become "word, word".
-        var t = output.contains("—") ? replacingDashes(matching: emDashRegex, in: output) : output
+        // Check em dashes and en dashes independently so a draft with "—" still drops added " – ".
+        var t = !input.contains("—") && output.contains("—") ? replacingDashes(matching: emDashRegex, in: output) : output
         if !input.contains("–"), t.contains("–") {
             t = replacingDashes(matching: enDashRegex, in: t)
         }
@@ -113,13 +120,17 @@ public enum FixGuard {
             out += ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
             cursor = match.range.location + match.range.length
             let next = cursor < ns.length ? ns.substring(with: ns.rangeOfComposedCharacterSequence(at: cursor)) : nil
-            if out.isEmpty || next == nil || next == "\n" || ",.!?;:".contains(next ?? "") {
+            let nextIsNewline = next.map { $0.unicodeScalars.first.map { $0 == "\n" || $0 == "\r" } ?? false } ?? false
+            if out.isEmpty || next == nil || nextIsNewline || ",.!?;:".contains(next ?? "") {
                 continue  // a dash that opens or ends the text or a line, or sits before punctuation
             }
-            if out.hasSuffix("\n") {
-                out += ns.substring(with: match.range)  // a dash that starts a line is a list's
+            let prevScalar = out.unicodeScalars.last
+            if prevScalar == "\n" || prevScalar == "\r" {
+                out += ns.substring(with: match.range)  // a dash that starts a line (LF or CRLF) is a list's
+            } else if let last = out.last, ",.!?;:".contains(last) {
+                out += " "
             } else {
-                out += out.hasSuffix(",") ? " " : ", "
+                out += ", "
             }
         }
         return out + ns.substring(from: cursor)
@@ -156,6 +167,7 @@ public enum FixGuard {
     /// "Professional tone:", "**Friendly:**"), though the prompt asks for no labels. Kept when
     /// the draft itself starts that way: then it's the writer's word, not a label.
     public static func removingLabel(_ text: String, label: String, keeping original: String) -> String {
+        guard !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return text }
         guard text.contains(":") || text.contains("：") else { return text }
         guard let regex = labelRegex(for: label) else { return text }
         func labelled(_ s: String) -> NSRange? {
@@ -179,9 +191,6 @@ public enum FixGuard {
         }
         let tags = Prompts.messageTags
         if t.hasPrefix(tags.open) { t = String(t.dropFirst(tags.open.count)).trimmingCharacters(in: .whitespacesAndNewlines) }
-        if !draft.contains(Prompts.hintLead), let hint = t.range(of: "\n" + Prompts.hintLead) {
-            t = String(t[..<hint.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
         if t.hasSuffix(tags.close) { t = String(t.dropLast(tags.close.count)).trimmingCharacters(in: .whitespacesAndNewlines) }
         if t.hasPrefix("```"), t.hasSuffix("```"), t.count >= 6 {
             t = String(t.dropFirst(3).dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -198,7 +207,8 @@ public enum FixGuard {
         let leading = original.prefix(while: \.isWhitespace)
         let trailing = String(original.reversed().prefix(while: \.isWhitespace).reversed())
         if original.allSatisfy(\.isWhitespace) { return original }
-        return leading + text + trailing
+        let inner = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return leading + inner + trailing
     }
 
     public static func wordCount(_ s: String) -> Int {

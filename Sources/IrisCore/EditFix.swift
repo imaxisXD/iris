@@ -307,15 +307,19 @@ public enum FixChunker {
 
     private static func hasParagraphBreak(_ s: String) -> Bool {
         let bytes = Array(s.utf8)
-        let n = bytes.count
-        guard n >= 2 else { return false }
-        for i in 0..<(n - 1) {
-            if bytes[i] == 0x0A && bytes[i + 1] == 0x0A { return true }
-            if i + 3 < n && bytes[i] == 0x0D && bytes[i + 1] == 0x0A
-                && bytes[i + 2] == 0x0D && bytes[i + 3] == 0x0A
-            {
-                return true
+        var breaks = 0
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x0D {
+                breaks += 1
+                if i + 1 < bytes.count && bytes[i + 1] == 0x0A { i += 2 } else { i += 1 }
+            } else if bytes[i] == 0x0A {
+                breaks += 1
+                i += 1
+            } else {
+                i += 1
             }
+            if breaks >= 2 { return true }
         }
         return false
     }
@@ -407,7 +411,17 @@ public struct FixEditStreamParser: Sendable {
     /// Consumes a streamed text delta and returns an updated partial document when safe to display.
     /// Returns `nil` while waiting on Token 0 or an incomplete `§k` line so raw markers never flash.
     public mutating func append(_ piece: String) -> String? {
-        guard !shouldStopImmediately && !shouldAbort else { return nil }
+        if shouldAbort { return nil }
+        if shouldStopImmediately {
+            // Extra non-whitespace tokens after Token-0 `✓` make the stream malformed, matching
+            // single-chunk `append("✓ extra")` so parsing is invariant to token split boundaries.
+            if !piece.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                raw += piece
+                shouldStopImmediately = false
+                shouldAbort = true
+            }
+            return nil
+        }
         raw += piece
 
         let trimmedStart = Self.trimLeadingWS(raw)

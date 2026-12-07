@@ -559,113 +559,113 @@ fn crop_mark(cx: f32, cy: f32, dir_x: f32, dir_y: f32, seed: i64) -> Div {
         .child(at(v_line_e, cx - 2.0, vy))
 }
 
-/// Genuine hand-torn riso backing mat (S1): irregular ±2.5pt deckle on right & bottom edges with
-/// a 1.5pt lighter exposed fibrous paper-core lip, pure screened crema + paper grain (zero hatch),
-/// rotated −0.6° behind the Accessibility spotlight.
-/// S1: Hand-torn warm crema backing mat (kept for tests/tooling; Allow now uses `green_mac_stage_img`).
-#[allow(dead_code)]
-pub fn torn_backing_mat(w: f32, h: f32, seed: i64, scale: f32) -> Img {
-    let pad = 6.0f32;
-    let rw = (w + pad * 2.0).round().max(52.0);
-    let rh = (h + pad * 2.0).round().max(52.0);
-    let plate = Plate { w: rw, h: rh, scale };
-    riso::cached(format!("setup-proof-torn-mat-v2-{seed}"), &plate, || {
-        let mut rng = Rng::new(seed);
-        let build_deckle = |inset_r: f32, inset_b: f32, rng: &mut Rng| -> tiny_skia::Path {
-            let mut pts: Vec<[f32; 2]> = Vec::new();
-            let x0 = pad;
-            let y0 = pad;
-            let x1 = rw - pad - inset_r;
-            let y1 = rh - pad - inset_b;
-            let step = 4.0f32;
-            // Top edge (hand-cut slight ±0.8pt wobble)
-            let nx = ((x1 - x0) / step).ceil().max(8.0) as usize;
-            let ny = ((y1 - y0) / step).ceil().max(8.0) as usize;
-            for i in 0..=nx {
-                let u = i as f32 / nx as f32;
-                let x = x0 + u * (x1 - x0);
-                let y = y0 + (rng.f() - 0.5) * 1.4;
-                pts.push([x, y]);
-            }
-            // Right edge (genuine irregular torn deckle ±2.5pt with organic clumps!)
-            let mut drift = 0.0f32;
-            for i in 1..=ny {
-                let v = i as f32 / ny as f32;
-                drift = (drift * 0.55 + (rng.f() - 0.5) * 3.6).clamp(-2.5, 2.5);
-                let jag = (rng.f() - 0.5) * 1.8;
-                let x = x1 + (drift + jag).clamp(-2.5, 2.5);
-                let y = y0 + v * (y1 - y0);
-                pts.push([x, y]);
-            }
-            // Bottom edge (genuine irregular torn deckle ±2.5pt!)
-            drift = 0.0;
-            for i in (0..nx).rev() {
-                let u = i as f32 / nx as f32;
-                drift = (drift * 0.55 + (rng.f() - 0.5) * 3.6).clamp(-2.5, 2.5);
-                let jag = (rng.f() - 0.5) * 1.8;
-                let x = x0 + u * (x1 - x0);
-                let y = y1 + (drift + jag).clamp(-2.5, 2.5);
-                pts.push([x, y]);
-            }
-            // Left edge (hand-cut slight ±0.8pt wobble)
-            for i in (1..ny).rev() {
-                let v = i as f32 / ny as f32;
-                let x = x0 + (rng.f() - 0.5) * 1.4;
-                let y = y0 + v * (y1 - y0);
-                pts.push([x, y]);
-            }
-            let mut pb = PathBuilder::new();
-            pb.move_to(pts[0][0], pts[0][1]);
-            for q in &pts[1..] {
-                pb.line_to(q[0], q[1]);
-            }
-            pb.close();
-            pb.finish().unwrap()
-        };
+const GREEN_PLATE: Rgb8 = (48, 146, 88);
+const GREEN_LOOPS: Rgb8 = (86, 172, 116);
 
-        let outer_path = build_deckle(0.0, 0.0, &mut rng);
-        let mut rng_inner = Rng::new(seed);
-        let inner_path = build_deckle(1.6, 1.6, &mut rng_inner);
-        let rot = plate.transform().pre_concat(tiny_skia::Transform::from_rotate_at(-0.6, rw * 0.5, rh * 0.5));
+fn deckled_sheet_mask(
+    plate: &Plate,
+    wb: f32,
+    hb: f32,
+    pad: f32,
+    step: f32,
+    min_side: usize,
+    corner_amp: f32,
+    edge_amp: f32,
+    seed: i64,
+) -> tiny_skia::Mask {
+    let mut rng = Rng::new(seed);
+    let (x0, y0, x1, y1) = (pad, pad, wb - pad, hb - pad);
+    let top_n = ((wb / step).round() as usize).clamp(10, 28);
+    let side_n = ((hb / step).round() as usize).clamp(min_side, 18);
+    let mut pb = PathBuilder::new();
+    let mut j = |amp: f32| (rng.f() - 0.5) * 2.0 * amp;
+    pb.move_to(x0 + j(corner_amp), y0 + j(corner_amp));
+    for i in 1..=top_n {
+        pb.line_to(x0 + (x1 - x0) * (i as f32 / top_n as f32), y0 + j(edge_amp));
+    }
+    for i in 1..=side_n {
+        pb.line_to(x1 + j(edge_amp), y0 + (y1 - y0) * (i as f32 / side_n as f32));
+    }
+    for i in 1..=top_n {
+        pb.line_to(x0 + (x1 - x0) * (1.0 - i as f32 / top_n as f32), y1 + j(edge_amp));
+    }
+    for i in 1..side_n {
+        pb.line_to(x0 + j(edge_amp), y0 + (y1 - y0) * (1.0 - i as f32 / side_n as f32));
+    }
+    pb.close();
+    let mut mask = plate.mask();
+    if let Some(path) = pb.finish() {
+        mask.fill_path(&path, FillRule::Winding, true, plate.transform());
+    }
+    mask
+}
 
-        // 1.5pt exposed fibrous paper-core lip along torn right/bottom edges
-        let mut lip_mask = plate.mask();
-        lip_mask.fill_path(&outer_path, FillRule::Winding, true, rot);
-        let mut out = riso::print_with(&plate, (246, 238, 228), seed + 5, 0.6, 0.7, &lip_mask, 0.94, |c| c);
+fn clip_alpha_mask(plate: &Plate, pm: &tiny_skia::Pixmap, clip: &tiny_skia::Mask) -> tiny_skia::Mask {
+    let mut m = plate.mask();
+    let sd = pm.data();
+    let cd = clip.data();
+    for (idx, dst) in m.data_mut().iter_mut().enumerate() {
+        *dst = ((sd[idx * 4 + 3] as u32 * cd[idx] as u32 + 127) / 255) as u8;
+    }
+    m
+}
 
-        // Main crema printed sheet inside the fibrous lip (pure screened crema + grain, ZERO hatch!)
-        let mut core_mask = plate.mask();
-        core_mask.fill_path(&inner_path, FillRule::Winding, true, rot);
-        let crema = riso::print_with(&plate, ink::CREMA, seed + 10, 0.9, 0.9, &core_mask, 0.72, |c| c);
-        riso::lay(&mut out, &crema);
-
-        // Subtle paper grain over the torn sheet so it feels like thick deckled cotton stock.
-        let grain = riso::grain_rgba(rw, rh, scale, 0.35);
-        for (o, (g, &cov)) in out.chunks_exact_mut(4).zip(grain.chunks_exact(4).zip(lip_mask.data())) {
-            if cov == 0 || g[3] == 0 {
-                continue;
-            }
-            let a = (g[3] as u32 * cov as u32 / 255) as f32 / 255.0;
-            for ch in 0..3 {
-                o[ch] = ((o[ch] as f32 * (1.0 - a) + g[ch] as f32 * a).round()).clamp(0.0, 255.0) as u8;
-            }
+#[allow(clippy::too_many_arguments)]
+fn botanical_loops_mask(
+    plate: &Plate,
+    ox: f32,
+    oy: f32,
+    sw: f32,
+    sh: f32,
+    count: usize,
+    stroke_w: f32,
+    base_rad_frac: f32,
+    steps: usize,
+    seed: i64,
+    clip: &tiny_skia::Mask,
+) -> tiny_skia::Mask {
+    use std::f32::consts::PI;
+    use tiny_skia::{LineCap, LineJoin, Pixmap, Stroke};
+    let (pw, ph) = plate.px();
+    let tf = plate.transform();
+    let mut loop_rng = Rng::new(seed);
+    let mut loop_pm = Pixmap::new(pw, ph).unwrap();
+    let mut lp = tiny_skia::Paint::default();
+    lp.set_color_rgba8(255, 255, 255, 255);
+    lp.anti_alias = true;
+    let st = Stroke { width: stroke_w, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+    let petals_opts = [2.5f32, 3.0, 2.5, 3.5];
+    for k in 0..count {
+        let cx = ox + loop_rng.f() * sw;
+        let cy = oy + loop_rng.f() * sh;
+        let rad_base = sw.min(sh) * (base_rad_frac + loop_rng.f() * 0.30);
+        let petals = petals_opts[(k + (loop_rng.f() * 4.0) as usize) % 4];
+        let turn = loop_rng.f() * PI * 2.0;
+        let w0 = loop_rng.f() * 6.0;
+        let w1 = loop_rng.f() * 6.0;
+        let span = if (petals - petals.floor()).abs() > 0.01 { 4.0 * PI } else { 2.0 * PI };
+        let mut lpb = PathBuilder::new();
+        for i in 0..=steps {
+            let t = (i as f32 / steps as f32) * span;
+            let r = rad_base
+                * (0.26 + 0.74 * (petals * t * 0.5).cos().abs())
+                * (1.0 + 0.06 * (t * 3.0 + w0).sin() + 0.04 * (t * 7.0 + w1).sin());
+            let px = cx + (t + turn).cos() * r;
+            let py = cy + (t + turn).sin() * r;
+            if i == 0 { lpb.move_to(px, py); } else { lpb.line_to(px, py); }
         }
-        out
-    })
+        if let Some(p) = lpb.finish() {
+            loop_pm.stroke_path(&p, &lp, &st, tf, None);
+        }
+    }
+    clip_alpha_mask(plate, &loop_pm, clip)
 }
 
 /// Hand-torn riso green poster stage (`#309258` plate + `#56AC74` swirling botanical loops + riso
 /// halftone dot screen & dry streaks), ported directly from `iris.imabhishek.fyi`'s `#yours`
 /// (`Make it yours`) green Mac-mockup section!
 /// Returns `(img, stage_w, stage_h, screen_x, screen_y, bar_h)` for the **ONE ✻ SHORTCUT**
-/// MacBook screen stage (`Desk.tsx` + `Page.tsx` `#moment` from `iris.imabhishek.fyi`):
-/// - Hand-torn blush-pink riso backing sheet (`rgb(248, 200, 222)` with pale wavy brush stripes)
-///   peeking cleanly around the top and left of the Mac,
-/// - Dark charcoal rounded MacBook screen bezel (`rgb(24, 22, 22)`, top-left radius + bright
-///   1px inset rim highlight + soft drop shadow) running cleanly out the right & bottom torn edges,
-/// - Inside the rounded Mac display: the `#309258` + `#56AC74` botanical riso desktop wallpaper
-///   with subtle cropped sunflower/coral/pink poster blooms (`Desk.tsx` `WALL.flowers`) and
-///   (when `!compact`) a frosted translucent macOS menu bar (`rgba(246, 244, 242, 0.80)`).
+/// MacBook screen stage (`Desk.tsx` + `Page.tsx` `#moment` from `iris.imabhishek.fyi`).
 pub fn mac_settings_stage_img(
     w: f32,
     h: f32,
@@ -711,8 +711,6 @@ fn mac_stage(
         use tiny_skia::{LineCap, LineJoin, Pixmap, Stroke};
         const BLUSH_MAT: Rgb8 = (248, 200, 222);
         const BLUSH_WAVE: Rgb8 = (253, 225, 238);
-        const GREEN_PLATE: Rgb8 = (48, 146, 88);
-        const GREEN_LOOPS: Rgb8 = (86, 172, 116);
         const FLOWER_RED: Rgb8 = (217, 67, 46);
         const FLOWER_PINK: Rgb8 = (240, 134, 176);
         const FLOWER_YELLOW: Rgb8 = (246, 214, 120);
@@ -737,51 +735,7 @@ fn mac_stage(
         };
 
         // 1. Hand-torn sheet perimeter mask (deckled along all 4 sides).
-        let mut rng = Rng::new(seed);
-        let pad = 2.0f32;
-        let x0 = pad;
-        let y0 = pad;
-        let x1 = wb - pad;
-        let y1 = hb - pad;
-        let top_n = ((wb / 20.0).round() as usize).clamp(10, 28);
-        let side_n = ((hb / 20.0).round() as usize).clamp(4, 18);
-        let mut pb = PathBuilder::new();
-        let mut j = |amp: f32| (rng.f() - 0.5) * 2.0 * amp;
-        pb.move_to(x0 + j(1.1), y0 + j(1.1));
-        for i in 1..=top_n {
-            let f = i as f32 / top_n as f32;
-            pb.line_to(x0 + (x1 - x0) * f, y0 + j(1.6));
-        }
-        for i in 1..=side_n {
-            let f = i as f32 / side_n as f32;
-            pb.line_to(x1 + j(1.6), y0 + (y1 - y0) * f);
-        }
-        for i in 1..=top_n {
-            let f = 1.0 - i as f32 / top_n as f32;
-            pb.line_to(x0 + (x1 - x0) * f, y1 + j(1.6));
-        }
-        for i in 1..side_n {
-            let f = 1.0 - i as f32 / side_n as f32;
-            pb.line_to(x0 + j(1.6), y0 + (y1 - y0) * f);
-        }
-        pb.close();
-        let mut torn_mask = plate.mask();
-        if let Some(path) = pb.finish() {
-            torn_mask.fill_path(&path, FillRule::Winding, true, tf);
-        }
-
-        // Helper: intersect a rendered alpha Pixmap with a Mask into a new Mask.
-        let clip_mask = |pm: &Pixmap, clip: &tiny_skia::Mask| -> tiny_skia::Mask {
-            let mut m = plate.mask();
-            let sd = pm.data();
-            let cd = clip.data();
-            for (idx, dst) in m.data_mut().iter_mut().enumerate() {
-                let a = sd[idx * 4 + 3] as u32;
-                let c = cd[idx] as u32;
-                *dst = ((a * c + 127) / 255) as u8;
-            }
-            m
-        };
+        let torn_mask = deckled_sheet_mask(&plate, wb, hb, 2.0, 20.0, 4, 1.1, 1.6, seed);
 
         // 2. Outer torn blush print with wavy horizontal stripes (`Patterns.tsx` `waves()`).
         let mut wave_pm = Pixmap::new(pw, ph).unwrap();
@@ -818,7 +772,7 @@ fn mac_stage(
                 wave_pm.stroke_path(&path, &wp, &wst, tf, None);
             }
         }
-        let wave_mask = clip_mask(&wave_pm, &torn_mask);
+        let wave_mask = clip_alpha_mask(&plate, &wave_pm, &torn_mask);
         let mut out_rgba = riso::print_with(&plate, BLUSH_MAT, seed, 0.88, 0.80, &torn_mask, 1.0, |c| c);
         let wave_pass = riso::print_with(&plate, BLUSH_WAVE, seed + 23, 0.90, 0.82, &wave_mask, 0.90, |c| c);
         riso::lay(&mut out_rgba, &wave_pass);
@@ -871,50 +825,11 @@ fn mac_stage(
         let mut wall_rgba = riso::print_with(&plate, GREEN_PLATE, seed + 31, 0.88, 0.78, &screen_mask, 1.0, |c| c);
 
         // Pale-green swirling botanical loops (`#56AC74`).
-        let mut loop_rng = Rng::new(seed + 57);
-        let mut loop_pm = Pixmap::new(pw, ph).unwrap();
-        let mut lp_paint = tiny_skia::Paint::default();
-        lp_paint.set_color_rgba8(255, 255, 255, 255);
-        lp_paint.anti_alias = true;
-        let lst = Stroke {
-            width: if compact { 6.5 } else { 9.5 },
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        };
         let sw = (wb - sx).max(40.0);
         let sh = (hb - sy).max(24.0);
-        let count = if compact { 4 } else { 7 };
-        let petals_opts = [2.5f32, 3.0, 2.5, 3.5];
-        for k in 0..count {
-            let cx = sx + loop_rng.f() * sw;
-            let cy = sy + loop_rng.f() * sh;
-            let rad_base = sw.min(sh) * (0.28 + loop_rng.f() * 0.30);
-            let petals = petals_opts[(k + (loop_rng.f() * 4.0) as usize) % 4];
-            let turn = loop_rng.f() * PI * 2.0;
-            let w0 = loop_rng.f() * 6.0;
-            let w1 = loop_rng.f() * 6.0;
-            let span = if (petals - petals.floor()).abs() > 0.01 { 4.0 * PI } else { 2.0 * PI };
-            let mut lpb = PathBuilder::new();
-            let steps = 96usize;
-            for i in 0..=steps {
-                let t = (i as f32 / steps as f32) * span;
-                let r = rad_base
-                    * (0.26 + 0.74 * (petals * t * 0.5).cos().abs())
-                    * (1.0 + 0.06 * (t * 3.0 + w0).sin() + 0.04 * (t * 7.0 + w1).sin());
-                let px = cx + (t + turn).cos() * r;
-                let py = cy + (t + turn).sin() * r;
-                if i == 0 {
-                    lpb.move_to(px, py);
-                } else {
-                    lpb.line_to(px, py);
-                }
-            }
-            if let Some(p) = lpb.finish() {
-                loop_pm.stroke_path(&p, &lp_paint, &lst, tf, None);
-            }
-        }
-        let loop_mask = clip_mask(&loop_pm, &screen_mask);
+        let loop_mask = botanical_loops_mask(
+            &plate, sx, sy, sw, sh, if compact { 4 } else { 7 }, if compact { 6.5 } else { 9.5 }, 0.28, 96, seed + 57, &screen_mask,
+        );
         let loops_pass = riso::print_with(&plate, GREEN_LOOPS, seed + 41, 0.90, 0.80, &loop_mask, 0.92, |c| c);
         riso::lay(&mut wall_rgba, &loops_pass);
 
@@ -945,9 +860,9 @@ fn mac_stage(
                 fpb.close();
                 if let Some(p) = fpb.finish() {
                     let fst = Stroke { width, line_join: LineJoin::Round, ..Default::default() };
-                    fpm.stroke_path(&p, &lp_paint, &fst, tf, None);
+                    fpm.stroke_path(&p, &wp, &fst, tf, None);
                 }
-                let fmask = clip_mask(&fpm, &screen_mask);
+                let fmask = clip_alpha_mask(&plate, &fpm, &screen_mask);
                 let fpass = riso::print_with(&plate, color, fseed, 0.90, 0.82, &fmask, 0.94, |c| c);
                 riso::lay(&mut wall_rgba, &fpass);
             }
@@ -1019,106 +934,132 @@ fn mac_stage(
     (img, wb, hb, sx, sy, bar_h)
 }
 
-/// Crisp floating rounded macOS window frame (`Desk.tsx` `win` + `titlebar` + `lights` from
-/// `iris.imabhishek.fyi`): soft blurred drop shadow over the Mac desktop, 10.5pt rounded warm-paper
-/// surface, delicate hairline rim, subtle title bar divider, and 3 crisp macOS traffic lights.
-/// Returns `(img, total_w, total_h, pad_x, pad_top)`.
-pub fn mac_window_card_img(w: f32, h: f32, show_titlebar: bool, scale: f32) -> (Img, f32, f32, f32, f32) {
+enum WindowChrome {
+    None,
+    /// macOS System Settings window: divider rule + coloured traffic lights.
+    MacTitlebar,
+    /// Iris Settings miniature window: translucent espresso dots, no divider rule.
+    IrisLights,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn floating_window_img(
+    w: f32,
+    h: f32,
+    tag: String,
+    shadow_alpha: u8,
+    fill: Rgb8,
+    rim: (u8, u8, u8, u8),
+    chrome: WindowChrome,
+    scale: f32,
+) -> (Img, f32, f32, f32, f32) {
     let wb = (w / 2.0).round() * 2.0;
     let hb = (h / 2.0).round() * 2.0;
-    let pad_x = 14.0f32;
-    let pad_top = 8.0f32;
-    let pad_bot = 18.0f32;
-    let tw = wb + pad_x * 2.0;
-    let th = hb + pad_top + pad_bot;
+    let (pad_x, pad_top, pad_bot) = (14.0f32, 8.0f32, 18.0f32);
+    let (tw, th) = (wb + pad_x * 2.0, hb + pad_top + pad_bot);
     let plate = Plate { w: tw, h: th, scale };
-    let img = riso::cached(
-        format!("setup-proof-mac-win-v2-{}-{}-t{}", wb as i32, hb as i32, show_titlebar as u8),
-        &plate,
-        || {
-            use tiny_skia::{Pixmap, PixmapPaint, Stroke, Transform};
-            let (pw, ph) = plate.px();
-            let tf = plate.transform();
+    let img = riso::cached(tag, &plate, || {
+        use tiny_skia::{Pixmap, PixmapPaint, Stroke, Transform};
+        let (pw, ph) = plate.px();
+        let tf = plate.transform();
+        let rrect = |x: f32, y: f32, rw: f32, rh: f32, r: f32| -> Option<tiny_skia::Path> {
+            let r = r.min(rw * 0.5).min(rh * 0.5);
+            let k = r * 0.552_284_75;
+            let mut pb = PathBuilder::new();
+            pb.move_to(x + r, y);
+            pb.line_to(x + rw - r, y);
+            pb.cubic_to(x + rw - r + k, y, x + rw, y + r - k, x + rw, y + r);
+            pb.line_to(x + rw, y + rh - r);
+            pb.cubic_to(x + rw, y + rh - r + k, x + rw - r + k, y + rh, x + rw - r, y + rh);
+            pb.line_to(x + r, y + rh);
+            pb.cubic_to(x + r - k, y + rh, x, y + rh - r + k, x, y + rh - r);
+            pb.line_to(x, y + r);
+            pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+            pb.close();
+            pb.finish()
+        };
 
-            let rrect = |x: f32, y: f32, rw: f32, rh: f32, r: f32| -> Option<tiny_skia::Path> {
-                let r = r.min(rw * 0.5).min(rh * 0.5);
-                let k = r * 0.552_284_75;
-                let mut pb = PathBuilder::new();
-                pb.move_to(x + r, y);
-                pb.line_to(x + rw - r, y);
-                pb.cubic_to(x + rw - r + k, y, x + rw, y + r - k, x + rw, y + r);
-                pb.line_to(x + rw, y + rh - r);
-                pb.cubic_to(x + rw, y + rh - r + k, x + rw - r + k, y + rh, x + rw - r, y + rh);
-                pb.line_to(x + r, y + rh);
-                pb.cubic_to(x + r - k, y + rh, x, y + rh - r + k, x, y + rh - r);
-                pb.line_to(x, y + r);
-                pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
-                pb.close();
-                pb.finish()
-            };
+        let mut out_pm = Pixmap::new(pw, ph).unwrap();
 
-            let mut out_pm = Pixmap::new(pw, ph).unwrap();
+        // 1. Soft macOS elevation drop shadow.
+        let mut sh_pm = Pixmap::new(pw, ph).unwrap();
+        if let Some(sp) = rrect(pad_x, pad_top + 6.0, wb, hb, 10.5) {
+            let mut p = tiny_skia::Paint::default();
+            p.set_color_rgba8(20, 14, 12, shadow_alpha);
+            p.anti_alias = true;
+            sh_pm.fill_path(&sp, &p, FillRule::Winding, tf, None);
+        }
+        crate::meadow_kit::blur(&mut sh_pm, 5.2 * scale);
+        out_pm.draw_pixmap(0, 0, sh_pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
 
-            // 1. Soft macOS elevation drop shadow (`Desk.tsx` `win`: warm deep shadow on desktop).
-            let mut sh_pm = Pixmap::new(pw, ph).unwrap();
-            if let Some(sp) = rrect(pad_x, pad_top + 6.0, wb, hb, 10.5) {
-                let mut p = tiny_skia::Paint::default();
-                p.set_color_rgba8(20, 14, 12, 86);
-                p.anti_alias = true;
-                sh_pm.fill_path(&sp, &p, FillRule::Winding, tf, None);
-            }
-            crate::meadow_kit::blur(&mut sh_pm, 5.2 * scale);
-            out_pm.draw_pixmap(0, 0, sh_pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        // 2. Rounded window body + subtle hairline rim.
+        if let Some(wp) = rrect(pad_x, pad_top, wb, hb, 10.5) {
+            let mut fill_p = tiny_skia::Paint::default();
+            fill_p.set_color_rgba8(fill.0, fill.1, fill.2, 255);
+            fill_p.anti_alias = true;
+            out_pm.fill_path(&wp, &fill_p, FillRule::Winding, tf, None);
 
-            // 2. Crisp rounded macOS window body (`rgb(252, 250, 247)`, matching `Desk.tsx` `win`).
-            if let Some(wp) = rrect(pad_x, pad_top, wb, hb, 10.5) {
-                let mut fill_p = tiny_skia::Paint::default();
-                fill_p.set_color_rgba8(252, 250, 247, 255);
-                fill_p.anti_alias = true;
-                out_pm.fill_path(&wp, &fill_p, FillRule::Winding, tf, None);
+            let mut rim_p = tiny_skia::Paint::default();
+            rim_p.set_color_rgba8(rim.0, rim.1, rim.2, rim.3);
+            rim_p.anti_alias = true;
+            let st = Stroke { width: 0.85, ..Default::default() };
+            out_pm.stroke_path(&wp, &rim_p, &st, tf, None);
+        }
 
-                // Subtle hairline rim (`rgba(0, 0, 0, 0.20)`).
-                let mut rim_p = tiny_skia::Paint::default();
-                rim_p.set_color_rgba8(24, 18, 16, 56);
-                rim_p.anti_alias = true;
-                let st = Stroke { width: 0.85, ..Default::default() };
-                out_pm.stroke_path(&wp, &rim_p, &st, tf, None);
-            }
-
-            if show_titlebar {
-                // Subtle hairline rule below titlebar (`y = pad_top + 26`).
+        // 3. Optional window chrome (titlebar divider + traffic lights).
+        match chrome {
+            WindowChrome::None => {}
+            WindowChrome::MacTitlebar => {
                 let mut line = PathBuilder::new();
                 line.move_to(pad_x + 0.5, pad_top + 26.0);
                 line.line_to(pad_x + wb - 0.5, pad_top + 26.0);
                 if let Some(lp) = line.finish() {
                     let mut p = tiny_skia::Paint::default();
                     p.set_color_rgba8(24, 18, 16, 22);
-                    let st = Stroke { width: 0.9, ..Default::default() };
-                    out_pm.stroke_path(&lp, &p, &st, tf, None);
+                    out_pm.stroke_path(&lp, &p, &Stroke { width: 0.9, ..Default::default() }, tf, None);
                 }
-                // Authentic soft macOS window traffic lights (`Desk.tsx`: #FF5F56, #FFBD2E, #27C93F).
-                let lights: [(u8, u8, u8); 3] = [(255, 95, 86), (255, 189, 46), (39, 201, 63)];
-                for (i, (r, g, b)) in lights.into_iter().enumerate() {
-                    let cx = pad_x + 13.0 + i as f32 * 11.5;
-                    let cy = pad_top + 13.0;
-                    if let Some(cp) = PathBuilder::from_circle(cx, cy, 3.8) {
-                        let mut fp = tiny_skia::Paint::default();
+                for (i, (r, g, b)) in [(255u8, 95, 86), (255, 189, 46), (39, 201, 63)].into_iter().enumerate() {
+                    if let Some(cp) = PathBuilder::from_circle(pad_x + 13.0 + i as f32 * 11.5, pad_top + 13.0, 3.8) {
+                        let (mut fp, mut sp) = (tiny_skia::Paint::default(), tiny_skia::Paint::default());
                         fp.set_color_rgba8(r, g, b, 232);
                         fp.anti_alias = true;
-                        out_pm.fill_path(&cp, &fp, FillRule::Winding, tf, None);
-                        let mut sp = tiny_skia::Paint::default();
                         sp.set_color_rgba8(24, 18, 16, 42);
                         sp.anti_alias = true;
-                        let st = Stroke { width: 0.65, ..Default::default() };
-                        out_pm.stroke_path(&cp, &sp, &st, tf, None);
+                        out_pm.fill_path(&cp, &fp, FillRule::Winding, tf, None);
+                        out_pm.stroke_path(&cp, &sp, &Stroke { width: 0.65, ..Default::default() }, tf, None);
                     }
                 }
             }
-
-            crate::meadow_kit::straight(&out_pm)
-        },
-    );
+            WindowChrome::IrisLights => {
+                for i in 0..3 {
+                    if let Some(cp) = PathBuilder::from_circle(pad_x + 13.0 + i as f32 * 10.5, pad_top + 12.0, 3.4) {
+                        let (mut fp, mut sp) = (tiny_skia::Paint::default(), tiny_skia::Paint::default());
+                        fp.set_color_rgba8(42, 26, 22, 42);
+                        fp.anti_alias = true;
+                        sp.set_color_rgba8(42, 26, 22, 32);
+                        sp.anti_alias = true;
+                        out_pm.fill_path(&cp, &fp, FillRule::Winding, tf, None);
+                        out_pm.stroke_path(&cp, &sp, &Stroke { width: 0.65, ..Default::default() }, tf, None);
+                    }
+                }
+            }
+        }
+        crate::meadow_kit::straight(&out_pm)
+    });
     (img, tw, th, pad_x, pad_top)
+}
+
+/// Crisp floating rounded macOS window frame (`Desk.tsx` `win` + `titlebar` + `lights` from
+/// `iris.imabhishek.fyi`). Returns `(img, total_w, total_h, pad_x, pad_top)`.
+pub fn mac_window_card_img(w: f32, h: f32, show_titlebar: bool, scale: f32) -> (Img, f32, f32, f32, f32) {
+    let (wb, hb) = ((w / 2.0).round() * 2.0, (h / 2.0).round() * 2.0);
+    floating_window_img(
+        w, h,
+        format!("setup-proof-mac-win-v2-{}-{}-t{}", wb as i32, hb as i32, show_titlebar as u8),
+        86, (252, 250, 247), (24, 18, 16, 56),
+        if show_titlebar { WindowChrome::MacTitlebar } else { WindowChrome::None },
+        scale,
+    )
 }
 
 /// Hand-torn riso green botanical poster sheet (`#309258` plate + `#56AC74` swirling rose-curve
@@ -1129,99 +1070,13 @@ pub fn green_yours_stage_img(w: f32, h: f32, seed: i64, scale: f32) -> (Img, f32
     let hb = (h / 4.0).round() * 4.0;
     let plate = Plate { w: wb, h: hb, scale };
     let img = riso::cached(format!("setup-proof-yours-green-v1-{}-{}-{seed}", wb as i32, hb as i32), &plate, || {
-        use std::f32::consts::PI;
-        use tiny_skia::{LineCap, LineJoin, Pixmap, Stroke};
-        const GREEN_PLATE: Rgb8 = (48, 146, 88);
-        const GREEN_LOOPS: Rgb8 = (86, 172, 116);
-
-        let (pw, ph) = plate.px();
-        let tf = plate.transform();
-
-        // Hand-torn deckled perimeter mask.
-        let mut rng = Rng::new(seed);
-        let pad = 2.2f32;
-        let x0 = pad;
-        let y0 = pad;
-        let x1 = wb - pad;
-        let y1 = hb - pad;
-        let top_n = ((wb / 22.0).round() as usize).clamp(10, 28);
-        let side_n = ((hb / 22.0).round() as usize).clamp(5, 18);
-        let mut pb = PathBuilder::new();
-        let mut j = |amp: f32| (rng.f() - 0.5) * 2.0 * amp;
-        pb.move_to(x0 + j(1.2), y0 + j(1.2));
-        for i in 1..=top_n {
-            let f = i as f32 / top_n as f32;
-            pb.line_to(x0 + (x1 - x0) * f, y0 + j(1.8));
-        }
-        for i in 1..=side_n {
-            let f = i as f32 / side_n as f32;
-            pb.line_to(x1 + j(1.8), y0 + (y1 - y0) * f);
-        }
-        for i in 1..=top_n {
-            let f = 1.0 - i as f32 / top_n as f32;
-            pb.line_to(x0 + (x1 - x0) * f, y1 + j(1.8));
-        }
-        for i in 1..side_n {
-            let f = 1.0 - i as f32 / side_n as f32;
-            pb.line_to(x0 + j(1.8), y0 + (y1 - y0) * f);
-        }
-        pb.close();
-        let mut stage_mask = plate.mask();
-        if let Some(path) = pb.finish() {
-            stage_mask.fill_path(&path, FillRule::Winding, true, tf);
-        }
-
-        // Swirling botanical loops (`Patterns.tsx` `loops()`).
-        let mut loop_rng = Rng::new(seed + 57);
-        let mut loop_pm = Pixmap::new(pw, ph).unwrap();
-        let mut lp = tiny_skia::Paint::default();
-        lp.set_color_rgba8(255, 255, 255, 255);
-        lp.anti_alias = true;
-        let st = Stroke {
-            width: (wb.min(hb) * 0.048).clamp(7.0, 12.0),
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        };
-        let count = if hb < 120.0 { 4 } else { 7 };
-        let petals_opts = [2.5f32, 3.0, 2.5, 3.5];
-        for k in 0..count {
-            let cx = loop_rng.f() * wb;
-            let cy = loop_rng.f() * hb;
-            let rad_base = wb.min(hb) * (0.30 + loop_rng.f() * 0.30);
-            let petals = petals_opts[(k + (loop_rng.f() * 4.0) as usize) % 4];
-            let turn = loop_rng.f() * PI * 2.0;
-            let w0 = loop_rng.f() * 6.0;
-            let w1 = loop_rng.f() * 6.0;
-            let span = if (petals - petals.floor()).abs() > 0.01 { 4.0 * PI } else { 2.0 * PI };
-            let mut lpb = PathBuilder::new();
-            let steps = 110usize;
-            for i in 0..=steps {
-                let t = (i as f32 / steps as f32) * span;
-                let r = rad_base
-                    * (0.26 + 0.74 * (petals * t * 0.5).cos().abs())
-                    * (1.0 + 0.06 * (t * 3.0 + w0).sin() + 0.04 * (t * 7.0 + w1).sin());
-                let px = cx + (t + turn).cos() * r;
-                let py = cy + (t + turn).sin() * r;
-                if i == 0 {
-                    lpb.move_to(px, py);
-                } else {
-                    lpb.line_to(px, py);
-                }
-            }
-            if let Some(p) = lpb.finish() {
-                loop_pm.stroke_path(&p, &lp, &st, tf, None);
-            }
-        }
-        let mut loop_mask = plate.mask();
-        let src_d = loop_pm.data();
-        let st_d = stage_mask.data();
-        for (idx, dst) in loop_mask.data_mut().iter_mut().enumerate() {
-            let la = src_d[idx * 4 + 3] as u32;
-            let sa = st_d[idx] as u32;
-            *dst = ((la * sa + 127) / 255) as u8;
-        }
-
+        let stage_mask = deckled_sheet_mask(&plate, wb, hb, 2.2, 22.0, 5, 1.2, 1.8, seed);
+        let loop_mask = botanical_loops_mask(
+            &plate, 0.0, 0.0, wb, hb,
+            if hb < 120.0 { 4 } else { 7 },
+            (wb.min(hb) * 0.048).clamp(7.0, 12.0),
+            0.30, 110, seed + 57, &stage_mask,
+        );
         let mut out = riso::print_with(&plate, GREEN_PLATE, seed, 0.88, 0.78, &stage_mask, 1.0, |c| c);
         let loops_pass = riso::print_with(&plate, GREEN_LOOPS, seed + 13, 0.90, 0.80, &loop_mask, 0.92, |c| c);
         riso::lay(&mut out, &loops_pass);
@@ -1231,133 +1086,16 @@ pub fn green_yours_stage_img(w: f32, h: f32, seed: i64, scale: f32) -> (Img, f32
 }
 
 /// Floating rounded macOS Iris Settings window shell (`yoursFrame` + `yoursWindow` + `yoursLights`
-/// from `iris.imabhishek.fyi`): soft drop shadow onto the torn green sheet, 11pt rounded warm
-/// paper body (`rgb(250, 247, 244)`), subtle hairline rim, and 3 quiet translucent espresso
-/// traffic-light dots (`rgba(42, 26, 22, 0.16)`) with no horizontal titlebar bar so the mini
-/// Iris sidebar runs cleanly to the top corner just like real Iris Settings.
-/// Returns `(img, total_w, total_h, pad_x, pad_top)`.
+/// from `iris.imabhishek.fyi`). Returns `(img, total_w, total_h, pad_x, pad_top)`.
 pub fn iris_settings_window_img(w: f32, h: f32, show_lights: bool, scale: f32) -> (Img, f32, f32, f32, f32) {
-    let wb = (w / 2.0).round() * 2.0;
-    let hb = (h / 2.0).round() * 2.0;
-    let pad_x = 14.0f32;
-    let pad_top = 8.0f32;
-    let pad_bot = 18.0f32;
-    let tw = wb + pad_x * 2.0;
-    let th = hb + pad_top + pad_bot;
-    let plate = Plate { w: tw, h: th, scale };
-    let img = riso::cached(
+    let (wb, hb) = ((w / 2.0).round() * 2.0, (h / 2.0).round() * 2.0);
+    floating_window_img(
+        w, h,
         format!("setup-proof-iris-settings-win-v1-{}-{}-l{}", wb as i32, hb as i32, show_lights as u8),
-        &plate,
-        || {
-            use tiny_skia::{Pixmap, PixmapPaint, Stroke, Transform};
-            let (pw, ph) = plate.px();
-            let tf = plate.transform();
-
-            let rrect = |x: f32, y: f32, rw: f32, rh: f32, r: f32| -> Option<tiny_skia::Path> {
-                let r = r.min(rw * 0.5).min(rh * 0.5);
-                let k = r * 0.552_284_75;
-                let mut pb = PathBuilder::new();
-                pb.move_to(x + r, y);
-                pb.line_to(x + rw - r, y);
-                pb.cubic_to(x + rw - r + k, y, x + rw, y + r - k, x + rw, y + r);
-                pb.line_to(x + rw, y + rh - r);
-                pb.cubic_to(x + rw, y + rh - r + k, x + rw - r + k, y + rh, x + rw - r, y + rh);
-                pb.line_to(x + r, y + rh);
-                pb.cubic_to(x + r - k, y + rh, x, y + rh - r + k, x, y + rh - r);
-                pb.line_to(x, y + r);
-                pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
-                pb.close();
-                pb.finish()
-            };
-
-            let mut out_pm = Pixmap::new(pw, ph).unwrap();
-
-            // 1. Soft macOS elevation drop shadow.
-            let mut sh_pm = Pixmap::new(pw, ph).unwrap();
-            if let Some(sp) = rrect(pad_x, pad_top + 6.0, wb, hb, 10.5) {
-                let mut p = tiny_skia::Paint::default();
-                p.set_color_rgba8(20, 14, 12, 82);
-                p.anti_alias = true;
-                sh_pm.fill_path(&sp, &p, FillRule::Winding, tf, None);
-            }
-            crate::meadow_kit::blur(&mut sh_pm, 5.2 * scale);
-            out_pm.draw_pixmap(0, 0, sh_pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-
-            // 2. Crisp rounded Iris paper surface (`rgb(250, 247, 244)`).
-            if let Some(wp) = rrect(pad_x, pad_top, wb, hb, 10.5) {
-                let mut fill_p = tiny_skia::Paint::default();
-                fill_p.set_color_rgba8(250, 247, 244, 255);
-                fill_p.anti_alias = true;
-                out_pm.fill_path(&wp, &fill_p, FillRule::Winding, tf, None);
-
-                let mut rim_p = tiny_skia::Paint::default();
-                rim_p.set_color_rgba8(42, 26, 22, 58);
-                rim_p.anti_alias = true;
-                let st = Stroke { width: 0.85, ..Default::default() };
-                out_pm.stroke_path(&wp, &rim_p, &st, tf, None);
-            }
-
-            // 3. Quiet translucent espresso traffic-light dots (`yoursLights` from `iris-site`!).
-            if show_lights {
-                for i in 0..3 {
-                    let cx = pad_x + 13.0 + i as f32 * 10.5;
-                    let cy = pad_top + 12.0;
-                    if let Some(cp) = PathBuilder::from_circle(cx, cy, 3.4) {
-                        let mut fp = tiny_skia::Paint::default();
-                        fp.set_color_rgba8(42, 26, 22, 42);
-                        fp.anti_alias = true;
-                        out_pm.fill_path(&cp, &fp, FillRule::Winding, tf, None);
-                        let mut sp = tiny_skia::Paint::default();
-                        sp.set_color_rgba8(42, 26, 22, 32);
-                        sp.anti_alias = true;
-                        let st = Stroke { width: 0.65, ..Default::default() };
-                        out_pm.stroke_path(&cp, &sp, &st, tf, None);
-                    }
-                }
-            }
-
-            crate::meadow_kit::straight(&out_pm)
-        },
-    );
-    (img, tw, th, pad_x, pad_top)
-}
-
-/// Soft concentric screened sun-ripple rings (`360 × 280pt`) radiating gently behind the Ready
-/// garden's sun on `ALL ✻ SET` (echoing `iris.imabhishek.fyi`'s `GO WRITE ✻ SOMETHING` footer).
-pub fn sun_ripples_img(scale: f32) -> Img {
-    let plate = Plate { w: 360.0, h: 280.0, scale };
-    riso::cached("setup-proof-sun-ripples".into(), &plate, || {
-        let (pw, ph) = plate.px();
-        let mut mask = plate.mask();
-        let dst = mask.data_mut();
-        let cx = plate.w * 0.62;
-        let cy = plate.h * 0.56;
-        let radii = [46.0f32, 82.0, 120.0, 160.0];
-        let half_w = 5.5f32;
-        for py in 0..ph {
-            let y = (py as f32 + 0.5) / ph as f32 * plate.h;
-            for px in 0..pw {
-                let x = (px as f32 + 0.5) / pw as f32 * plate.w;
-                let dx = x - cx;
-                let dy = y - cy;
-                let ang = dy.atan2(dx);
-                let dist = dx.hypot(dy) + (ang * 2.0 + 0.5).sin() * 2.5 + (ang * 3.0).cos() * 1.4;
-                let mut best = 0.0f32;
-                for (idx, &rad) in radii.iter().enumerate() {
-                    let delta = (dist - rad).abs();
-                    if delta < half_w {
-                        let t = 1.0 - delta / half_w;
-                        let falloff = 1.0 - idx as f32 * 0.16;
-                        best = best.max(t * t * falloff);
-                    }
-                }
-                let fade = smoothstep(8.0, 44.0, x) * smoothstep(4.0, 24.0, y);
-                let v = (best * fade * 255.0).round() as u8;
-                dst[(py * pw + px) as usize] = if v <= 6 { 0 } else { v };
-            }
-        }
-        riso::print_with(&plate, ink::PAPER, 781, 1.0, 0.9, &mask, 0.22, |c| c)
-    })
+        82, (250, 247, 244), (42, 26, 22, 58),
+        if show_lights { WindowChrome::IrisLights } else { WindowChrome::None },
+        scale,
+    )
 }
 
 /// Renders the entire Proof Sheet paper layer (set-off clouds, pressed botanical impressions,

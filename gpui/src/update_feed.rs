@@ -238,7 +238,7 @@ const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try agai
 /// version/OS/user identifiers. Blocks: call off the main thread.
 pub fn fetch_policy(url: &str, etag: Option<&str>, timeout_secs: u64) -> FetchResult {
     let hdr_file = std::env::temp_dir().join(format!("iris-policy-hdr-{}-{}.txt", std::process::id(), now_epoch()));
-    let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "/usr/bin/curl" });
+    let mut cmd = crate::update_install::curl_cmd();
     cmd.args([
         "--silent",
         "--location",
@@ -254,11 +254,6 @@ pub fn fetch_policy(url: &str, etag: Option<&str>, timeout_secs: u64) -> FetchRe
         cmd.args(["--header", &format!("If-None-Match: {}", tag.trim())]);
     }
     cmd.arg(url);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
 
     let out = cmd.output();
     let hdr_text = std::fs::read_to_string(&hdr_file).unwrap_or_default();
@@ -307,21 +302,16 @@ fn extract_etag(headers: &str) -> Option<String> {
 #[derive(Clone, Debug)]
 pub struct CheckOutcome {
     pub verdict: Verdict,
-    pub seq: Option<u64>,
     pub online_reachable: bool,
     pub used_cache: bool,
     pub error: Option<String>,
 }
 
-/// Sealed mock verdict from `IRIS_UPDATE_POLICY` (`soft`, `required`, `unsafe`, `recalled`, `up-to-date`).
-/// Active ONLY under `under_test()` so production builds can never be spoofed via environment variables.
-pub fn mock_verdict_from_env() -> Option<Verdict> {
-    if !under_test() {
-        return None;
-    }
-    let val = std::env::var("IRIS_UPDATE_POLICY").ok()?;
+/// Test-only synthetic policy verdict (`soft`, `required`, `unsafe`, `recalled`, `up-to-date`).
+/// Shared between `IRIS_UPDATE_POLICY` env override and the `update-policy` control-socket command.
+pub fn mock_verdict(kind: &str) -> Option<Verdict> {
     let target = SemVer::parse("0.9.0")?;
-    Some(match val.trim() {
+    Some(match kind.trim() {
         "soft" | "available" => Verdict::Available {
             target,
             notes: vec!["Faster fixes when waking from sleep.".into(), "Cleaner menu bar slip on Windows.".into()],
@@ -338,11 +328,20 @@ pub fn mock_verdict_from_env() -> Option<Verdict> {
         },
         "recalled" => Verdict::Recalled {
             is_unsafe: false,
-            why: "This copy of Iris has a known issue. A fix is being prepared.".into(),
+            why: "This copy of Iris has a known issue. A fix is on the way.".into(),
         },
         "up-to-date" => Verdict::UpToDate,
         _ => return None,
     })
+}
+
+/// Sealed mock verdict from `IRIS_UPDATE_POLICY` (`soft`, `required`, `unsafe`, `recalled`, `up-to-date`).
+/// Active ONLY under `under_test()` so production builds can never be spoofed via environment variables.
+pub fn mock_verdict_from_env() -> Option<Verdict> {
+    if !under_test() {
+        return None;
+    }
+    mock_verdict(&std::env::var("IRIS_UPDATE_POLICY").ok()?)
 }
 
 /// Performs a feed check (using `ETag` unless `force_fresh`), verifies signature and rollback
@@ -350,23 +349,40 @@ pub fn mock_verdict_from_env() -> Option<Verdict> {
 /// Blocks: run off the main thread.
 pub fn check_feed(timeout_secs: u64, force_fresh: bool) -> CheckOutcome {
     if let Some(verdict) = mock_verdict_from_env() {
-        return CheckOutcome { verdict, seq: Some(1), online_reachable: true, used_cache: false, error: None };
+        return CheckOutcome { verdict, online_reachable: true, used_cache: false, error: None };
     }
     let local_url = local_feed_url();
     if under_test() && local_url.is_none() {
-        return CheckOutcome { verdict: Verdict::UpToDate, seq: None, online_reachable: true, used_cache: false, error: None };
+        return CheckOutcome { verdict: Verdict::UpToDate, online_reachable: true, used_cache: false, error: None };
     }
 
-    let mut state = LocalUpdateState::load();
     let now = now_epoch();
     let url = local_url.as_deref().unwrap_or(FEED_URL);
-    let etag = (!force_fresh).then_some(state.etag.as_deref()).flatten();
+    let etag = if force_fresh { None } else { LocalUpdateState::load().etag };
     let installed = crate::updater::version();
     let platform = update_policy::current_platform();
     let os = current_os_version();
     let keys = active_policy_keys(local_url.is_some());
 
-    match fetch_policy(url, etag, timeout_secs) {
+    let fetched = fetch_policy(url, etag.as_deref(), timeout_secs);
+    // Read only now: the fetch can take as long as its timeout, and what else was saved meanwhile
+    // (`confirm_boot_health` clearing the crash strikes) must not be written over.
+    let mut state = LocalUpdateState::load();
+    let cached_fallback = |state: &LocalUpdateState, error: String| match state.verified_cached_policy() {
+        Some(payload) => CheckOutcome {
+            verdict: update_policy::evaluate(&payload, platform, &installed, os),
+            online_reachable: false,
+            used_cache: true,
+            error: Some(error),
+        },
+        None => CheckOutcome {
+            verdict: Verdict::Unknown,
+            online_reachable: false,
+            used_cache: false,
+            error: Some(error),
+        },
+    };
+    match fetched {
         FetchResult::NotModified => {
             state.last_check_epoch = Some(now);
             state.cached_at_epoch = Some(now);
@@ -374,7 +390,7 @@ pub fn check_feed(timeout_secs: u64, force_fresh: bool) -> CheckOutcome {
             let _ = state.save();
             if let Some(payload) = state.verified_cached_policy() {
                 let verdict = update_policy::evaluate(&payload, platform, &installed, os);
-                CheckOutcome { verdict, seq: Some(payload.seq), online_reachable: true, used_cache: true, error: None }
+                CheckOutcome { verdict, online_reachable: true, used_cache: true, error: None }
             } else {
                 // Cache missing or unreadable despite 304: re-fetch once without ETag.
                 state.etag = None;
@@ -384,7 +400,6 @@ pub fn check_feed(timeout_secs: u64, force_fresh: bool) -> CheckOutcome {
                 }
                 CheckOutcome {
                     verdict: Verdict::Unknown,
-                    seq: None,
                     online_reachable: false,
                     used_cache: false,
                     error: Some(OFFLINE.into()),
@@ -403,7 +418,7 @@ pub fn check_feed(timeout_secs: u64, force_fresh: bool) -> CheckOutcome {
                     state.highest_seen_seq = state.highest_seen_seq.max(seq);
                     state.consecutive_failures = 0;
                     let _ = state.save();
-                    CheckOutcome { verdict, seq: Some(seq), online_reachable: true, used_cache: false, error: None }
+                    CheckOutcome { verdict, online_reachable: true, used_cache: false, error: None }
                 }
                 Err(err) => {
                     // Bad signature / captive portal / rollback: keep the last verified feed silently.
@@ -415,24 +430,7 @@ pub fn check_feed(timeout_secs: u64, force_fresh: bool) -> CheckOutcome {
                         PolicyError::RollbackSeq { .. } => "The update notice looked out of date, so Iris ignored it.",
                         _ => "GitHub sent an answer Iris couldn't read. Try again later.",
                     };
-                    if let Some(payload) = state.verified_cached_policy() {
-                        let verdict = update_policy::evaluate(&payload, platform, &installed, os);
-                        CheckOutcome {
-                            verdict,
-                            seq: Some(payload.seq),
-                            online_reachable: false,
-                            used_cache: true,
-                            error: Some(err_msg.into()),
-                        }
-                    } else {
-                        CheckOutcome {
-                            verdict: Verdict::Unknown,
-                            seq: None,
-                            online_reachable: false,
-                            used_cache: false,
-                            error: Some(err_msg.into()),
-                        }
-                    }
+                    cached_fallback(&state, err_msg.into())
                 }
             }
         }
@@ -440,24 +438,7 @@ pub fn check_feed(timeout_secs: u64, force_fresh: bool) -> CheckOutcome {
             state.last_check_epoch = Some(now);
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             let _ = state.save();
-            if let Some(payload) = state.verified_cached_policy() {
-                let verdict = update_policy::evaluate(&payload, platform, &installed, os);
-                CheckOutcome {
-                    verdict,
-                    seq: Some(payload.seq),
-                    online_reachable: false,
-                    used_cache: true,
-                    error: Some(reason),
-                }
-            } else {
-                CheckOutcome {
-                    verdict: Verdict::Unknown,
-                    seq: None,
-                    online_reachable: false,
-                    used_cache: false,
-                    error: Some(reason),
-                }
-            }
+            cached_fallback(&state, reason)
         }
     }
 }

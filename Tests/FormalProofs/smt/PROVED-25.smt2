@@ -1,0 +1,7 @@
+(set-logic QF_LRA)
+(declare-const elapsed Real)
+(define-fun still_there () Bool (and (>= elapsed 0.0) (< elapsed 4.0)))
+(assert (not (and (=> (< elapsed 0.0) (not still_there))
+                  (=> (>= elapsed 4.0) (not still_there))
+                  (=> (and (>= elapsed 0.0) (< elapsed 4.0)) still_there))))
+(check-sat)

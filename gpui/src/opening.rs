@@ -54,7 +54,9 @@ pub struct Script {
 
 pub const FULL: Script = Script { full: true, bloom: 0.9, readable: f64::INFINITY, replace: 3.0, replaced: true, backdrop: true };
 /// Put away (Escape) instead of replaced: the panel folds back into the flower.
+#[cfg(feature = "tooling")]
 pub const AWAY: Script = Script { full: true, bloom: 0.9, readable: f64::INFINITY, replace: 3.0, replaced: false, backdrop: true };
+#[cfg(any(test, feature = "tooling"))]
 pub const QUICK: Script = Script { full: false, bloom: 0.5, readable: f64::INFINITY, replace: 2.2, replaced: true, backdrop: true };
 
 /// The panel the moment opens on: the stand-in draft, fixed.
@@ -96,9 +98,11 @@ pub fn rig_clock(t: f64, script: &Script) -> RigClock {
     }
 }
 
-/// When the bud's initial arrival animation has settled (`full`: drop + stem + leaf; `quick`: quick rise).
-pub fn arrival_done(full: bool) -> f64 {
-    if full { 0.85 } else { 0.35 }
+/// When the bud's initial arrival animation (including the reading ease-in at 0.41–0.81 s in
+/// `rig.rs`) has settled at display frame rate. Both quick and full need 0.85 s so quick arrival
+/// doesn't drop to the waiting cadence mid-ease.
+pub fn arrival_done(_full: bool) -> f64 {
+    0.85
 }
 
 /// Whether the flower is in a fast transition that needs display frame rate: arriving, blooming,
@@ -145,8 +149,9 @@ fn place(paper_h: f32) -> (f32, f32, (f32, f32), (f32, f32)) {
         MARGIN.0
     };
     let r = ROOM.get();
-    // On the screen whatever its height (`PanelLayout.place`): its top kept on, then its bottom.
-    let fit = |top: f32| top.max(r.top).min(r.bottom - paper_h);
+    // On the screen whatever its height (`PanelLayout.place`): keep its bottom on screen, then
+    // clamp its top >= `r.top` last so tall papers keep the top tone tabs visible.
+    let fit = |top: f32| top.min(r.bottom - paper_h).max(r.top);
     let (paper_top, foot) = if BELOW.get() {
         let top = fit(BELOW_TOP + r.above);
         (top, (x - room, top + FLOWER_H))
@@ -271,6 +276,7 @@ pub fn screen_place(field: Option<[f64; 4]>, prefer_below: bool, near_pointer: b
 }
 
 /// Opens the next panel below its box (or above).
+#[cfg(test)]
 pub fn set_below(below: bool) {
     BELOW.set(below);
 }
@@ -290,21 +296,28 @@ pub fn after_bloom(full: bool) -> f64 {
 /// (`PanelMotion.unfoldAnyway`).
 pub const UNFOLD_ANYWAY: f64 = 1.1;
 
-/// When the panel starts to unroll (`PanelController.unfold` with `PanelMotion.unrollDelay`): as
-/// soon as there's something to read, never before the flower has had its moment, and a beat
-/// after it blooms, so you see bud, bloom, panel; a slow answer at `UNFOLD_ANYWAY`. Each thing to
-/// read before the panel has opened puts the opening off or brings it closer, as Swift's
-/// `unfold()` cancels the one it had planned; one that comes after it has opened changes nothing,
-/// so the answer can be worked out at any moment from what has happened so far.
+/// When the panel starts to unroll (`PanelController.unfold` with `PanelMotion.unrollDelay`):
+/// - A model waking up (`readable == 0.0`) unrolls at once (`0.0`, per DESIGN.md) so the panel
+///   can explain the wait right away even on the first-of-day full show.
+/// - A streamed first token or failure (`readable > 0.0`) unrolls as soon as it arrives, never
+///   before the flower has had its `bud_moment`.
+/// - A finished answer (`bloom`) unrolls a beat (`after_bloom`) after the flower opens, never
+///   before `bud_moment + after_bloom`.
+/// - Otherwise, a slow answer unfolds at `UNFOLD_ANYWAY`.
 pub fn unfold_at(script: &Script) -> f64 {
     let mut at = UNFOLD_ANYWAY;
     let mut events = [(script.readable, false), (script.bloom, true)];
     events.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (when, blooms) in events {
-        if when >= at {
+        if !when.is_finite() || when >= at {
             break;
         }
-        at = when.max(bud_moment(script.full)) + if blooms { after_bloom(script.full) } else { 0.0 };
+        let candidate = if !blooms && when <= 0.0 {
+            0.0
+        } else {
+            when.max(bud_moment(script.full)) + if blooms { after_bloom(script.full) } else { 0.0 }
+        };
+        at = at.min(candidate);
     }
     at
 }
@@ -434,9 +447,6 @@ pub fn scene(t: f64, script: &Script, shown: &Panel, look: &panel::Look, paper_h
     s
 }
 
-/// The folded rotation Swift gives the sliver, which GPUI can't (kept to say what's missing).
-pub const FOLDED_DEGREES: f32 = FOLDED.2;
-
 #[cfg(test)]
 mod tests {
     use super::{BOX, screen_place, set_below};
@@ -502,19 +512,22 @@ mod tests {
         // An answer at once still lets the flower have its moment: the quick one, and the full one.
         assert!(close(unfold_at(&so_far(false, Some(0.0), None)), bud_moment(false) + after_bloom(false)));
         assert!(close(unfold_at(&so_far(true, Some(0.0), None)), 0.6 + 0.26));
-        // The design frames (bloom at 0.9) unroll where they always have.
-        assert!(close(unfold_at(&super::FULL), 1.16) && close(unfold_at(&super::QUICK), 0.56));
-        // The model waking up: the panel opens after the flower's moment to say so, no bloom.
-        assert!(close(unfold_at(&so_far(false, None, Some(0.0))), bud_moment(false)));
-        assert!(close(unfold_at(&so_far(true, Some(3.0), Some(0.0))), bud_moment(true)));
+        // The design frames unroll capped at `UNFOLD_ANYWAY` (never exceeding 1.1 s).
+        assert!(close(unfold_at(&super::FULL), UNFOLD_ANYWAY) && close(unfold_at(&super::QUICK), 0.56));
+        // The model waking up (`readable == 0.0`): unrolls at once so the panel can say so,
+        // even on the first-of-day full arrival (DESIGN.md).
+        assert!(close(unfold_at(&so_far(false, None, Some(0.0))), 0.0));
+        assert!(close(unfold_at(&so_far(true, Some(3.0), Some(0.0))), 0.0));
+        // First streamed token (`readable > 0.0`): opens after `bud_moment`, not waiting to 1.1 s.
+        assert!(close(unfold_at(&so_far(false, None, Some(0.25))), 0.25));
+        assert!(close(unfold_at(&so_far(true, None, Some(0.25))), bud_moment(true)));
         // A failure, the flower shut.
         assert!(close(unfold_at(&so_far(false, None, Some(0.4))), 0.4));
         // Nothing yet: a slow answer unfolds anyway, and one that comes after changes nothing.
         assert!(close(unfold_at(&so_far(false, None, None)), UNFOLD_ANYWAY));
         assert!(close(unfold_at(&so_far(true, Some(1.5), None)), UNFOLD_ANYWAY));
-        // An answer just before then puts it off to a beat after the bloom (Swift's unfold()
-        // cancels the slow-answer one it had planned).
-        assert!(close(unfold_at(&so_far(true, Some(1.0), None)), 1.0 + after_bloom(true)));
+        // A late bloom just before `UNFOLD_ANYWAY` never pushes unfold past `UNFOLD_ANYWAY`.
+        assert!(close(unfold_at(&so_far(true, Some(1.0), None)), UNFOLD_ANYWAY));
     }
 
     #[test]

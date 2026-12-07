@@ -13,8 +13,10 @@
 //                                (finished's result carries `keep`: words to watch after a Replace)
 //   cancel {id}
 //   prewarm {mode, glossary, styleRules}
-//   tones {customTones, toneOrder, hiddenTones, defaultMode, appModes, bundleID}
-//                              → {event:"tones", shown:[modes], starting}
+//   selftest {forceVariant?, modelPath?}
+//                              → {event:"selftest", ok, abi, hasLlama, backend, error?}: the llama.cpp
+//                                shim's ABI, its CPU backend and (given modelPath) a tokenizer-only
+//                                load of that file. `error` only when something failed.
 // News: {event:"state", state:"idle"|"downloading"|"loading"|"ready"|"failed", fraction?, model?,
 //        failure?:{sentence, canRetry, kind}}, each followed by hello (a download puts a model
 //        on disk).
@@ -23,6 +25,7 @@ import Foundation
 import IrisCore
 #if os(Windows)
 import ucrt
+import WinSDK
 #endif
 
 // MARK: - Out
@@ -75,11 +78,11 @@ func log(_ s: String) {
 func encode(_ state: BrainState) -> [String: Any] {
     switch state {
     case .idle: return ["event": "state", "state": "idle"]
-    case .downloading(let f): return ["event": "state", "state": "downloading", "fraction": f]
-    case .loading: return ["event": "state", "state": "loading"]
+    case .downloading(let m, let f): return ["event": "state", "state": "downloading", "model": m, "fraction": f]
+    case .loading(let m): return ["event": "state", "state": "loading", "model": m]
     case .ready(let m): return ["event": "state", "state": "ready", "model": m]
-    case .failed(let failure):
-        return ["event": "state", "state": "failed", "failure": encode(failure)]
+    case .failed(let m, let failure):
+        return ["event": "state", "state": "failed", "model": m, "failure": encode(failure)]
     }
 }
 
@@ -123,35 +126,48 @@ func encode(_ r: RewriteResult) -> [String: Any] {
     return out
 }
 
-func encode(_ mode: Mode) -> [String: Any] {
-    ["id": mode.id, "label": mode.label, "instruction": mode.instruction]
-}
-
 func mode(_ any: Any?) -> Mode? {
     guard let d = any as? [String: Any], let id = d["id"] as? String else { return nil }
     if id == Mode.fix.id { return .fix }
     return Mode(id: id, label: d["label"] as? String ?? id, instruction: d["instruction"] as? String ?? "")
 }
 
-func decode<T: Decodable>(_ type: T.Type, _ any: Any?) -> T? {
-    guard let any, !(any is NSNull), let data = try? JSONSerialization.data(withJSONObject: any, options: [.fragmentsAllowed]) else { return nil }
-    return try? JSONDecoder().decode(T.self, from: data)
-}
-
 // MARK: - The brain
 
 actor Brain {
-    private var checks: [Int: Task<Void, Never>] = [:]
+    private var checks: [Int: (token: Foundation.UUID, task: Task<Void, Never>)] = [:]
+    private var wasDownloading = false
 
-    /// The rewriter the app's `CheckSetup` builds: the engine, the writer's words and rules,
-    /// the language and spelling checks, and the prompt style of the model in use.
+    /// Which models there are, which are on disk, and the one chosen (serialized on this actor so
+    /// a stale snapshot never overtakes `configure` or `delete`).
+    func sendModels() async {
+        let models: [[String: Any]] = await engine.models().map {
+            ["id": $0.id, "downloadSize": $0.downloadSize, "downloadBytes": $0.downloadBytes,
+             "modelBytes": $0.modelBytes, "downloaded": $0.downloaded]
+        }
+        let chosen = await engine.chosen()
+        Out.shared.send(["event": "hello", "models": models, "recommended": engine.recommended,
+                         "chosen": chosen])
+    }
+
+    func onState(_ state: BrainState) async {
+        let isDownloading: Bool = if case .downloading = state { true } else { false }
+        let transitioned = isDownloading != wasDownloading
+        wasDownloading = isDownloading
+        // Refresh disk status on every non-progress transition (and when entering downloading),
+        // skipping redundant 10 Hz filesystem scans during active download ticks.
+        if !isDownloading || transitioned {
+            await sendModels()
+        }
+    }
+
+    /// Builds the rewriter for a request: the engine, the writer's words and rules, and the
+    /// language check.
     func rewriter(_ req: [String: Any]) async -> Rewriter {
-        let style = await engine.promptStyle()
         let fixProto = await engine.fixProtocol()
-        // Windows' app sends its own language check and unknown words (it has the dictionaries;
-        // the brain there doesn't). The Mac's app sends neither: the brain asks the Mac's own.
+        // Windows' app sends its own language check (it has the dictionaries; the brain there
+        // doesn't). The Mac's app asks the Mac's own.
         let foreign = req["looksForeign"] as? Bool
-        let misspelled = (req["misspelled"] as? [[String: Any]]).map { flagged($0, in: req["text"] as? String ?? "") }
         return Rewriter(generator: engine.generator,
                         glossary: req["glossary"] as? [String] ?? [],
                         styleRules: req["styleRules"] as? [String] ?? [],
@@ -159,11 +175,6 @@ actor Brain {
                             if let foreign { return foreign }
                             return await engine.looksForeign(text)
                         },
-                        spellingHints: { text in
-                            if let misspelled { return misspelled.filter { text.contains($0.word) } }
-                            return await engine.spellingHints(text)
-                        },
-                        promptStyle: style,
                         fixProtocol: fixProto,
                         timeLimitScale: engine.timeLimitScale)
     }
@@ -198,7 +209,7 @@ actor Brain {
                 do { try await engine.load(id, allowDownload: allow) } catch {
                     log("load: \(error)")
                     if engine.isNotDownloaded(error) {
-                        Out.shared.send(["event": "state", "state": "failed", "failure": encode(ModelFailure.notDownloaded)])
+                        await self.sendModels()
                     }
                 }
             }
@@ -215,8 +226,9 @@ actor Brain {
             guard let id = req["id"] as? Int, let text = req["text"] as? String, let m = mode(req["mode"]) else { return }
             let retry = req["retry"] as? Bool ?? false
             let rw = await rewriter(req)
-            checks[id]?.cancel()
-            checks[id] = Task {
+            checks[id]?.task.cancel()
+            let token = Foundation.UUID()
+            checks[id] = (token, Task {
                 do {
                     for try await event in rw.run(text, mode: m, retry: retry) {
                         if Task.isCancelled { return }
@@ -242,12 +254,12 @@ actor Brain {
                     Out.shared.send(["event": "failed", "id": id, "problem": encode(engine.problem(error, draft: text)),
                                      "checkFailed": error is RewriteError || error is CancellationError])
                 }
-                await self.done(id)
-            }
+                self.done(id, token: token)
+            })
 
         case "cancel":
             if let id = req["id"] as? Int {
-                checks[id]?.cancel()
+                checks[id]?.task.cancel()
                 checks[id] = nil
             }
 
@@ -256,62 +268,57 @@ actor Brain {
             let rw = await rewriter(req)
             Task { await rw.prewarm(mode: m) }
 
-        case "tones":
-            let fresh = ToneList.newMac
-            let list = ToneList(custom: decode([Mode].self, req["customTones"]) ?? fresh.custom,
-                                order: req["toneOrder"] as? [String] ?? fresh.order,
-                                hidden: (req["hiddenTones"] as? [String]).map(Set.init) ?? fresh.hidden,
-                                defaultID: req["defaultMode"] as? String ?? fresh.defaultID,
-                                perApp: decode([String: String].self, req["appModes"]) ?? fresh.perApp)
-            Out.shared.send(["event": "tones", "shown": list.shown.map(encode), "all": list.all.map(encode),
-                             "starting": list.starting(for: req["bundleID"] as? String)])
+        case "selftest":
+            // Awaited here, not in a Task of its own: the reader waits for `handle`, so the answer
+            // is out before an end of input right after the request (CI's `echo … | iris-brain`)
+            // can exit the process. A diagnostic, so holding the next line back is fine.
+            let forceVariant = req["forceVariant"] as? String
+            let modelPath = req["modelPath"] as? String
+            Out.shared.send(await engineSelftest(forceVariant: forceVariant, modelPath: modelPath))
 
         default:
             log("unknown request: \(op)")
         }
     }
 
-    func done(_ id: Int) { checks[id] = nil }
-}
-
-/// The app's unknown words as hints, picked as `SpellCheck.hints` picks the Mac's: each word once,
-/// only the ones worth asking about (not a name in mid-sentence), only with guesses, at most
-/// `SpellingHint.limit`. `start` counts UTF-16 units into `text`.
-func flagged(_ words: [[String: Any]], in text: String) -> [SpellingHint] {
-    var hints: [SpellingHint] = []
-    var seen = Set<String>()
-    let utf16 = Array(text.utf16)
-    for w in words where hints.count < SpellingHint.limit {
-        guard let word = w["word"] as? String, let guesses = w["guesses"] as? [String], !guesses.isEmpty,
-              seen.insert(word).inserted else { continue }
-        let start = min(max(0, w["start"] as? Int ?? 0), utf16.count)
-        let before = String(decoding: utf16[..<start], as: UTF16.self)
-        guard SpellingHint.isWorthAsking(word, atSentenceStart: SpellingHint.startsSentence(after: before)) else { continue }
-        hints.append(SpellingHint(word, Array(guesses.prefix(3))))
+    func done(_ id: Int, token: Foundation.UUID) {
+        if checks[id]?.token == token {
+            checks[id] = nil
+        }
     }
-    return hints
-}
-
-/// Which models there are, which are on disk, and the one chosen (setup's step 2 asks).
-func sendModels() async {
-    let models: [[String: Any]] = engine.models().map {
-        ["id": $0.id, "downloadSize": $0.downloadSize, "downloadBytes": $0.downloadBytes,
-         "modelBytes": $0.modelBytes, "downloaded": $0.downloaded]
-    }
-    let chosen = await engine.chosen()
-    Out.shared.send(["event": "hello", "models": models, "recommended": engine.recommended,
-                     "chosen": chosen])
 }
 
 // MARK: - Main
 
 // Isolate stdout for JSON-lines IPC before anything in MLX/Foundation can call `print()`.
 _ = Out.shared
+
+#if os(Windows)
+// Before any library loads: DLLs only from the brain's own folder and System32 (never the current
+// directory or PATH, where a planted ggml.dll would run), and no system dialog for a crash or a
+// missing DLL (a headless helper would hang behind it instead of exiting for the app to see).
+do {
+    let loadLibrarySearchApplicationDir: DWORD = 0x0000_0200  // LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+    let loadLibrarySearchSystem32: DWORD = 0x0000_0800  // LOAD_LIBRARY_SEARCH_SYSTEM32
+    if SetDefaultDllDirectories(loadLibrarySearchApplicationDir | loadLibrarySearchSystem32) == false {
+        log("SetDefaultDllDirectories failed (\(GetLastError()))")
+    }
+    let semFailCriticalErrors: UINT = 0x0001  // SEM_FAILCRITICALERRORS
+    let semNoGPFaultErrorBox: UINT = 0x0002  // SEM_NOGPFAULTERRORBOX
+    _ = SetErrorMode(semFailCriticalErrors | semNoGPFaultErrorBox)
+    // WerSetFlags(WER_FAULT_REPORTING_NO_UI), looked up at run time so nothing more is linked.
+    if let kernel32 = GetModuleHandleA("kernel32.dll"), let symbol = GetProcAddress(kernel32, "WerSetFlags") {
+        typealias WerSetFlagsFn = @convention(c) (DWORD) -> HRESULT
+        let werFaultReportingNoUI: DWORD = 0x0000_0020  // WER_FAULT_REPORTING_NO_UI
+        _ = unsafeBitCast(symbol, to: WerSetFlagsFn.self)(werFaultReportingNoUI)
+    }
+}
+#endif
 let brain = Brain()
 Task {
     await engine.observe { state in
         Out.shared.send(encode(state))
-        Task { await sendModels() }
+        Task { await brain.onState(state) }
     }
 }
 // Requests in order, each handed to the brain as it arrives; the brain answers when it can.
@@ -335,12 +342,22 @@ let input = Thread {
         processLine(line)
         #endif
     }
-    // The app went away: so does the brain (and llama.cpp's server with it).
+    // The app went away: so does the brain. The engine lets go of its model first (an answer in
+    // flight stops within one graph node, saved prompts finish writing), for at most 2 s.
     if engine.stopsBeforeExit {
-        Task { await engine.unload(); exit(0) }
-        Thread.sleep(forTimeInterval: 4)  // `Server.end` gives a server 3 s before killing it
+        let unloaded = DispatchSemaphore(value: 0)
+        Task {
+            await engine.unload()
+            unloaded.signal()
+        }
+        _ = unloaded.wait(timeout: .now() + 2)
     }
-    #if os(macOS)
+    fflush(nil)
+    #if os(Windows)
+    // Not `exit`: its DLL_PROCESS_DETACH runs the C runtime's and libomp's teardown, which can
+    // hang on threads llama.cpp left parked. The system frees all of it either way.
+    TerminateProcess(GetCurrentProcess(), 0)
+    #elseif os(macOS)
     // Without the C++ teardown `exit` runs: MLX's Metal queues destroyed while a check is still
     // on the GPU trap (1 in 5 quits during a check). The system frees all of it either way.
     _exit(0)

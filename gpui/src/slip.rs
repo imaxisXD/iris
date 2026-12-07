@@ -199,6 +199,7 @@ fn trigger_prefix(t: crate::store::Trigger) -> Option<&'static str> {
 }
 
 /// `SlipRows.build`: the rows for where Iris stands.
+#[cfg(any(test, feature = "tooling"))]
 pub fn rows(shortcut_taken: bool, setup_complete: bool, model_ready: bool) -> Vec<Vec<Command>> {
     rows_with_update(shortcut_taken, setup_complete, model_ready, None)
 }
@@ -243,6 +244,7 @@ pub fn rows_with_update(shortcut_taken: bool, setup_complete: bool, model_ready:
     vec![check, vec![model], vec![settings, update], quit]
 }
 
+#[cfg(feature = "tooling")]
 pub fn shortcut_taken_line() -> String {
     format!("Another app uses {}, so it does nothing in Iris. Change it here.", crate::keys::trigger_inline(open_trigger()))
 }
@@ -377,21 +379,6 @@ fn cut_end(s: &str, ts: Ts, max_w: f32) -> (String, bool) {
         }
     }
     (best, true)
-}
-
-fn is_cjk_grapheme(g: &str) -> bool {
-    let Some(c) = g.chars().next() else { return false };
-    let cp = c as u32;
-    (0x3040..=0x30FF).contains(&cp)
-        || (0x3400..=0x4DBF).contains(&cp)
-        || (0x4E00..=0x9FFF).contains(&cp)
-        || (0xAC00..=0xD7A3).contains(&cp)
-        || (0xF900..=0xFAFF).contains(&cp)
-        || (0x20000..=0x2FA1F).contains(&cp)
-}
-
-fn is_ws_grapheme(g: &str) -> bool {
-    !g.is_empty() && g.chars().all(char::is_whitespace)
 }
 
 fn is_token_break_grapheme(g: &str) -> bool {
@@ -557,11 +544,13 @@ fn detail_block(detail: &str, detail_w: f32) -> gpui::Stateful<Div> {
 }
 
 /// The slip at moment `t` (the Swift snapshots draw t = 1000).
+#[cfg(any(test, feature = "tooling"))]
 pub fn slip(s: &Slip, t: f64, scale: f32) -> Div {
     slip_live(s, t, None, scale)
 }
 
 /// The slip, its rows answering the pointer and clicks with `acts` (top tail, centred).
+#[cfg(any(test, feature = "tooling"))]
 pub fn slip_live(s: &Slip, t: f64, acts: Option<&Acts>, scale: f32) -> Div {
     slip_live_with(s, t, acts, Tail::default(), scale)
 }
@@ -811,46 +800,70 @@ pub fn progress_track(f: f64, width: f32, scale: f32) -> Div {
         .child(at(t(label, brush(17.0), ink::PINK_TEXT), label_x, mid - line_box(17.0, BRUSH_LINE) / 2.0))
 }
 
+/// Geometry and caching spec for a sky `StatusBand` (shared by the menu-bar slip and Settings › Model).
+pub struct StatusBandSpec {
+    pub tag: &'static str,
+    pub band_h: f32,
+    pub font_size: f32,
+    pub ghost_drop: f32,
+    pub ghost_lower: f32,
+    pub static_scroll: bool,
+}
+
+const SLIP_BAND: StatusBandSpec = StatusBandSpec {
+    tag: "slip",
+    band_h: BAND_H,
+    font_size: 72.0,
+    ghost_drop: 20.0,
+    ghost_lower: 9.0,
+    static_scroll: true,
+};
+
 /// `StatusBand`: the sky plate, the status as a ghost word in paper along its bottom edge, cut by
 /// hand. When live (`t != 1000.0`), every status word scrolls smoothly left-to-right by translating
 /// a cached single-cycle tile on the GPU (zero per-frame CPU rasterization or texture upload); when
 /// frozen (snapshots, Reduce Motion, light mode at rest), it draws a single cached composite.
 pub(crate) fn status_band_view(word: &str, w: f32, t: f64, scale: f32) -> Div {
+    status_band_view_with(&SLIP_BAND, word, w, t, scale)
+}
+
+pub(crate) fn status_band_view_with(spec: &StatusBandSpec, word: &str, w: f32, t: f64, scale: f32) -> Div {
     let w = if w.is_finite() { w.max(24.0) } else { 24.0 };
     let t = if t.is_finite() { t } else { 1000.0 };
     let word: String = word.trim().to_uppercase().chars().take(48).collect();
+    let band_h = spec.band_h;
+    let size = spec.font_size;
     let live = (t - 1000.0).abs() > 1e-6;
     if !live || word.is_empty() {
-        return sized(w, BAND_H).child(at(printed(w, BAND_H, &status_band_static(&word, w, t, scale)), 0.0, 0.0));
+        return sized(w, band_h).child(at(printed(w, band_h, &status_band_static(spec, &word, w, t, scale)), 0.0, 0.0));
     }
-    let plate = Plate { w, h: BAND_H, scale };
-    let sky = riso::cached(format!("slip-sky-{w}"), &plate, || {
-        let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, BAND_H).skia().unwrap());
+    let plate = Plate { w, h: band_h, scale };
+    let sky = riso::cached(format!("{}-sky-{w}", spec.tag), &plate, || {
+        let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, band_h).skia().unwrap());
         riso::print_with(&plate, (120, 162, 220), 13, 1.0, 1.0, &clip, 1.0, |c| c)
     });
-    let size = 72.0;
     let font = FontRef::new(LONDRINA).unwrap();
-    let word_w = advance(&font, &word, size);
+    let word_w = shape(&word, size).1;
     if word_w <= 0.0 {
-        return sized(w, BAND_H).child(at(printed(w, BAND_H, &sky), 0.0, 0.0));
+        return sized(w, band_h).child(at(printed(w, band_h, &sky), 0.0, 0.0));
     }
     let (cycle, travelled, copies) = crate::parts::ticker_layout(w, word_w, size, t - 1000.0);
     let pad = 2.0;
     let tile_w = cycle + pad * 2.0;
-    let tile_plate = Plate { w: tile_w, h: BAND_H, scale };
-    let tile = riso::cached(format!("slip-ticker-{word}"), &tile_plate, || {
+    let tile_plate = Plate { w: tile_w, h: band_h, scale };
+    let tile = riso::cached(format!("{}-ticker-{word}", spec.tag), &tile_plate, || {
         let m = font.metrics(Size::new(size), LocationRef::default());
-        let baseline = BAND_H + 20.0 + m.descent + 9.0;
+        let baseline = band_h + spec.ghost_drop + m.descent + spec.ghost_lower;
         let mut glyphs = Mask::new(tile_plate.px().0, tile_plate.px().1).unwrap();
-        let mut pen = Outline { b: PathBuilder::new(), x: pad, y: baseline };
+        let mut pen = crate::raster::GlyphOutline { b: PathBuilder::new(), x: pad, y: baseline };
         draw_text(&font, &word, size, &mut pen);
-        let mut star_x = pad + word_w + size * 0.55 / 2.0;
+        let mut star_x = pad + word_w + size * crate::star::TICKER_GAP_RATIO / 2.0;
         if let Some(p) = pen.b.finish() {
             let b = p.bounds();
             star_x = (b.right() + b.left() + cycle) / 2.0;
             glyphs.fill_path(&p, FillRule::Winding, true, tile_plate.transform());
         }
-        star(&mut glyphs, &tile_plate, star_x, baseline - size * 0.33, size * 0.42 * 0.42);
+        crate::star::fill_mask(&mut glyphs, &tile_plate, star_x, baseline - size * 0.35, crate::star::ticker_radius(size));
         let paper = ink::PAPER;
         let mut rgba = Vec::with_capacity(glyphs.data().len() * 4);
         for &g in glyphs.data() {
@@ -864,116 +877,77 @@ pub(crate) fn status_band_view(word: &str, w: f32, t: f64, scale: f32) -> Div {
         .left(z(1.0))
         .top(z(1.0))
         .w(z((w - 2.0).max(0.0)))
-        .h(z((BAND_H - 2.0).max(0.0)))
+        .h(z((band_h - 2.0).max(0.0)))
         .overflow_hidden();
     for k in 0..copies {
         let x = travelled - cycle + k as f32 * cycle - pad - 1.0;
-        strip = strip.child(at(printed(tile_w, BAND_H, &tile), x, -1.0));
+        strip = strip.child(at(printed(tile_w, band_h, &tile), x, -1.0));
     }
-    sized(w, BAND_H)
-        .child(at(printed(w, BAND_H, &sky), 0.0, 0.0))
+    sized(w, band_h)
+        .child(at(printed(w, band_h, &sky), 0.0, 0.0))
         .child(strip)
 }
 
-fn status_band_static(word: &str, w: f32, t: f64, scale: f32) -> Pixels {
+fn status_band_static(spec: &StatusBandSpec, word: &str, w: f32, t: f64, scale: f32) -> Pixels {
     let w = if w.is_finite() { w.max(24.0) } else { 24.0 };
     let t = if t.is_finite() { t.max(0.0) } else { 1000.0 };
     let word: String = word.trim().chars().take(48).collect();
-    let plate = Plate { w, h: BAND_H, scale };
-    let size = 72.0;
+    let band_h = spec.band_h;
+    let size = spec.font_size;
+    let plate = Plate { w, h: band_h, scale };
     let font = FontRef::new(LONDRINA).unwrap();
-    let word_w = if word.is_empty() { 0.0 } else { advance(&font, &word, size) };
-    let key = if !word.is_empty() && word_w > w - 8.0 {
-        format!("band-{word}-{w}-{t:.3}")
+    let word_w = if word.is_empty() { 0.0 } else { shape(&word, size).1 };
+    let key = if spec.static_scroll && !word.is_empty() && word_w > w - 8.0 {
+        format!("{}-band-{word}-{w}-{t:.3}", spec.tag)
     } else {
-        format!("band-{word}-{w}")
+        format!("{}-band-{word}-{w}", spec.tag)
     };
     riso::cached(key, &plate, || {
-        let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, BAND_H).skia().unwrap());
+        let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, band_h).skia().unwrap());
         // `ScreenPlate`: the full screen (grid 1, specks 1), not printed ink's lighter touch.
         let mut out = riso::print_with(&plate, (120, 162, 220), 13, 1.0, 1.0, &clip, 1.0, |c| c);
         if word.is_empty() || word_w <= 0.0 {
             return out;
         }
-        // The ghost word: paper at 32%, its box's bottom 20 points below the band's.
         let m = font.metrics(Size::new(size), LocationRef::default());
-        // The box's bottom 20 points under the band's, its baseline a descent above it; SwiftUI sets
-        // this face 9 points lower than its metrics say (measured against the Swift drawing).
-        let baseline = BAND_H + 20.0 + m.descent + 9.0; // descent is negative
+        let baseline = band_h + spec.ghost_drop + m.descent + spec.ghost_lower;
         let mut glyphs = Mask::new(plate.px().0, plate.px().1).unwrap();
-        let put = |glyphs: &mut Mask, s: &str, x: f32| {
-            let mut pen = Outline { b: PathBuilder::new(), x, y: baseline };
+        let put = |glyphs: &mut Mask, s: &str, x: f32| -> Option<(f32, f32)> {
+            let mut pen = crate::raster::GlyphOutline { b: PathBuilder::new(), x, y: baseline };
             draw_text(&font, s, size, &mut pen);
             if let Some(p) = pen.b.finish() {
+                let b = p.bounds();
                 glyphs.fill_path(&p, FillRule::Winding, true, plate.transform());
+                Some((b.left(), b.right()))
+            } else {
+                None
             }
         };
         if word_w <= w - 8.0 {
             put(&mut glyphs, &word, -4.0);
         } else {
-            let gap = size * 0.55;
+            let gap = size * crate::star::TICKER_GAP_RATIO;
             let cycle = word_w + gap;
-            let travelled = (t as f32 % (cycle / 26.0)) * 26.0;
+            let travelled = if spec.static_scroll { (t as f32 % (cycle / 26.0)) * 26.0 } else { 0.0 };
             let mut x = travelled - cycle;
             for _ in 0..3 {
-                put(&mut glyphs, &word, x);
-                x += word_w;
-                star(&mut glyphs, &plate, x + gap / 2.0, baseline - size * 0.33, size * 0.42 * 0.42);
-                x += gap;
+                let star_x = match put(&mut glyphs, &word, x) {
+                    Some((l, r)) => (r + l + cycle) / 2.0,
+                    None => x + word_w + gap / 2.0,
+                };
+                crate::star::fill_mask(&mut glyphs, &plate, star_x, baseline - size * 0.35, crate::star::ticker_radius(size));
+                x += cycle;
             }
         }
-        let paper = ink::PAPER;
+        let paper = [ink::PAPER.0, ink::PAPER.1, ink::PAPER.2];
         for (i, (c, g)) in out.chunks_exact_mut(4).zip(glyphs.data()).enumerate() {
             let a = *g as f32 / 255.0 * 0.32 * (clip.data()[i] as f32 / 255.0);
             for k in 0..3 {
-                c[k] = (c[k] as f32 * (1.0 - a) + [paper.0, paper.1, paper.2][k] as f32 * a).round() as u8;
+                c[k] = (c[k] as f32 * (1.0 - a) + paper[k] as f32 * a).round() as u8;
             }
         }
         out
     })
-}
-
-/// "✻", the heavy teardrop-spoked star between ticker repeats.
-fn star(mask: &mut Mask, plate: &Plate, cx: f32, cy: f32, r: f32) {
-    for k in 0..8 {
-        let a = k as f32 / 8.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-        let (dx, dy) = (a.cos(), a.sin());
-        let (nx, ny) = (-dy, dx);
-        let tip = (cx + dx * r, cy + dy * r);
-        let mid = (cx + dx * r * 0.62, cy + dy * r * 0.62);
-        let w = r * 0.11;
-        let mut b = PathBuilder::new();
-        b.move_to(cx + dx * r * 0.12, cy + dy * r * 0.12);
-        b.quad_to(mid.0 + nx * w * 1.6, mid.1 + ny * w * 1.6, tip.0, tip.1);
-        b.quad_to(mid.0 - nx * w * 1.6, mid.1 - ny * w * 1.6, cx + dx * r * 0.12, cy + dy * r * 0.12);
-        b.close();
-        if let Some(p) = b.finish() {
-            mask.fill_path(&p, FillRule::Winding, true, plate.transform());
-        }
-    }
-}
-
-struct Outline {
-    b: PathBuilder,
-    x: f32,
-    y: f32,
-}
-impl skrifa::outline::OutlinePen for Outline {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.b.move_to(self.x + x, self.y - y);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.b.line_to(self.x + x, self.y - y);
-    }
-    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
-        self.b.quad_to(self.x + a, self.y - b, self.x + x, self.y - y);
-    }
-    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
-        self.b.cubic_to(self.x + a, self.y - b, self.x + c, self.y - d, self.x + x, self.y - y);
-    }
-    fn close(&mut self) {
-        self.b.close();
-    }
 }
 
 /// `s` shaped as Core Text sets it (kerning included): each glyph and where it starts, and the width.
@@ -992,11 +966,7 @@ fn shape(s: &str, size: f32) -> (Vec<(u32, f32, f32)>, f32) {
     (glyphs, x)
 }
 
-fn advance(_font: &FontRef, s: &str, size: f32) -> f32 {
-    shape(s, size).1
-}
-
-fn draw_text(font: &FontRef, s: &str, size: f32, pen: &mut Outline) {
+fn draw_text(font: &FontRef, s: &str, size: f32, pen: &mut crate::raster::GlyphOutline) {
     let outlines = font.outline_glyphs();
     let start = pen.x;
     let (glyphs, _) = shape(s, size);
@@ -1016,17 +986,17 @@ fn draw_text(font: &FontRef, s: &str, size: f32, pen: &mut Outline) {
 /// `NoteShape`: a hand-cut slip with a tail at the top (macOS / top taskbar) or bottom
 /// (Windows taskbar) pointing at the flower, or plain on a side taskbar.
 fn note_shape(w: f32, h: f32, tail: Tail) -> Pen {
-    note_shape_inner(w, h, tail, true)
+    note_shape_seeded(w, h, tail, true, 17)
 }
 
-fn note_shape_inner(w: f32, h: f32, tail: Tail, draw_tail: bool) -> Pen {
+pub(crate) fn note_shape_seeded(w: f32, h: f32, tail: Tail, draw_tail: bool, seed: i64) -> Pen {
     let w = if w.is_finite() { w.max(16.0) } else { 16.0 };
     let min_h = match tail.edge {
         TailEdge::Top | TailEdge::Bottom => TAIL + 16.0,
         TailEdge::None => 16.0,
     };
     let h = if h.is_finite() { h.max(min_h) } else { min_h };
-    let mut rng = Rng::new(17);
+    let mut rng = Rng::new(seed);
     let p1 = rng.f() * 6.3;
     let p2 = rng.f() * 6.3;
     let (bx, by, bw, bh) = match tail.edge {
@@ -1160,12 +1130,10 @@ fn note_paper(w: f32, h: f32, tail: Tail, scale: f32) -> (Pixels, f32) {
         let narrow_w = (w - 20.0).max(16.0);
         let off = if tail.offset.is_finite() { tail.offset } else { 0.0 };
         let narrow_tail_aligned = narrow_w >= 44.0 && off.abs() <= (w / 2.0 - 32.0).max(0.0);
-        let narrow = note_shape_inner(narrow_w, h, tail, narrow_tail_aligned);
+        let narrow = note_shape_seeded(narrow_w, h, tail, narrow_tail_aligned, 17);
         let far = blur(&mask_at(10.0, 9.0, &narrow), pwu, phu, 9.0 * scale);
         let near = blur(&mask_at(0.0, 1.0, &shape), pwu, phu, 0.8 * scale);
-        let mut edge = Mask::new(pw, ph).unwrap();
         let path = shape.translated(pad, pad).skia().unwrap();
-        edge.fill_path(&path, FillRule::Winding, true, plate.transform());
         let mut line = Pixmap::new(pw, ph).unwrap();
         let mut paint = Paint::default();
         paint.set_color_rgba8(0, 0, 0, 255);
@@ -1449,8 +1417,8 @@ mod tests {
             }
         }
         // Status band survives empty, overlong, and narrow inputs in both static and live modes.
-        let _ = status_band_static("", 0.0, f64::NAN, 1.0);
-        let _ = status_band_static(&"W".repeat(200), 24.0, -5.0, 1.0);
+        let _ = status_band_static(&SLIP_BAND, "", 0.0, f64::NAN, 1.0);
+        let _ = status_band_static(&SLIP_BAND, &"W".repeat(200), 24.0, -5.0, 1.0);
         let _ = status_band_view("", 0.0, 1001.5, 1.0);
         let _ = status_band_view("Something's off", 266.0, 1001.5, 1.0);
         // Blur survives empty / zero-sigma inputs without panicking.

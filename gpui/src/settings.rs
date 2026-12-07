@@ -6,7 +6,7 @@
 //! The Rune copy's Settings in GPUI. What Rune sets in Martian Mono at a weight or width GPUI
 //! has no cut for (the headline and folio at width 75, the sign-off at 600, the section folios
 //! at 300, the words up the rule at 600 and width 100) is printed from the variable font's
-//! outlines (`settings_kit::martian_line`). What Rune turns (the Report a bug arrow, the words up
+//! outlines (`parts::martian_line`). What is turned (the Report a bug arrow, the words up
 //! the rule) is printed whole, turned.
 
 use gpui::{App, ClickEvent, Div, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, Window, WindowControlArea, div};
@@ -18,7 +18,6 @@ use crate::parts::*;
 use crate::pen;
 use crate::raster::Sheet;
 use crate::riso::{self, Plate, col, hue, ink, over};
-use crate::settings_kit::*;
 
 pub const WIDTH: f32 = 940.0;
 pub const MIN_WIDTH: f32 = 680.0;
@@ -64,6 +63,7 @@ impl Page {
     }
     /// The Swift picture's height in points (a snapshot draws the page whole), for a snapshot
     /// that doesn't give its size. These move with the pages (Updates with every changelog entry).
+    #[cfg(feature = "tooling")]
     pub fn snapshot_height(self) -> f32 {
         let general = if crate::keys::is_mac() { 1798.0 } else { 1715.0 };
         [general, 1304.0, 1111.0, 729.0, 829.0, 1252.0, 627.0, 1630.0, 1118.0][self.index()]
@@ -171,15 +171,25 @@ pub struct Fields {
     pub rule: crate::text_field::Field,
 }
 
+/// The tone rows built from an already-parsed `ToneList` (single O(N) pass).
+pub fn tone_rows_from(list: &crate::tones::ToneList) -> Vec<ToneRow> {
+    let shown = list.shown();
+    list.all().into_iter().map(|m| {
+        let key = shown.iter().position(|x| x.id == m.id).map(|i| i + 1);
+        ToneRow {
+            shown: !list.hidden.contains(&m.id),
+            custom: m.id.starts_with(crate::tones::CUSTOM),
+            key,
+            id: m.id,
+            label: m.label,
+            instruction: m.instruction,
+        }
+    }).collect()
+}
+
 /// The tone rows a set of settings gives.
 pub fn tone_rows(s: &crate::store::Settings) -> Vec<ToneRow> {
-    let list = crate::tones::ToneList::from_settings(s);
-    list.all().into_iter().map(|m| ToneRow {
-        shown: !list.hidden.contains(&m.id),
-        custom: m.id.starts_with(crate::tones::CUSTOM),
-        key: list.key(&m.id),
-        id: m.id, label: m.label, instruction: m.instruction,
-    }).collect()
+    tone_rows_from(&crate::tones::ToneList::from_settings(s))
 }
 
 impl Default for Values {
@@ -189,7 +199,7 @@ impl Default for Values {
         Values {
             placement: 0, modes: vec![("fix".into(), "Fix".into())], starts_in: 0, show_changes: true, panel_when_clean: true, answer_cache: 2,
             notes: [true; 5], open_at_login: false, login_problem: None, hide_menu_bar_icon: false, demo: None,
-            demo_keys: crate::tones::trigger_caps(qf),
+            demo_keys: crate::keys::labelled_trigger_caps(qf),
             demo_gesture: crate::pages::notes::DemoGesture::TapTwice,
             // The snapshots draw the installed Iris's shortcuts.
             open_shortcut: crate::store::Trigger::Keys(crate::keys::open_default()),
@@ -208,6 +218,7 @@ impl Default for Values {
 pub const NOTE_NAMES: [&str; 5] = ["undo", "undoKeys", "checking", "clean", "excluded"];
 
 /// The size a headless snapshot asked for (`--size WxH`), if given.
+#[cfg(feature = "tooling")]
 pub fn asked_size() -> Option<(f32, f32)> {
     let args: Vec<String> = std::env::args().collect();
     let i = args.iter().position(|a| a == "--size")?;
@@ -217,6 +228,7 @@ pub fn asked_size() -> Option<(f32, f32)> {
 
 /// The height a headless snapshot asked for (`--size WxH`), so the page is laid out as tall as
 /// the picture it's drawn into.
+#[cfg(feature = "tooling")]
 pub fn asked_height() -> Option<f32> {
     asked_size().map(|(_, h)| h)
 }
@@ -259,6 +271,7 @@ pub fn page_layout(win_w: f32) -> PageLayout {
 }
 
 /// The whole window as the snapshots draw it: rail, rule, page, `height` tall (the page whole).
+#[cfg(feature = "tooling")]
 pub fn window(page: Page, v: &Values, height: f32, cx: &Ctx) -> Div {
     let l = crate::interact::get().unwrap_or_else(|| crate::interact::Live::still_at(cx.scale));
     crate::interact::with(l, || {
@@ -432,7 +445,7 @@ fn edge_strip(s: &str, scale: f32) -> (f32, f32, riso::Img) {
     let tracking = 2.4;
     let upper = s.to_uppercase();
     // The star stands out from the words: bigger and heavier than the caps, with room round it
-    // (setup's ✻, `letters::star_into`).
+    // (Iris's single canonical brand star, `crate::star::fill_mask`).
     let star_r = 5.4;
     let adv = |c: char| if c == '✻' { star_r * 2.0 + 2.0 } else { mono_adv(size, 600.0, 100.0) };
     let w: f32 = upper.chars().map(|c| adv(c) + tracking).sum();
@@ -448,7 +461,7 @@ fn edge_strip(s: &str, scale: f32) -> (f32, f32, riso::Img) {
         let base = h - (h - size * 1.2) / 2.0 - size * 0.2;
         for c in upper.chars() {
             if c == '✻' {
-                letters::star_into(&mut mask, &words, x + star_r + 1.0, h / 2.0, star_r);
+                crate::star::fill_mask(&mut mask, &words, x + star_r + 1.0, h / 2.0, star_r);
             } else if c != ' ' {
                 letters::martian_glyph_into(&mut mask, &words, c, size, 600.0, 100.0, x, base);
             }
@@ -584,7 +597,6 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let starts = c::menu(labels, v.starts_in, None, 170.0, move |i, _| {
         let id = ids[i].clone();
         crate::app::change(|s| s.default_mode = Some(id.clone()));
-        crate::brain::tones(None);
     });
     let panel = column().gap(z(12.0)).w(z(w))
         .child(setting_row("Where it opens", Some("Next to your text box. It moves to the other side when there's no room."),
@@ -624,7 +636,7 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     for (i, (title, detail)) in notes.iter().enumerate() {
         let r = match &live {
             None => {
-                let r = column().w(z(w)).py(z(6.0)).child(setting_row(title, Some(detail), switch(v.notes[i], title, s), 50.0, w));
+                let r = column().w(z(w)).py(z(6.0)).child(setting_row(title, Some(detail), c::toggle(v.notes[i], title, s, act(|_, _| {})), 50.0, w));
                 // The row on the stage (the first, in a snapshot) takes the rail's hover wash.
                 if i == 0 {
                     div().flex_none().relative().w(z(w)).child(at(hand_fill(title.len() as i64 * 5 + 1, 0.5, w + 16.0, 44.0, col(hue::I3)), -8.0, 0.0)).child(r)
@@ -663,13 +675,7 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let demo = column().w(z(w)).pb(z(8.0)).child(crate::pages::notes::content(v, w, &Ctx { scale: s }));
     let speaks = column().gap(z(12.0)).w(z(w)).child(demo).child(rows);
 
-    let setup = match c::secondary("Open setup", false, 32.0, true, s, act(|_, cx| crate::live_settings::open_setup(cx))) {
-        Some((b, bw)) => (b, bw),
-        None => {
-            let (b, bw) = secondary_button("Open setup", None, s);
-            (b.id("settings-open-setup").role(Role::Button).aria_label("Open setup").into_any_element(), bw)
-        }
-    };
+    let setup = c::secondary("Open setup", false, 32.0, true, s, act(|_, cx| crate::live_setup::show(cx)));
     let login = c::toggle(v.open_at_login, "Open at login", s, act(|_, _| crate::login_item::set(!crate::login_item::enabled())));
     let mut mac = column().gap(z(12.0)).w(z(w))
         .child(setting_row("Open at login", Some(crate::words::w("Start Iris in the menu bar when you log in.")), login, 50.0, w));

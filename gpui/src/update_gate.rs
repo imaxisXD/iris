@@ -18,8 +18,7 @@ use crate::interact::{self, Act, Anim};
 use crate::parts::*;
 use crate::pen;
 use crate::riso::{col, hue, ink, over};
-use crate::settings_kit::{column, grow, row};
-use crate::toast::{self, Message, paper_shadow};
+use crate::toast::{self, Message};
 use crate::update_feed;
 use crate::update_install::{self, InstallPhase};
 use crate::update_policy::{self, BypassReason, GatePolicy, SemVer, Verdict};
@@ -34,7 +33,6 @@ thread_local! {
 /// Pure view model for the Hard Update paper slip (shared between live window and `--snap` scenes).
 #[derive(Clone, Debug)]
 pub struct GateModel {
-    pub installed: String,
     pub target: Option<SemVer>,
     pub is_unsafe: bool,
     pub recalled: bool,
@@ -59,7 +57,6 @@ impl GateModel {
         let target = verdict.target().cloned();
         let staged = target.as_ref().is_some_and(|t| update_install::is_staged_for(t, cx));
         Some(Self {
-            installed: crate::updater::version(),
             target,
             is_unsafe: verdict.is_unsafe(),
             recalled: matches!(verdict, Verdict::Recalled { .. }),
@@ -76,10 +73,10 @@ impl GateModel {
     }
 
     /// Sample models for headless `--snap --scene update-gate-<state>` visual inspection.
+    #[cfg(feature = "tooling")]
     pub fn sample(kind: &str) -> Option<Self> {
         let target = SemVer::parse("0.9.0")?;
         let base = Self {
-            installed: "0.8.0".into(),
             target: Some(target.clone()),
             is_unsafe: false,
             recalled: false,
@@ -150,7 +147,7 @@ impl GateModel {
             return Some("Move Iris into Applications so it can update itself, or download the new copy.".into());
         }
         if !self.can_replace && self.target.is_some() {
-            return Some(crate::words::w("Iris can't replace itself in this folder. Download the new copy and replace it.").into());
+            return Some("Iris can't replace itself in this folder. Download the new copy and replace it.".into());
         }
         if self.bypass_reason == Some(BypassReason::RepeatedInstallFailure)
             && let Some(err) = &self.last_install_error
@@ -172,7 +169,6 @@ pub struct GateActs {
     pub manual_download: Act,
     pub check_again: Act,
     pub quit: Act,
-    pub dismiss: Act,
 }
 
 /// Pure riso paper slip rendering of the Hard Update gate (shared by live window & snapshots).
@@ -194,7 +190,7 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
     };
 
     let lead_text = m.headline();
-    let lw = toast::shaped_brush_w(lead_text, 25.0);
+    let lw = brush_w(lead_text, 25.0);
     let lh = line_box(25.0, BRUSH_LINE);
     let mut title_box = sized(lw, lh);
     if !m.is_unsafe && !m.recalled {
@@ -323,14 +319,7 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
     .left_0()
     .size_full();
 
-    let shadow_back = canvas(|_, _, _| (), move |b, _, window, _| {
-        let _ = (b, window);
-    })
-    .absolute()
-    .size_0();
-
-    let _ = shadow_back;
-    let card = div()
+    div()
         .relative()
         .w(z(WIDTH))
         .shadow(vec![
@@ -351,11 +340,7 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
         ])
         .child(sheet)
         .child(grain)
-        .child(edge);
-
-    // Keep `paper_shadow` imported & available for future card variants.
-    let _ = paper_shadow;
-    card
+        .child(edge)
 }
 
 // MARK: - Live gate window
@@ -436,7 +421,6 @@ impl Render for GateView {
             manual_download: interact::act(move |_, _| c::open_url(&manual_url)),
             check_again: interact::act(|_, cx| crate::update_watch::check_background(5, true, false, cx)),
             quit: interact::act(|_, cx| cx.quit()),
-            dismiss: interact::act(|window, _| window.remove_window()),
         };
 
         let scale = window.scale_factor();
@@ -456,7 +440,6 @@ impl Render for GateView {
         .left_0()
         .size_full();
 
-        let _ = &acts.dismiss;
         div()
             .size_full()
             .track_focus(&self.focus)

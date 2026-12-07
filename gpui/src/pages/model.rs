@@ -12,95 +12,34 @@
 //! font's outlines.
 
 use gpui::{Div, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, div};
-use skrifa::outline::DrawSettings;
-use skrifa::{FontRef, MetadataProvider, instance::{LocationRef, Size}};
-use tiny_skia::{FillRule, Mask, PathBuilder, Transform};
+use tiny_skia::Transform;
 
 use crate::garden::{self, Stage};
-use crate::icons::{self, Draw, circle, ellipse, line, rounded};
-use crate::letters::{self, LONDRINA};
+use crate::icons::Icon;
+use crate::model_compare::{self, ModelSpec};
 use crate::parts::*;
 use crate::pen::{self, Pen};
-use crate::riso::{self, Img, Plate, Rgb8, Rng, hue, ink, over, str_seed};
+use crate::riso::{self, Plate, Rng, hue, ink, str_seed};
 use crate::settings::{Ctx, Values};
-use crate::settings_kit::*;
 
 const BAND_H: f32 = 112.0;
-const GHOST_SIZE: f32 = 84.0;
-const GHOST_DROP: f32 = 22.0;
 const GARDEN_SCALE: f32 = 0.66;
-const SKY: Rgb8 = (120, 162, 220);
+const MODEL_BAND: crate::slip::StatusBandSpec = crate::slip::StatusBandSpec {
+    tag: "settings-model",
+    band_h: BAND_H,
+    font_size: 84.0,
+    ghost_drop: 22.0,
+    ghost_lower: -0.5,
+    static_scroll: false,
+};
 
-/// The models (`ModelChoice` / `LlamaModel`): Iris's current three (Best quality, Fast, Tiny),
-/// then earlier ones offered only while they're on disk.
-struct Choice {
-    id: &'static str,
-    name: &'static str,
-    /// Separate system-fit line shown on its own horizontal riso strip ("16 GB+ Macs · English & Hindi").
-    best_for: &'static str,
-    /// Short line on what the model does, kept separate from system requirements.
-    line: &'static str,
-    model_bytes: f64,
-    download_bytes: f64,
-    /// Shown to everyone; `false` appears under "Earlier models" only while on disk.
-    current: bool,
-}
-
-const MAC_CHOICES: [Choice; 6] = [
-    Choice { id: "best", name: "Best quality", best_for: "16 GB+ Macs", line: "Best in English and Hindi.", model_bytes: 4.58e9, download_bytes: 4.78e9, current: true },
-    Choice { id: "fast", name: "Fast", best_for: "8 GB Macs", line: "Quick, light, and strong in English.", model_bytes: 1.08e9, download_bytes: 1.08e9, current: true },
-    Choice { id: "tiny", name: "Tiny", best_for: "Lightest memory", line: "Smallest download and fastest replies.", model_bytes: 4.44e8, download_bytes: 4.44e8, current: true },
-    Choice { id: "lighter", name: "Earlier lighter model", best_for: "Earlier 8 GB Mac model", line: "Replaced by Fast, which is smaller and quicker.", model_bytes: 3.77e9, download_bytes: 3.97e9, current: false },
-    Choice { id: "e4b", name: "Earlier best quality", best_for: "Earlier 16 GB+ Mac model", line: "The model Iris used before.", model_bytes: 5.18e9, download_bytes: 5.38e9, current: false },
-    Choice { id: "e2b", name: "Earlier faster model", best_for: "Earlier 8 GB Mac model", line: "The model Iris used before.", model_bytes: 4.36e9, download_bytes: 4.56e9, current: false },
-];
-
-const WIN_CHOICES: [Choice; 4] = [
-    Choice { id: "best", name: "Best quality", best_for: "16 GB+ PCs", line: "Best in English and Hindi.", model_bytes: 4.58e9, download_bytes: 4.58e9, current: true },
-    Choice { id: "fast", name: "Fast", best_for: "8 GB+ PCs", line: "Quick, light, and strong in English.", model_bytes: 1.21e9, download_bytes: 1.21e9, current: true },
-    Choice { id: "tiny", name: "Tiny", best_for: "4 GB PCs", line: "Smallest download and fastest replies.", model_bytes: 4.71e8, download_bytes: 4.71e8, current: true },
-    Choice { id: "lighter", name: "Earlier lighter model", best_for: "Earlier 8 GB PC model", line: "Replaced by Fast, which is smaller and quicker.", model_bytes: 2.81e9, download_bytes: 2.81e9, current: false },
-];
-
-fn choices() -> &'static [Choice] {
-    if crate::keys::is_mac() { &MAC_CHOICES } else { &WIN_CHOICES }
-}
-
-impl Choice {
-    fn of(id: &str) -> &'static Choice {
-        let list = choices();
-        list.iter().find(|c| c.id == id).unwrap_or(&list[0])
-    }
-    /// ("4.8", "GB") or ("444", "MB").
-    fn figure_and_unit(&self) -> (String, &'static str) {
-        if self.download_bytes < 1e9 {
-            (format!("{:.0}", self.download_bytes / 1e6), "MB")
-        } else {
-            (format!("{:.1}", self.download_bytes / 1e9), "GB")
-        }
-    }
-    fn size(&self) -> String {
-        let (v, u) = self.figure_and_unit();
-        format!("{v} {u}")
-    }
-    /// "2.7 of 4.8 GB" or "220 of 444 MB": how much is in, out of what the button promised.
-    fn downloaded(&self, f: f64) -> String {
-        if self.download_bytes < 1e9 {
-            format!("{:.0} of {:.0} MB", self.model_bytes * f / 1e6, self.download_bytes / 1e6)
-        } else {
-            format!("{:.1} of {:.1} GB", self.model_bytes * f / 1e9, self.download_bytes / 1e9)
-        }
-    }
-}
-
-/// The model page live: the brain's state, the model chosen, which are on disk, and the
-/// Delete the pointer is on.
+/// The model page live: the brain's state, the model chosen, which are on disk (with live
+/// byte sizes reported by `iris-brain`), and the Delete the pointer is on.
 #[derive(Clone, Debug)]
 pub struct Live {
     pub engine: crate::brain::Engine,
     pub chosen: String,
-    /// (id, size to download, on disk), as the brain lists them.
-    pub models: Vec<(String, String, bool)>,
+    pub models: Vec<crate::brain::ModelInfo>,
     pub recommended: String,
     pub crossing: Option<String>,
     /// Clock for the status band's garden (`1000.0` when held still).
@@ -116,12 +55,35 @@ enum Engine {
     Failed(String),
 }
 
+/// One offered model entry with live byte sizes resolved from `iris-brain` (or catalog fallback).
+struct OfferedModel {
+    spec: &'static ModelSpec,
+    on_disk: bool,
+    model_bytes: u64,
+    download_bytes: u64,
+}
+
+impl OfferedModel {
+    fn from_spec(spec: &'static ModelSpec, on_disk: bool) -> Self {
+        Self { spec, on_disk, model_bytes: spec.model_bytes, download_bytes: spec.download_bytes }
+    }
+    fn figure_and_unit(&self) -> (String, &'static str) {
+        model_compare::figure_and_unit(self.download_bytes)
+    }
+    fn size(&self) -> String {
+        model_compare::format_size(self.download_bytes)
+    }
+    fn downloaded(&self, f: f64) -> String {
+        model_compare::format_downloaded(self.model_bytes, self.download_bytes, f)
+    }
+}
+
 /// What the page shows: the engine, the chosen model, the models offered and which are on
 /// disk, which Delete the pointer is on, the one that suits this Mac.
 struct Look {
     engine: Engine,
     chosen: String,
-    offered: Vec<(&'static Choice, bool)>,
+    offered: Vec<OfferedModel>,
     crossing: Option<String>,
     previewing: Option<String>,
     recommended: String,
@@ -133,51 +95,89 @@ impl Look {
     /// `Fast`, `Tiny`). `IRIS_MODEL_STATE=downloading`, `delete-hover`, `use-hover`, `earlier` or
     /// `not-downloaded` draws the others.
     fn snapshot() -> Look {
-        let list = choices();
-        let three = |a: bool, b: bool, c: bool| vec![(&list[0], a), (&list[1], b), (&list[2], c)];
+        let list = model_compare::catalog();
+        let three = |a: bool, b: bool, c: bool| vec![
+            OfferedModel::from_spec(&list[0], a),
+            OfferedModel::from_spec(&list[1], b),
+            OfferedModel::from_spec(&list[2], c),
+        ];
         let (engine, chosen, offered, crossing, previewing) = match std::env::var("IRIS_MODEL_STATE").as_deref() {
             Ok("downloading") => (Engine::Downloading(0.62), "fast", three(true, false, false), None, None),
             Ok("delete-hover") => (Engine::Ready, "best", three(true, true, false), Some("fast".to_string()), None),
             Ok("use-hover") => (Engine::Ready, "best", three(true, true, false), None, Some("fast".to_string())),
             // Someone who used Iris before the current models: an earlier model still on disk.
-            Ok("earlier") => (Engine::Ready, "lighter", vec![(&list[0], false), (&list[1], false), (&list[2], false), (&list[3], true)], None, None),
+            Ok("earlier") => (
+                Engine::Ready,
+                "lighter",
+                vec![
+                    OfferedModel::from_spec(&list[0], false),
+                    OfferedModel::from_spec(&list[1], false),
+                    OfferedModel::from_spec(&list[2], false),
+                    OfferedModel::from_spec(&list[3], true),
+                ],
+                None,
+                None,
+            ),
             Ok("not-downloaded") => (Engine::Resting, "fast", three(true, false, false), None, None),
             _ => (Engine::Resting, "best", three(true, true, false), None, None),
         };
-        let recommended = crate::model_compare::recommended(crate::model_compare::mac_memory_gb());
+        let recommended = model_compare::recommended(model_compare::mac_memory_gb());
         Look { engine, chosen: chosen.into(), offered, crossing, previewing, recommended: recommended.into(), garden_t: 1000.0 }
     }
 
     fn live(l: &Live) -> Look {
         use crate::brain::Engine as E;
         // Iris's current three always; an earlier one only while it's on disk (`ModelChoice.offered`).
-        let offered = choices().iter().filter_map(|c| {
-            let on_disk = l.models.iter().any(|(id, _, d)| id == c.id && *d);
-            (c.current || on_disk).then_some((c, on_disk))
+        // A model actively downloading or reported missing on disk never displays as "on disk".
+        let offered = model_compare::catalog().iter().filter_map(|spec| {
+            let live_info = l.models.iter().find(|m| m.id == spec.id);
+            let on_disk = !l.engine.is_downloading_model(spec.id)
+                && !l.engine.is_missing_model(spec.id)
+                && live_info.is_some_and(|m| m.downloaded);
+            if !(spec.current || on_disk) {
+                return None;
+            }
+            let (model_bytes, download_bytes) = live_info
+                .map(|m| model_compare::resolve_bytes(spec, m.model_bytes, m.download_bytes))
+                .unwrap_or((spec.model_bytes, spec.download_bytes));
+            Some(OfferedModel { spec, on_disk, model_bytes, download_bytes })
         }).collect();
-        let known = |id: &str| choices().iter().any(|c| c.id == id);
+        let known = |id: &str| model_compare::find(id).is_some();
         let recommended = if known(&l.recommended) {
             l.recommended.clone()
         } else {
-            crate::model_compare::recommended(crate::model_compare::mac_memory_gb()).into()
+            model_compare::recommended(model_compare::mac_memory_gb()).into()
         };
         let chosen = if known(&l.chosen) { l.chosen.clone() } else { recommended.clone() };
+        // Every non-idle engine state is scoped to the model it belongs to, so a failure,
+        // download, or loaded state on one model never bleeds onto another chosen in Settings.
         let engine = match &l.engine {
             E::Idle => Engine::Resting,
-            E::Downloading(f) => Engine::Downloading(*f),
-            E::Loading => Engine::Loading,
-            // Only show Ready when the loaded model is the one chosen in Settings; otherwise
-            // reflect the chosen model's own state so switching to an undownloaded model offers
-            // Download right away instead of claiming Ready / Free model memory.
+            E::Downloading { model, fraction } if model.is_empty() || model == &chosen => Engine::Downloading(*fraction),
+            E::Loading(model) if model.is_empty() || model == &chosen => Engine::Loading,
             E::Ready(loaded) if loaded == &chosen => Engine::Ready,
-            E::Ready(_) => Engine::Resting,
-            E::Failed(f) => Engine::Failed(f.sentence.clone()),
+            E::Failed { model, failure } if model.is_empty() || model == &chosen => Engine::Failed(failure.sentence.clone()),
+            _ => Engine::Resting,
         };
         Look { engine, chosen, offered, crossing: l.crossing.clone(), previewing: None, recommended, garden_t: l.garden_t }
     }
 
+    fn chosen_model(&self) -> Option<&OfferedModel> {
+        self.offered.iter().find(|m| m.spec.id == self.chosen)
+    }
+    fn chosen_size(&self) -> String {
+        self.chosen_model().map(OfferedModel::size).unwrap_or_else(|| model_compare::spec(&self.chosen).size())
+    }
+    fn chosen_downloaded(&self, f: f64) -> String {
+        if let Some(m) = self.chosen_model() {
+            m.downloaded(f)
+        } else {
+            let s = model_compare::spec(&self.chosen);
+            model_compare::format_downloaded(s.model_bytes, s.download_bytes, f)
+        }
+    }
     fn on_disk(&self, id: &str) -> bool {
-        self.offered.iter().any(|(c, d)| c.id == id && *d)
+        self.offered.iter().any(|m| m.spec.id == id && m.on_disk)
     }
     fn needs_download(&self) -> bool {
         matches!(self.engine, Engine::Resting) && !self.on_disk(&self.chosen)
@@ -185,7 +185,7 @@ impl Look {
     fn not_downloaded_note(&self) -> String {
         crate::words::ws(format!(
             "{} isn't on this Mac yet. Download it here before using your shortcut.",
-            Choice::of(&self.chosen).name
+            model_compare::spec(&self.chosen).name
         ))
     }
     fn title(&self) -> &'static str {
@@ -211,7 +211,7 @@ impl Look {
     /// The command that applies now, at the band's top left (none while it wakes up).
     fn action(&self) -> Option<String> {
         match self.engine {
-            Engine::Resting | Engine::Failed(_) => Some(if self.on_disk(&self.chosen) { "Load model now".into() } else { format!("Download ({})", Choice::of(&self.chosen).size()) }),
+            Engine::Resting | Engine::Failed(_) => Some(if self.on_disk(&self.chosen) { "Load model now".into() } else { format!("Download ({})", self.chosen_size()) }),
             Engine::Downloading(_) => Some("Stop download".into()),
             Engine::Ready => Some("Free model memory".into()),
             Engine::Loading => None,
@@ -237,37 +237,37 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let mut out = vec![band(&look, w, s)];
     if let Engine::Downloading(f) = look.engine {
         out.push(column().w(z(w)).gap(z(6.0)).mt(z(-14.0))
-            .child(progress_track(f, w, s))
-            .child(t(Choice::of(&look.chosen).downloaded(f), caption(), hue::I10)));
+            .child(crate::slip::progress_track(f, w, s))
+            .child(t(look.chosen_downloaded(f), caption(), hue::I10)));
     } else if let Engine::Failed(_) = look.engine {
         out.push(column().w(z(w)).mt(z(-14.0)).child(para_out(&look.detail(), caption(), hue::RED_TEXT, w)));
     } else if look.needs_download() {
         out.push(column().w(z(w)).mt(z(-14.0)).child(para_out(&look.not_downloaded_note(), caption(), hue::WARN_TEXT, w)));
     }
-    let current: Vec<_> = look.offered.iter().filter(|(c, _)| c.current).collect();
-    let earlier: Vec<_> = look.offered.iter().filter(|(c, _)| !c.current).collect();
+    let current: Vec<_> = look.offered.iter().filter(|m| m.spec.current).collect();
+    let earlier: Vec<_> = look.offered.iter().filter(|m| !m.spec.current).collect();
     let mut models = column().w(z(w)).gap(z(8.0));
-    for (i, (c, d)) in current.iter().enumerate() {
+    for (i, m) in current.iter().enumerate() {
         if i > 0 {
             models = models.child(hairline(840 + i as i64, w));
         }
-        models = models.child(model(&look, c, *d, i, true, w, s));
+        models = models.child(model(&look, m, i, true, w, s));
     }
     let mut which = column().w(z(w)).gap(z(18.0)).child(models);
     if !earlier.is_empty() {
         let mut list = column().w(z(w)).gap(z(12.0));
-        for (i, (c, d)) in earlier.iter().enumerate() {
+        for (i, m) in earlier.iter().enumerate() {
             if i > 0 {
                 list = list.child(hairline(850 + i as i64, w));
             }
-            list = list.child(model(&look, c, *d, i + 3, false, w, s));
+            list = list.child(model(&look, m, i + 3, false, w, s));
         }
         which = which.child(column().w(z(w)).gap(z(10.0)).pt(z(8.0)).child(t(crate::words::w("Earlier models on this Mac"), brush(20.0), hue::I12)).child(list));
     }
     let idle = [5u32, 15, 30, 60, 240];
     let idle_label = |m: u32| if m < 60 { format!("{m} min") } else if m == 60 { "1 hour".into() } else { format!("{} hours", m / 60) };
     let idle_at = idle.iter().position(|m| *m == v.idle_minutes).unwrap_or(2);
-    let free_after = crate::controls::menu(idle.iter().map(|m| idle_label(*m)).collect(), idle_at, Some(&clock(20.0, cx.scale)), 132.0, move |i, cx| {
+    let free_after = crate::controls::menu(idle.iter().map(|m| idle_label(*m)).collect(), idle_at, Some(&Icon::Clock.image_at(20.0, cx.scale)), 132.0, move |i, cx| {
         crate::app::change(|s| s.idle_minutes = idle[i]);
         crate::brain::configure(cx);
     });
@@ -291,19 +291,6 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     out
 }
 
-/// `ProgressTrack`: a pink marker swipe across a faint pen line, the share in brush at its tip.
-/// Its frame is 18 tall, but the brush share is taller (21.5), so the ZStack inside is too and
-/// centres the line and the swipe in it.
-fn progress_track(f: f64, width: f32, scale: f32) -> Div {
-    let f = f.clamp(0.0, 1.0) as f32;
-    let w = ((width - 44.0) * f).max(16.0);
-    let mid = (17.0 * BRUSH_LINE * 2.0).round() / 4.0;
-    sized(width, 18.0)
-        .child(at(pen_rule(91, width, over(hue::I12, 0.18, ink::PAPER), 1.0), 0.0, mid - 1.5))
-        .child(at(faded(hand_printed_frame(92, 0.7, w, 12.0, ink::PINK, 92, scale), 0.45), 0.0, mid - 6.0))
-        .child(at(t(format!("{}%", (f * 100.0) as i32), brush(17.0), ink::PINK_TEXT), w + 6.0, mid - line_box(17.0, BRUSH_LINE) / 2.0))
-}
-
 // MARK: - The band
 
 /// The state as a ghost word in paper on the sky band, the command at its top left, the
@@ -317,7 +304,7 @@ fn band(look: &Look, w: f32, scale: f32) -> Div {
     // centres it: everything in it rides up by half the difference, on a whole point.
     let lift = ((side - BAND_H) / 2.0).floor();
     let mut b = sized(w, BAND_H + 12.0)
-        .child(at(status_band_view(look.title(), w, look.garden_t, scale), 0.0, -lift));
+        .child(at(crate::slip::status_band_view_with(&MODEL_BAND, look.title(), w, look.garden_t, scale), 0.0, -lift));
     if let Some(title) = look.action() {
         let act = band_action(look);
         let (action, _) = crate::controls::button(&crate::controls::Button::secondary(title).compact().on_sky().id("model-band-action"), scale, act);
@@ -342,173 +329,17 @@ fn band_action(look: &Look) -> crate::interact::Act {
     }
 }
 
-/// `StatusBand(height: 112, size: 84, drop: 22)`: the sky plate, the state in paper at 32%
-/// along its bottom edge, cut by hand. When live (`t != 1000.0`), every state scrolls smoothly
-/// left-to-right by translating a cached single-cycle tile on the GPU (zero per-frame CPU
-/// rasterization or texture upload); when frozen (snapshots, Reduce Motion, light mode at rest),
-/// it draws a single cached composite.
-fn status_band_view(word: &str, w: f32, t: f64, scale: f32) -> Div {
-    let word = word.to_uppercase();
-    let live = (t - 1000.0).abs() > 1e-6;
-    if !live {
-        return sized(w, BAND_H).child(at(printed(w, BAND_H, &status_band_static(&word, w, scale)), 0.0, 0.0));
-    }
-    let plate = Plate { w, h: BAND_H, scale };
-    let sky = riso::cached(format!("settings-model-sky-{w}"), &plate, || {
-        let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, BAND_H).skia().unwrap());
-        riso::print_with(&plate, SKY, 13, 1.0, 1.0, &clip, 1.0, |c| c)
-    });
-    let word_w = shape(&word, GHOST_SIZE).1;
-    let (cycle, travelled, copies) = crate::parts::ticker_layout(w, word_w, GHOST_SIZE, t - 1000.0);
-    let pad = 2.0;
-    let tile_w = cycle + pad * 2.0;
-    let tile_plate = Plate { w: tile_w, h: BAND_H, scale };
-    let tile = riso::cached(format!("settings-model-ticker-{word}"), &tile_plate, || {
-        let font = FontRef::new(LONDRINA).unwrap();
-        let m = font.metrics(Size::new(GHOST_SIZE), LocationRef::default());
-        let baseline = BAND_H + GHOST_DROP + m.descent + GHOST_LOWER;
-        let mut glyphs = Mask::new(tile_plate.px().0, tile_plate.px().1).unwrap();
-        let mut pen = Outline { b: PathBuilder::new(), x: pad, y: baseline };
-        draw_text(&font, &word, GHOST_SIZE, &mut pen);
-        let mut star_x = pad + word_w + GHOST_SIZE * 0.55 / 2.0;
-        if let Some(p) = pen.b.finish() {
-            let b = p.bounds();
-            star_x = (b.right() + b.left() + cycle) / 2.0;
-            glyphs.fill_path(&p, FillRule::Winding, true, tile_plate.transform());
-        }
-        letters::star_into(&mut glyphs, &tile_plate, star_x, baseline - GHOST_SIZE * 0.33, GHOST_SIZE * 0.42 * 0.42);
-        let paper = ink::PAPER;
-        let mut rgba = Vec::with_capacity(glyphs.data().len() * 4);
-        for &g in glyphs.data() {
-            let a = (g as f32 * 0.32).round().clamp(0.0, 255.0) as u8;
-            rgba.extend_from_slice(&[paper.0, paper.1, paper.2, a]);
-        }
-        rgba
-    });
-    let mut strip = div()
-        .absolute()
-        .left(z(1.0))
-        .top(z(1.0))
-        .w(z((w - 2.0).max(0.0)))
-        .h(z((BAND_H - 2.0).max(0.0)))
-        .overflow_hidden();
-    for k in 0..copies {
-        let x = travelled - cycle + k as f32 * cycle - pad - 1.0;
-        strip = strip.child(at(printed(tile_w, BAND_H, &tile), x, -1.0));
-    }
-    sized(w, BAND_H)
-        .child(at(printed(w, BAND_H, &sky), 0.0, 0.0))
-        .child(strip)
-}
-
-fn status_band_static(word: &str, w: f32, scale: f32) -> Img {
-    let plate = Plate { w, h: BAND_H, scale };
-    let word_w = shape(word, GHOST_SIZE).1;
-    riso::cached(format!("settings-model-band-{word}-{w}"), &plate, || {
-        let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, BAND_H).skia().unwrap());
-        // `ScreenPlate`: the screen at full grid and specks (not `PrintedInk`'s lighter touch).
-        let mut out = riso::print_with(&plate, SKY, 13, 1.0, 1.0, &clip, 1.0, |c| c);
-        let font = FontRef::new(LONDRINA).unwrap();
-        let m = font.metrics(Size::new(GHOST_SIZE), LocationRef::default());
-        // The word's box hangs 22 points under the band, its baseline a descent above that.
-        let baseline = BAND_H + GHOST_DROP + m.descent + GHOST_LOWER;
-        let mut glyphs = Mask::new(plate.px().0, plate.px().1).unwrap();
-        let put = |glyphs: &mut Mask, s: &str, x: f32| {
-            let mut pen = Outline { b: PathBuilder::new(), x, y: baseline };
-            draw_text(&font, s, GHOST_SIZE, &mut pen);
-            if let Some(p) = pen.b.finish() {
-                glyphs.fill_path(&p, FillRule::Winding, true, plate.transform());
-            }
-        };
-        if word_w <= w - 8.0 {
-            put(&mut glyphs, word, -4.0);
-        } else {
-            let gap = GHOST_SIZE * 0.55;
-            let cycle = word_w + gap;
-            let mut x = -cycle;
-            for _ in 0..3 {
-                put(&mut glyphs, word, x);
-                x += word_w;
-                letters::star_into(&mut glyphs, &plate, x + gap / 2.0, baseline - GHOST_SIZE * 0.33, GHOST_SIZE * 0.42 * 0.42);
-                x += gap;
-            }
-        }
-        let paper = [ink::PAPER.0, ink::PAPER.1, ink::PAPER.2];
-        for (i, (c, g)) in out.chunks_exact_mut(4).zip(glyphs.data()).enumerate() {
-            let a = *g as f32 / 255.0 * 0.32 * (clip.data()[i] as f32 / 255.0);
-            for k in 0..3 {
-                c[k] = (c[k] as f32 * (1.0 - a) + paper[k] as f32 * a).round() as u8;
-            }
-        }
-        out
-    })
-}
-
-/// How much lower SwiftUI sets Londrina than its metrics put it, at 84 points (measured).
-const GHOST_LOWER: f32 = -0.5;
-
-struct Outline {
-    b: PathBuilder,
-    x: f32,
-    y: f32,
-}
-impl skrifa::outline::OutlinePen for Outline {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.b.move_to(self.x + x, self.y - y);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.b.line_to(self.x + x, self.y - y);
-    }
-    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
-        self.b.quad_to(self.x + a, self.y - b, self.x + x, self.y - y);
-    }
-    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
-        self.b.cubic_to(self.x + a, self.y - b, self.x + c, self.y - d, self.x + x, self.y - y);
-    }
-    fn close(&mut self) {
-        self.b.close();
-    }
-}
-
-/// `s` shaped as Core Text sets it (kerning included): each glyph and where it starts, and the width.
-fn shape(s: &str, size: f32) -> (Vec<(u32, f32, f32)>, f32) {
-    let face = rustybuzz::Face::from_slice(LONDRINA, 0).unwrap();
-    let k = size / face.units_per_em() as f32;
-    let mut buf = rustybuzz::UnicodeBuffer::new();
-    buf.push_str(s);
-    let out = rustybuzz::shape(&face, &[], buf);
-    let mut x = 0.0;
-    let mut glyphs = Vec::new();
-    for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
-        glyphs.push((info.glyph_id, x + pos.x_offset as f32 * k, pos.y_offset as f32 * k));
-        x += pos.x_advance as f32 * k;
-    }
-    (glyphs, x)
-}
-
-fn draw_text(font: &FontRef, s: &str, size: f32, pen: &mut Outline) {
-    let outlines = font.outline_glyphs();
-    let start = pen.x;
-    for (gid, x, y) in shape(s, size).0 {
-        if let Some(o) = outlines.get(skrifa::GlyphId::new(gid)) {
-            pen.x = start + x;
-            let base = pen.y;
-            pen.y = base - y;
-            let _ = o.draw(DrawSettings::unhinted(Size::new(size), LocationRef::default()), &mut *pen);
-            pen.y = base;
-        }
-    }
-}
-
 // MARK: - Which model
 
 /// One model drawn as a horizontal band across `w` (`big` in Settings' current models, more
 /// compact under Earlier models): the chip ringed in pink brush when chosen on the left, its
 /// name (with the recommended sticker beside it), size, description and actions in the middle,
 /// and its measured dots on the right. A click on the card chooses it too.
-fn model(look: &Look, c: &'static Choice, on_disk: bool, i: usize, big: bool, w: f32, scale: f32) -> Div {
+fn model(look: &Look, offered: &OfferedModel, i: usize, big: bool, w: f32, scale: f32) -> Div {
     use crate::controls::{self as ctl, Button};
     use crate::interact::{self as live, Curve};
+    let c = offered.spec;
+    let on_disk = offered.on_disk;
     let l = live::get().unwrap_or_else(live::Live::still);
     let chosen = look.chosen == c.id;
     let first = i == 0;
@@ -538,21 +369,21 @@ fn model(look: &Look, c: &'static Choice, on_disk: bool, i: usize, big: bool, w:
     let preview_k = l.track(&format!("model-preview-{}", c.id), previewed as u8 as f32, Curve::FAST);
     let (rw, rh) = if big { (92.0, 82.0) } else { (80.0, 72.0) };
     if ring_k > 0.001 {
-        figure = figure.child(crate::settings_kit::faded(ring(13 + i as i64, rw, rh, fw / 2.0, fh / 2.0, scale), ring_k));
+        figure = figure.child(faded(ring(13 + i as i64, rw, rh, fw / 2.0, fh / 2.0, scale), ring_k));
     } else if preview_k > 0.001 {
         // Soft preview of the chosen ring while pointing at "Use this one" or the drawing itself,
         // lighter than the chosen state so hover never reads as already selected.
         let k = if l.reduce_motion { 1.0 } else { 0.90 + 0.10 * preview_k };
         let preview = with_zoom(zoom() * k, || ring(13 + i as i64, rw, rh, fw / (2.0 * k), fh / (2.0 * k), scale));
-        figure = figure.child(crate::settings_kit::faded(preview, 0.45 * preview_k));
+        figure = figure.child(faded(preview, 0.45 * preview_k));
     }
     let x_k = l.track(&format!("model-x-{}", c.id), crossed as u8 as f32, Curve::FAST);
     if x_k > 0.001 {
         let (xw, xh) = if first { (114.0, 100.0) } else { (100.0, 88.0) };
         // In from 0.8 of its size and faded (`.scale(0.8).combined(with: .opacity)`).
         let k = if l.reduce_motion { 1.0 } else { 0.8 + 0.2 * x_k };
-        let x = with_zoom(zoom() * k, || printed(xw, xh, &dry_brush_x(ink::RED, 4 + i as i64, 0.1, 0.65, xw, xh, scale)));
-        figure = figure.child(at(crate::settings_kit::faded(x, x_k), (fw - xw * k) / 2.0, (fh - xh * k) / 2.0));
+        let x = with_zoom(zoom() * k, || printed(xw, xh, &crate::toast::dry_brush_x_img(ink::RED, 4 + i as i64, 0.1, 0.0, xw, xh, scale)));
+        figure = figure.child(at(faded(x, x_k), (fw - xw * k) / 2.0, (fh - xh * k) / 2.0));
     }
 
     let pips_w = if wide { 154.0 } else { 0.0 };
@@ -564,7 +395,8 @@ fn model(look: &Look, c: &'static Choice, on_disk: bool, i: usize, big: bool, w:
     if c.id == look.recommended {
         title_row = title_row.child(div().flex_none().my(z(-10.0)).child(with_zoom(zoom() * 0.64, || recommended_mark(scale))));
     }
-    let (fig, unit) = c.figure_and_unit();
+    let (fig, unit) = offered.figure_and_unit();
+    let model_size = offered.size();
     let fig_el = stacked_figure_sized(&fig, unit, if on_disk { "on disk" } else { "to download" }, 21.0, scale);
     let fit_el = system_fit_strip(c.best_for, 800 + i as i64, scale);
     let mut details = column().w(z(mid_w)).gap(z(if big { 4.0 } else { 4.0 }))
@@ -575,7 +407,7 @@ fn model(look: &Look, c: &'static Choice, on_disk: bool, i: usize, big: bool, w:
         details = details.child(fig_el).child(fit_el);
     }
     if big {
-        details = details.child(mono_paragraph(crate::words::w(c.line), caption(), hue::I10, mid_w, 11.0 * MONO_LINE));
+        details = details.child(mono_paragraph(c.line, caption(), hue::I10, mid_w, 11.0 * MONO_LINE));
     }
 
     let choose = {
@@ -606,15 +438,15 @@ fn model(look: &Look, c: &'static Choice, on_disk: bool, i: usize, big: bool, w:
         buttons = buttons.child(btn);
     } else if !on_disk && !downloading && !loading {
         if chosen {
-            let b = Button::primary(format!("Download ({})", c.size())).icon("arrow.down").compact().id(dl_id.clone())
-                .label(format!("Download {} ({})", c.name.to_lowercase(), c.size()));
+            let b = Button::primary(format!("Download ({model_size})")).icon("arrow.down").compact().id(dl_id.clone())
+                .label(format!("Download {} ({model_size})", c.name.to_lowercase()));
             buttons = buttons.child(ctl::button(&b, scale, live::act(|_, _| crate::brain::load(true))).0);
         } else {
             let forced = look.previewing.as_deref() == Some(c.id);
             let btn = download_model_button(
                 &dl_id,
-                &format!("Download ({})", c.size()),
-                &format!("Download {} ({})", c.name.to_lowercase(), c.size()),
+                &format!("Download ({model_size})"),
+                &format!("Download {} ({model_size})", c.name.to_lowercase()),
                 forced,
                 scale,
                 download_this,
@@ -633,18 +465,17 @@ fn model(look: &Look, c: &'static Choice, on_disk: bool, i: usize, big: bool, w:
                 });
             })
         };
-        let (name_l, size_) = (c.name.to_lowercase(), c.size());
+        let (name_l, size_) = (c.name.to_lowercase(), model_size.clone());
         let ask = live::act(move |window, _| {
             let id = id.clone();
             crate::confirm::ask(window, &format!("Delete the {name_l} model from disk?"),
                 &format!("This frees {size_} of disk space, not memory (Iris frees memory by itself when you're not using it). To use it again, download it from this page."),
                 "Delete from disk", move |_, _| crate::brain::delete(&id));
         });
-        if let Some(x) = ctl::cross_out("Delete", &format!("delete-{}", c.id), scale, hover, ask) {
-            // Alone, its X lines up with the words above.
-            buttons = buttons.child(div().flex_none().ml(z(if chosen { -6.0 } else { 0.0 })).child(x)
-                .id(gpui::SharedString::from(format!("settings-delete-{}", c.id))).aria_label(format!("Delete {} from disk", c.name.to_lowercase())));
-        }
+        let x = ctl::cross_out("Delete", &format!("delete-{}", c.id), scale, hover, ask);
+        // Alone, its X lines up with the words above.
+        buttons = buttons.child(div().flex_none().ml(z(if chosen { -6.0 } else { 0.0 })).child(x)
+            .id(gpui::SharedString::from(format!("settings-delete-{}", c.id))).aria_label(format!("Delete {} from disk", c.name.to_lowercase())));
     }
 
     let mut middle = column().w(z(mid_w)).gap(z(5.0)).child(details);
@@ -664,7 +495,7 @@ fn model(look: &Look, c: &'static Choice, on_disk: bool, i: usize, big: bool, w:
         }
     }
     let mut option = card.relative().id(gpui::SharedString::from(format!("settings-model-{}", c.id))).role(Role::RadioButton)
-        .aria_label(format!("{}, {}. {}", c.name, c.size(), crate::words::w(c.line))).aria_selected(chosen);
+        .aria_label(format!("{}, {}. {}", c.name, model_size, c.line)).aria_selected(chosen);
     if l.view.is_some() {
         option = option.cursor_pointer().on_click(move |_, window, cx| choose(window, cx));
         if !chosen {
@@ -681,29 +512,7 @@ pub fn chip(pixels: u32, degrees: f32, scale: f32) -> Div {
     let pt = pixels as f32;
     turned(format!("settings-model-chip-{pixels}-{degrees}"), pt, pt, (pt * 0.12).ceil(), degrees, scale, move |sh| {
         let off = (pixels as i32 / 28).max(2);
-        let art: [fn(&mut Draw); 3] = [
-            |d| d.fill(&rounded(21.0, 22.0, 40.0, 40.0, 6.0), 150),
-            |d| {
-                d.fill(&rounded(20.0, 20.0, 40.0, 40.0, 6.0), 170);
-                d.fill(&rounded(30.0, 30.0, 20.0, 20.0, 3.0), 20);
-            },
-            |d| {
-                d.pen(4.8);
-                d.stroke(&rounded(20.0, 20.0, 40.0, 40.0, 6.0));
-                d.pen(3.6);
-                d.stroke(&rounded(30.0, 30.0, 20.0, 20.0, 3.0));
-                d.pen(4.0);
-                for i in 0..3 {
-                    let c = 29.0 + i as f32 * 11.0;
-                    d.stroke(&line(c, 11.0, c, 19.0));
-                    d.stroke(&line(c, 61.0, c, 69.0));
-                    d.stroke(&line(11.0, c, 19.0, c));
-                    d.stroke(&line(61.0, c, 69.0, c));
-                }
-            },
-        ];
-        let small = icons::print(pixels, str_seed("model", 11),
-            &[(ink::CREMA, off, off + 1, art[0]), (ink::PINK, off + 1, -off, art[1]), (ink::ESPRESSO, 0, 0, art[2])]);
+        let small = Icon::Model.print_rgba(pixels, (off, off + 1), (off + 1, -off));
         let big = nearest(&small, pixels, k);
         sh.picture_at(&big, pixels * k, pixels * k, pt, pt, Transform::identity(), 1.0);
     })
@@ -726,63 +535,22 @@ fn nearest(src: &[u8], n: u32, k: u32) -> Vec<u8> {
 /// `BrushRing` in a `w`×`h` frame centred on (`cx`, `cy`): one loop of a loaded brush a little
 /// past full, heavy where it lands, frayed where it lifts, pink through the screen.
 pub fn ring(seed: i64, w: f32, h: f32, cx: f32, cy: f32, scale: f32) -> Div {
-    let weight = (w.min(h) * 0.062).max(2.2);
-    let (bw, bh) = ((w + 2.0 * weight) / 0.9, (h + 2.0 * weight) / 0.9);
-    let plate = Plate { w: bw, h: bh, scale };
-    let px = riso::cached(format!("settings-model-ring-{seed}-{w}-{h}"), &plate, || {
-        let mask = plate.fill(&ink_ribbon_loop(seed, weight, 0.8, 0.5, bw, bh).skia().unwrap());
-        riso::print(&plate, ink::PINK, seed + 3, &mask, 1.0)
-    });
-    at(printed(bw, bh, &px), cx - bw / 2.0, cy - bh / 2.0)
+    ring_scaled(seed, w, h, 1.0, cx, cy, scale)
 }
 
-/// `InkRibbon(line: .loop(seed:), fray: true)` in a `w`×`h` frame: a ribbon `width` wide round
-/// `HandEllipse`'s loop, pressing in and lifting, its end frayed into bristle tips.
-fn ink_ribbon_loop(seed: i64, width: f32, start_taper: f32, end_taper: f32, w: f32, h: f32) -> Pen {
-    let (ix, iy) = (w * 0.05 + width, h * 0.05 + width);
-    let (rw, rh) = (w - 2.0 * ix, h - 2.0 * iy);
-    let mut rng = Rng::new(seed);
-    let start = -2.5 + rng.f() * 0.3;
-    let sweep = 2.0 * std::f32::consts::PI + 0.55;
-    let phase = rng.f() * 6.3;
-    let c: Vec<[f32; 2]> = (0..=60)
-        .map(|i| {
-            let t = i as f32 / 60.0;
-            let a = start + sweep * t;
-            let grow = 1.0 + 0.1 * t;
-            let o = (a * 3.0 + phase).sin();
-            let (rx, ry) = (rw / 2.0 * grow + o, rh / 2.0 * grow + o);
-            [w / 2.0 + rx * a.cos(), h / 2.0 + ry * a.sin()]
-        })
-        .collect();
-    let n = c.len();
-    let mut rng = Rng::new(n as i64 * 7);
-    let (mut left, mut right) = (Vec::new(), Vec::new());
-    for i in 0..n {
-        let a = c[i.saturating_sub(1)];
-        let b = c[(i + 1).min(n - 1)];
-        let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(0.001);
-        let nn = [-(b[1] - a[1]) / len, (b[0] - a[0]) / len];
-        let t = i as f32 / (n - 1) as f32;
-        let press = (t / 0.12).min(1.0) * (1.0 - start_taper) + start_taper;
-        let lift = ((1.0 - t) / 0.3).min(1.0) * (1.0 - end_taper) + end_taper;
-        let half = width / 2.0 * press.min(lift) * (1.0 + (rng.f() - 0.5) * 0.14);
-        left.push([c[i][0] + nn[0] * half, c[i][1] + nn[1] * half]);
-        right.push([c[i][0] - nn[0] * half, c[i][1] - nn[1] * half]);
-    }
-    let mut pts = left.clone();
-    let e = n - 1;
-    let (a, b) = (c[e - 1], c[e]);
-    let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(0.001);
-    let d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
-    for k in 0..=8 {
-        let u = k as f32 / 8.0;
-        let base = [left[e][0] + (right[e][0] - left[e][0]) * u, left[e][1] + (right[e][1] - left[e][1]) * u];
-        let out = if k % 2 == 1 { width * (0.3 + rng.f() * 0.7) } else { 0.0 };
-        pts.push([base[0] + d[0] * out, base[1] + d[1] * out]);
-    }
-    pts.extend(right.into_iter().rev());
-    Pen::poly(&pts)
+/// Same as `ring`, baked once at `(base_w, base_h)` and drawn scaled by `draw_scale` so animated
+/// pop/ripple rings hit one cached texture instead of thrashing `riso::PRINTS`.
+pub fn ring_scaled(seed: i64, base_w: f32, base_h: f32, draw_scale: f32, cx: f32, cy: f32, scale: f32) -> Div {
+    let weight = (base_w.min(base_h) * 0.062).max(2.2);
+    let (bw, bh) = ((base_w + 2.0 * weight) / 0.9, (base_h + 2.0 * weight) / 0.9);
+    let plate = Plate { w: bw, h: bh, scale };
+    let px = riso::cached(format!("settings-model-ring-{seed}-{base_w}-{base_h}"), &plate, || {
+        let pts = loop_line(seed, bw, bh, weight);
+        let mask = plate.fill(&ribbon(&pts, weight, 0.8, 0.5, true).skia().unwrap());
+        riso::print(&plate, ink::PINK, seed + 3, &mask, 1.0)
+    });
+    let (dw, dh) = (bw * draw_scale, bh * draw_scale);
+    at(printed(dw, dh, &px), cx - dw / 2.0, cy - dh / 2.0)
 }
 
 /// Dedicated horizontal strip showing which computer a model suits best ("BEST FOR  16 GB+ Macs · English & Hindi"),
@@ -952,46 +720,22 @@ fn burst(side: f32) -> Pen {
     Pen::poly(&pts)
 }
 
-// MARK: - Memory
-
-/// `RisoIcon.clock`: an alarm clock with two pink bells and little feet.
-/// Shown 20 points square in its dropdown, crisp (`.interpolation(.none)`, as every riso icon).
-pub fn clock(points: f32, scale: f32) -> Img {
-    riso::cached_crisp("settings-model-icon-clock".into(), 44, || {
-        let art: [fn(&mut Draw); 3] = [
-            |d| d.fill(&circle(41.0, 47.0, 25.0), 150),
-            |d| {
-                d.fill(&circle(40.0, 45.0, 24.0), 120);
-                d.fill(&ellipse(19.0, 17.5, 18.0, 15.0), 30);
-                d.fill(&ellipse(61.0, 17.5, 18.0, 15.0), 30);
-            },
-            |d| {
-                d.pen(4.8);
-                d.stroke(&ellipse(19.0, 17.5, 18.0, 15.0));
-                d.stroke(&ellipse(61.0, 17.5, 18.0, 15.0));
-                d.fill(&circle(40.0, 45.0, 24.0), 255);
-                d.stroke(&circle(40.0, 45.0, 24.0));
-                d.stroke(&line(27.0, 65.0, 21.0, 73.0));
-                d.stroke(&line(53.0, 65.0, 59.0, 73.0));
-                d.stroke(&line(40.0, 45.0, 40.0, 30.0));
-                d.stroke(&line(40.0, 45.0, 51.0, 51.0));
-                d.fill(&circle(40.0, 45.0, 4.0), 0);
-            },
-        ];
-        icons::print(44, str_seed("clock", 11), &[(ink::CREMA, 2, 2, art[0]), (ink::PINK, -1, -1, art[1]), (ink::ESPRESSO, 0, 0, art[2])])
-    }, points, scale)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::brain::Engine as BrainEngine;
 
     fn live_state(engine: BrainEngine, chosen: &str, on_disk: &[&str]) -> Look {
-        let models = choices()
+        let models = model_compare::catalog()
             .iter()
             .filter(|c| c.current || on_disk.contains(&c.id))
-            .map(|c| (c.id.to_string(), c.size(), on_disk.contains(&c.id)))
+            .map(|c| crate::brain::ModelInfo {
+                id: c.id.to_string(),
+                download_size: c.size(),
+                download_bytes: c.download_bytes,
+                model_bytes: c.model_bytes,
+                downloaded: on_disk.contains(&c.id),
+            })
             .collect();
         Look::live(&Live {
             engine,
@@ -1043,37 +787,102 @@ mod tests {
 
     #[test]
     fn downloading_model_keeps_downloading_state_and_stop_action() {
-        let look = live_state(BrainEngine::Downloading(0.42), "fast", &["best"]);
+        let look = live_state(BrainEngine::Downloading { model: "fast".into(), fraction: 0.42 }, "fast", &["best"]);
         assert!(!look.needs_download());
         assert_eq!(look.title(), "Downloading");
         assert_eq!(look.action().as_deref(), Some("Stop download"));
     }
 
     #[test]
-    fn windows_choices_never_mention_mac() {
-        for c in WIN_CHOICES {
-            assert!(!c.name.contains("Mac"), "WIN_CHOICES name contained Mac: {}", c.name);
-            assert!(!c.best_for.contains("Mac"), "WIN_CHOICES best_for contained Mac: {}", c.best_for);
-            assert!(!c.line.contains("Mac"), "WIN_CHOICES line contained Mac: {}", c.line);
-            assert!(!c.line.contains("Trained for Iris"), "WIN_CHOICES line still has Trained for Iris: {}", c.line);
-        }
-        for c in MAC_CHOICES {
-            assert!(!c.line.contains("Trained for Iris"), "MAC_CHOICES line still has Trained for Iris: {}", c.line);
-        }
+    fn live_brain_byte_sizes_override_static_fallback() {
+        let look = Look::live(&Live {
+            engine: BrainEngine::Downloading { model: "fast".into(), fraction: 0.5 },
+            chosen: "fast".into(),
+            models: vec![crate::brain::ModelInfo {
+                id: "fast".into(),
+                download_size: "2.0 GB".into(),
+                download_bytes: 2_000_000_000,
+                model_bytes: 1_800_000_000,
+                downloaded: false,
+            }],
+            recommended: "best".into(),
+            crossing: None,
+            garden_t: 1000.0,
+        });
+        assert_eq!(look.chosen_size(), "2.0 GB");
+        assert_eq!(look.chosen_downloaded(0.5), "0.9 of 2.0 GB");
     }
 
     #[test]
     fn unknown_legacy_model_ids_normalize_to_dynamic_recommended() {
-        let look = Look::live(&Live {
-            engine: BrainEngine::Idle,
-            chosen: "mlx-community/gemma-4-E4B-it-assistant-bf16".into(),
-            models: vec![],
-            recommended: "mlx-community/gemma-4-E4B-it-assistant-bf16".into(),
-            crossing: None,
-            garden_t: 1000.0,
-        });
         let expected = crate::model_compare::recommended(crate::model_compare::mac_memory_gb());
-        assert_eq!(look.recommended, expected);
-        assert_eq!(look.chosen, expected);
+        for legacy in ["mlx-community/gemma-4-E4B-it-assistant-bf16", "e4b", "e2b"] {
+            let look = Look::live(&Live {
+                engine: BrainEngine::Idle,
+                chosen: legacy.into(),
+                models: vec![],
+                recommended: legacy.into(),
+                crossing: None,
+                garden_t: 1000.0,
+            });
+            assert_eq!(look.recommended, expected);
+            assert_eq!(look.chosen, expected);
+        }
+    }
+
+    fn other_failure(model: &str) -> BrainEngine {
+        BrainEngine::Failed {
+            model: model.into(),
+            failure: crate::brain::ModelFailure {
+                kind: "other".into(),
+                sentence: "Couldn't get the model ready. Try again in a moment.".into(),
+                can_retry: true,
+                needed: String::new(),
+                free: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn failure_on_other_model_never_bleeds_into_chosen_model() {
+        let look = live_state(other_failure("fast"), "best", &["best"]);
+        assert_eq!(look.engine, Engine::Resting);
+        assert!(!look.needs_download());
+        assert_eq!(look.title(), "Resting");
+        assert_eq!(look.action().as_deref(), Some("Load model now"));
+        assert!(look.on_disk("best"));
+        assert!(!look.on_disk("fast"));
+    }
+
+    #[test]
+    fn failure_on_chosen_undownloaded_model_offers_download() {
+        let look = live_state(other_failure("fast"), "fast", &["best"]);
+        assert_eq!(look.title(), "Something's off");
+        assert_eq!(look.action().as_deref(), Some(if crate::keys::is_mac() { "Download (1.1 GB)" } else { "Download (1.2 GB)" }));
+        assert!(!look.on_disk("fast"));
+    }
+
+    #[test]
+    fn active_download_or_missing_failure_overrides_stale_on_disk_flag() {
+        let downloading = live_state(BrainEngine::Downloading { model: "fast".into(), fraction: 0.7 }, "fast", &["best", "fast"]);
+        assert!(!downloading.on_disk("fast"));
+        assert_eq!(downloading.title(), "Downloading");
+
+        let missing = live_state(
+            BrainEngine::Failed {
+                model: "fast".into(),
+                failure: crate::brain::ModelFailure {
+                    kind: "notDownloaded".into(),
+                    sentence: "The model isn't on this Mac yet.".into(),
+                    can_retry: false,
+                    needed: String::new(),
+                    free: String::new(),
+                },
+            },
+            "fast",
+            &["best", "fast"],
+        );
+        assert!(!missing.on_disk("fast"));
+        assert_eq!(missing.action().as_deref(), Some(if crate::keys::is_mac() { "Download (1.1 GB)" } else { "Download (1.2 GB)" }));
     }
 }

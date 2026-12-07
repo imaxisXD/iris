@@ -1,21 +1,14 @@
-// The model on Windows: llama.cpp's own server (llama-server, prebuilt) as a child process,
-// speaking to the same rewriter the Mac's MLX engine does (`TextGenerator`). No MLX here, and
-// nothing only the Mac has: Foundation, a process and HTTP on 127.0.0.1.
+// The model on Windows: llama.cpp in the brain's own process (`LlamaRuntime`, through the C shim
+// in Sources/CIrisLlama), speaking to the same rewriter the Mac's MLX engine does
+// (`TextGenerator`). No MLX here, and nothing only the Mac has.
 //
-// Measured before it was written (gpui/windows/PLAN.md):
-// - one cache per slot, never --kv-unified: with it, one slot's work evicts another's
-//   sliding-window cache and no tone ever reuses its prompt;
-// - llama-server keeps up to 8 GB of old prompts in RAM by default: capped at 512 MB;
-// - a tone's fixed prompt, filled once, is saved to disk and restored in milliseconds, so a
-//   tone is slow once per install, never once per launch. Only warm-ups are saved (their only
-//   words are the prompt's): a person's draft never goes to disk.
-// - FoundationNetworking's URLSession on Windows polled libcurl at ~50% CPU while streaming
-//   SSE; loopback requests to llama-server go over direct blocking sockets (LoopbackSocket.swift).
+// - One model, one session, one worker thread (`InferenceWorker`): a check preempts a prewarm,
+//   and a cancelled check stops within one graph node.
+// - A tone's fixed prompt is saved at the exact token where the person's words begin, in memory
+//   and on disk (`PrefixSnapshotStore`): slow once per install, never once per launch, and a
+//   person's draft never goes to disk.
 
 import Foundation
-#if canImport(FoundationNetworking)
-import FoundationNetworking
-#endif
 #if os(Windows)
 import WinSDK
 #endif
@@ -68,6 +61,15 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         case .fast: 1_600_000_000
         case .tiny: 900_000_000
         case .lighter: 2_900_000_000
+        }
+    }
+
+    /// The chat format and memory layout the model's file has (`LlamaChatTemplate`,
+    /// `LlamaContextPlan`).
+    public var family: LlamaModelFamily {
+        switch self {
+        case .fast, .tiny: .qwen35
+        case .best, .lighter: .gemma4
         }
     }
 
@@ -169,6 +171,12 @@ public enum LlamaError: Error, Equatable {
     case noServer(String)
     case serverDidNotStart(String)
     case badDownload
+    /// llama.cpp isn't in this build, or its libraries (or a CPU variant for this PC) didn't load.
+    case unavailable(String)
+    /// The model file couldn't be loaded, or there wasn't memory for its session.
+    case loadFailed(String)
+    /// A decode failed with this shim status (`IRIS_E_*`).
+    case decodeFailed(Int32)
 }
 
 // MARK: - The engine
@@ -189,25 +197,11 @@ public actor LlamaEngine {
         #endif
     }
 
-    /// llama-server: IRIS_LLAMA_SERVER_BIN, else beside the brain (llama/llama-server.exe as the
-    /// installer lays it out), else Homebrew's on a Mac.
-    static var serverBinary: URL? {
-        let env = ProcessInfo.processInfo.environment
-        if let path = env["IRIS_LLAMA_SERVER_BIN"] { return URL(fileURLWithPath: path) }
-        let here = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-        #if os(Windows)
-        let candidates = [here.appendingPathComponent("llama").appendingPathComponent("llama-server.exe"),
-                          here.appendingPathComponent("llama-server.exe")]
-        #else
-        let candidates = [here.appendingPathComponent("llama/llama-server"), URL(fileURLWithPath: "/opt/homebrew/bin/llama-server")]
-        #endif
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
     private(set) var state: LlamaState = .idle
+    private(set) var stateModel: LlamaModel?
     private var preferred: LlamaModel = LlamaModel.starting(onDisk: \.isDownloaded)
-    private var observers: [@Sendable (LlamaState) -> Void] = []
-    private var server: Server?
+    private var modelObservers: [@Sendable (LlamaState, LlamaModel?) -> Void] = []
+    private var runtime: LlamaRuntime?
     private var loading: Task<Void, Error>?
     /// Bumped by every load that starts its own task: a cancelled load ends on idle only when no
     /// newer one has started (one that already failed has set its own state).
@@ -216,9 +210,14 @@ public actor LlamaEngine {
     private var lightMode = LlamaBudget.recommendedLightMode(memoryGB: LlamaModel.memoryGB)
     private var lastUse = Date()
     private var idleTimer: Task<Void, Never>?
-    let slots = SlotMap()
 
     public var preferredModel: LlamaModel { preferred }
+
+    /// The shim's ABI, llama.cpp's CPU backend and, given `modelPath`, a tokenizer-only load of
+    /// that file (the brain's `selftest` request; the Windows installer and CI ask it).
+    public static func selftest(forceVariant: String? = nil, modelPath: String? = nil) async -> LlamaSelftest {
+        await LlamaRuntime.selftest(forceVariant: forceVariant, modelPath: modelPath)
+    }
 
     /// Host CPU architecture: Windows on ARM running an x64 binary under Prism emulation sets
     /// `PROCESSOR_ARCHITECTURE=AMD64` for app-compat, so query `IsWow64Process2` for the true
@@ -260,36 +259,52 @@ public actor LlamaEngine {
         budget(for: preferred)
     }
 
+    public var isDownloadingModel: LlamaModel? {
+        guard loading != nil, case .downloading = state else { return nil }
+        return stateModel
+    }
+
     public func setPreferred(_ model: LlamaModel) async {
         guard model != preferred else { return }
         preferred = model
-        // A model still downloading or starting is let go of too, so the new one starts its own.
-        if server != nil || loading != nil { await unload() }
+        // A model still downloading or starting is let go of too, and any failure from the
+        // previous model is cleared so it never sticks after switching.
+        if runtime != nil || loading != nil {
+            await unload()
+        } else if case .failed = state {
+            set(.idle, for: nil)
+        }
     }
 
     public func setLightMode(_ on: Bool) async {
         guard on != lightMode else { return }
         lightMode = on
-        // If a running server was started with a different KV / cache-ram budget, unload it so
-        // the leaner (or roomier) configuration takes effect cleanly on the next load.
-        if let server, server.budget != currentBudget {
+        // If the model was loaded with a different KV / cache-ram budget, unload it so the
+        // leaner (or roomier) configuration takes effect cleanly on the next load.
+        if let runtime, runtime.budget != currentBudget {
             await unload()
         }
     }
 
     public func setIdleUnload(minutes: Int) { idleMinutes = max(1, minutes) }
 
-    public func observe(_ f: @escaping @Sendable (LlamaState) -> Void) { observers.append(f) }
-
-    private func set(_ s: LlamaState) {
-        state = s
-        for o in observers { o(s) }
+    public func observeWithModel(_ f: @escaping @Sendable (LlamaState, LlamaModel?) -> Void) {
+        modelObservers.append(f)
+        f(state, stateModel)
     }
 
-    /// Gets the model on disk (when allowed) and the server running with it.
+    private func set(_ s: LlamaState, for model: LlamaModel? = nil) {
+        state = s
+        stateModel = model
+        for o in modelObservers { o(s, model) }
+    }
+
+    /// Gets the model on disk (when allowed) and loaded.
     public func load(_ model: LlamaModel, allowDownload: Bool) async throws {
         if model != preferred { await setPreferred(model) }
-        if case .ready(let m) = state, m == model, server != nil { return }
+        if case .ready(let m) = state, m == model, runtime != nil { return }
+        // Never silently join an in-flight download when the caller forbade downloads.
+        if !allowDownload && !model.isDownloaded { throw LlamaError.notDownloaded }
         if let loading { return try await loading.value }
         loads += 1
         let task = Task { try await self.bringUp(model, allowDownload: allowDownload) }
@@ -306,63 +321,68 @@ public actor LlamaEngine {
         do {
             if !model.isDownloaded {
                 guard allowDownload else { throw LlamaError.notDownloaded }
-                set(.downloading(0))
-                try await Download.fetch(model) { [weak self] f in Task { await self?.downloaded(f, by: mine) } }
+                set(.downloading(0), for: model)
+                try await Download.fetch(model) { [weak self] f in Task { await self?.downloaded(f, for: model, by: mine) } }
             }
             // A download that finished as it was cancelled doesn't say "loading" after `unload`.
             try Task.checkCancellation()
-            set(.loading)
-            let started = try await Server.start(model: model, budget: budget(for: model))
+            set(.loading, for: model)
+            // Cancelling this task (`unload`) fires the load's own cancel token.
+            let started = try await LlamaRuntime.start(model: model, budget: budget(for: model))
             if Task.isCancelled {
-                started.stop()
+                await started.shutdown()
                 throw CancellationError()
             }
-            server = started
-            await slots.reset(for: started)
-            // Unloaded meanwhile: `unload` stopped this server; it isn't ready.
+            runtime = started
+            // Unloaded meanwhile: `unload` let go of what this load started; it isn't ready.
             try Task.checkCancellation()
-            set(.ready(model))
+            set(.ready(model), for: model)
             touch()
         } catch {
-            // Cancelled by `unload` (a switch, Delete, quitting, idle): it stopped the server.
-            // A newer load owns the state and the server: touch neither. Nothing newer: end idle,
+            // Cancelled by `unload` (a switch, Delete, quitting, idle): it let go of the model.
+            // A newer load owns the state and the model: touch neither. Nothing newer: end idle,
             // over anything this load said after `unload` did.
             if Task.isCancelled || error is CancellationError {
-                if loads == seq && loading == nil && server == nil { set(.idle) }
+                if loads == seq && loading == nil && runtime == nil { set(.idle, for: nil) }
                 throw error
             }
-            server?.stop()
-            server = nil
-            set(.failed(ModelFailure(llama: error)))
+            set(.failed(ModelFailure(llama: error)), for: model)
             throw error
         }
     }
 
     /// A download's progress, only while it's still the load in hand: a cancelled one's last
     /// callbacks arrive after `unload` said idle, or while a newer load is showing its own.
-    private func downloaded(_ fraction: Double, by load: Task<Void, Error>?) {
+    private func downloaded(_ fraction: Double, for model: LlamaModel, by load: Task<Void, Error>?) {
         guard let load, loading == load else { return }
-        set(.downloading(fraction))
+        set(.downloading(fraction), for: model)
     }
 
     public func unload() async {
         let inFlight = loading
         loading?.cancel()
         loading = nil
-        server?.stop()
-        server = nil
+        let loaded = runtime
+        runtime = nil
         idleTimer?.cancel()
-        set(.idle)
+        set(.idle, for: nil)
+        // The model and its session are freed on their own thread (an answer in flight stops
+        // within one graph node first), and saved prefixes finish writing: the file can go.
+        await loaded?.shutdown()
         // Wait for a cancelled download or start to let go: curl still writes ".part" until it
-        // exits (on Windows holding it open, so Delete can't remove it), and a starting server is
-        // reaped by its own task. Then a Delete, a new download or quitting follows safely.
+        // exits (on Windows holding it open, so Delete can't remove it), and a starting model load
+        // is let go of by its own task. Then a Delete, a new download or quitting follows safely.
         _ = try? await inFlight?.value
     }
 
-    /// Lets go of a model's file, any partial download, and its saved slot caches (Settings' Delete).
+    /// Lets go of a model's file, any partial download, and its saved prompt states (Settings' Delete).
     public func delete(_ model: LlamaModel) async {
         // `unload` waits for a cancelled download to let go of its file.
-        if preferred == model { await unload() }
+        if preferred == model {
+            await unload()
+        } else if case .failed = state, stateModel == model {
+            set(.idle, for: nil)
+        }
         let fm = FileManager.default
         try? fm.removeItem(at: model.file)
         try? fm.removeItem(at: model.file.appendingPathExtension("part"))
@@ -374,20 +394,20 @@ public actor LlamaEngine {
                 try? fm.removeItem(at: dir)
             }
         }
+        PrefixSnapshotStore.removeAll(model: model.rawValue, modelsDirectory: Self.modelsDirectory)
     }
 
     /// Ready to answer: the model loaded if it's on disk (never downloaded here).
-    func ready() async throws -> Server {
-        if let server, case .ready = state {
-            if server.process.isRunning { touch(); return server }
-            // The server went (ended by hand, or it crashed): start another.
-            self.server = nil
+    func ready() async throws -> LlamaRuntime {
+        if case .ready = state, let runtime {
+            if runtime.isAlive { touch(); return runtime }
+            self.runtime = nil
             set(.idle)
         }
         try await load(preferred, allowDownload: false)
-        guard let server else { throw LlamaError.notDownloaded }
         touch()
-        return server
+        if let runtime { return runtime }
+        throw LlamaError.notDownloaded
     }
 
     private func touch() {
@@ -403,78 +423,42 @@ public actor LlamaEngine {
 
     private func unloadIfIdle() async {
         // Never under a check still answering (a slow one on the CPU can outlast a short wait).
-        guard await slots.isQuiet() else { return touch() }
+        guard runtime?.isQuiet() ?? true else { return touch() }
         if Date().timeIntervalSince(lastUse) >= Double(idleMinutes * 60) - 1 { await unload() }
-    }
-
-    /// Stops the server when the brain goes (the app's Job Object stops it too).
-    public nonisolated func shutdown() {
-        Task { await self.unload() }
     }
 }
 
 // MARK: - The generator
 
-/// The rewriter's model, through llama-server.
+/// The rewriter's model, through the in-process llama.cpp runtime.
 public struct LlamaGenerator: TextGenerator {
     public init() {}
 
     public func ensureReady() async throws { _ = try await LlamaEngine.shared.ready() }
 
+    /// Reads a tone's fixed prompt ahead and keeps its state (in memory and on disk) at the exact
+    /// token where the person's words begin. Gives way to any check.
     public func prewarm(_ turns: [PromptTurn], cacheKey: String) async {
-        guard let server = try? await LlamaEngine.shared.ready() else { return }
-        let (slot, restored) = await LlamaEngine.shared.slots.slot(for: cacheKey, server: server)
-        if restored { return }
-        await Self.fillAndSave(turns, cacheKey: cacheKey, slot: slot, server: server)
+        // Silent background prewarm must never publish `.failed(.notDownloaded)`.
+        guard await LlamaEngine.shared.preferredModel.isDownloaded else { return }
+        guard let runtime = try? await LlamaEngine.shared.ready() else { return }
+        await runtime.prewarm(turns: turns, cacheKey: cacheKey)
     }
 
-    /// Fills a slot with a prompt whose last turn is "x" (the rewriter's own warm-up) and
-    /// keeps it on disk: the prompt alone, never a person's words.
-    static func fillAndSave(_ turns: [PromptTurn], cacheKey: String, slot: Int, server: Server) async {
-        let stream = server.chat(turns, temperature: 0, maxTokens: 1, slot: slot)
-        do { for try await _ in stream {} } catch { return }
-        await LlamaEngine.shared.slots.save(cacheKey, slot: slot, server: server)
-    }
-
-    /// A tone used before its prompt was saved (only the tone the panel opens on is warmed up
-    /// ahead): once things are quiet, its prompt is filled again with "x" for the draft and
-    /// saved, so the next launch starts warm. Once per tone, per install.
-    static func saveLater(_ turns: [PromptTurn], cacheKey: String, server: Server) {
-        guard var last = turns.last else { return }
-        last = PromptTurn(last.role, "x")
-        let promptOnly = Array(turns.dropLast()) + [last]
-        Task.detached(priority: .background) {
-            guard await LlamaEngine.shared.slots.claimSave(cacheKey) else { return }
-            for _ in 0..<40 {
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                if !server.process.isRunning { return }
-                if await LlamaEngine.shared.slots.isQuiet() { break }
-            }
-            guard server.process.isRunning else { return }
-            let (slot, _) = await LlamaEngine.shared.slots.slot(for: cacheKey, server: server)
-            await fillAndSave(promptOnly, cacheKey: cacheKey, slot: slot, server: server)
+    /// Guards symmetrically against a mid-flight model switch cross-wiring plain Fix (`fix:`)
+    /// and Hybrid Edit-only Fix (`fix-v2:`).
+    static func checkProtocol(_ cacheKey: String?, model: LlamaModel) throws {
+        if cacheKey?.hasPrefix("fix-v2:") == true, model.fixProtocol == .plain {
+            throw CancellationError()
+        }
+        if cacheKey?.hasPrefix("fix:") == true, model.fixProtocol != .plain {
+            throw CancellationError()
         }
     }
 
-    public func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
-        let events = stream(turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey, logitBiases: [], sectionTokenId: nil)
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    for try await event in events {
-                        if case .text(let piece) = event {
-                            continuation.yield(piece)
-                        }
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
-
+    /// Text as the model writes it, `.truncated` at `maxTokens`. Errors are `CancellationError`
+    /// (cancelled, or the model was switched or unloaded mid-answer), `RewriteError.tooLong`, or
+    /// `LlamaError`. `sectionTokenId` lets prompt lookup step over a Hybrid Edit `§` mark.
     public func stream(
         _ turns: [PromptTurn],
         temperature: Float,
@@ -486,335 +470,28 @@ public struct LlamaGenerator: TextGenerator {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let server = try await LlamaEngine.shared.ready()
-                    // Guard symmetrically against a mid-flight model switch cross-wiring
-                    // plain Fix (`fix:`) and Hybrid Edit-only Fix (`fix-v2:`).
-                    if cacheKey?.hasPrefix("fix-v2:") == true, server.model.fixProtocol == .plain {
-                        throw CancellationError()
-                    }
-                    if cacheKey?.hasPrefix("fix:") == true, server.model.fixProtocol != .plain {
-                        throw CancellationError()
-                    }
-                    var slot = -1
-                    if let cacheKey { slot = await LlamaEngine.shared.slots.slot(for: cacheKey, server: server).0 }
-                    await LlamaEngine.shared.slots.begin()
-                    defer { Task { await LlamaEngine.shared.slots.end() } }
-                    for try await event in server.chatEvents(
-                        turns, temperature: temperature, maxTokens: maxTokens, slot: slot, logitBiases: logitBiases
+                    let runtime = try await LlamaEngine.shared.ready()
+                    try Self.checkProtocol(cacheKey, model: runtime.model)
+                    // Ending this task ends the runtime's stream, which fires the job's token.
+                    for try await event in runtime.stream(
+                        turns: turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
+                        logitBiases: logitBiases, sectionTokenId: sectionTokenId
                     ) {
                         continuation.yield(event)
                     }
                     continuation.finish()
-                    if let cacheKey, await !LlamaEngine.shared.slots.isSaved(cacheKey) {
-                        Self.saveLater(turns, cacheKey: cacheKey, server: server)
-                    }
-                } catch { continuation.finish(throwing: error) }
+                } catch { continuation.finish(throwing: LlamaStatus.publicError(error)) }
             }
             continuation.onTermination = { _ in task.cancel() }
         }
     }
 }
 
-// MARK: - Slots
-
-/// Which server slot holds which fixed prompt (the rewriter's cacheKey), least recently used
-/// first, as the Mac's prefix cache keeps four. A slot given a prompt saved before is restored
-/// from disk instead of filled.
-actor SlotMap {
-    private(set) var count = 4
-    private var order: [String] = []
-    private var slotOf: [String: Int] = [:]
-    private var saved: Set<String> = []
-    private var directory: URL?
-
-    private let maxSavedFiles = 20
-    private let maxSavedBytes: Int64 = 500 * 1024 * 1024
-
-    func reset(for server: Server) async {
-        count = server.budget.slots
-        order = []
-        slotOf = [:]
-        claimed.removeAll()
-        directory = server.slotDirectory
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: server.slotDirectory.path)) ?? []
-        saved = Set(names.filter { $0.hasSuffix(".bin") })
-        pruneSaved()
-    }
-
-    private func pruneSaved() {
-        guard !saved.isEmpty, let directory else { return }
-        let fm = FileManager.default
-        let files = saved.compactMap { name -> (String, URL, Date, Int64)? in
-            let url = directory.appendingPathComponent(name)
-            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            let modified = values?.contentModificationDate ?? .distantPast
-            let bytes = Int64(values?.fileSize ?? 0)
-            return (name, url, modified, bytes)
-        }.sorted { $0.2 > $1.2 }
-        var keptCount = 0
-        var keptBytes: Int64 = 0
-        for (name, url, _, bytes) in files {
-            let withinCount = keptCount < maxSavedFiles
-            let withinBytes = keptCount == 0 || keptBytes + bytes <= maxSavedBytes
-            if withinCount && withinBytes {
-                keptCount += 1
-                keptBytes += bytes
-            } else {
-                try? fm.removeItem(at: url)
-                saved.remove(name)
-            }
-        }
-    }
-
-    static func fileName(_ key: String) -> String {
-        String(key.map { $0.isLetter || $0.isNumber ? $0 : "-" }) + ".bin"
-    }
-
-    /// The slot for `key`, and whether it was just restored from disk.
-    func slot(for key: String, server: Server) async -> (Int, Bool) {
-        if let s = slotOf[key] {
-            order.removeAll { $0 == key }
-            order.append(key)
-            return (s, false)
-        }
-        let used = Set(slotOf.values)
-        var s = (0..<count).first { !used.contains($0) }
-        if s == nil, let oldest = order.first {
-            s = slotOf[oldest]
-            slotOf[oldest] = nil
-            order.removeFirst()
-        }
-        let slot = s ?? 0
-        slotOf[key] = slot
-        order.append(key)
-        let file = Self.fileName(key)
-        if saved.contains(file) {
-            if await server.slotAction("restore", slot: slot, file: file) {
-                // Touch mtime on restore so `pruneSaved()` evicts truly LRU tones rather than
-                // oldest-created files like `fix.bin`.
-                if let url = directory?.appendingPathComponent(file) {
-                    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
-                }
-                return (slot, true)
-            }
-            // Self-heal incompatible or corrupted saved slot files so `saveLater` regenerates them.
-            saved.remove(file)
-            if let url = directory?.appendingPathComponent(file) {
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
-        return (slot, false)
-    }
-
-    func save(_ key: String, slot: Int, server: Server) async {
-        let file = Self.fileName(key)
-        if await server.slotAction("save", slot: slot, file: file) {
-            saved.insert(file)
-            pruneSaved()
-        }
-    }
-
-    func isSaved(_ key: String) -> Bool { saved.contains(Self.fileName(key)) }
-
-    // One save per prompt, and none while a check is running.
-    private var claimed: Set<String> = []
-    private var running = 0
-    private var lastEnd = Date()
-
-    func claimSave(_ key: String) -> Bool { claimed.insert(key).inserted }
-    func begin() { running += 1 }
-    func end() { running -= 1; lastEnd = Date() }
-    func isQuiet() -> Bool { running == 0 && Date().timeIntervalSince(lastEnd) > 2 }
-}
-
-// MARK: - The server
-
-/// One running llama-server: its process, port and key.
-final class Server: @unchecked Sendable {
-    let model: LlamaModel
-    let process: Process
-    let port: Int
-    let key: String
-    let slotDirectory: URL
-    let budget: LlamaBudget
-
-    private init(model: LlamaModel, process: Process, port: Int, key: String, slotDirectory: URL, budget: LlamaBudget) {
-        self.model = model
-        self.process = process
-        self.port = port
-        self.key = key
-        self.slotDirectory = slotDirectory
-        self.budget = budget
-    }
-
-    static func start(model: LlamaModel, budget: LlamaBudget) async throws -> Server {
-        guard let binary = LlamaEngine.serverBinary else { throw LlamaError.noServer("llama-server not found") }
-        let key = (0..<4).map { _ in String(UInt64.random(in: 0...UInt64.max), radix: 36) }.joined()
-        // Saved prompts belong to this model file, KV cache type, and llama.cpp build: any change
-        // starts afresh and prunes the old directory cleanly.
-        let useQ8KV = budget.q8KV && (model == .fast || model == .tiny)
-        let kvTag = useQ8KV ? "q8kv" : "f16kv"
-        let build = (try? FileManager.default.attributesOfItem(atPath: binary.path)[.size] as? NSNumber)?.stringValue ?? "0"
-        let slotsRoot = LlamaEngine.modelsDirectory.appendingPathComponent("slots")
-        let dirName = "\(model.rawValue)-\(model.downloadBytes)-\(kvTag)-\(build)"
-        let slotDirectory = slotsRoot.appendingPathComponent(dirName)
-        let fm = FileManager.default
-        try? fm.createDirectory(at: slotDirectory, withIntermediateDirectories: true)
-        // Prune stale slot directories left by older llama-server builds or older model revisions.
-        if let siblings = try? fm.contentsOfDirectory(at: slotsRoot, includingPropertiesForKeys: nil) {
-            let prefix = "\(model.rawValue)-"
-            for dir in siblings where dir.lastPathComponent.hasPrefix(prefix) && dir.lastPathComponent != dirName {
-                try? fm.removeItem(at: dir)
-            }
-        }
-        var lastError = "no port"
-        for _ in 0..<5 {
-            try Task.checkCancellation()
-            let port = Int.random(in: 49_152...65_000)
-            let p = Process()
-            p.executableURL = binary
-            var args = ["-m", model.file.path, "--host", "127.0.0.1", "--port", String(port), "--api-key", key,
-                        "-np", String(budget.slots), "-c", String(budget.totalContext), "--cache-ram", String(budget.cacheRamMB),
-                        "--slot-save-path", slotDirectory.path, "--no-webui"]
-            let env = ProcessInfo.processInfo.environment
-            // CPU unless told otherwise (a graphics card only after a self-test proves it: later).
-            args += ["-ngl", env["IRIS_LLAMA_GPU_LAYERS"] ?? "0"]
-            #if os(macOS)
-            if env["IRIS_LLAMA_GPU_LAYERS"] == nil { args += ["-dev", "none"] }
-            #endif
-            // Below 12 GB (or in light mode), weights aren't repacked in RAM, and Qwen 3.5 models
-            // quantize their 6 attention layers' KV cache to Q8_0 (pending B2 x86 A/B for >= 12 GB).
-            if budget.noRepack {
-                args.append("--no-repack")
-            }
-            if useQ8KV {
-                args += ["-ctk", "q8_0", "-ctv", "q8_0"]
-            }
-            p.arguments = args
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            try p.run()
-            let server = Server(model: model, process: p, port: port, key: key, slotDirectory: slotDirectory, budget: budget)
-            // Loading a model file takes about a second from disk; give it up to two minutes (by
-            // the clock: a check that gets no answer takes its own two seconds). Terminate and reap
-            // `p` if startup is cancelled so no multi-GB `llama-server` process is leaked.
-            do {
-                let deadline = Date().addingTimeInterval(120)
-                while Date() < deadline {
-                    try Task.checkCancellation()
-                    if !p.isRunning { break }
-                    if await server.healthy() {
-                        if Task.isCancelled { throw CancellationError() }
-                        return server
-                    }
-                    try await Task.sleep(nanoseconds: 250_000_000)
-                }
-            } catch {
-                Self.end(p)
-                throw error
-            }
-            lastError = p.isRunning ? "never became ready" : "exited (\(p.terminationStatus))"
-            Self.end(p)
-        }
-        throw LlamaError.serverDidNotStart(lastError)
-    }
-
-    func stop() {
-        Self.end(process)
-    }
-
-    /// Asks the server to quit and reaps it; one that hasn't gone in 3 s is killed, so whoever
-    /// is waiting (the engine's actor) never waits for ever. Windows' terminate already kills.
-    static func end(_ p: Process) {
-        if p.isRunning { p.terminate() }
-        let deadline = Date().addingTimeInterval(3)
-        while p.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-        #if !os(Windows)
-        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
-        #endif
-        p.waitUntilExit()
-    }
-
-    func healthy() async -> Bool {
-        await LoopbackClient.status(port: port, method: "GET", path: "/health", key: key, within: 2) == 200
-    }
-
-    func slotAction(_ action: String, slot: Int, file: String) async -> Bool {
-        let body = try? JSONSerialization.data(withJSONObject: ["filename": file])
-        return await LoopbackClient.status(
-            port: port,
-            method: "POST",
-            path: "/slots/\(slot)?action=\(action)",
-            key: key,
-            body: body,
-            within: 60
-        ) == 200
-    }
-
-    /// Streams the answer's text, piece by piece, from llama-server's server-sent events.
-    func chat(
-        _ turns: [PromptTurn],
-        temperature: Float,
-        maxTokens: Int,
-        slot: Int,
-        logitBiases: [(Int, Float)] = []
-    ) -> AsyncThrowingStream<String, Error> {
-        let payload = Self.chatPayload(turns, temperature: temperature, maxTokens: maxTokens, slot: slot, logitBiases: logitBiases)
-        return LoopbackClient.stream(port: port, path: "/v1/chat/completions", key: key, body: payload)
-    }
-
-    /// Streams text deltas plus a `.truncated` event when llama-server stops on `finish_reason == "length"`.
-    func chatEvents(
-        _ turns: [PromptTurn],
-        temperature: Float,
-        maxTokens: Int,
-        slot: Int,
-        logitBiases: [(Int, Float)] = []
-    ) -> AsyncThrowingStream<TextStreamEvent, Error> {
-        let payload = Self.chatPayload(turns, temperature: temperature, maxTokens: maxTokens, slot: slot, logitBiases: logitBiases)
-        return LoopbackClient.streamEvents(port: port, path: "/v1/chat/completions", key: key, body: payload)
-    }
-
-    private static func chatPayload(
-        _ turns: [PromptTurn],
-        temperature: Float,
-        maxTokens: Int,
-        slot: Int,
-        logitBiases: [(Int, Float)]
-    ) -> Data {
-        var body: [String: Any] = [
-            "messages": turns.map { ["role": $0.role.rawValue, "content": $0.content] },
-            "stream": true, "temperature": temperature, "top_p": temperature == 0 ? 1.0 : 0.95,
-            "max_tokens": maxTokens, "cache_prompt": true,
-            "chat_template_kwargs": ["enable_thinking": false],
-        ]
-        if slot >= 0 { body["id_slot"] = slot }
-        let finiteBiases = logitBiases.filter { $0.0 >= 0 && $0.1.isFinite && $0.1 != 0 }
-        if !finiteBiases.isEmpty {
-            body["logit_bias"] = finiteBiases.map { [$0.0, Double($0.1)] as [Any] }
-        }
-        return (try? JSONSerialization.data(withJSONObject: body)) ?? Data("{}".utf8)
-    }
-}
-
 // MARK: - The download
 
-/// A model file from Hugging Face, with progress, into the models folder; a file that ends at
-/// another size is thrown away.
-final class Download: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let model: LlamaModel
-    private let progress: @Sendable (Double) -> Void
-    private var continuation: CheckedContinuation<Void, Error>?
-    private var moved = false
-    private var lastReport = 0.0
-
-    private init(_ model: LlamaModel, _ progress: @escaping @Sendable (Double) -> Void) {
-        self.model = model
-        self.progress = progress
-    }
-
+/// A model file from Hugging Face, fetched via curl with resume and SHA-256 verification;
+/// a file that ends at another size or fails hash check is thrown away.
+enum Download {
     static func fetch(_ model: LlamaModel, progress: @escaping @Sendable (Double) -> Void) async throws {
         try FileManager.default.createDirectory(at: LlamaEngine.modelsDirectory, withIntermediateDirectories: true)
         if let free = try? LlamaEngine.modelsDirectory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
@@ -822,24 +499,10 @@ final class Download: NSObject, URLSessionDownloadDelegate, @unchecked Sendable 
             let gb = { (b: Int64) in String(format: "%.1f GB", Double(b) / 1_000_000_000) }
             throw ModelDownloadRoom(needed: gb(model.downloadBytes), free: gb(Int64(free)))
         }
-        if let curl = curlBinary {
-            try await withCurl(curl, model: model, progress: progress)
-            return
+        guard let curl = curlBinary else {
+            throw LlamaError.noServer("download: curl not found")
         }
-        let d = Download(model, progress)
-        let session = URLSession(configuration: .default, delegate: d, delegateQueue: nil)
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-                d.continuation = c
-                session.downloadTask(with: model.url).resume()
-            }
-        } onCancel: { session.invalidateAndCancel() }
-        guard model.isDownloaded else {
-            try? FileManager.default.removeItem(at: model.file)
-            throw LlamaError.badDownload
-        }
-        try checkHash(model)
-        model.pruneLegacyFiles()
+        try await withCurl(curl, model: model, progress: progress)
     }
 
     /// Windows' own curl.exe (in every Windows 10 since 1803), or the Mac's. Swift's networking
@@ -867,7 +530,7 @@ final class Download: NSObject, URLSessionDownloadDelegate, @unchecked Sendable 
         // runs (a pipe left unread can fill and stall it on Windows) and no reader racing a close.
         let fm = FileManager.default
         let errorsURL = fm.temporaryDirectory.appendingPathComponent("iris-curl-\(UUID().uuidString).txt")
-        fm.createFile(atPath: errorsURL.path, contents: nil)
+        _ = fm.createFile(atPath: errorsURL.path, contents: nil)
         let errors = try FileHandle(forWritingTo: errorsURL)
         var errorsOpen = true
         defer {
@@ -937,25 +600,6 @@ final class Download: NSObject, URLSessionDownloadDelegate, @unchecked Sendable 
             throw LlamaError.badDownload
         }
     }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64,
-                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        let f = Double(totalBytesWritten) / Double(model.downloadBytes)
-        if f - lastReport >= 0.005 { lastReport = f; progress(min(f, 1)) }
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        try? FileManager.default.removeItem(at: model.file)
-        moved = (try? FileManager.default.moveItem(at: location, to: model.file)) != nil
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        session.finishTasksAndInvalidate()
-        if let error { continuation?.resume(throwing: error) }
-        else if !moved { continuation?.resume(throwing: LlamaError.badDownload) }
-        else { continuation?.resume() }
-        continuation = nil
-    }
 }
 
 /// Not enough room on disk for the model (`ModelFailure.noRoom`).
@@ -968,11 +612,13 @@ public struct ModelDownloadRoom: Error {
 
 extension ModelFailure {
     /// Getting the model failed, sorted by what the reader can do (the MLX engine's
-    /// `ModelFailure(_:)`, for this engine's errors).
+    /// `ModelFailure(_:)`, for this engine's errors). llama.cpp missing or failing to load or
+    /// decode is `.other`: another try can help (a fresh load), and its words go to the log.
     public init(llama error: Error) {
         switch error {
         case let room as ModelDownloadRoom: self = .noRoom(needed: room.needed, free: room.free)
         case LlamaError.notDownloaded: self = .notDownloaded
+        case LlamaError.unavailable, LlamaError.loadFailed, LlamaError.decodeFailed: self = .other
         case _ where ModelFailure.isOffline(error): self = .offline
         default: self = .other
         }
@@ -984,6 +630,12 @@ extension ProblemNote {
     public init(llama error: Error, draft: String) {
         if let rewrite = error as? RewriteError {
             self.init(rewrite, draft: draft)
+        } else if let session = error as? LlamaSessionError {
+            // The runtime maps these before they leave it; read the same way if one slips by.
+            switch session {
+            case .contextFull: self.init(RewriteError.tooLong(limit: Rewriter.maxInputCharacters), draft: draft)
+            case .cancelled, .stateError, .decodeFailed, .invalidArgument: self.init(ModelFailure.other)
+            }
         } else if error is LlamaError || error is ModelDownloadRoom || ModelFailure.isOffline(error) {
             self.init(ModelFailure(llama: error))
         } else {

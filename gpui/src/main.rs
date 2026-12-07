@@ -1,18 +1,15 @@
 // On Windows Iris is a windowed app: no console beside it.
 #![cfg_attr(windows, windows_subsystem = "windows")]
-//! Iris's answer panel in GPUI: a trial of the cross-platform interface.
+//! Iris in GPUI: macOS and Windows desktop app.
 //!
-//! - `iris --snap <dir> [--scale 2]` draws every state the Swift app's design check draws
-//!   (`Iris --panel-states`) with GPUI's offscreen Metal renderer, one PNG each (sNN.png).
-//!   Nothing appears on screen. Needs the `tooling` feature (on by default).
-//! - `iris --live [x y]` opens the panel live as a borderless panel that never activates the app
-//!   (top left at `x, y` in screen points), with made-up answers: click a tone or press Tab or
-//!   1–5; Return or Escape closes it.
-//! - `iris --list-states` names the states.
+//! - `iris` (no arguments) runs Iris.
+//! - With the `tooling` feature (on by default): `--snap <dir|png>`, `--list-states`,
+//!   `--live-panel`, `--live-slip`, `--live-setup`, `--live-settings`.
 
 mod app;
 mod appicon;
 mod brain;
+#[cfg(feature = "tooling")]
 mod components;
 mod confirm;
 mod flow;
@@ -38,25 +35,22 @@ mod mock;
 mod model;
 mod model_compare;
 mod monitor;
-mod native_menu;
 mod notes_live;
 mod opening;
 mod page;
 mod pages;
 mod panel;
-#[cfg(feature = "tooling")]
-mod panel_break;
 mod paste;
 mod parts;
 mod pen;
 mod raster;
 mod riso;
 mod rig;
+#[cfg(feature = "tooling")]
 mod scenes;
 mod settings;
 mod controls;
 mod driven;
-mod settings_kit;
 mod text_field;
 mod interact;
 mod setup;
@@ -64,8 +58,7 @@ mod setup_proof;
 mod setup_sky;
 mod setup_storyboard;
 mod slip;
-#[cfg(feature = "tooling")]
-mod slip_break;
+mod star;
 mod store;
 mod textbridge;
 #[cfg(windows)]
@@ -84,28 +77,23 @@ mod update_install;
 mod update_policy;
 mod update_watch;
 mod updater;
+#[cfg(test)]
+mod property_tests;
+#[cfg(test)]
+mod invariant_tests;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
 
 use gpui::*;
 
-use crate::model::{Answer, Phase, Verdict};
 use crate::riso::{col, hue};
 
-thread_local! {
-    /// `IRIS_TRACE`: when this frame's render began, and when the last frame finished painting.
-    static FRAME: Cell<(Option<Instant>, Option<Instant>)> = const { Cell::new((None, None)) };
-    /// `IRIS_TRACE`: when the last tone was picked.
-    static PICKED: Cell<Option<Instant>> = const { Cell::new(None) };
-    /// The live panel's clock for the waiting dots; snapshots hold it at 0.
-    static CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-/// Seconds since the live panel opened (0 in a snapshot).
-pub fn clock() -> f32 {
-    CLOCK.with(|c| c.get().map_or(0.0, |t| t.elapsed().as_secs_f32()))
+/// Whether `IRIS_TRACE` frame timing logs are enabled (read once per process).
+pub fn trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("IRIS_TRACE").is_ok())
 }
 
 fn fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
@@ -118,9 +106,7 @@ fn fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
 static ICONS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Option<(Vec<u8>, u32)>>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The app's real icon, 44 pixels square (RGBA), found by its bundle ID. Finding it asks
-/// Spotlight and converts the icon (tens of milliseconds), so live windows find theirs early on
-/// a background thread (`prefetch_icon`).
+/// The app's real icon, 44 pixels square (RGBA), found by its bundle ID.
 pub fn app_icon(bundle: &str) -> Option<(Vec<u8>, u32)> {
     if let Some(hit) = ICONS.lock().unwrap().get(bundle).cloned() {
         return hit;
@@ -132,13 +118,6 @@ pub fn app_icon(bundle: &str) -> Option<(Vec<u8>, u32)> {
     }
     cache.insert(bundle.to_string(), found.clone());
     found
-}
-
-/// Finds an app's icon on a background thread, before it's needed.
-pub fn prefetch_icon(bundle: &'static str) {
-    std::thread::spawn(move || {
-        let _ = app_icon(bundle);
-    });
 }
 
 /// An app's icon from its path, `n` pixels square (RGBA), as the Mac draws it.
@@ -163,145 +142,24 @@ fn load_icon(_bundle: &str) -> Option<(Vec<u8>, u32)> {
     None
 }
 
-// MARK: - The view
+// MARK: - Snapshots
 
+#[cfg(feature = "tooling")]
 struct PanelView {
     panel: model::Panel,
-    live: bool,
-    /// Live: when the made-up answer for the picked tone lands.
-    due: Option<Instant>,
-    anim: std::rc::Rc<std::cell::RefCell<crate::interact::Anim>>,
-    focus: FocusHandle,
 }
 
-/// What each tone comes back with in the live panel (the design check's texts).
-fn answer(tone: usize, original: &str) -> Answer {
-    match tone {
-        0 => Answer::fix(original, "hey, I have checked the PR and it looks fine, but one thing needs to change before merge @lead", Some(Verdict::Minor), false),
-        1 => Answer::tone(original, "Hi @lead, I've reviewed the PR. It looks good overall, but one change is needed before we merge.", false),
-        2 => Answer::tone(original, "Hey @lead! I checked the PR and it looks good. Just one small thing to change before we merge it.", false),
-        3 => Answer::tone(original, "PR looks good, @lead. One change needed before merge.", false),
-        _ => Answer::tone(original, "I checked the PR and it looks fine. One thing needs to change before we merge, @lead.", false),
-    }
-}
-
-impl PanelView {
-    /// Picks a tone. Live, the draft waits a moment in grey (`MockAnswers.delay`, 350 ms) and
-    /// the answer comes in.
-    fn pick(&mut self, tone: usize, cx: &mut Context<Self>) {
-        if tone == self.panel.selected && self.due.is_none() {
-            return;
-        }
-        PICKED.with(|p| p.set(Some(Instant::now())));
-        self.panel.selected = tone;
-        self.panel.retry_note = None;
-        self.panel.copied = false;
-        self.panel.phase = Phase::Generating(String::new());
-        let due = Instant::now() + Duration::from_millis(350);
-        self.due = Some(due);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(350)).await;
-            let _ = this.update(cx, |v, cx| {
-                if v.due == Some(due) {
-                    v.due = None;
-                    v.panel.phase = Phase::Done(answer(v.panel.selected, &v.panel.original));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-}
-
+#[cfg(feature = "tooling")]
 impl Render for PanelView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.live {
-            riso::let_go_of_last_frame(window);
-        }
-        let tracing = std::env::var("IRIS_TRACE").is_ok();
-        if std::env::var("IRIS_DEBUG").is_ok() {
-            eprintln!("render: window active {}", window.is_window_active());
-        }
-        if tracing {
-            FRAME.with(|f| f.set((Some(Instant::now()), f.get().1)));
-        }
-        let scale = window.scale_factor();
-        let entity = cx.entity();
-        let pick_fn = move |i: usize| -> crate::interact::Act {
-            let e = entity.clone();
-            crate::interact::act(move |_, cx| e.update(cx, |v, cx| v.pick(i, cx)))
-        };
-        let look = panel::Look { scale, icon: &app_icon, pick: if self.live { Some(&pick_fn) } else { None }, act: None };
-        let working = matches!(self.panel.phase, Phase::Preparing | Phase::Generating(_));
-        if self.live && working {
-            // The waiting dots move: draw again next frame.
-            window.request_animation_frame();
-        }
-        let panel_state = &self.panel;
-        let body = if self.live {
-            let anim = self.anim.clone();
-            crate::interact::build(&anim, crate::live_slip::reduce_motion(), window, cx, || panel::panel(panel_state, &look))
-        } else {
-            panel::panel(panel_state, &look)
-        };
-        let root = div().track_focus(&self.focus).key_context("Panel")
-            .on_any_mouse_down(|e, _, _| if std::env::var("IRIS_DEBUG").is_ok() { eprintln!("mouse down at {:?}", e.position) })
-            .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
-                let n = v.panel.tones.len().max(1);
-                let key = e.keystroke.key.as_str();
-                match key {
-                    "tab" => {
-                        let next = if e.keystroke.modifiers.shift { (v.panel.selected + n - 1) % n } else { (v.panel.selected + 1) % n };
-                        v.pick(next, cx);
-                    }
-                    "right" if !e.keystroke.modifiers.platform => v.pick((v.panel.selected + 1) % n, cx),
-                    "left" if !e.keystroke.modifiers.platform => v.pick((v.panel.selected + n - 1) % n, cx),
-                    "1" | "2" | "3" | "4" | "5" | "6" => {
-                        let idx = key.parse::<usize>().unwrap() - 1;
-                        if idx < n {
-                            v.pick(idx, cx);
-                        }
-                    }
-                    "escape" | "enter" => window.remove_window(),
-                    _ => {}
-                }
-            }))
-            .pl(px(panel::MARGIN.0)).pt(px(panel::MARGIN.1)).pr(px(panel::MARGIN.0)).pb(px(panel::MARGIN.2))
-            .child(body);
-        // Frame timing: CPU from render to the end of paint, and the time since the last frame.
-        let trace = canvas(|_, _, _| (), move |_, _, _, _| {
-            if !tracing {
-                return;
-            }
-            let now = Instant::now();
-            FRAME.with(|f| {
-                let (start, last) = f.get();
-                let cpu = start.map_or(0.0, |s| (now - s).as_secs_f64() * 1000.0);
-                let gap = last.map_or(0.0, |l| (now - l).as_secs_f64() * 1000.0);
-                let picked = PICKED.with(|p| p.get()).map_or(-1.0, |p| (now - p).as_secs_f64() * 1000.0);
-                eprintln!("frame cpu_ms={cpu:.3} since_last_ms={gap:.3} since_pick_ms={picked:.1}");
-                f.set((None, Some(now)));
-            });
-        }).absolute().size_0();
-        let root = root.child(trace);
-        if self.live {
-            // The window fits the panel: measure what was laid out, and resize to it.
-            let fit = canvas(|_, _, _| (), |b, _, window, _| {
-                let want = size(b.size.width, b.size.height);
-                if std::env::var("IRIS_DEBUG").is_ok() { eprintln!("fit: want {want:?}, window {:?}", window.bounds().size); }
-                if (window.bounds().size.height - want.height).abs() > px(0.5) {
-                    window.resize(want);
-                }
-            }).absolute().top_0().left_0().size_full();
-            div().size_full().child(root.relative().child(fit))
-        } else {
-            div().size_full().bg(col(hue::GROUND)).child(root)
-        }
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let look = panel::Look { scale: window.scale_factor(), icon: &app_icon, pick: None, act: None };
+        let body = panel::panel(&self.panel, &look);
+        div()
+            .size_full()
+            .bg(col(hue::GROUND))
+            .child(div().pl(px(panel::MARGIN.0)).pt(px(panel::MARGIN.1)).pr(px(panel::MARGIN.0)).pb(px(panel::MARGIN.2)).child(body))
     }
 }
-
-// MARK: - Snapshots
 
 #[cfg(feature = "tooling")]
 fn snap(dir: &str, scale: f32) -> anyhow::Result<()> {
@@ -316,7 +174,7 @@ fn snap(dir: &str, scale: f32) -> anyhow::Result<()> {
     })?;
     for (i, st) in model::states().into_iter().enumerate() {
         let win = cx.open_window(size(px(672.0), px(340.0)), |_, cx| {
-            cx.new(|cx| PanelView { panel: st.panel, live: false, due: None, anim: Default::default(), focus: cx.focus_handle() })
+            cx.new(|_| PanelView { panel: st.panel })
         })?;
         cx.run_until_parked();
         let shot = cx.capture_screenshot(win.into())?;
@@ -332,7 +190,7 @@ fn snap(dir: &str, scale: f32) -> anyhow::Result<()> {
 struct SceneView {
     scene: String,
     at: f64,
-    paper_h: std::rc::Rc<Cell<f32>>,
+    paper_h: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 #[cfg(feature = "tooling")]
@@ -356,10 +214,9 @@ fn snap_scene(out: &str, scene: &str, w: f32, h: f32, at: f64, scale: f32) -> an
         parts::set_text_system(cx.text_system().clone());
         Ok::<(), anyhow::Error>(())
     })?;
-    CLOCK.with(|c| c.set(None));
     let scene = scene.to_string();
     let win = cx.open_window(size(px(w), px(h)), move |_, cx| {
-        cx.new(|_| SceneView { scene, at, paper_h: std::rc::Rc::new(Cell::new(173.0)) })
+        cx.new(|_| SceneView { scene, at, paper_h: std::rc::Rc::new(std::cell::Cell::new(173.0)) })
     })?;
     if (scale - 2.0).abs() > 0.01 {
         cx.simulate_window_scale_factor_change(win.into(), scale);
@@ -401,53 +258,12 @@ pub fn refuse_keys() {
 #[cfg(not(target_os = "macos"))]
 pub fn refuse_keys() {}
 
-fn live(origin: Option<(f32, f32)>) {
-    CLOCK.with(|c| c.set(Some(Instant::now())));
-    if std::env::var("IRIS_TAKE_KEYS").is_err() {
-        refuse_keys();
-    }
-    gpui_platform::application().run(move |cx: &mut App| {
-        // Like the Swift app: no Dock icon, and the panel never activates Iris.
-        cx.set_activation_policy(ActivationPolicy::Accessory);
-        cx.text_system().add_fonts(fonts()).unwrap();
-        parts::set_text_system(cx.text_system().clone());
-        let (x, y) = origin.unwrap_or((200.0, 200.0));
-        let bounds = Bounds { origin: point(px(x), px(y)), size: size(px(672.0), px(340.0)) };
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: None,
-            // The Swift panel takes keys without activating Iris; set IRIS_TAKE_KEYS to do the same.
-            focus: std::env::var("IRIS_TAKE_KEYS").is_ok(),
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            // GPUI draws a window that isn't in front at 30 frames a second. The panel never
-            // is (it floats over the app you're writing in), so it opts out.
-            inactive_frame_interval: None,
-            ..Default::default()
-        };
-        let states = model::states();
-        cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| PanelView { panel: states[1].panel.clone(), live: true, due: None, anim: Default::default(), focus: cx.focus_handle() });
-            let focus = view.read(cx).focus.clone();
-            window.focus(&focus, cx);
-            view
-        })
-        .unwrap();
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
-    });
-}
-
-/// Starts the app the way every live mode does: no Dock icon, the fonts and the stand-in
-/// app's icon found before any window needs them.
+/// Starts the app the way every live mode does: no Dock icon and the fonts loaded before any window needs them.
 pub fn start(cx: &mut App) {
     cx.set_activation_policy(ActivationPolicy::Accessory);
     always_light();
     cx.text_system().add_fonts(fonts()).unwrap();
     parts::set_text_system(cx.text_system().clone());
-    prefetch_icon("com.tinyspeck.slackmacgap");
     for family in ["Iris Mono 430", "Iris Mono 450", "Iris Mono 560", "Caveat Brush", "Rubik Doodle Shadow", "Menlo", ".SystemUIFont"] {
         let _ = cx.text_system().resolve_font(&font(family));
     }
@@ -478,6 +294,7 @@ fn always_light() {
 }
 
 /// `--live-slip [x y]`: the slip on its own at `x, y` (screen points); the app quits when it goes.
+#[cfg(feature = "tooling")]
 fn live_slip(origin: Option<(f32, f32)>) {
     if std::env::var("IRIS_TAKE_KEYS").is_err() {
         refuse_keys();
@@ -517,30 +334,25 @@ thread_local! {
 /// never put a window on someone's screen), else fitted and centred inside the main screen's
 /// usable work area.
 pub fn open_settings(page: settings::Page, cx: &mut App) {
-    thread_local! { static OPEN: RefCell<Option<WindowHandle<live_settings::SettingsView>>> = const { RefCell::new(None) }; }
-    // Already open: turned to the page and brought forward, never a second window.
-    let open = OPEN.with(|o| o.borrow().clone());
-    let reused = open.is_some_and(|h| h.update(cx, |v, window, cx| {
-        v.page = page;
-        window.activate_window();
-        cx.notify();
-    }).is_ok());
-    if !reused {
-        let (x, y, w, h) = test_display()
-            .map(|(dx, dy)| (dx as f32 + 40.0, dy as f32 + 40.0, settings::WIDTH, settings::TITLE_BAR + settings::LIVE_H))
-            .unwrap_or_else(|| {
-                fit_window_bounds(
-                    primary_work_area(cx),
-                    settings::WIDTH,
-                    settings::TITLE_BAR + settings::LIVE_H,
-                    settings::MIN_WIDTH,
-                    settings::MIN_HEIGHT,
-                    0.45,
-                )
-            });
-        let h = live_settings::open_bounds(Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) }, page, cx);
-        OPEN.with(|o| *o.borrow_mut() = h);
-    }
+    live_settings::open_or_focus(
+        page,
+        |cx| {
+            let (x, y, w, h) = test_display()
+                .map(|(dx, dy)| (dx as f32 + 40.0, dy as f32 + 40.0, settings::WIDTH, settings::TITLE_BAR + settings::LIVE_H))
+                .unwrap_or_else(|| {
+                    fit_window_bounds(
+                        primary_work_area(cx),
+                        settings::WIDTH,
+                        settings::TITLE_BAR + settings::LIVE_H,
+                        settings::MIN_WIDTH,
+                        settings::MIN_HEIGHT,
+                        0.45,
+                    )
+                });
+            Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) }
+        },
+        cx,
+    );
     // Settings is a window you work in: Iris comes to the front with it (never under test).
     if !textbridge::under_test() {
         cx.activate(true);
@@ -624,24 +436,12 @@ pub fn toggle_slip_placed(placement: live_slip::Placement, return_target: Option
     SLIP.with(|s| *s.borrow_mut() = h);
 }
 
-/// `--menubar`: the flower in the menu bar; a click hangs the slip from it. `IRIS_SLIP_ANCHOR=x,y,w,h`
-/// hangs it from that frame instead (the test display's), so a test never puts it on someone's
-/// screen.
-fn menubar_app() {
-    app::run();
-}
-
 /// Calls the panel as the shortcut does: the text box's corner at the pointer (on the test
 /// display, `IRIS_TEST_DISPLAY` + (220, 360) points, when a test says where it is).
 pub fn call_panel(cx: &mut App) {
     let (x, y) = test_display().map(|(x, y)| (x + 220.0, y + 360.0)).unwrap_or_else(menubar::pointer);
     let (bx, by) = opening::BOX_AT;
-    open_opening(point(px((x - bx as f64) as f32), px((y - by as f64) as f32)), cx);
-}
-
-/// The live moment's window at `origin` (screen points).
-fn open_opening(origin: Point<Pixels>, cx: &mut App) {
-    open_opening_with(origin, cx, live::OpeningView::new);
+    open_opening_with(point(px((x - bx as f64) as f32), px((y - by as f64) as f32)), cx, live::OpeningView::new);
 }
 
 /// The live moment's window at `origin`, its view made by `make`.
@@ -679,6 +479,31 @@ pub fn open_opening_keys(origin: Point<Pixels>, keys: bool, cx: &mut App, make: 
     .ok()
 }
 
+/// macOS: the `NSView` backing `window`.
+#[cfg(target_os = "macos")]
+pub(crate) fn ns_view(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::AppKit(a) => Some(a.ns_view.as_ptr() as *mut objc2::runtime::AnyObject),
+        _ => None,
+    }
+}
+
+/// macOS: the `NSWindow` hosting `window`.
+#[cfg(target_os = "macos")]
+pub(crate) fn ns_window(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
+    let view = ns_view(window)?;
+    let w: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![view, window] };
+    (!w.is_null()).then_some(w)
+}
+
+/// macOS: height in points of the primary display (Cocoa bottom-left → top-left flip reference).
+#[cfg(target_os = "macos")]
+pub(crate) fn primary_screen_height() -> Option<f64> {
+    let mtm = objc2::MainThreadMarker::new()?;
+    objc2_app_kit::NSScreen::screens(mtm).firstObject().map(|s| s.frame().size.height)
+}
+
 /// Tags the window's Metal layer as sRGB, so macOS converts Iris's colours for the screen
 /// they're on, as it does for the Swift app. GPUI leaves the layer untagged (unless asked for
 /// Display P3), and an untagged layer's values go to the screen as they are: on a wide-colour
@@ -689,10 +514,7 @@ pub fn color_managed(window: &Window) {
         use objc2::msg_send;
         use objc2::runtime::AnyObject;
         use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(h) = HasWindowHandle::window_handle(window) else { return };
-        let RawWindowHandle::AppKit(a) = h.as_raw() else { return };
-        let view = a.ns_view.as_ptr() as *mut AnyObject;
+        let Some(view) = ns_view(window) else { return };
         let Some(srgb) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })) else { return };
         unsafe {
             let layer: *mut AnyObject = msg_send![view, layer];
@@ -716,26 +538,16 @@ pub fn color_managed(window: &Window) {
 pub fn no_system_shadow(window: &Window) {
     color_managed(window);
     #[cfg(target_os = "macos")]
-    {
+    if let Some(w) = ns_window(window) {
         use objc2::msg_send;
-        use objc2::runtime::AnyObject;
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(h) = HasWindowHandle::window_handle(window)
-            && let RawWindowHandle::AppKit(a) = h.as_raw()
-        {
-            let view = a.ns_view.as_ptr() as *mut AnyObject;
-            unsafe {
-                let w: *mut AnyObject = msg_send![view, window];
-                if !w.is_null() {
-                    let _: () = msg_send![w, setHasShadow: false];
-                    // GPUI makes every window titled, even one without a title bar, and macOS
-                    // draws a titled window's light top edge: a hairline across the top of the
-                    // see-through window. Borderless, as Swift's floating notes are (still a
-                    // panel that never activates Iris; GPUI's panel can still take the keys).
-                    const BORDERLESS_NONACTIVATING: usize = 1 << 7;
-                    let _: () = msg_send![w, setStyleMask: BORDERLESS_NONACTIVATING];
-                }
-            }
+        unsafe {
+            let _: () = msg_send![w, setHasShadow: false];
+            // GPUI makes every window titled, even one without a title bar, and macOS
+            // draws a titled window's light top edge: a hairline across the top of the
+            // see-through window. Borderless, as Swift's floating notes are (still a
+            // panel that never activates Iris; GPUI's panel can still take the keys).
+            const BORDERLESS_NONACTIVATING: usize = 1 << 7;
+            let _: () = msg_send![w, setStyleMask: BORDERLESS_NONACTIVATING];
         }
     }
     // Windows 11 draws a thin border round every window, even a see-through one, and a frame
@@ -804,21 +616,15 @@ pub fn takes_keys() -> bool {
 /// in front) and straight back, in front but without the keyboard.
 pub fn give_up_keys(window: &Window) {
     #[cfg(target_os = "macos")]
-    unsafe {
+    if let Some(w) = ns_window(window) {
         use objc2::msg_send;
         use objc2::runtime::{AnyObject, Bool};
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(h) = HasWindowHandle::window_handle(window) else { return };
-        let RawWindowHandle::AppKit(a) = h.as_raw() else { return };
-        let view = a.ns_view.as_ptr() as *mut AnyObject;
-        let w: *mut AnyObject = msg_send![view, window];
-        if w.is_null() {
-            return;
-        }
-        let key: Bool = msg_send![w, isKeyWindow];
-        if key.as_bool() {
-            let _: () = msg_send![w, orderOut: std::ptr::null_mut::<AnyObject>()];
-            let _: () = msg_send![w, orderFront: std::ptr::null_mut::<AnyObject>()];
+        unsafe {
+            let key: Bool = msg_send![w, isKeyWindow];
+            if key.as_bool() {
+                let _: () = msg_send![w, orderOut: std::ptr::null_mut::<AnyObject>()];
+                let _: () = msg_send![w, orderFront: std::ptr::null_mut::<AnyObject>()];
+            }
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -831,52 +637,73 @@ pub fn give_up_keys(window: &Window) {
 pub fn grow_window<V: 'static>(window: &Window, up: f64, down: f64, cx: &mut Context<V>) {
     #[cfg(target_os = "macos")]
     {
-        use objc2::msg_send;
-        use objc2::runtime::AnyObject;
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(h) = HasWindowHandle::window_handle(window) else { return };
-        let RawWindowHandle::AppKit(a) = h.as_raw() else { return };
-        let view = a.ns_view.as_ptr() as *mut AnyObject;
-        let ns_window: *mut AnyObject = unsafe { msg_send![view, window] };
-        if ns_window.is_null() {
-            return;
-        }
-        let (ptr, view) = (ns_window as usize, view as usize);
-        cx.spawn(async move |this, _| {
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
             if this.upgrade().is_none() {
                 return;
             }
+            use objc2::msg_send;
+            use objc2::rc::Retained;
+            use objc2::runtime::AnyObject;
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            // Resolve & retain the live NSWindow/NSView via GPUI's handle, then exit `cx.update`
+            // BEFORE calling `setFrame:` so macOS's synchronous `windowDidResize:` callback can
+            // re-enter GPUI cleanly without colliding on the window borrow.
+            let pair: Option<(Retained<AnyObject>, Retained<AnyObject>)> = cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| {
+                        let Ok(h) = HasWindowHandle::window_handle(window) else { return None };
+                        let RawWindowHandle::AppKit(a) = h.as_raw() else { return None };
+                        let view_ptr = a.ns_view.as_ptr() as *mut AnyObject;
+                        let view = unsafe { Retained::retain(view_ptr)? };
+                        let ns_window: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, window] };
+                        Some((ns_window?, view))
+                    })
+                    .ok()
+                    .flatten()
+            });
+            let Some((ns_window, view)) = pair else { return };
             unsafe {
-                let w = ptr as *mut AnyObject;
                 // Cocoa's frame counts up from the bottom: the bottom edge goes down by `down`.
-                let mut r: objc2_foundation::NSRect = msg_send![w, frame];
+                let mut r: objc2_foundation::NSRect = msg_send![&*ns_window, frame];
                 r.origin.y -= down;
                 r.size.height += up + down;
-                let _: () = msg_send![w, setFrame: r, display: objc2::runtime::Bool::NO];
+                let _: () = msg_send![&*ns_window, setFrame: r, display: objc2::runtime::Bool::NO];
                 // Drawn for the new size before the screen shows it.
-                let _: () = msg_send![view as *mut AnyObject, displayIfNeeded];
+                let _: () = msg_send![&*view, displayIfNeeded];
             }
         })
         .detach();
     }
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{HWND, RECT};
-        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER};
-        let Some(hwnd) = win32_handle(window) else { return };
-        let (h, k) = (hwnd.0 as isize, window.scale_factor() as f64);
-        cx.spawn(async move |this, _| {
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
             if this.upgrade().is_none() {
                 return;
             }
-            let hwnd = HWND(h as _);
+            use windows::Win32::Foundation::{HWND, RECT};
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER};
+            // Resolve the live HWND via GPUI's handle, then exit `cx.update` BEFORE calling
+            // `SetWindowPos` so Win32's synchronous `WM_SIZE` callback can re-enter GPUI cleanly.
+            let target: Option<(isize, f64)> = cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| {
+                        let hwnd = win32_handle(window)?;
+                        Some((hwnd.0 as isize, window.scale_factor() as f64))
+                    })
+                    .ok()
+                    .flatten()
+            });
+            let Some((raw_hwnd, k)) = target else { return };
+            let hwnd = HWND(raw_hwnd as _);
             let mut r = RECT::default();
             unsafe {
                 if GetWindowRect(hwnd, &mut r).is_err() {
                     return;
                 }
-                let (up, down) = ((up * k).round() as i32, (down * k).round() as i32);
-                let _ = SetWindowPos(hwnd, None, r.left, r.top - up, r.right - r.left, r.bottom - r.top + up + down,
+                let (up_px, down_px) = ((up * k).round() as i32, (down * k).round() as i32);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top - up_px, r.right - r.left, r.bottom - r.top + up_px + down_px,
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             }
         })
@@ -891,20 +718,9 @@ pub fn grow_window<V: 'static>(window: &Window, up: f64, down: f64, cx: &mut Con
 pub fn window_origin(window: &Window) -> Option<(f64, f64)> {
     #[cfg(target_os = "macos")]
     {
-        use objc2::msg_send;
-        use objc2::runtime::AnyObject;
-        use objc2::MainThreadMarker;
-        use objc2_app_kit::NSScreen;
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let h = HasWindowHandle::window_handle(window).ok()?;
-        let RawWindowHandle::AppKit(a) = h.as_raw() else { return None };
-        let view = a.ns_view.as_ptr() as *mut AnyObject;
-        let ns_window: *mut AnyObject = unsafe { msg_send![view, window] };
-        if ns_window.is_null() {
-            return None;
-        }
-        let frame: objc2_foundation::NSRect = unsafe { msg_send![ns_window, frame] };
-        let top = MainThreadMarker::new().and_then(|mtm| NSScreen::screens(mtm).firstObject().map(|s| s.frame().size.height))?;
+        let w = ns_window(window)?;
+        let frame: objc2_foundation::NSRect = unsafe { objc2::msg_send![w, frame] };
+        let top = primary_screen_height()?;
         Some((frame.origin.x, top - (frame.origin.y + frame.size.height)))
     }
     #[cfg(not(target_os = "macos"))]
@@ -984,6 +800,7 @@ pub fn test_display() -> Option<(f64, f64)> {
 }
 
 /// `--live-panel [x y]`: the ⌃G moment live, the scene's top left at `x, y` (screen points).
+#[cfg(feature = "tooling")]
 fn live_opening(origin: Option<(f32, f32)>) {
     if std::env::var("IRIS_TAKE_KEYS").is_err() {
         refuse_keys();
@@ -991,7 +808,7 @@ fn live_opening(origin: Option<(f32, f32)>) {
     gpui_platform::application().run(move |cx: &mut App| {
         start(cx);
         let (x, y) = origin.unwrap_or((200.0, 200.0));
-        open_opening(point(px(x), px(y)), cx);
+        open_opening_with(point(px(x), px(y)), cx, live::OpeningView::new);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
     });
 }
@@ -1011,7 +828,7 @@ fn main() {
     }
     // Windows tooling: what the language check sees in each draft of a JSON list (the script's
     // share, each word and whether Windows' dictionaries know it), to tune it against the Mac's.
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "tooling"))]
     if let Some(i) = arg("--language-features") {
         let drafts: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&args[i + 1]).unwrap()).unwrap();
         let dict = spelling_win::Dictionaries::open();
@@ -1072,119 +889,96 @@ fn main() {
         }
         return;
     }
-    if arg("--list-states").is_some() {
-        for (i, st) in model::states().iter().enumerate() {
-            println!("s{:02}\t{}", i + 1, st.caption);
-        }
-        return;
-    }
-    if let Some(at) = arg("--snap") {
-        #[cfg(feature = "tooling")]
-        if args.get(at + 1).is_some_and(|a| a.ends_with(".png")) {
-            let val = |name: &str| arg(name).and_then(|i| args.get(i + 1)).cloned();
-            let (w, h) = val("--size").and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((900.0, 460.0));
-            let t = val("--at").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-            let scale = val("--scale").and_then(|v| v.parse().ok()).unwrap_or(2.0);
-            snap_scene(&args[at + 1], &val("--scene").unwrap_or("opening-full".into()), w, h, t, scale).unwrap();
+    #[cfg(feature = "tooling")]
+    {
+        if arg("--list-states").is_some() {
+            for (i, st) in model::states().iter().enumerate() {
+                println!("s{:02}\t{}", i + 1, st.caption);
+            }
             return;
         }
-        #[cfg(feature = "tooling")]
-        {
+        if let Some(at) = arg("--snap") {
+            if args.get(at + 1).is_some_and(|a| a.ends_with(".png")) {
+                let val = |name: &str| arg(name).and_then(|i| args.get(i + 1)).cloned();
+                let (w, h) = val("--size").and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((900.0, 460.0));
+                let t = val("--at").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let scale = val("--scale").and_then(|v| v.parse().ok()).unwrap_or(2.0);
+                snap_scene(&args[at + 1], &val("--scene").unwrap_or("opening-full".into()), w, h, t, scale).unwrap();
+                return;
+            }
             let dir = args.get(at + 1).cloned().unwrap_or("/tmp/iris-gpui/gpui".into());
             snap(&dir, 2.0).unwrap();
             return;
         }
-        #[cfg(not(feature = "tooling"))]
-        {
-            let _ = at;
-            eprintln!("--snap needs the tooling feature");
-            std::process::exit(2);
-        }
-    }
-    if arg("--menubar").is_some() {
-        menubar_app();
-        return;
-    }
-    if let Some(i) = arg("--live-settings") {
-        let origin = (|| Some((args.get(i + 1)?.parse::<f32>().ok()?, args.get(i + 2)?.parse::<f32>().ok()?)))();
-        let page = args.get(i + 3).and_then(|n| live_settings::page_named(n)).unwrap_or(settings::Page::General);
-        if std::env::var("IRIS_TAKE_KEYS").is_err() {
-            refuse_keys();
-        }
-        gpui_platform::application().run(move |cx: &mut App| {
-            start(cx);
-            // The settings saved in `IRIS_HOME`, the brain told of changes, the control socket.
-            app::serve_settings(cx);
-            if let Some((x, y)) = origin {
-                live_settings::open(point(px(x), px(y)), page, cx);
-            } else {
-                let (x, y, w, h) = fit_window_bounds(
-                    primary_work_area(cx),
-                    settings::WIDTH,
-                    settings::TITLE_BAR + settings::LIVE_H,
-                    settings::MIN_WIDTH,
-                    settings::MIN_HEIGHT,
-                    0.45,
-                );
-                live_settings::open_bounds(Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) }, page, cx);
+        if let Some(i) = arg("--live-settings") {
+            let origin = (|| Some((args.get(i + 1)?.parse::<f32>().ok()?, args.get(i + 2)?.parse::<f32>().ok()?)))();
+            let page = args.get(i + 3).and_then(|n| settings::Page::from_slug(n)).unwrap_or(settings::Page::General);
+            if std::env::var("IRIS_TAKE_KEYS").is_err() {
+                refuse_keys();
             }
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-        });
-        return;
-    }
-    if let Some(i) = arg("--live-setup") {
-        // `--live-setup <state> [x y]`: a setup state in a window of its own (as `Iris
-        // --setup-preview` opens one), its height fitted to the page.
-        let id = args.get(i + 1).cloned().unwrap_or("1-allow".into());
-        let origin = (|| Some((args.get(i + 2)?.parse::<f32>().ok()?, args.get(i + 3)?.parse::<f32>().ok()?)))().unwrap_or((240.0, 120.0));
-        if std::env::var("IRIS_TAKE_KEYS").is_err() {
-            refuse_keys();
-        }
-        gpui_platform::application().run(move |cx: &mut App| {
-            start(cx);
-            let Some(state) = setup::states().into_iter().find(|s| s.id == id) else { cx.quit(); return };
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(origin.0), px(origin.1)), size: size(px(setup::WIDTH), px(settings::TITLE_BAR + setup::HEIGHT)) })),
-                titlebar: Some(TitlebarOptions { title: Some("Set up Iris".into()), appears_transparent: true, traffic_light_position: None }),
-                focus: std::env::var("IRIS_TAKE_KEYS").is_ok(),
-                show: true,
-                is_resizable: false,
-                ..Default::default()
-            };
-            let _ = cx.open_window(options, move |window, cx| {
-                color_managed(window);
-                cx.new(|_| SetupView { state })
+            gpui_platform::application().run(move |cx: &mut App| {
+                start(cx);
+                // The settings saved in `IRIS_HOME`, the brain told of changes, the control socket.
+                app::serve_settings(cx);
+                if let Some((x, y)) = origin {
+                    live_settings::open(point(px(x), px(y)), page, cx);
+                } else {
+                    let (x, y, w, h) = fit_window_bounds(
+                        primary_work_area(cx),
+                        settings::WIDTH,
+                        settings::TITLE_BAR + settings::LIVE_H,
+                        settings::MIN_WIDTH,
+                        settings::MIN_HEIGHT,
+                        0.45,
+                    );
+                    live_settings::open_bounds(Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) }, page, cx);
+                }
+                cx.on_window_closed(|cx, _| cx.quit()).detach();
             });
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-        });
-        return;
+            return;
+        }
+        if let Some(i) = arg("--live-setup") {
+            // `--live-setup <state> [x y]`: a setup state in a window of its own (as `Iris
+            // --setup-preview` opens one), its height fitted to the page.
+            let id = args.get(i + 1).cloned().unwrap_or("1-allow".into());
+            let origin = (|| Some((args.get(i + 2)?.parse::<f32>().ok()?, args.get(i + 3)?.parse::<f32>().ok()?)))().unwrap_or((240.0, 120.0));
+            if std::env::var("IRIS_TAKE_KEYS").is_err() {
+                refuse_keys();
+            }
+            gpui_platform::application().run(move |cx: &mut App| {
+                start(cx);
+                let Some(state) = setup::states().into_iter().find(|s| s.id == id) else { cx.quit(); return };
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(origin.0), px(origin.1)), size: size(px(setup::WIDTH), px(settings::TITLE_BAR + setup::HEIGHT)) })),
+                    titlebar: Some(TitlebarOptions { title: Some("Set up Iris".into()), appears_transparent: true, traffic_light_position: None }),
+                    focus: std::env::var("IRIS_TAKE_KEYS").is_ok(),
+                    show: true,
+                    is_resizable: false,
+                    ..Default::default()
+                };
+                let _ = cx.open_window(options, move |window, cx| {
+                    color_managed(window);
+                    cx.new(|_| SetupView { state })
+                });
+                cx.on_window_closed(|cx, _| cx.quit()).detach();
+            });
+            return;
+        }
+        if let Some(i) = arg("--live-slip") {
+            let origin = (|| Some((args.get(i + 1)?.parse().ok()?, args.get(i + 2)?.parse().ok()?)))();
+            live_slip(origin);
+            return;
+        }
+        if let Some(i) = arg("--live-panel") {
+            let origin = (|| Some((args.get(i + 1)?.parse().ok()?, args.get(i + 2)?.parse().ok()?)))();
+            live_opening(origin);
+            return;
+        }
     }
-    if let Some(i) = arg("--live-slip") {
-        let origin = (|| Some((args.get(i + 1)?.parse().ok()?, args.get(i + 2)?.parse().ok()?)))();
-        live_slip(origin);
-        return;
-    }
-    if let Some(i) = arg("--live-panel") {
-        let origin = (|| Some((args.get(i + 1)?.parse().ok()?, args.get(i + 2)?.parse().ok()?)))();
-        live_opening(origin);
-        return;
-    }
-    #[cfg(feature = "tooling")]
-    if arg("--panel-break").is_some() {
-        let initial = arg("--data").and_then(|i| args.get(i + 1)).and_then(|s| panel_break::Dataset::from_slug(s));
-        panel_break::run(initial);
-        return;
-    }
-    #[cfg(feature = "tooling")]
-    if arg("--slip-break").is_some() {
-        let initial = arg("--data").and_then(|i| args.get(i + 1)).and_then(|s| slip_break::Dataset::from_slug(s));
-        slip_break::run(initial);
-        return;
-    }
-    if let Some(at) = arg("--live") {
-        let origin = (|| Some((args.get(at + 1)?.parse().ok()?, args.get(at + 2)?.parse().ok()?)))();
-        live(origin);
-        return;
+    #[cfg(not(feature = "tooling"))]
+    if arg("--snap").is_some() {
+        eprintln!("--snap needs the tooling feature");
+        std::process::exit(2);
     }
     // No mode: Iris itself.
     app::run();

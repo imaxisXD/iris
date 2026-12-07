@@ -54,11 +54,16 @@ pub fn set_host(pid: i32) {
 /// Raises `window` above the window that holds the text box: `owner`'s (the app last read when
 /// none), under `near` (the box's frame), or under the pointer.
 pub fn raise(window: &gpui::Window, owner: Option<i32>, near: Option<[f64; 4]>) {
-    let Some(owner) = owner.or_else(|| HOST.with(|h| h.get())) else { return };
-    let point = near.map_or_else(crate::menubar::pointer, |[x, y, w, h]| (x + w / 2.0, y + h / 2.0));
-    let Some(level) = level(owner, point, &on_screen()) else { return };
-    crate::live::news(&format!("raised to level {level}, over the box's window"));
-    set_level(window, level);
+    #[cfg(target_os = "macos")]
+    {
+        let Some(owner) = owner.or_else(|| HOST.with(|h| h.get())) else { return };
+        let point = near.map_or_else(crate::menubar::pointer, |[x, y, w, h]| (x + w / 2.0, y + h / 2.0));
+        let Some(level) = level(owner, point, &on_screen()) else { return };
+        crate::live::news(&format!("raised to level {level}, over the box's window"));
+        set_level(window, level);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, owner, near);
 }
 
 /// Visible windows, front to back. Their level, frame and owner need no Screen Recording.
@@ -93,29 +98,13 @@ pub fn on_screen() -> Vec<HostWindow> {
         .collect()
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn on_screen() -> Vec<HostWindow> {
-    vec![]
-}
-
 #[cfg(target_os = "macos")]
 fn set_level(window: &gpui::Window, level: isize) {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(h) = HasWindowHandle::window_handle(window) else { return };
-    let RawWindowHandle::AppKit(a) = h.as_raw() else { return };
+    let Some(w) = crate::ns_window(window) else { return };
     unsafe {
-        let view = a.ns_view.as_ptr() as *mut AnyObject;
-        let w: *mut AnyObject = msg_send![view, window];
-        if !w.is_null() {
-            let _: () = msg_send![w, setLevel: level];
-        }
+        let _: () = objc2::msg_send![w, setLevel: level];
     }
 }
-
-#[cfg(not(target_os = "macos"))]
-fn set_level(_window: &gpui::Window, _level: isize) {}
 
 #[cfg(test)]
 mod tests {

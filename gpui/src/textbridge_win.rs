@@ -495,13 +495,13 @@ impl Clipboard {
     }
 }
 
-unsafe fn put(format: u32, bytes: &[u8]) {
+unsafe fn put(format: u32, bytes: &[u8]) -> bool {
     unsafe {
-        let Ok(g) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1)) else { return };
+        let Ok(g) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1)) else { return false };
         let p = GlobalLock(g);
         if p.is_null() {
             let _ = GlobalFree(Some(g));
-            return;
+            return false;
         }
         if !bytes.is_empty() {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len());
@@ -510,7 +510,9 @@ unsafe fn put(format: u32, bytes: &[u8]) {
         // SetClipboardData only takes ownership of `g` on success; free it on failure.
         if SetClipboardData(format, Some(HANDLE(g.0))).is_err() {
             let _ = GlobalFree(Some(g));
+            return false;
         }
+        true
     }
 }
 
@@ -520,22 +522,26 @@ fn format(name: &str) -> u32 {
 }
 
 /// Puts `text` on the clipboard (kept out of Windows' clipboard history and cloud clipboard
-/// when `transient`); returns the clipboard's sequence number after.
-pub fn put_on_clipboard(text: &str, transient: bool) -> isize {
-    if open_clipboard() {
-        unsafe {
-            let _ = EmptyClipboard();
-            let wide: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain([0]).collect();
-            put(13, std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)); // CF_UNICODETEXT
-            if transient {
-                put(format("ExcludeClipboardContentFromMonitorProcessing"), &[0]);
-                put(format("CanIncludeInClipboardHistory"), &0u32.to_le_bytes());
-                put(format("CanUploadToCloudClipboard"), &0u32.to_le_bytes());
-            }
-            let _ = CloseClipboard();
-        }
+/// when `transient`); returns `Some(sequence_number)` on success or `None` if clipboard write failed.
+pub fn put_on_clipboard(text: &str, transient: bool) -> Option<isize> {
+    if !open_clipboard() {
+        return None;
     }
-    clipboard_count()
+    let wrote = unsafe {
+        let _ = EmptyClipboard();
+        // Normalize existing CRLF/CR first so `\r\n` never becomes `\r\r\n`.
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+        let wide: Vec<u16> = normalized.encode_utf16().chain([0]).collect();
+        let ok = put(13, std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)); // CF_UNICODETEXT
+        if ok && transient {
+            let _ = put(format("ExcludeClipboardContentFromMonitorProcessing"), &[0]);
+            let _ = put(format("CanIncludeInClipboardHistory"), &0u32.to_le_bytes());
+            let _ = put(format("CanUploadToCloudClipboard"), &0u32.to_le_bytes());
+        }
+        let _ = CloseClipboard();
+        ok
+    };
+    wrote.then(clipboard_count)
 }
 
 pub fn clipboard_count() -> isize {
@@ -633,81 +639,9 @@ pub fn copy_shortcut() {
     ctrl(b'C' as u16);
 }
 
-/// Bumped by every new `copy_selection` or Replace, so an earlier late-copy watch stops.
-static LATE_COPY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Replaces holding the clipboard: `copy_selection` waits for them rather than saving Iris's own
-/// entry as the person's (the Mac's `lastReplace`).
-static REPLACE_BORROW: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
-
-/// The clipboard held by a Replace; dropping it lets a waiting copy go.
-pub struct ReplaceBorrow;
-
-impl Drop for ReplaceBorrow {
-    fn drop(&mut self) {
-        let (lock, cvar) = &REPLACE_BORROW;
-        let mut count = lock.lock().unwrap();
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            cvar.notify_all();
-        }
-    }
-}
-
-/// Stops any late-copy watch and marks the clipboard as held by a Replace.
-pub fn begin_replace_borrow() -> ReplaceBorrow {
-    LATE_COPY_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    *REPLACE_BORROW.0.lock().unwrap() += 1;
-    ReplaceBorrow
-}
-
-fn wait_for_replace_borrow() {
-    let (lock, cvar) = &REPLACE_BORROW;
-    // Covers a Replace's longest hold (focus wait, Ctrl+A, the 450 ms before the clipboard goes back).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
-    let mut count = lock.lock().unwrap();
-    while *count > 0 {
-        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
-        let (next, timeout) = cvar.wait_timeout(count, remaining).unwrap();
-        count = next;
-        if timeout.timed_out() {
-            break;
-        }
-    }
-}
-
 /// Copies the selection with Ctrl+C, the clipboard put back as it was. Waits up to 0.4 s, and
 /// keeps watching a second more in case the app answers late (as the Mac does). Nothing when
 /// another window took the keyboard, before or during the copy.
 fn copy_selection(expected_pid: i32) -> Option<String> {
-    wait_for_replace_borrow();
-    let generation = LATE_COPY_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-    if !has_keyboard(expected_pid) {
-        return None;
-    }
-    let saved = Clipboard::take();
-    let before = clipboard_count();
-    copy_shortcut();
-    for _ in 0..20 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        if clipboard_count() != before {
-            let copied = clipboard_string();
-            saved.restore();
-            return has_keyboard(expected_pid).then_some(copied).flatten();
-        }
-    }
-    // An app answering Ctrl+C after Iris stopped waiting would leave the selection on the
-    // clipboard: look a second more, and put the person's clipboard back if it does.
-    std::thread::spawn(move || {
-        for _ in 0..50 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            if LATE_COPY_GEN.load(std::sync::atomic::Ordering::Acquire) != generation {
-                return;
-            }
-            if clipboard_count() != before {
-                saved.restore();
-                return;
-            }
-        }
-    });
-    None
+    super::copy_selection_with(expected_pid, 20, |s| s)
 }

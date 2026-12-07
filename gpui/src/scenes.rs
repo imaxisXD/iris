@@ -34,9 +34,10 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         "note-demos" => crate::pages::notes::demos_sheet(scale).into_any_element(),
         "note-demo-keys" => crate::pages::notes::keys_sheet(scale).into_any_element(),
         // Every riso icon at 72 and at 24 points (Swift's `after-icons`).
+        #[cfg(feature = "tooling")]
         "icons" => crate::icons::sheet(scale).into_any_element(),
-        // One row of every icon at `<pt>` points, 24 in and `pt + 26` apart: templates for
-        // compare-icons-live.py to find each icon in a live window.
+        // One row of every icon at `<pt>` points, 24 in and `pt + 26` apart.
+        #[cfg(feature = "tooling")]
         _ if name.starts_with("icons-") => {
             let pt: f32 = name["icons-".len()..].parse().ok()?;
             let mut r = div().flex().flex_row().gap(px(26.0)).p(px(24.0)).bg(crate::riso::col(crate::riso::hue::I1));
@@ -56,6 +57,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             .child(slip::slip(&live_slip_state(), 1000.0 + at, scale)).into_any_element(),
         // Hard-update paper slip gate states (`update-gate-required`, `-unsafe`, `-offline`,
         // `-downloading`, `-recalled`).
+        #[cfg(feature = "tooling")]
         _ if name.starts_with("update-gate-") => {
             let kind = &name["update-gate-".len()..];
             let model = crate::update_gate::GateModel::sample(kind)?;
@@ -142,6 +144,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         }
         // Scrubbable Interface Craft Storyboard frame at any moment `--at <seconds>`
         // (`--scene setup-story-0-hello --at 0.25`, `setup-story-1-allow-grant`, `setup-story-0-hello-hover`).
+        #[cfg(feature = "tooling")]
         _ if name.starts_with("setup-story-") => {
             let id = &name["setup-story-".len()..];
             let base_id = match id {
@@ -168,7 +171,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         _ if name.starts_with("try-bench-") => {
             use crate::pages::shortcuts::{ACTION_OPEN, BenchState, Recording};
             use crate::store::{KeyCombo, SingleKey, Trigger, carbon};
-            use crate::tones::Problem;
+            use crate::keys::Problem;
             let state = &name["try-bench-".len()..];
             let page = crate::settings::Page::Shortcuts;
             let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
@@ -243,67 +246,6 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 "off" => {
                     v.quick_fix = None;
                 }
-                // Dev-only `/break-ui` worst-case fixtures (realistic edge data from CATALOG.md).
-                "worst-open" => {
-                    v.bench = BenchState {
-                        panel_open: true,
-                        custom_fixed: Some("Aleksandra Wiśniewska-Kowalczyk sent https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a.".into()),
-                        fixed_words: 1,
-                        flower_snap_t: Some(1.6),
-                        ..Default::default()
-                    };
-                }
-                "worst-fixed" => {
-                    v.bench = BenchState {
-                        fixed: true,
-                        toast: true,
-                        custom_fixed: Some("👩🏽‍💻 Đặng Thị Ngọc Hân can't join tomorrow at https://example.com/workspaces/acme/q3-launch.".into()),
-                        flower_snap_t: Some(1.6),
-                        ..Default::default()
-                    };
-                }
-                "worst-keys" => {
-                    let all_mods = carbon::CONTROL | carbon::OPTION | carbon::SHIFT | carbon::CMD;
-                    v.open_shortcut = Trigger::Keys(KeyCombo { key_code: 51, modifiers: all_mods }); // ⌃⌥⇧⌘⌫ / Ctrl+Alt+Shift+Win+Backspace
-                    v.quick_fix = Some(Trigger::Keys(KeyCombo { key_code: 111, modifiers: all_mods })); // ⌃⌥⇧⌘F12
-                    v.bench.note_text = format!("that's not it. yours is {}", crate::keys::trigger_inline(v.open_shortcut));
-                    v.bench.note_red = true;
-                }
-                "worst-error" => {
-                    let all_mods = carbon::CONTROL | carbon::OPTION | carbon::SHIFT | carbon::CMD;
-                    v.open_shortcut = Trigger::Keys(KeyCombo { key_code: 51, modifiers: all_mods });
-                    v.recording = Some(Recording {
-                        action: crate::pages::shortcuts::ACTION_QUICK_FIX,
-                        listening: true,
-                        held_mods: 0,
-                        attempted: Some(Trigger::TapTwice(SingleKey::RightShift)),
-                        problem: Some(Problem::ShiftTwiceQuickFix),
-                        pending: None,
-                    });
-                }
-                "worst-warn" => {
-                    let all_mods = carbon::CONTROL | carbon::OPTION | carbon::SHIFT | carbon::CMD;
-                    v.open_shortcut = Trigger::Keys(KeyCombo { key_code: 51, modifiers: all_mods });
-                    v.recording = Some(Recording {
-                        action: ACTION_OPEN,
-                        listening: false,
-                        held_mods: 0,
-                        attempted: Some(Trigger::Hold(SingleKey::RightOption)),
-                        problem: Some(Problem::NearClash),
-                        pending: Some(Trigger::Hold(SingleKey::RightOption)),
-                    });
-                }
-                "worst-held" => {
-                    let all_mods = carbon::CONTROL | carbon::OPTION | carbon::SHIFT | carbon::CMD;
-                    v.recording = Some(Recording {
-                        action: ACTION_OPEN,
-                        listening: true,
-                        held_mods: all_mods,
-                        attempted: None,
-                        problem: None,
-                        pending: None,
-                    });
-                }
                 _ => return None,
             }
             let viewport = crate::settings::asked_size().unwrap_or((crate::settings::WIDTH, height));
@@ -334,11 +276,6 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             }
             crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
         }
-        // Dev-only `/break-ui` panel & slip worst-case scenes (`panel-break-*`, `slip-break-*`).
-        #[cfg(feature = "tooling")]
-        _ if name.starts_with("panel-break-") => crate::panel_break::scene(&name["panel-break-".len()..], scale)?,
-        #[cfg(feature = "tooling")]
-        _ if name.starts_with("slip-break-") => crate::slip_break::scene(&name["slip-break-".len()..], scale)?,
         // Each first-time setup state whole (`setup-1-allow`, …), as tall as `--size` asks.
         _ if name.starts_with("setup-") => crate::setup::scene(&name["setup-".len()..], scale)?.into_any_element(),
         _ => return None,

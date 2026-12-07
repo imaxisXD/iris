@@ -49,6 +49,12 @@ pub const MAX_NOTES: usize = 5;
 /// Normal background poll cadence: 4 hours + up to 2 hours random jitter.
 pub const CHECK_INTERVAL_MIN_SECS: u64 = 4 * 3600;
 pub const CHECK_JITTER_MAX_SECS: u64 = 2 * 3600;
+/// Minimum gap between ETag conditional checks triggered by app launch or system wake
+/// (matches GitHub raw CDN's 5-minute `Cache-Control: max-age=300`).
+pub const LAUNCH_OR_WAKE_COOLDOWN_SECS: u64 = 5 * 60;
+/// Wall-clock jump across a 60 s heartbeat tick that indicates the computer slept
+/// (cross-platform wake detector covering Windows as well as macOS).
+pub const SLEEP_DETECT_JUMP_SECS: u64 = 180;
 /// Failure backoff: 1 h, 2 h, 4 h, 8 h, 16 h, capped at 24 h.
 pub const FAILURE_BASE_SECS: u64 = 3600;
 pub const FAILURE_MAX_SECS: u64 = 24 * 3600;
@@ -92,11 +98,29 @@ impl SemVer {
         if s.is_empty() {
             return None;
         }
-        // Strip build metadata (+...) if present.
-        let s = s.split('+').next()?;
+        // Strip and validate build metadata (+...) if present (SemVer 2.0.0 §10).
+        let s = match s.split_once('+') {
+            Some((before, build)) => {
+                if build.is_empty()
+                    || build
+                        .split('.')
+                        .any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                {
+                    return None;
+                }
+                before
+            }
+            None => s,
+        };
         let (core, pre) = match s.split_once('-') {
             Some((c, p)) => {
-                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+                if p.is_empty()
+                    || p.split('.').any(|id| {
+                        id.is_empty()
+                            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            || (id.len() > 1 && id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit()))
+                    })
+                {
                     return None;
                 }
                 (c, Some(p.to_string()))
@@ -164,11 +188,12 @@ fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
             (None, Some(_)) => return std::cmp::Ordering::Less,
             (Some(_), None) => return std::cmp::Ordering::Greater,
             (Some(x), Some(y)) => {
-                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
-                    (Ok(xn), Ok(yn)) => xn.cmp(&yn),
-                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-                    (Err(_), Err(_)) => x.cmp(y),
+                let is_num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                let ord = match (is_num(x), is_num(y)) {
+                    (true, true) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => x.cmp(y),
                 };
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
@@ -299,21 +324,23 @@ impl fmt::Display for PolicyError {
     }
 }
 
+/// Decodes a single 64-char hex-encoded 32-byte Ed25519 verifying key.
+pub fn parse_hex_verifying_key(hex: &str) -> Option<VerifyingKey> {
+    let h = hex.trim();
+    if h.len() != 64 {
+        return None;
+    }
+    let bytes: Vec<u8> = (0..32)
+        .filter_map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok())
+        .collect();
+    let arr: [u8; 32] = bytes.try_into().ok()?;
+    VerifyingKey::from_bytes(&arr).ok()
+}
+
 /// Decodes hex-encoded 32-byte Ed25519 verifying keys.
 pub fn parse_keys(keys: &[(&str, &str)]) -> Vec<(String, VerifyingKey)> {
     keys.iter()
-        .filter_map(|(id, hex)| {
-            let h = hex.trim();
-            if h.len() != 64 {
-                return None;
-            }
-            let bytes: Vec<u8> = (0..32)
-                .filter_map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok())
-                .collect();
-            let arr: [u8; 32] = bytes.try_into().ok()?;
-            let vk = VerifyingKey::from_bytes(&arr).ok()?;
-            Some(((*id).to_string(), vk))
-        })
+        .filter_map(|(id, hex)| Some(((*id).to_string(), parse_hex_verifying_key(hex)?)))
         .collect()
 }
 
@@ -395,10 +422,17 @@ fn looks_like_url(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     const FORBIDDEN: &[&str] = &[
         "://", "http:", "https:", "ftp:", "file:", "mailto:", "www.",
-        ".com", ".net", ".org", ".io", ".dev", ".app", ".co/", ".gg", ".xyz", ".ru", ".cn",
+        ".com", ".net", ".org", ".io", ".dev", ".co/", ".gg", ".xyz", ".ru", ".cn",
         "bit.ly", "t.co", "tinyurl", "github.com",
     ];
-    FORBIDDEN.iter().any(|pat| lower.contains(pat))
+    if FORBIDDEN.iter().any(|pat| lower.contains(pat)) {
+        return true;
+    }
+    // Block `.app` TLD links (`evil.app`, `iris.app/dl`) while allowing the macOS bundle name `Iris.app`.
+    lower.split_whitespace().any(|tok| {
+        let trimmed = tok.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '"' | '\'' | '`' | '“' | '”' | '‘' | '’'));
+        trimmed.contains(".app") && trimmed != "iris.app"
+    })
 }
 
 /// Built-in fallback copy when `why` is absent or rejected by the sanitizer.
@@ -497,11 +531,12 @@ pub fn evaluate(policy: &PolicyPayload, platform: &str, installed_raw: &str, cur
 
     let is_bad = min_ver.as_ref().is_some_and(|m| installed < *m) || blocked.iter().any(|b| *b == installed);
 
-    // A target is valid iff strictly newer, not itself blocked, matches stability channel, and OS meets min_os.
+    // A target is valid iff strictly newer, not itself blocked, meets min_version, matches stability channel, and OS meets min_os.
     let channel_ok = installed.is_prerelease() || !latest.is_prerelease();
     let latest_blocked = blocked.iter().any(|b| *b == latest);
+    let latest_meets_min = min_ver.as_ref().is_none_or(|m| latest >= *m);
     let os_ok = meets_min_os(current_os, entry.min_os.as_deref());
-    let has_target = latest > installed && channel_ok && !latest_blocked && os_ok;
+    let has_target = latest > installed && channel_ok && !latest_blocked && latest_meets_min && os_ok;
 
     let notes: Vec<String> = entry
         .notes
@@ -609,7 +644,12 @@ pub struct PostureInput<'a> {
 
 /// Pure UI/behavior decision given the current verdict and environment facts.
 pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
-    if !i.is_release_build || !i.auto_check_enabled || !i.setup_complete {
+    if !i.is_release_build || !i.setup_complete {
+        return Posture::quiet();
+    }
+    // Opting out of background checks silences Available/Required/non-unsafe Recalled verdicts,
+    // but an emergency Unsafe kill-switch cannot be disarmed by the auto-check toggle.
+    if !i.auto_check_enabled && !i.verdict.is_unsafe() {
         return Posture::quiet();
     }
     let stale_over_7d = i
@@ -653,7 +693,7 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
             } else {
                 GatePolicy::Block { allow_bypass: bypass_reason.is_some(), bypass_reason }
             };
-            let should_stage = i.can_replace && !i.app_translocated && !i.staged_for_target && i.failed_install_attempts < INSTALL_FAILURE_BYPASS_STRIKES;
+            let should_stage = i.auto_check_enabled && i.can_replace && !i.app_translocated && !i.staged_for_target && i.failed_install_attempts < INSTALL_FAILURE_BYPASS_STRIKES;
             Posture {
                 ambient,
                 restore_hidden_flower: true,
@@ -669,7 +709,7 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
             } else {
                 Ambient::Passive
             };
-            let should_stage = i.can_replace && !i.app_translocated && !i.staged_for_target && i.failed_install_attempts < INSTALL_FAILURE_BYPASS_STRIKES;
+            let should_stage = i.auto_check_enabled && i.can_replace && !i.app_translocated && !i.staged_for_target && i.failed_install_attempts < INSTALL_FAILURE_BYPASS_STRIKES;
             Posture {
                 ambient,
                 restore_hidden_flower: true,
@@ -735,6 +775,34 @@ pub fn next_check_delay(last_check_epoch: Option<u64>, now_epoch: u64, consecuti
         Some(last) if now_epoch < last => 0,
         Some(last) => interval.saturating_sub(now_epoch - last),
     }
+}
+
+/// Returns `true` when an app launch or system wake should perform a lightweight ETag check now
+/// instead of waiting out the 4–6 hour steady-state interval.
+///
+/// Always due when there is no cached policy yet, right after updating (`just_updated`), or if the
+/// clock jumped backwards (`now < last`). Otherwise enforces `LAUNCH_OR_WAKE_COOLDOWN_SECS` (5 min)
+/// so rapid restarts or lid flaps don't hammer the CDN.
+pub fn launch_or_wake_check_due(
+    last_check_epoch: Option<u64>,
+    has_cached_policy: bool,
+    just_updated: bool,
+    now_epoch: u64,
+) -> bool {
+    if just_updated || !has_cached_policy {
+        return true;
+    }
+    match last_check_epoch {
+        None => true,
+        Some(last) if now_epoch < last => true,
+        Some(last) => now_epoch - last >= LAUNCH_OR_WAKE_COOLDOWN_SECS,
+    }
+}
+
+/// Returns `true` when wall-clock time jumped forward by at least `SLEEP_DETECT_JUMP_SECS` across
+/// a 60 s heartbeat tick, indicating the computer slept (covers Windows as well as macOS).
+pub fn sleep_wake_detected(prev_epoch: u64, now_epoch: u64) -> bool {
+    now_epoch.saturating_sub(prev_epoch) >= SLEEP_DETECT_JUMP_SECS
 }
 
 // MARK: - Tests
@@ -923,13 +991,17 @@ mod tests {
         assert_eq!(decide_posture(&stale).gate, GatePolicy::None);
         assert_eq!(decide_posture(&stale).ambient, Ambient::HardNudge);
 
-        // Opt-out (auto_check_enabled = false) -> Quiet even for Unsafe!
+        // Opt-out (auto_check_enabled = false) silences Required, but NEVER disarms Unsafe!
+        assert_eq!(decide_posture(&PostureInput { auto_check_enabled: false, ..base.clone() }), Posture::quiet());
         let uns = Verdict::Unsafe {
             target: SemVer::parse("0.8.1").unwrap(),
             why: "Data bug.".into(),
             notes: vec![],
         };
-        assert_eq!(decide_posture(&PostureInput { verdict: &uns, auto_check_enabled: false, ..base.clone() }), Posture::quiet());
+        let uns_opt_out = decide_posture(&PostureInput { verdict: &uns, auto_check_enabled: false, ..base.clone() });
+        assert_eq!(uns_opt_out.gate, GatePolicy::Block { allow_bypass: false, bypass_reason: None });
+        assert!(!uns_opt_out.should_stage);
+        assert!(uns_opt_out.restore_hidden_flower);
 
         // Unsafe when opted in & offline -> STILL no bypass!
         let uns_offline = PostureInput { verdict: &uns, online_known_offline: true, now_epoch: 1_000_000 + REQUIRED_STALE_SECS + 100, ..base.clone() };
@@ -951,6 +1023,33 @@ mod tests {
         assert!(nudge_due(Some(99_999), 1_000, SOFT_NUDGE_COOLDOWN_SECS));
         assert!(!nudge_due(Some(1_000), 1_000 + 86_400, SOFT_NUDGE_COOLDOWN_SECS));
         assert!(nudge_due(Some(1_000), 1_000 + SOFT_NUDGE_COOLDOWN_SECS, SOFT_NUDGE_COOLDOWN_SECS));
+    }
+
+    #[test]
+    fn launch_or_wake_check_respects_cooldown_and_handles_edge_cases() {
+        // No cached policy or just updated -> always due immediately, even right after a check.
+        assert!(launch_or_wake_check_due(Some(10_000), false, false, 10_005));
+        assert!(launch_or_wake_check_due(Some(10_000), true, true, 10_005));
+        assert!(launch_or_wake_check_due(None, true, false, 10_005));
+        // Cached policy checked < 5 min ago -> skip redundant CDN request.
+        assert!(!launch_or_wake_check_due(Some(10_000), true, false, 10_000 + LAUNCH_OR_WAKE_COOLDOWN_SECS - 1));
+        // Cached policy checked >= 5 min ago (well under 4-6 h steady interval) -> due on launch/wake.
+        assert!(launch_or_wake_check_due(Some(10_000), true, false, 10_000 + LAUNCH_OR_WAKE_COOLDOWN_SECS));
+        assert!(launch_or_wake_check_due(Some(10_000), true, false, 10_000 + 600));
+        // Backward clock jump -> check now rather than freezing.
+        assert!(launch_or_wake_check_due(Some(50_000), true, false, 40_000));
+    }
+
+    #[test]
+    fn sleep_wake_detector_handles_normal_ticks_sleep_and_backward_clock() {
+        // Normal 60 s heartbeat tick is not a wake from sleep.
+        assert!(!sleep_wake_detected(10_000, 10_060));
+        assert!(!sleep_wake_detected(10_000, 10_000 + SLEEP_DETECT_JUMP_SECS - 1));
+        // Timer paused across sleep -> wall clock jumps forward >= 3 min.
+        assert!(sleep_wake_detected(10_000, 10_000 + SLEEP_DETECT_JUMP_SECS));
+        assert!(sleep_wake_detected(10_000, 13_600));
+        // Backward clock jump does not panic or spuriously trigger sleep wake.
+        assert!(!sleep_wake_detected(50_000, 40_000));
     }
 
     #[test]

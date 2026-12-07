@@ -13,30 +13,23 @@ use crate::keys::is_mac;
 
 /// The Mac's phrases and Windows' for them, longest first, so a sentence's whole phrase goes
 /// before any of its words do.
-const WINDOWS: [(&str, &str); 24] = [
+const WINDOWS: [(&str, &str); 17] = [
     ("Open me to change it.", "Click the Iris icon by the clock to change it."),
-    ("Open the menu bar flower and finish setup to download it.", "Click the Iris icon by the clock and finish setup to download it."),
+    ("Open the menu bar flower", "Click the Iris icon by the clock"),
     ("open setup from the menu bar", "open setup from the iris icon by the clock"),
-    ("Open the menu bar flower to finish setup.", "Click the Iris icon by the clock to finish setup."),
-    ("When the model's in, the menu bar flower will say so.", "When the model's in, the Iris icon by the clock will say so."),
     ("Start Iris in the menu bar when you log in.", "Start Iris in the background when you sign in."),
     ("Download it, then replace Iris in Applications. Your settings stay.", "Download it and run the installer. Your settings stay."),
-    ("The menu bar flower in pen", "The Iris icon in pen"),
     ("the menu bar flower", "the Iris icon by the clock"),
-    ("The version on this Mac.", "The version on this PC."),
-    ("On a company Mac", "On a company PC"),
-    ("on a company Mac", "on a company PC"),
-    ("Runs on your Mac", "Runs on your PC"),
-    ("Earlier models on this Mac", "Earlier models on this PC"),
-    ("for this Mac", "for this PC"),
     ("For Macs with", "For PCs with"),
-    ("This Mac has", "This PC has"),
     ("this Mac", "this PC"),
     ("This Mac", "This PC"),
+    ("this mac", "this pc"),
     ("Your Mac", "Your PC"),
     ("your Mac", "your PC"),
+    ("your mac", "your pc"),
     ("the menu bar", "the taskbar"),
     ("System Settings", "Windows Settings"),
+    ("system settings", "windows settings"),
     ("macOS", "Windows"),
 ];
 
@@ -87,6 +80,10 @@ mod tests {
         assert_eq!(windows("Runs on this Mac. Nothing leaves it."), "Runs on this PC. Nothing leaves it.");
         assert_eq!(windows("Open the menu bar flower and finish setup to download it."),
             "Click the Iris icon by the clock and finish setup to download it.");
+        assert_eq!(windows("Open the menu bar flower to update when you have a minute."),
+            "Click the Iris icon by the clock to update when you have a minute.");
+        assert_eq!(windows("A new Iris fixes an issue. Open the menu bar flower to update."),
+            "A new Iris fixes an issue. Click the Iris icon by the clock to update.");
         assert_eq!(windows("i need my model first. open setup from the menu bar"),
             "i need my model first. open setup from the iris icon by the clock");
         assert_eq!(windows("macOS didn't let Iris open at login."), "Windows didn't let Iris open at login.");

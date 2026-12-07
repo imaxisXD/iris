@@ -60,7 +60,7 @@ pub fn open_panel(target: Option<i32>, cx: &mut App) {
 
 fn open_panel_unchecked(target: Option<i32>, cx: &mut App) {
     prewarm(target, false, cx);
-    capture(target, cx, |captured, cx| show(captured, None, cx));
+    capture(target, cx, |captured, cx| show(captured, cx));
 }
 
 /// The Quick Fix shortcut: Fix, pasted in place when that's certainly what you meant
@@ -156,7 +156,7 @@ fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
                 // Another try can work when the check itself failed: the panel, with Try again.
                 if problem.check_failed && problem.can_retry {
                     notes_live::dismiss(cx);
-                    show(c, None, cx);
+                    show(c, cx);
                 } else {
                     notes_live::show(Message::problem(&problem.lead, &problem.detail), None, c.field_frame, cx);
                 }
@@ -177,7 +177,7 @@ pub fn replace_and_say(captured: Captured, text: String, keep: Vec<(String, Stri
     let frame = captured.field_frame;
     let watched = captured.clone();
     crate::paste::replace_then(captured, text, cx, move |landed, cx| {
-        let undo = crate::app::settings().shows("undoKeys");
+        let undo = crate::app::with_settings(|s| s.shows("undoKeys"));
         if landed {
             // Watch for a word put back (`LearnWords`).
             crate::learn_words::watch(watched, keep, cx);
@@ -202,14 +202,13 @@ fn prewarm(target: Option<i32>, quick: bool, cx: &mut App) {
     let bundle = pid.and_then(|p| textbridge::app_info(p).1);
     #[cfg(not(target_os = "macos"))]
     let bundle: Option<String> = { let _ = pid; None };
-    if crate::app::settings().is_excluded(bundle.as_deref()) {
+    if crate::app::with_settings(|s| s.is_excluded(bundle.as_deref())) {
         return;
     }
     let mode = if quick {
         Mode::fix()
     } else {
-        let list = crate::tones::ToneList::from_settings(&crate::app::settings());
-        let start_id = list.starting_for(bundle.as_deref());
+        let start_id = crate::app::with_settings(|s| crate::tones::ToneList::from_settings(s).starting_for(bundle.as_deref()));
         live::current_modes(cx).into_iter().find(|m| m.id == start_id).unwrap_or_else(Mode::fix)
     };
     brain::prewarm(&mode);
@@ -253,7 +252,7 @@ fn capture(target: Option<i32>, cx: &mut App, then: impl FnOnce(Captured, &mut A
     #[cfg(any(target_os = "macos", windows))]
     {
         let (app_name, bundle_id) = textbridge::app_info(pid);
-        if crate::app::settings().is_excluded(bundle_id.as_deref()) {
+        if crate::app::with_settings(|s| s.is_excluded(bundle_id.as_deref())) {
             CAPTURING.with(|c| c.set(false));
             QUICK_FIXING.with(|q| q.set(false));
             crate::host_level::set_host(pid);
@@ -275,8 +274,7 @@ fn capture(target: Option<i32>, cx: &mut App, then: impl FnOnce(Captured, &mut A
                     if crate::live_setup::pretend_read_only() {
                         captured.can_replace = false;
                     }
-                    let s = crate::app::settings();
-                    if s.is_excluded(captured.bundle_id.as_deref()) {
+                    if crate::app::with_settings(|s| s.is_excluded(captured.bundle_id.as_deref())) {
                         QUICK_FIXING.with(|q| q.set(false));
                         let icon = excluded_icon(captured.bundle_id.as_deref());
                         notes_live::show(Message::turned_off(captured.app_name.as_deref(), icon), Some("excluded"), captured.field_frame, cx);
@@ -313,18 +311,18 @@ fn explain(e: CaptureError, cx: &mut App) {
         }
         CaptureError::SecureField => notes_live::show(Message::password(), None, None, cx),
         CaptureError::NothingToCheck => {
-            notes_live::show(Message::nothing_to_read_trigger(crate::app::settings().open_shortcut), None, None, cx)
+            notes_live::show(Message::nothing_to_read_trigger(crate::app::with_settings(|s| s.open_shortcut)), None, None, cx)
         }
     }
 }
 
-/// The panel for `captured`, on the tone it starts on (or with `answer` already in).
-fn show(captured: Captured, _answer: Option<()>, cx: &mut App) {
+/// The panel for `captured`, on the tone it starts on.
+fn show(captured: Captured, cx: &mut App) {
     let modes = live::current_modes(cx);
     let start_id = if crate::mock::on() {
-        brain::get(cx).map(|b| b.read(cx).starting.clone()).unwrap_or_else(|| "fix".into())
+        "fix".into()
     } else {
-        crate::tones::ToneList::from_settings(&crate::app::settings()).starting_for(captured.bundle_id.as_deref())
+        crate::app::with_settings(|s| crate::tones::ToneList::from_settings(s).starting_for(captured.bundle_id.as_deref()))
     };
     let starting = modes.iter().position(|m| m.id == start_id).unwrap_or(0);
     let frame = captured.field_frame;
@@ -348,21 +346,21 @@ fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Capt
         _ => crate::menubar::pointer(),
     };
     let at = frame.map_or(pointer, |[x, y, _, _]| (x, y));
-    let s = crate::app::settings();
+    let placement = crate::app::with_settings(|s| s.placement);
     // `PanelController.show`: above or below the box as set (the other side when there's no
     // room), or by the pointer; kept on the screen.
     let visible = crate::visible_frame_at(at.0, at.1);
     crate::panel::set_width(crate::panel::width_for_screen(visible[2] as f32));
     crate::opening::set_show_flower(visible[2] >= 740.0);
-    let ((x, y), below) = crate::opening::screen_place(frame, s.placement == crate::store::Placement::BelowField,
-        s.placement == crate::store::Placement::NearPointer, pointer, visible, crate::panel::paper_guess(&captured.text, visible[3] as f32) as f64);
+    let ((x, y), below) = crate::opening::screen_place(frame, placement == crate::store::Placement::BelowField,
+        placement == crate::store::Placement::NearPointer, pointer, visible, crate::panel::paper_guess(&captured.text, visible[3] as f32) as f64);
     if below {
         news("panel below the box");
     }
     // The paper stands where Swift's would; the window round it (the flower's room and the
     // shadow's, 900×460) is kept on the screen, its drawing shifted back by as much, so a box near
     // the screen's edge never hangs the window off it.
-    let [vx, vy, vw, vh] = crate::visible_frame_at(at.0, at.1);
+    let [vx, vy, vw, vh] = visible;
     let (sw, sh) = (crate::opening::SCENE.0 as f64, crate::opening::SCENE.1 as f64);
     let nx = if vw >= sw { x.clamp(vx, vx + vw - sw) } else { vx };
     let ny = if vh >= sh { y.clamp(vy, vy + vh - sh) } else { vy };

@@ -1,0 +1,381 @@
+import Foundation
+
+/// One llama session as the generation driver sees it: a single sequence of tokens that can be
+/// cleared, restored, extended and sampled from.
+///
+/// Every call is synchronous and belongs to the one worker thread that owns the session. The
+/// real one wraps the C shim (`iris_session_*`); tests use a scripted fake.
+///
+/// A cancel or a failed decode leaves the session dirty: its sequence is in an unknown state
+/// until the next `clear` or `restore`. Nothing ever repairs it in place.
+public protocol LlamaTokenSession: AnyObject {
+    /// Context size in tokens.
+    var nCtx: Int { get }
+    var nVocab: Int { get }
+    /// Tokens in the sequence now.
+    var nPast: Int { get }
+    var isDirty: Bool { get }
+    /// Whether this request's cancel token has fired.
+    var isCancelled: Bool { get }
+    /// Whether `verify` can undo rejected draft tokens on this model and setup.
+    var supportsVerify: Bool { get }
+
+    func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32]
+    /// The token's raw bytes: often part of a character, so they go through `UTF8StreamAssembler`.
+    func tokenBytes(_ token: Int32) -> [UInt8]
+    /// Whether the token ends the answer.
+    func isEOG(_ token: Int32) -> Bool
+    func isControl(_ token: Int32) -> Bool
+
+    /// Empties the sequence and makes the session clean.
+    func clear() throws
+    /// Replaces the sequence with a saved state of `nPast` tokens and makes the session clean.
+    func restore(snapshot: Data, nPast: Int) throws
+    /// The whole sequence's state as bytes.
+    func snapshot() throws -> Data
+    func setSampling(
+        temperature: Float, topP: Float, minP: Float, topK: Int, seed: UInt32, logitBiases: [(Int32, Float)]
+    ) throws
+
+    /// Appends `tokens`. With `sampleNext`, returns the token the model writes after them.
+    func prefill(_ tokens: [Int32], sampleNext: Bool) throws -> Int32?
+    /// Appends `token` (the last one sampled) and returns the next.
+    func step(_ token: Int32) throws -> Int32
+    /// Greedy only. Appends `y` and the draft, and reports what the model would write at each
+    /// position: `targets[0]` after `y`, `targets[i + 1]` after `drafts[i]`. `accepted` is how
+    /// many draft tokens match (`targets[i] == drafts[i]` for each `i < accepted`). The rejected
+    /// tail is undone before returning, leaving `nPast` at its old value plus `accepted + 1`.
+    /// The caller emits `targets[0...accepted]`; `targets[accepted]` is the next `y`.
+    func verify(y: Int32, drafts: [Int32]) throws -> (targets: [Int32], accepted: Int)
+}
+
+public enum LlamaSessionError: Error, Equatable, Sendable {
+    /// The request's cancel token fired. The session is dirty.
+    case cancelled
+    /// No room left in the context.
+    case contextFull
+    /// A saved state didn't fit, or a rollback was refused.
+    case stateError
+    /// llama.cpp's decode failed with this code. The session is dirty.
+    case decodeFailed(Int32)
+    case invalidArgument(String)
+}
+
+/// What one generation did, for the log. Counts only, never text.
+public struct LlamaGenerationStats: Equatable, Sendable {
+    public var promptTokens: Int
+    /// Tokens of the prompt that were the fixed prefix (0 when no prefix was used).
+    public var prefixTokens: Int
+    /// The prefix came from a saved state.
+    public var snapshotHit: Bool
+    /// The prefix was read fresh and its state handed to `onCapturedSnapshot`.
+    public var snapshotCaptured: Bool
+    public var emittedTokens: Int
+    /// Verify rounds run.
+    public var pldRounds: Int
+    public var pldDrafted: Int
+    public var pldAccepted: Int
+    /// Why prompt lookup didn't run, or stopped: nil when it ran for the whole answer.
+    public var pldPassthroughReason: String?
+
+    public init(
+        promptTokens: Int = 0, prefixTokens: Int = 0, snapshotHit: Bool = false, snapshotCaptured: Bool = false,
+        emittedTokens: Int = 0, pldRounds: Int = 0, pldDrafted: Int = 0, pldAccepted: Int = 0,
+        pldPassthroughReason: String? = nil
+    ) {
+        self.promptTokens = promptTokens
+        self.prefixTokens = prefixTokens
+        self.snapshotHit = snapshotHit
+        self.snapshotCaptured = snapshotCaptured
+        self.emittedTokens = emittedTokens
+        self.pldRounds = pldRounds
+        self.pldDrafted = pldDrafted
+        self.pldAccepted = pldAccepted
+        self.pldPassthroughReason = pldPassthroughReason
+    }
+}
+
+public struct LlamaGenerationRequest: Sendable {
+    public var turns: [PromptTurn]
+    public var family: LlamaModelFamily
+    public var temperature: Float
+    /// Most tokens to write, the first included.
+    public var maxTokens: Int
+    /// Names the fixed part of the prompt (`Rewriter.cacheKey`). Only Fix keys guess ahead.
+    public var cacheKey: String?
+    public var logitBiases: [(Int, Float)]
+    /// The `§` token on a marked Fix attempt: when it comes first, the first round is a plain step.
+    public var sectionTokenId: Int?
+    /// `top_k` for a sampled answer (`LlamaModelFamily.defaultTopK`).
+    public var defaultTopK: Int
+    public var pldEnabled: Bool
+    /// Most draft tokens to verify at once (`LlamaContextPlan.adaptiveMaxDraft`).
+    public var maxDraft: Int
+    public var seed: UInt32
+
+    /// llama.cpp's `LLAMA_DEFAULT_SEED`: a different random seed each time.
+    public static let randomSeed: UInt32 = 0xFFFF_FFFF
+
+    public init(
+        turns: [PromptTurn], family: LlamaModelFamily, temperature: Float, maxTokens: Int,
+        cacheKey: String? = nil, logitBiases: [(Int, Float)] = [], sectionTokenId: Int? = nil,
+        defaultTopK: Int? = nil, pldEnabled: Bool = true,
+        maxDraft: Int = LlamaContextPlan.defaultMaxDraftCap, seed: UInt32 = LlamaGenerationRequest.randomSeed
+    ) {
+        self.turns = turns
+        self.family = family
+        self.temperature = temperature
+        self.maxTokens = maxTokens
+        self.cacheKey = cacheKey
+        self.logitBiases = logitBiases
+        self.sectionTokenId = sectionTokenId
+        self.defaultTopK = defaultTopK ?? family.defaultTopK
+        self.pldEnabled = pldEnabled
+        self.maxDraft = maxDraft
+        self.seed = seed
+    }
+}
+
+/// Runs one answer on a session: read the prompt, write tokens until the model stops, and for a
+/// Fix, guess ahead from the draft (prompt lookup) so a verified span costs one decode.
+///
+/// Pure control flow over `LlamaTokenSession`; every model call is the session's.
+public enum LlamaGenerationDriver {
+    /// Tokens kept free at the end of the context: a prompt that leaves less is too long.
+    public static let contextMargin = 16
+
+    /// Whether a cache key names a Fix prompt (`fix:` plain, `fix-v2:` Hybrid Edit). Only those
+    /// copy the draft closely enough for prompt lookup; a translation or a tone does not.
+    public static func isFixCacheKey(_ cacheKey: String?) -> Bool {
+        guard let cacheKey else { return false }
+        return cacheKey.hasPrefix("fix:") || cacheKey.hasPrefix("fix-v2:")
+    }
+
+    /// Reads a prompt's fixed prefix ahead of time and returns the session's state right after
+    /// it, to be saved for the requests that follow.
+    ///
+    /// The prefix must be the one these turns give (`LlamaPrefixPlanner.plan`), which holds none
+    /// of the user's words whatever the last turn says; anything else is refused, so a saved
+    /// state can never contain a draft.
+    public static func prewarmPrefix(
+        session: any LlamaTokenSession, turns: [PromptTurn], family: LlamaModelFamily, plan: LlamaPrefixPlan
+    ) throws -> Data {
+        if session.isCancelled { throw LlamaSessionError.cancelled }
+        let derived = try LlamaPrefixPlanner.plan(turns: turns, family: family) {
+            try session.tokenize($0, addSpecial: true, parseSpecial: true)
+        }
+        guard let derived, derived.prefixTokens == plan.prefixTokens else {
+            throw LlamaSessionError.invalidArgument("the prefix plan doesn't belong to these turns")
+        }
+        try session.clear()
+        _ = try session.prefill(plan.prefixTokens, sampleNext: false)
+        if session.isCancelled { throw LlamaSessionError.cancelled }
+        guard session.nPast == plan.prefixTokens.count, !session.isDirty else { throw LlamaSessionError.stateError }
+        return try session.snapshot()
+    }
+
+    /// Writes one answer, sending text to `onEvent` as it comes.
+    ///
+    /// - The prompt is read in two parts whenever a prefix plan fits it: the fixed prefix, then
+    ///   the rest. A saved state stands in for the first part. Reading it the same way with or
+    ///   without a saved state keeps the answer the same either way.
+    /// - When the prefix is read fresh, its state goes to `onCapturedSnapshot` before any token
+    ///   of the user's draft has reached the session.
+    /// - The answer ends at the model's end token (whose text is never sent) or at `maxTokens`,
+    ///   which sends `.truncated`.
+    ///
+    /// Throws `RewriteError.tooLong` for a prompt that doesn't leave room to answer, and
+    /// `LlamaSessionError.cancelled` once the session reports its request cancelled. After any
+    /// throw the session may be dirty; the next request clears or restores it.
+    public static func generate(
+        session: any LlamaTokenSession,
+        request: LlamaGenerationRequest,
+        prefixPlan: LlamaPrefixPlan?,
+        existingSnapshot: Data?,
+        onCapturedSnapshot: ((Data) -> Void)?,
+        onEvent: (TextStreamEvent) -> Void
+    ) throws -> LlamaGenerationStats {
+        var stats = LlamaGenerationStats()
+        if session.isCancelled { throw LlamaSessionError.cancelled }
+
+        let prompt = LlamaChatTemplate.render(request.turns, family: request.family)
+        let fullTokens = try session.tokenize(prompt, addSpecial: true, parseSpecial: true)
+        stats.promptTokens = fullTokens.count
+        let nCtx = session.nCtx
+        guard fullTokens.count < nCtx - contextMargin else {
+            throw RewriteError.tooLong(limit: Rewriter.maxInputCharacters)
+        }
+        let effectiveMaxTokens = min(request.maxTokens, nCtx - fullTokens.count)
+        guard effectiveMaxTokens > 0 else {
+            throw RewriteError.tooLong(limit: Rewriter.maxInputCharacters)
+        }
+        guard !fullTokens.isEmpty else { throw LlamaSessionError.invalidArgument("empty prompt") }
+
+        try session.setSampling(
+            temperature: request.temperature,
+            topP: request.temperature == 0 ? 1.0 : 0.95,
+            minP: 0.05,
+            topK: request.defaultTopK,
+            seed: request.seed,
+            logitBiases: LlamaContextPlan.normalizeLogitBiases(request.logitBiases, vocabSize: session.nVocab))
+
+        // Read the prompt: the fixed prefix first (from a saved state when there is one), then
+        // the rest, which is where the user's words begin.
+        var usedPlan: LlamaPrefixPlan?
+        let first: Int32?
+        if let plan = prefixPlan, !plan.prefixTokens.isEmpty,
+           fullTokens.count > plan.prefixTokens.count, fullTokens.starts(with: plan.prefixTokens)
+        {
+            let prefix = plan.prefixTokens
+            var restored = false
+            if let existingSnapshot {
+                do {
+                    try session.restore(snapshot: existingSnapshot, nPast: prefix.count)
+                    restored = session.nPast == prefix.count && !session.isDirty
+                } catch LlamaSessionError.cancelled {
+                    throw LlamaSessionError.cancelled
+                } catch {
+                    // A saved state that no longer fits: read the prefix again instead.
+                    restored = false
+                }
+                if session.isCancelled { throw LlamaSessionError.cancelled }
+            }
+            if restored {
+                stats.snapshotHit = true
+            } else {
+                try session.clear()
+                _ = try session.prefill(prefix, sampleNext: false)
+                if session.isCancelled { throw LlamaSessionError.cancelled }
+                guard session.nPast == prefix.count, !session.isDirty else { throw LlamaSessionError.stateError }
+                // The session holds exactly the prefix: the only moment its state may be saved.
+                if let onCapturedSnapshot, let captured = try captureIfPossible(session) {
+                    onCapturedSnapshot(captured)
+                    stats.snapshotCaptured = true
+                }
+            }
+            stats.prefixTokens = prefix.count
+            usedPlan = plan
+            first = try session.prefill(Array(fullTokens[prefix.count...]), sampleNext: true)
+        } else {
+            try session.clear()
+            first = try session.prefill(fullTokens, sampleNext: true)
+        }
+        guard let t0 = first else { throw LlamaSessionError.stateError }
+
+        var assembler = UTF8StreamAssembler()
+        var emitted = 0
+
+        /// Sends a token's text. False for the end token, which is never sent.
+        func emit(_ token: Int32) -> Bool {
+            if session.isEOG(token) { return false }
+            emitted += 1
+            let text = assembler.push(session.tokenBytes(token))
+            if !text.isEmpty { onEvent(.text(text)) }
+            return true
+        }
+        /// Flushes held bytes and closes the answer.
+        func finish(truncated: Bool) -> LlamaGenerationStats {
+            let tail = assembler.finish()
+            if !tail.isEmpty { onEvent(.text(tail)) }
+            if truncated { onEvent(.truncated) }
+            stats.emittedTokens = emitted
+            return stats
+        }
+
+        // Prompt lookup: a temperature-0 Fix on a session that can undo a rejected guess, with
+        // at least two tokens of draft to guess from.
+        let maxDraft = min(request.maxDraft, LlamaContextPlan.defaultMaxDraftCap)
+        var matcher: PromptLookupMatcher?
+        if !request.pldEnabled {
+            stats.pldPassthroughReason = "disabled"
+        } else if !isFixCacheKey(request.cacheKey) {
+            stats.pldPassthroughReason = "not_fix"
+        } else if request.temperature != 0 {
+            stats.pldPassthroughReason = "sampling"
+        } else if !session.supportsVerify {
+            stats.pldPassthroughReason = "verify_unsupported"
+        } else if maxDraft < 2 {
+            stats.pldPassthroughReason = "max_draft"
+        } else if let slice = usedPlan?.extractDraftTokens(from: fullTokens) {
+            let source = PromptLookupMatcher.sanitizeLookupSource(slice) {
+                session.isControl($0) || session.isEOG($0)
+            }
+            if source.count >= 2 {
+                matcher = PromptLookupMatcher(
+                    sourceTokens: source, maxDraft: maxDraft,
+                    skipFirstTokenId: request.sectionTokenId.flatMap { Int32(exactly: $0) })
+            } else {
+                stats.pldPassthroughReason = "short_draft"
+            }
+        } else {
+            stats.pldPassthroughReason = "no_prefix"
+        }
+        var lookupActive = matcher != nil
+
+        matcher?.recordEmitted(t0)
+        guard emit(t0) else { return finish(truncated: false) }
+        var y = t0
+
+        while true {
+            if session.isCancelled { throw LlamaSessionError.cancelled }
+            if emitted >= effectiveMaxTokens { return finish(truncated: true) }
+            let remaining = effectiveMaxTokens - emitted
+
+            // A guess needs room for at least two draft tokens after the one already sampled.
+            var proposal: PromptLookupProposal?
+            if lookupActive, remaining - 1 >= 2, matcher?.consumeCooldownIfNeeded() == false {
+                proposal = matcher?.propose(maxCount: min(maxDraft, remaining - 1))
+            }
+
+            if let proposal {
+                var verified: (targets: [Int32], accepted: Int)?
+                do {
+                    verified = try session.verify(y: y, drafts: proposal.drafts)
+                } catch LlamaSessionError.stateError where !session.isDirty {
+                    // The session refused to roll back but is untouched: one token at a time
+                    // from here on.
+                    lookupActive = false
+                    stats.pldPassthroughReason = "state_error"
+                }
+                if let verified {
+                    let accepted = verified.accepted
+                    guard accepted >= 0, accepted <= proposal.drafts.count, verified.targets.count > accepted,
+                          verified.targets.prefix(accepted).elementsEqual(proposal.drafts.prefix(accepted))
+                    else { throw LlamaSessionError.stateError }
+                    stats.pldRounds += 1
+                    stats.pldDrafted += proposal.drafts.count
+                    stats.pldAccepted += accepted
+                    for index in 0 ... accepted {
+                        if emitted >= effectiveMaxTokens { return finish(truncated: true) }
+                        let token = verified.targets[index]
+                        matcher?.recordEmitted(token)
+                        guard emit(token) else { return finish(truncated: false) }
+                    }
+                    matcher?.recordVerifyResult(
+                        accepted: accepted, drafted: proposal.drafts.count, matchEnd: proposal.matchEnd)
+                    y = verified.targets[accepted]
+                    continue
+                }
+            }
+
+            let next = try session.step(y)
+            matcher?.recordSingleStep()
+            matcher?.recordEmitted(next)
+            guard emit(next) else { return finish(truncated: false) }
+            y = next
+        }
+    }
+
+    /// The session's state, or nil when saving it failed but left the session usable: a missing
+    /// saved state only costs time on the next request, so it must not fail this one.
+    private static func captureIfPossible(_ session: any LlamaTokenSession) throws -> Data? {
+        do {
+            return try session.snapshot()
+        } catch LlamaSessionError.cancelled {
+            throw LlamaSessionError.cancelled
+        } catch {
+            if session.isDirty || session.isCancelled { throw error }
+            return nil
+        }
+    }
+}

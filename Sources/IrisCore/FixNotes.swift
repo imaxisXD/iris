@@ -45,7 +45,8 @@ public enum FixNotes {
         let aWords = words(a), bWords = words(b)
 
         if !from.isEmpty, a == b {
-            return to == "I" || from == "i" ? .capitalI : .capitalLetter
+            let iForms: Set<String> = ["i", "i'm", "i'll", "i've", "i'd", "i’m", "i’ll", "i’ve", "i’d"]
+            return iForms.contains(a) ? .capitalI : .capitalLetter
         }
         if strip(a, "'’") == strip(b, "'’"), a != b { return .apostrophe }
         // Only punctuation changed.
@@ -118,6 +119,7 @@ public enum WordWatch {
         let reasons: Set<FixNotes.Reason> = [.spelling, .wording, .capitalLetter]
         return changes.filter { change in
             reasons.contains(change.reason)
+                && !change.to.isEmpty
                 && change.from.count >= 2
                 && change.from.allSatisfy { $0.isLetter || $0 == "'" || $0 == "’" || $0 == "-" }
                 && !kept.contains(change.from)

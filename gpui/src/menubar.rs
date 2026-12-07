@@ -37,11 +37,9 @@ fn smooth(p: &[(f32, f32)], closed: bool) -> tiny_skia::Path {
     b.finish().unwrap()
 }
 
-/// The mark, 18 points at `scale`, as PNG bytes. `dark`: the bar is dark, so the crayon is white.
-pub fn png(dark: bool, scale: f32) -> Vec<u8> {
-    let px = (18.0 * scale) as u32;
-    let mut pm = Pixmap::new(px, px).unwrap();
-    let t = Transform::from_scale(scale, scale);
+/// Draws the 18pt crayon iris mark into a `w`×`h` pixmap with transform `t`.
+fn draw_mark_pixmap(w: u32, h: u32, t: Transform, dark: bool, hatch_width: f32) -> Pixmap {
+    let mut pm = Pixmap::new(w, h).unwrap();
     let mut pink = Paint::default();
     pink.set_color_rgba8(240, 134, 176, 255);
     pink.anti_alias = true;
@@ -53,11 +51,17 @@ pub fn png(dark: bool, scale: f32) -> Vec<u8> {
     ink.anti_alias = true;
     let pen = |w: f32| Stroke { width: w, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
     for h in HATCHES {
-        pm.stroke_path(&smooth(h, false), &ink, &pen(0.7), t, None);
+        pm.stroke_path(&smooth(h, false), &ink, &pen(hatch_width), t, None);
     }
     pm.stroke_path(&smooth(STEM, false), &ink, &pen(1.25), t, None);
     pm.stroke_path(&smooth(LEAF, false), &ink, &pen(1.05), t, None);
-    pm.encode_png().unwrap()
+    pm
+}
+
+/// The mark, 18 points at `scale`, as PNG bytes. `dark`: the bar is dark, so the crayon is white.
+pub fn png(dark: bool, scale: f32) -> Vec<u8> {
+    let px = (18.0 * scale) as u32;
+    draw_mark_pixmap(px, px, Transform::from_scale(scale, scale), dark, 0.7).encode_png().unwrap()
 }
 
 /// The menu bar flower as setup draws it, 18pt at `scale`: white crayon over the pink plate, the
@@ -67,23 +71,7 @@ pub fn mark_img(scale: f32) -> crate::riso::Img {
     let plate = crate::riso::Plate { w: side, h: side, scale };
     crate::riso::cached("menubar-mark-white".to_string(), &plate, || {
         let (pw, ph) = plate.px();
-        let mut pm = Pixmap::new(pw, ph).unwrap();
-        let t = plate.transform();
-        let mut ink = Paint::default();
-        ink.set_color_rgba8(255, 255, 255, 255);
-        ink.anti_alias = true;
-        let pen = |w: f32| Stroke { width: w, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
-        let mut pink = Paint::default();
-        pink.set_color_rgba8(240, 134, 176, 255);
-        pink.anti_alias = true;
-        for p in PLATES {
-            pm.fill_path(&smooth(p, true), &pink, FillRule::Winding, t.pre_translate(-0.8, -0.6), None);
-        }
-        for h in HATCHES {
-            pm.stroke_path(&smooth(h, false), &ink, &pen(0.75), t, None);
-        }
-        pm.stroke_path(&smooth(STEM, false), &ink, &pen(1.25), t, None);
-        pm.stroke_path(&smooth(LEAF, false), &ink, &pen(1.05), t, None);
+        let pm = draw_mark_pixmap(pw, ph, plate.transform(), true, 0.75);
         // tiny-skia pixmap is premultiplied RGBA; convert to straight RGBA for riso::cached.
         let mut out = pm.take();
         for px in out.chunks_exact_mut(4) {
@@ -98,6 +86,13 @@ pub fn mark_img(scale: f32) -> crate::riso::Img {
     })
 }
 
+/// Parses `IRIS_SLIP_ANCHOR=x,y,w,h` (screen points), used under test to pin the slip to the test display.
+fn parse_slip_anchor() -> Option<[f64; 4]> {
+    let v = std::env::var("IRIS_SLIP_ANCHOR").ok()?;
+    let n: Vec<f64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+    (n.len() == 4).then(|| [n[0], n[1], n[2], n[3]])
+}
+
 /// Where the flower was when it was clicked: its frame in screen points, top-left origin.
 pub type Clicked = Box<dyn Fn([f64; 4]) + 'static>;
 
@@ -108,7 +103,7 @@ mod mac {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject};
     use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-    use objc2_app_kit::{NSApplication, NSImage, NSScreen, NSStatusBar, NSStatusItem};
+    use objc2_app_kit::{NSApplication, NSImage, NSStatusBar, NSStatusItem};
     use objc2_foundation::{NSData, NSSize, NSString};
 
     use super::Clicked;
@@ -127,12 +122,9 @@ mod mac {
         impl Target {
             #[unsafe(method(clicked:))]
             fn clicked(&self, _sender: &AnyObject) {
-                let frame = frame();
                 // Tests: hang the slip from this frame instead (the test display's bar), so a
                 // click through accessibility never puts it on someone's screen.
-                let frame = std::env::var("IRIS_SLIP_ANCHOR").ok()
-                    .and_then(|v| { let n: Vec<f64> = v.split(',').filter_map(|x| x.parse().ok()).collect(); (n.len() == 4).then(|| [n[0], n[1], n[2], n[3]]) })
-                    .or(frame);
+                let frame = super::parse_slip_anchor().or_else(frame);
                 if let Some(frame) = frame {
                     ON_CLICK.with(|c| if let Some(f) = c.borrow().as_ref() { f(frame) });
                 }
@@ -156,7 +148,7 @@ mod mac {
                 return None;
             }
             // Screen points have their origin bottom-left of the first screen; flip.
-            let top = NSScreen::screens(mtm).firstObject().map_or(0.0, |s| s.frame().size.height);
+            let top = crate::primary_screen_height().unwrap_or(0.0);
             Some([f.origin.x, top - f.origin.y - f.size.height, f.size.width, f.size.height])
         })
     }
@@ -226,10 +218,8 @@ pub use mac::{install, is_visible, set_visible};
 /// The frame to hang the slip from when it's opened without a click on the flower: the test
 /// display's (`IRIS_SLIP_ANCHOR=x,y,w,h`), or the flower's own.
 pub fn anchor() -> [f64; 4] {
-    if let Some(n) = std::env::var("IRIS_SLIP_ANCHOR").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<f64>>())
-        && n.len() == 4
-    {
-        return [n[0], n[1], n[2], n[3]];
+    if let Some(f) = parse_slip_anchor() {
+        return f;
     }
     #[cfg(target_os = "macos")]
     if let Some(f) = mac::frame() {
@@ -241,12 +231,8 @@ pub fn anchor() -> [f64; 4] {
 /// Where the pointer is, in screen points from the top-left of the first screen.
 #[cfg(target_os = "macos")]
 pub fn pointer() -> (f64, f64) {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSEvent, NSScreen};
-    let p = NSEvent::mouseLocation();
-    let top = MainThreadMarker::new()
-        .and_then(|mtm| NSScreen::screens(mtm).firstObject().map(|s| s.frame().size.height))
-        .unwrap_or(0.0);
+    let p = objc2_app_kit::NSEvent::mouseLocation();
+    let top = crate::primary_screen_height().unwrap_or(0.0);
     (p.x, top - p.y)
 }
 

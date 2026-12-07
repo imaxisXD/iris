@@ -1,7 +1,7 @@
 ; Iris for Windows: a per-user installer (no administrator prompt), as Zed's. Built by CI with
 ;   ISCC.exe /DBundle=<folder> /DVersion=<x.y.z> /DOut=<folder> iris.iss
-; The bundle is iris.exe beside the helper (bundle.ps1): iris-brain.exe, Swift's runtime, and
-; llama.cpp's server with Microsoft's C++ runtime under llama\.
+; The bundle is iris.exe beside the helper (bundle.ps1), all in one folder: iris-brain.exe,
+; Swift's runtime, llama.cpp's DLLs (it runs inside iris-brain.exe) and Microsoft's C++ runtime.
 ; Updates run this silently from Iris (update_win.rs), which opens Iris again itself afterwards.
 
 #ifndef Version
@@ -30,12 +30,18 @@ OutputBaseFilename=Iris-Setup-x64
 SetupIconFile=..\res\iris.ico
 UninstallDisplayIcon={app}\iris.exe
 UninstallDisplayName=Iris
-; Iris, its brain or its model server still running: closed first (an update quits Iris itself).
+; Iris or its brain still running (or, updating an older Iris, its model server): closed first
+; (an update quits Iris itself).
 CloseApplications=force
 RestartApplications=no
 WizardStyle=modern
 Compression=lzma2/ultra64
 SolidCompression=yes
+
+[InstallDelete]
+; Installing over an Iris from before llama.cpp ran inside the brain: its llama\ folder
+; (llama-server.exe and a second copy of every DLL) is no longer used, and goes.
+Type: filesandordirs; Name: "{app}\llama"
 
 [Files]
 Source: "{#Bundle}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion

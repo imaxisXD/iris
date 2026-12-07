@@ -17,7 +17,6 @@ use gpui::*;
 use crate::interact::{self as live, Live};
 use crate::parts::*;
 use crate::riso::{self, Plate, col, hue, ink, over};
-use crate::settings_kit::{column, row};
 
 /// Row height (`DS.Size.control`), gap, paper inset, and max scroll height (~11 rows).
 pub const ROW_H: f32 = 32.0;
@@ -378,7 +377,6 @@ pub fn handle_key(e: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
 /// Overlay layer for any open menu in `window`; place right before `confirm::layer` in the view.
 pub fn layer<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> AnyElement {
     let wid = window.window_handle().window_id();
-    let reduce = crate::live_slip::reduce_motion();
     let now = Instant::now();
     let slow = crate::parts::slow();
 
@@ -404,6 +402,7 @@ pub fn layer<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> AnyElement
     let Some((items, chosen, highlighted, anchor, min_w, scroll, since, leaving, focus)) = snap else {
         return div().into_any_element();
     };
+    let reduce = crate::live_slip::reduce_motion();
 
     let focus = focus.unwrap_or_else(|| {
         let f = cx.focus_handle();

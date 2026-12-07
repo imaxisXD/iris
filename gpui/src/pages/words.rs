@@ -9,7 +9,6 @@ use crate::interact::act;
 use crate::parts::*;
 use crate::riso::hue;
 use crate::settings::{Ctx, Values};
-use crate::settings_kit::*;
 
 /// The page's sections, `w` points wide.
 pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {

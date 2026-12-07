@@ -1,4 +1,4 @@
-//! The menu bar slip, live: hanging from the flower in the menu bar (`--menubar`), or on its own
+//! The menu bar slip, live: hanging from the flower in the menu bar, or on its own
 //! where it's put (`--live-slip [x y]`, for tests and the benchmark). The garden lives while the
 //! slip is up (held still with Reduce Motion on); rows light under the pointer and do what the
 //! Swift slip does, with made-up answers. Keys (↑ ↓, Return, Escape, ⌘Q, ⌘,) need
@@ -41,6 +41,7 @@ pub struct Placement {
     pub physical_anchor: Option<PhysicalAnchor>,
 }
 
+#[cfg(feature = "tooling")]
 impl Placement {
     pub fn top_at(origin: Point<Pixels>) -> Self {
         Self {
@@ -110,7 +111,11 @@ pub fn place_under_menubar(anchor: [f64; 4], visible: [f64; 4], slip_w: f32) -> 
 /// Width of the slip for the app's current state (used before opening so screen clamping matches).
 pub fn current_slip_width(cx: &App) -> f32 {
     let setup_complete = crate::live_setup::progress(cx).is_complete();
-    let ready = crate::brain::get(cx).is_some_and(|b| matches!(b.read(cx).engine, crate::brain::Engine::Ready(_)));
+    let chosen = crate::live_setup::chosen_id(cx);
+    let ready = crate::brain::get(cx).is_some_and(|b| {
+        let e = &b.read(cx).engine;
+        matches!(e, crate::brain::Engine::Ready(_)) && e.applies_to(chosen.as_deref())
+    });
     let posture = crate::update_watch::posture(cx);
     let groups = slip::rows_with_update(
         crate::app::shortcut_taken(),
@@ -206,12 +211,34 @@ pub struct SlipView {
     _watch_install: Subscription,
     #[cfg(windows)]
     _watch_active: Option<Subscription>,
+    /// macOS: global click monitor that dismisses the slip on an outside click; stopped in `Drop`.
+    #[cfg(target_os = "macos")]
+    monitor_id: Option<u64>,
 }
 
-#[cfg(windows)]
 impl Drop for SlipView {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(id) = self.monitor_id.take() {
+            crate::monitor::stop(id);
+        }
+        #[cfg(windows)]
         crate::tray::note_slip_closed();
+    }
+}
+
+/// Projects the brain's model-scoped engine state onto the menu bar slip for `chosen`,
+/// ignoring failures, downloads, loads, or ready states that belonged to a different model.
+fn project_brain_engine(engine: &crate::brain::Engine, chosen: Option<&str>) -> (Engine, Option<String>) {
+    if !engine.applies_to(chosen) {
+        return (Engine::Idle, None);
+    }
+    match engine {
+        crate::brain::Engine::Idle => (Engine::Idle, None),
+        crate::brain::Engine::Downloading { fraction, .. } => (Engine::Downloading(*fraction), None),
+        crate::brain::Engine::Loading(_) => (Engine::Loading, None),
+        crate::brain::Engine::Ready(_) => (Engine::Ready, None),
+        crate::brain::Engine::Failed { failure, .. } => (Engine::Idle, Some(failure.sentence.clone())),
     }
 }
 
@@ -292,6 +319,8 @@ impl SlipView {
             _watch: crate::brain::get(cx).map(|b| cx.observe(&b, |v, _, cx| { v.sync(cx); cx.notify() })),
             #[cfg(windows)]
             _watch_active: None,
+            #[cfg(target_os = "macos")]
+            monitor_id: None,
         };
         v.sync(cx);
         // Pace the slip's garden gently instead of spinning at 60–120 Hz; while downloading,
@@ -299,7 +328,7 @@ impl SlipView {
         if !v.reduce_motion && !crate::driven::on() {
             cx.spawn(async move |this, cx| {
                 loop {
-                    let light = crate::app::settings().light_mode_active();
+                    let light = crate::app::with_settings(|s| s.light_mode_active());
                     cx.background_executor().timer(crate::garden::frame_interval(light)).await;
                     let ok = this.update(cx, |v, cx| {
                         let active = matches!(v.engine, Engine::Downloading(_) | Engine::Loading)
@@ -322,22 +351,15 @@ impl SlipView {
     /// The model's state from the brain, when it's running (the made-up one otherwise).
     fn sync(&mut self, cx: &App) {
         let Some(brain) = crate::brain::get(cx) else { return };
-        self.setup_complete = crate::live_setup::progress(cx).is_complete();
-        self.setup_line = crate::live_setup::slip_line(cx);
         let p = crate::live_setup::progress(cx);
-        self.setup_garden = (!p.is_complete()).then(|| crate::setup::garden_stage(p.garden()));
+        self.setup_complete = p.is_complete();
+        self.setup_line = crate::live_setup::slip_line_for(&p, cx);
+        self.setup_garden = (!self.setup_complete).then(|| crate::setup::garden_stage(p.garden()));
+        let chosen = crate::live_setup::chosen_id(cx);
         let b = brain.read(cx);
-        self.problem = None;
-        self.engine = match &b.engine {
-            crate::brain::Engine::Idle => Engine::Idle,
-            crate::brain::Engine::Downloading(f) => Engine::Downloading(*f),
-            crate::brain::Engine::Loading => Engine::Loading,
-            crate::brain::Engine::Ready(_) => Engine::Ready,
-            crate::brain::Engine::Failed(f) => {
-                self.problem = Some(f.sentence.clone());
-                Engine::Idle
-            }
-        };
+        let (engine, problem) = project_brain_engine(&b.engine, chosen.as_deref());
+        self.engine = engine;
+        self.problem = problem;
         self.busy = if matches!(self.engine, Engine::Loading | Engine::Downloading(_)) { vec!["model"] } else { vec![] };
     }
 
@@ -418,7 +440,6 @@ impl SlipView {
                         crate::updater::Status::NewRelease(_, page, None)
                         | crate::updater::Status::RequiredRelease(_, page, None, _) => crate::controls::open_url(&page),
                         crate::updater::Status::Failed(_)
-                        | crate::updater::Status::InstallFailed(_)
                         | crate::updater::Status::Recalled(_) => crate::updater::start(cx),
                         crate::updater::Status::Behind(..) => {
                             window.remove_window();
@@ -617,7 +638,7 @@ impl Render for SlipView {
         let active = matches!(self.engine, Engine::Downloading(_) | Engine::Loading)
             || matches!(self.update, crate::updater::Phase::Updating(_))
             || self.install_phase.is_user_visible_progress();
-        let quiet = self.reduce_motion || crate::driven::on() || (crate::app::settings().light_mode_active() && !active);
+        let quiet = self.reduce_motion || crate::driven::on() || (crate::app::with_settings(|s| s.light_mode_active()) && !active);
         let t = if quiet { 1000.0 } else { 1000.001 + self.start.elapsed().as_secs_f64() };
         let entity = cx.entity();
         let hover = {
@@ -673,7 +694,7 @@ impl Render for SlipView {
             (0.5 + tail.offset / slip_w).clamp(22.0 / slip_w, (slip_w - 22.0) / slip_w)
         };
         let body = div().relative().left(px(slip_w * (1.0 - k) * tail_frac)).opacity(alpha).child(body);
-        let trace = std::env::var("IRIS_TRACE").is_ok();
+        let trace = crate::trace_enabled();
         let (pad_t, pad_b) = match tail.edge {
             slip::TailEdge::Top => (0.0f32, 26.0f32),
             slip::TailEdge::Bottom => (16.0, 0.0),
@@ -947,13 +968,8 @@ pub fn options_for(placement: Placement) -> WindowOptions {
     }
 }
 
-/// The slip's window options at `origin` (screen points, top-anchored).
-#[allow(dead_code)]
-pub fn options(origin: Point<Pixels>) -> WindowOptions {
-    options_for(Placement::top_at(origin))
-}
-
 /// Opens the slip at `origin` (top-anchored, as under the Mac menu bar).
+#[cfg(feature = "tooling")]
 pub fn open(origin: Point<Pixels>, on_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>, cx: &mut App) -> Option<WindowHandle<SlipView>> {
     open_placed(Placement::top_at(origin), on_settings, None, cx)
 }
@@ -1066,26 +1082,10 @@ pub fn open_placed(
     }
     #[cfg(target_os = "macos")]
     if !crate::textbridge::under_test() {
-        let clicked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let c = clicked.clone();
-        let id = crate::monitor::watch(crate::monitor::Watch::Clicks, move || c.set(true));
-        cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(40)).await;
-                let gone = cx.update(|cx| {
-                    if clicked.get() {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
-                        return true;
-                    }
-                    handle.update(cx, |_, _, _| ()).is_err()
-                });
-                if gone {
-                    crate::monitor::stop(id);
-                    return;
-                }
-            }
-        })
-        .detach();
+        let id = crate::monitor::watch_once(crate::monitor::Watch::Clicks, cx, move |cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
+        let _ = handle.update(cx, |v, _, _| v.monitor_id = Some(id));
     }
     Some(handle)
 }
@@ -1123,7 +1123,7 @@ fn update_page(
         let button = match status {
             Status::NewRelease(_, _, Some(_)) | Status::RequiredRelease(_, _, Some(_), _) => Some("Update & reopen"),
             Status::NewRelease(_, _, None) | Status::RequiredRelease(_, _, None, _) => Some("Download"),
-            Status::Failed(_) | Status::InstallFailed(_) => Some("Try again"),
+            Status::Failed(_) => Some("Try again"),
             Status::Recalled(_) => Some("Check again"),
             _ => None,
         };
@@ -1241,5 +1241,37 @@ mod tests {
         // Stale highlighted id (row became busy) resets cleanly.
         assert_eq!(step_highlight(&ids, Some("model"), true), Some("check"));
         assert_eq!(step_highlight(&ids, Some("model"), false), Some("quit"));
+    }
+
+    #[test]
+    fn project_brain_engine_scopes_state_to_chosen_model() {
+        use super::{Engine, project_brain_engine};
+        use crate::brain::{Engine as BrainEngine, ModelFailure};
+
+        let fail_fast = BrainEngine::Failed {
+            model: "fast".into(),
+            failure: ModelFailure {
+                kind: "other".into(),
+                sentence: "Couldn't get the model ready. Try again in a moment.".into(),
+                can_retry: true,
+                needed: String::new(),
+                free: String::new(),
+            },
+        };
+        // A failure on Fast must not bleed into the menu bar slip once Best is chosen.
+        assert_eq!(project_brain_engine(&fail_fast, Some("best")), (Engine::Idle, None));
+        assert_eq!(
+            project_brain_engine(&fail_fast, Some("fast")),
+            (Engine::Idle, Some("Couldn't get the model ready. Try again in a moment.".into()))
+        );
+
+        // Downloads, loads, and ready states are scoped the same way.
+        let dl_fast = BrainEngine::Downloading { model: "fast".into(), fraction: 0.4 };
+        assert_eq!(project_brain_engine(&dl_fast, Some("best")), (Engine::Idle, None));
+        assert_eq!(project_brain_engine(&dl_fast, Some("fast")), (Engine::Downloading(0.4), None));
+
+        let ready_best = BrainEngine::Ready("best".into());
+        assert_eq!(project_brain_engine(&ready_best, Some("fast")), (Engine::Idle, None));
+        assert_eq!(project_brain_engine(&ready_best, Some("best")), (Engine::Ready, None));
     }
 }

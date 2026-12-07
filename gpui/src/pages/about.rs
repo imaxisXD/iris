@@ -7,12 +7,13 @@
 //! iris); so are the taped signature and the links' arrows, which Iris sets off straight.
 
 use std::f32::consts::PI;
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 use gpui::{Div, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, div};
 use tiny_skia::{FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform};
 
-use crate::icons::{self, Draw, Icon};
+use crate::icons::{self, Icon};
 use crate::meadow_kit::{
     self, DEEP_GREEN, DRIFT_FAR, DRIFT_HILL, DRIFT_NEAR, DRIFT_SKY, HAZE, LensLeaf, PALE_GREEN,
     PLATE_GREEN, PLATE_PINK, SCENE_INK, SKY, SUNFLOWER, blur, cam, draw_leaves_list, edge_at,
@@ -23,7 +24,6 @@ use crate::pen;
 use crate::raster::Sheet;
 use crate::riso::{self, Img as Pixels, Plate, Rgb8, hue, ink};
 use crate::settings::{Ctx, Values};
-use crate::settings_kit::*;
 
 /// The page's sections, `w` points wide.
 pub fn content(_v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
@@ -80,28 +80,24 @@ pub fn problem_report_url() -> String {
     format!("{REPO}/issues/new?body={q}")
 }
 
-/// The macOS version as people know it ("26.1"), without the build code.
+/// The OS version as people know it ("26.1" on macOS, "11 25H2 (build 26300)" on Windows).
 pub fn mac_os() -> &'static str {
-    static V: OnceLock<String> = OnceLock::new();
     // Windows: "11 25H2 (build 26300)" from the registry (its ProductName says 10 on 11 too).
     #[cfg(windows)]
-    return V.get_or_init(|| {
-        let key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-        let read = |name: &str| std::process::Command::new("reg").args(["query", key, "/v", name]).output().ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.lines().find(|l| l.contains(name)).and_then(|l| l.split_whitespace().last().map(str::to_string)));
-        let build = read("CurrentBuild").unwrap_or_default();
-        let major = if build.parse::<u32>().unwrap_or(0) >= 22000 { "11" } else { "10" };
-        format!("{major} {} (build {build})", read("DisplayVersion").unwrap_or_default())
-    });
+    {
+        static V: OnceLock<String> = OnceLock::new();
+        V.get_or_init(|| {
+            let key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+            let read = |name: &str| std::process::Command::new("reg").args(["query", key, "/v", name]).output().ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.lines().find(|l| l.contains(name)).and_then(|l| l.split_whitespace().last().map(str::to_string)));
+            let build = read("CurrentBuild").unwrap_or_default();
+            let major = if build.parse::<u32>().unwrap_or(0) >= 22000 { "11" } else { "10" };
+            format!("{major} {} (build {build})", read("DisplayVersion").unwrap_or_default())
+        })
+    }
     #[cfg(not(windows))]
-    V.get_or_init(|| {
-        std::process::Command::new("sw_vers").arg("-productVersion").output().ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "26".into())
-    })
+    crate::update_feed::current_os_version()
 }
 
 // MARK: - Behind Iris
@@ -575,9 +571,7 @@ fn line_style(w: f32) -> Stroke {
     Stroke { width: w, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() }
 }
 
-fn oval(x: f32, y: f32, w: f32, h: f32) -> Path {
-    PathBuilder::from_oval(Rect::from_xywh(x, y, w, h).unwrap()).unwrap()
-}
+use meadow_kit::oval;
 
 /// `Scribble.scribble`: long looping strokes wandering across the box, seeded.
 fn scribble(r: Rect, seed: i64, loops: usize) -> Path {
@@ -987,46 +981,6 @@ fn sprite_pm(pm: &mut Pixmap, tf: Transform, src: &Pixmap, px: u32, centre: (f32
     pm.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
 }
 
-/// The garden's butterfly (`Sprites.butterfly`), 36 pixels, straight alpha.
-fn butterfly_rgba() -> Vec<u8> {
-    fn wing(points: &[(f32, f32); 5], mirror: bool) -> Path {
-        let p: Vec<(f32, f32)> = points.iter().map(|&(x, y)| (if mirror { 80.0 - x } else { x }, y)).collect();
-        let mut b = PathBuilder::new();
-        b.move_to(p[0].0, p[0].1);
-        b.quad_to(p[1].0, p[1].1, p[2].0, p[2].1);
-        b.quad_to(p[3].0, p[3].1, p[4].0, p[4].1);
-        b.close();
-        b.finish().unwrap()
-    }
-    const FORE: [(f32, f32); 5] = [(38.0, 30.0), (14.0, 4.0), (4.0, 20.0), (10.0, 42.0), (38.0, 40.0)];
-    const HIND: [(f32, f32); 5] = [(38.0, 42.0), (12.0, 46.0), (18.0, 68.0), (30.0, 70.0), (38.0, 52.0)];
-    fn wings() -> [(Path, u8); 4] {
-        [(wing(&FORE, false), 45), (wing(&FORE, true), 45), (wing(&HIND, false), 175), (wing(&HIND, true), 175)]
-    }
-    fn shade(d: &mut Draw) {
-        for (w, _) in wings() { d.fill(&w, 160) }
-    }
-    fn colour(d: &mut Draw) {
-        for (w, g) in wings() { d.fill(&w, g) }
-    }
-    fn inked(d: &mut Draw) {
-        d.pen(3.2);
-        for (w, _) in wings() { d.stroke(&w) }
-        d.pen(6.5);
-        d.stroke(&icons::line(40.0, 26.0, 40.0, 60.0));
-        d.pen(2.6);
-        let mut b = PathBuilder::new();
-        b.move_to(39.0, 24.0);
-        b.quad_to(37.0, 12.0, 31.0, 9.0);
-        d.stroke(&b.finish().unwrap());
-        let mut b = PathBuilder::new();
-        b.move_to(41.0, 24.0);
-        b.quad_to(43.0, 12.0, 49.0, 9.0);
-        d.stroke(&b.finish().unwrap());
-    }
-    icons::print(36, 21, &[(ink::CREMA, 1, 1, shade), ((255, 116, 60), -1, -1, colour), (ink::ESPRESSO, 0, 0, inked)])
-}
-
 /// The cumulus: puffs under a mound-shaped envelope (x across, y up from the flat base, r),
 /// as shares of its width.
 fn grow_cloud(seed: i64, tall: f32, count: i64) -> Vec<(f32, f32, f32)> {
@@ -1219,11 +1173,12 @@ fn draw_butterflies(pm: &mut Pixmap, base: Transform, t: f64, wings: &[Pixmap; 3
     }
 }
 
-/// The butterfly sprite (`butterfly_rgba`) three ways: the garden's orange, turned rose
+/// The butterfly sprite (`garden::butterfly_raw`) three ways: the garden's orange, turned rose
 /// (`hueRotation(-48°)`) and pale (`saturation(0.15)`, `brightness(0.25)`); all orange without
 /// the filters.
 fn wing_set(filters: bool) -> [Pixmap; 3] {
-    let plain = butterfly_rgba();
+    let raw = crate::garden::butterfly_raw();
+    let plain = &raw.1;
     let tint = |hue: f32, sat: f32, bright: f32| {
         let mut rgba = plain.clone();
         if filters {
@@ -1231,7 +1186,7 @@ fn wing_set(filters: bool) -> [Pixmap; 3] {
         }
         pixmap_from(&rgba, 36, 36)
     };
-    [pixmap_from(&plain, 36, 36), tint(-48.0, 1.0, 0.0), tint(0.0, 0.15, 0.25)]
+    [pixmap_from(plain, 36, 36), tint(-48.0, 1.0, 0.0), tint(0.0, 0.15, 0.25)]
 }
 
 /// The light, as in a summer anime still: warm beams falling from the sun, each breathing
@@ -1283,12 +1238,10 @@ fn meadow_prints(s: f32, t: f64, filters: bool) -> (Vec<u8>, Vec<u8>) {
     let (pw, ph) = plate.px();
     let base = Transform::from_scale(s, s);
     let cam = cam(t);
-    // Torn from a sheet: both prints cut to the deckle (made only when a print is).
-    let cut = || {
-        let mut m = Mask::new(pw, ph).unwrap();
-        m.fill_path(&deckle(), FillRule::Winding, true, base);
-        m
-    };
+    // Torn from a sheet: both prints cut to the deckle, and share one grass field.
+    let mut cut = Mask::new(pw, ph).unwrap();
+    cut.fill_path(&deckle(), FillRule::Winding, true, base);
+    let grass = blades();
 
     let back = (|| -> Vec<u8> {
         let mut pm = sky_plate(s);
@@ -1315,14 +1268,14 @@ fn meadow_prints(s: f32, t: f64, filters: bool) -> (Vec<u8>, Vec<u8>) {
                 l.stroke_path(&edge_shape(pts, false), &paint(SCENE_INK, line_a), &Stroke { width: line_w, line_cap: LineCap::Round, ..Default::default() }, tf.pre_translate(slide, 0.0), None);
             });
         }
-        draw_grass(&mut pm, base, &blades(), true, t);
-        pm.apply_mask(&cut());
+        draw_grass(&mut pm, base, &grass, true, t);
+        pm.apply_mask(&cut);
         straight(&pm)
     })();
 
     let front = (|| -> Vec<u8> {
         let mut pm = Pixmap::new(pw, ph).unwrap();
-        draw_grass(&mut pm, base, &blades(), false, t);
+        draw_grass(&mut pm, base, &grass, false, t);
         draw_petals(&mut pm, base, t);
         draw_butterflies(&mut pm, base, t, &wing_set(filters));
         draw_beams(&mut pm, base, t);
@@ -1331,7 +1284,7 @@ fn meadow_prints(s: f32, t: f64, filters: bool) -> (Vec<u8>, Vec<u8>) {
         // `.grain(0.45)` over the whole frame. The close butterfly is off the left edge now.
         let grain = pixmap_from(&riso::grain_rgba(W, H, s, 0.45), pw, ph);
         pm.draw_pixmap(0, 0, grain.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        pm.apply_mask(&cut());
+        pm.apply_mask(&cut);
         straight(&pm)
     })();
     (back, front)

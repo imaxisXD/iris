@@ -4,8 +4,6 @@
 //!
 //! `pages::about` keeps working bit-for-bit identically through these functions.
 
-#![allow(dead_code)]
-
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Rect, Transform};
 
 use crate::riso::{self, Rgb8, ink};
@@ -28,11 +26,7 @@ pub const DRIFT_NEAR: f32 = 6.0;
 
 /// `Curve.noise`: a steady pseudo-random number in `-1..1` for a seed.
 pub fn noise(seed: i64) -> f64 {
-    let mut x = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    x ^= x >> 29;
-    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x ^= x >> 32;
-    (x % 20001) as f64 / 10000.0 - 1.0
+    crate::rig::curve::noise(seed)
 }
 
 /// The wind at `x`: a calm lean, a gust rolling across, a small quick quiver. Degrees.

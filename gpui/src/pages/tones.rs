@@ -10,10 +10,7 @@ use crate::parts::*;
 use crate::pen;
 use crate::riso::{col, hue, ink};
 use crate::settings::{Ctx, Values};
-use crate::settings_kit::*;
-
-/// `ToneList.panelRoom`: Fix and five tones fit in the panel.
-const PANEL_ROOM: usize = 6;
+use crate::tones::ToneList;
 
 /// A cell of fixed width.
 fn cell(w: f32) -> Div {
@@ -141,7 +138,7 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         .child(add_btn));
 
     vec![
-        section(Some(1), "Tones", Some(&format!("The panel has room for Fix and {} tones: the first ones checked here, in this order. Their number keys pick them.", PANEL_ROOM - 1)), None, Some(table), w, s),
+        section(Some(1), "Tones", Some(&format!("The panel has room for Fix and {} tones: the first ones checked here, in this order. Their number keys pick them.", ToneList::PANEL_ROOM - 1)), None, Some(table), w, s),
         section(Some(2), "Add a tone", Some("Say how it should sound, e.g. \"Customer update: polite, says what happens next\"."), None, Some(new_tone), w, s),
         section(Some(3), "Your style", Some("Say it the way you'd tell a friend. Every tone follows these; Fix only corrects mistakes."), None, Some(style), w, s),
     ]

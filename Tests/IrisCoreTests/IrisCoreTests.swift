@@ -129,12 +129,6 @@ import Testing
         #expect(FixGuard.clean("Output: it looks fine", keeping: "its look fine") == "it looks fine")
     }
 
-    @Test func hintLeadInTheWritersOwnDraftStays() {
-        let draft = "Look at this line:\nNot in the dictionary: foo\nKeep this tail."
-        #expect(FixGuard.clean(draft, keeping: draft) == draft)
-        #expect(FixGuard.clean("Fixed.\nNot in the dictionary: xyz", keeping: "Fixd.") == "Fixed.")
-    }
-
     @Test func keepsOuterWhitespace() {
         let v = FixGuard.evaluate(original: "its fine\n", corrected: "it's fine")
         #expect(v.text == "it's fine\n")
@@ -149,11 +143,14 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
     private var calls = 0
     init(outputs: [String]) { self.outputs = outputs }
 
-    func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
+    func stream(
+        _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
+        logitBiases: [(Int, Float)], sectionTokenId: Int?
+    ) -> AsyncThrowingStream<TextStreamEvent, Error> {
         let index = lock.withLock { defer { calls += 1 }; return min(calls, outputs.count - 1) }
         let output = outputs[index]
         return AsyncThrowingStream { c in
-            for word in output.split(separator: " ", omittingEmptySubsequences: false) { c.yield(String(word) + " ") }
+            for word in output.split(separator: " ", omittingEmptySubsequences: false) { c.yield(.text(String(word) + " ")) }
             c.finish()
         }
     }
@@ -246,7 +243,10 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
 
     @Test func timesOutAndLeavesTextAlone() async {
         struct Stuck: TextGenerator {
-            func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
+            func stream(
+                _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
+                logitBiases: [(Int, Float)], sectionTokenId: Int?
+            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
                 AsyncThrowingStream { c in
                     let t = Task { try? await Task.sleep(for: .seconds(60)); c.finish() }
                     c.onTermination = { _ in t.cancel() }
@@ -268,14 +268,17 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
         // longer than the initial first-token budget (at scale 0.1, firstToken ≈ 728 ms while
         // stall ≈ 1.2 s and hardCap ≈ 2.9 s). Must finish instead of being killed mid-sentence.
         struct SlowStreamer: TextGenerator {
-            func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
+            func stream(
+                _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
+                logitBiases: [(Int, Float)], sectionTokenId: Int?
+            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
                 AsyncThrowingStream { c in
                     let t = Task {
                         let pieces = ["Hi", " there", ",", " this", " still", " finishes", "."]
                         for (i, piece) in pieces.enumerated() {
                             if i > 0 { try? await Task.sleep(for: .milliseconds(160)) }
                             if Task.isCancelled { break }
-                            c.yield(piece)
+                            c.yield(.text(piece))
                         }
                         c.finish()
                     }
@@ -292,12 +295,15 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
     @Test func midStreamStallTimesOutPromptly() async {
         // Emits two tokens, then stalls forever: must trip the inter-token stall watchdog.
         struct MidStall: TextGenerator {
-            func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
+            func stream(
+                _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
+                logitBiases: [(Int, Float)], sectionTokenId: Int?
+            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
                 AsyncThrowingStream { c in
                     let t = Task {
-                        c.yield("Hi ")
+                        c.yield(.text("Hi "))
                         try? await Task.sleep(for: .milliseconds(40))
-                        c.yield("there")
+                        c.yield(.text("there"))
                         try? await Task.sleep(for: .seconds(60))
                         c.finish()
                     }
@@ -430,20 +436,6 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
     }
 }
 
-@Suite struct EditorTextTests {
-    @Test func removesSlackListMarkers() {
-        // What Slack's message box reports for a three-item bullet list.
-        #expect(EditorText.removingEditorMarkers("\u{E506}Going thriugh meganav stories\n\u{E506}NO\n\u{E506}NO")
-            == "Going thriugh meganav stories\nNO\nNO")
-        #expect(EditorText.removingEditorMarkers("see \u{FFFC} above") == "see  above")
-    }
-
-    @Test func keepsRealCharacters() {
-        let text = "Ship it \u{F8FF} 🚀 — नमस्ते, “done” • item"
-        #expect(EditorText.removingEditorMarkers(text) == text)
-    }
-}
-
 @Suite struct FixNotesTests {
     @Test func namesTheSampleFixes() {
         let original = "hey, i have checked the PR and its look fine but one thing need to change before merge"
@@ -529,63 +521,12 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
 @Suite struct FixInputTagTests {
     @Test func everyFixDraftGoesBetweenTheSameTags() {
         let turns = Prompts.fixTurns(for: "write a reply to the team")
-        let users = turns.filter { $0.role == .user }.map(\.content)
-        #expect(users.allSatisfy { $0.hasPrefix("<message>\n") && $0.contains("\n</message>") })
-        #expect(users.last == "<message>\nwrite a reply to the team\n</message>")
-        // Answers in the examples are plain text, as the real answer should be.
-        #expect(turns.filter { $0.role == .assistant }.allSatisfy { !$0.content.contains("<message>") })
+        #expect(turns.count == 2)
+        #expect(turns.last == PromptTurn(.user, "<message>\nwrite a reply to the team\n</message>"))
     }
 
     @Test func dropsTagsTheModelCopied() {
         #expect(FixGuard.clean("<message>\nit looks fine\n</message>", keeping: "its look fine") == "it looks fine")
-    }
-}
-
-@Suite struct SpellingHintTests {
-    @Test func hintsFollowTheMessage() {
-        let turns = Prompts.fixTurns(for: "then favourism", hints: [SpellingHint("favourism", ["favours", "favouritism"])])
-        #expect(turns.last?.content == "<message>\nthen favourism\n</message>\nNot in the dictionary: favourism (maybe favours, favouritism)")
-        #expect(Prompts.fixTurns(for: "all good").last?.content == "<message>\nall good\n</message>")
-    }
-
-    @Test func hintsDontChangeTheCachedPrefix() {
-        let plain = Rewriter.turns(for: "then favourism", mode: .fix)
-        let hinted = Rewriter.turns(for: "then favourism", mode: .fix, hints: [SpellingHint("favourism", ["favouritism"])])
-        #expect(Rewriter.cacheKey(for: plain, mode: .fix) == Rewriter.cacheKey(for: hinted, mode: .fix))
-    }
-
-    @Test func asksAboutTyposNotNamesCodesOrHindi() {
-        #expect(SpellingHint.isWorthAsking("favourism", atSentenceStart: false))
-        #expect(SpellingHint.isWorthAsking("Favourism", atSentenceStart: true))
-        #expect(!SpellingHint.isWorthAsking("Anshul", atSentenceStart: false))  // a name mid-sentence
-        #expect(!SpellingHint.isWorthAsking("kar", atSentenceStart: false))  // Hindi
-        #expect(!SpellingHint.isWorthAsking("iPhone", atSentenceStart: false))
-        #expect(!SpellingHint.isWorthAsking("v2api", atSentenceStart: false))
-        #expect(!SpellingHint.isWorthAsking("ok", atSentenceStart: false))
-    }
-
-    @Test func findsSentenceStarts() {
-        #expect(SpellingHint.startsSentence(after: ""))
-        #expect(SpellingHint.startsSentence(after: "Done. "))
-        #expect(SpellingHint.startsSentence(after: "really? \""))
-        #expect(!SpellingHint.startsSentence(after: "ask "))
-        #expect(SpellingHint.startsSentence(after: "hello team\n"))
-        #expect(SpellingHint.startsSentence(after: "hello team\n\""))
-    }
-
-    @Test func fixPassesHintsForTwoWordsOrMore() async throws {
-        actor Seen { var drafts: [String] = []; func add(_ d: String) { drafts.append(d) } }
-        let seen = Seen()
-        let rewriter = Rewriter(generator: FakeGenerator(outputs: ["then favouritism"]),
-                                spellingHints: { draft in await seen.add(draft); return [SpellingHint("favourism", ["favouritism"])] })
-        _ = try await rewriter.perform("then favourism", mode: .fix) { _ in }
-        _ = try await rewriter.perform("favourism", mode: .fix) { _ in }
-        #expect(await seen.drafts == ["then favourism"])
-    }
-
-    @Test func dropsTheHintLineIfTheModelCopiesIt() {
-        #expect(FixGuard.clean("then favouritism\nNot in the dictionary: favourism (maybe favouritism)", keeping: "then favourism")
-                == "then favouritism")
     }
 }
 
@@ -688,11 +629,14 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
         struct ProbeGenerator: TextGenerator {
             let onStart: @Sendable () async -> Void
             func ensureReady() async throws {}
-            func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
+            func stream(
+                _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
+                logitBiases: [(Int, Float)], sectionTokenId: Int?
+            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
                 AsyncThrowingStream { c in
                     Task {
                         await onStart()
-                        c.yield("Here is a clearer version.")
+                        c.yield(.text("Here is a clearer version."))
                         c.finish()
                     }
                 }
@@ -707,8 +651,7 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
                 await gate.waitForGenStart()
                 await gate.markForeignFinished()
                 return true
-            },
-            promptStyle: .trained
+            }
         )
         let result = try await rewriter.perform(
             "kal meeting hai yaar",

@@ -12,15 +12,15 @@ use crate::hotkey::{Action, RecorderSignal};
 use crate::interact::{self as live, Act, Live, act};
 use crate::live_settings::MOMENT;
 use crate::pages::notes::{self, Cap};
+use crate::keycap::{Face as KeyFace, labeled as labeled_keycap_face, labeled_w};
 use crate::parts::*;
 use crate::pen::{self, Pen};
 use crate::rig::{self, RigClock};
 use crate::riso::{self, Plate, col, hue, ink, over};
 use crate::settings::{Ctx, Values};
-use crate::settings_kit::*;
 use crate::store::{KeyCombo, Trigger, carbon};
 use crate::toast::{self, Message, faint_line, paper_shadow};
-use crate::tones::Problem;
+use crate::keys::Problem;
 
 /// `HotkeyCenter.Action` raw values.
 pub const ACTION_OPEN: i64 = 1;
@@ -152,15 +152,35 @@ fn fix_sample(raw: &str) -> (String, bool, usize) {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(BENCH_DRAFT) || trimmed == BENCH_FIXED {
         return (BENCH_FIXED.into(), true, 2);
     }
-    let mut out = trimmed
-        .replace("lets ", "Let's ")
-        .replace("Lets ", "Let's ")
-        .replace("tommorow", "tomorrow")
-        .replace("teh ", "the ")
-        .replace("dont ", "don't ")
-        .replace("cant ", "can't ")
-        .replace("im ", "I'm ")
-        .replace(" i ", " I ");
+    // Replace only whole words (preserving leading/trailing punctuation) so substrings inside
+    // words like "him" or "vacant" are never corrupted into "hI'm" or "vacan't".
+    let words: Vec<String> = trimmed
+        .split(' ')
+        .map(|tok| {
+            let lead_end = tok.find(|c: char| c.is_alphanumeric()).unwrap_or(tok.len());
+            let tail_start = tok.rfind(|c: char| c.is_alphanumeric()).map_or(lead_end, |i| i + tok[i..].chars().next().map_or(0, char::len_utf8));
+            if lead_end >= tail_start {
+                return tok.to_string();
+            }
+            let (lead, core, tail) = (&tok[..lead_end], &tok[lead_end..tail_start], &tok[tail_start..]);
+            let fixed = match core {
+                "lets" | "Lets" => "Let's",
+                "tommorow" => "tomorrow",
+                "Tommorow" => "Tomorrow",
+                "teh" => "the",
+                "Teh" => "The",
+                "dont" => "don't",
+                "Dont" => "Don't",
+                "cant" => "can't",
+                "Cant" => "Can't",
+                "im" | "Im" => "I'm",
+                "i" => "I",
+                _ => core,
+            };
+            format!("{lead}{fixed}{tail}")
+        })
+        .collect();
+    let mut out = words.join(" ");
     if let Some(first) = out.chars().next()
         && first.is_ascii_lowercase()
     {
@@ -181,36 +201,36 @@ fn fix_sample(raw: &str) -> (String, bool, usize) {
     (out, false, changed)
 }
 
-/// Truncates `text` to fit within `max_w` points at `font_size` (Martian Mono), accounting for
-/// wide emoji/CJK glyphs so long user text or URLs never escape the mini panel or practice well.
+/// Truncates `text` on grapheme boundaries to fit within `max_w` points at `font_size` (Martian Mono),
+/// accounting for wide emoji/CJK glyphs so long user text or URLs never escape the mini panel or practice well.
 fn fit_single_line(text: &str, max_w: f32, font_size: f32) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
     let adv = mono_w("M", font_size, 0.0).max(font_size * 0.6);
-    let char_w = |c: char| -> f32 {
-        let u = c as u32;
-        if c == '\u{200D}' || c == '\u{FE0F}' || (0x0300..=0x036F).contains(&u) || (0x1F3FB..=0x1F3FF).contains(&u) {
-            0.0
-        } else if c.is_ascii() {
+    let grapheme_w = |g: &str| -> f32 {
+        let Some(first) = g.chars().next() else { return 0.0 };
+        let u = first as u32;
+        if g.len() == 1 && first.is_ascii() {
             adv
-        } else if u >= 0x1F000 || ('\u{2E80}'..='\u{9FFF}').contains(&c) {
+        } else if u >= 0x1F000 || ('\u{2E80}'..='\u{9FFF}').contains(&first) || g.contains('\u{200D}') || g.contains('\u{FE0F}') {
             adv * 1.85
         } else {
             adv * 1.1
         }
     };
-    let total: f32 = text.chars().map(char_w).sum();
+    let total: f32 = text.graphemes(true).map(grapheme_w).sum();
     if total <= max_w {
         return text.to_string();
     }
     let budget = (max_w - adv * 1.3).max(adv * 2.0);
     let mut out = String::new();
     let mut w = 0.0;
-    for ch in text.chars() {
-        let cw = char_w(ch);
-        if w + cw > budget {
+    for g in text.graphemes(true) {
+        let gw = grapheme_w(g);
+        if w + gw > budget {
             break;
         }
-        out.push(ch);
-        w += cw;
+        out.push_str(g);
+        w += gw;
     }
     let trimmed = out.trim_end();
     format!("{trimmed}…")
@@ -397,7 +417,7 @@ fn try_bench(v: &Values, w: f32, scale: f32) -> Div {
     // If Tap twice or Hold is chosen and macOS blocked the event tap, offer setup directly.
     let uses_gesture = v.open_shortcut.needs_tap_listener() || v.quick_fix.is_some_and(Trigger::needs_tap_listener);
     if uses_gesture && !crate::hotkey::tap_listener_ready() {
-        let open_setup = act(|_, cx| crate::live_settings::open_setup(cx));
+        let open_setup = act(|_, cx| crate::live_setup::show(cx));
         let (btn, btn_w) = c::button(&Button::secondary("Open setup").compact(), scale, open_setup);
         let text_w = (w - btn_w - 12.0).max(160.0);
         let perm = row().w(z(w)).gap(z(12.0)).items_center().justify_between()
@@ -460,7 +480,7 @@ fn bench_stage(v: &Values, w: f32, h: f32, narrow: bool, scale: f32) -> Div {
         let note_x = if narrow { 16.0 } else { win_x + 4.0 };
         let note_y = if narrow { 16.0 } else { 22.0 };
         let max_note_w = (w - note_x - 36.0).max(160.0);
-        let note_label = if toast::shaped_brush_w(&v.bench.note_text, note_size) > max_note_w {
+        let note_label = if brush_w(&v.bench.note_text, note_size) > max_note_w {
             "that's not it — try the keys below".to_string()
         } else {
             v.bench.note_text.clone()
@@ -699,7 +719,7 @@ fn bench_window(v: &Values, w: f32, h: f32, bubble_opacity: f32, mark0_p: f32, m
             if standard_edit {
                 return;
             }
-            let Some(code) = crate::app::key_code(&k.key) else { return };
+            let Some(code) = crate::keys::key_code(&k.key) else { return };
             let mods = mods_from_gpui(m);
             let pressed = Trigger::Keys(KeyCombo { key_code: code, modifiers: mods });
             let settings = crate::app::settings();
@@ -787,7 +807,7 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
             if p.is_blocking() {
                 crossed_trigger_row(trig, action, inner_w, ink::RED, scale)
             } else {
-                trigger_visual(trig, action, inner_w, KeyFace::Crema, scale)
+                trigger_visual(trig, action, inner_w, KeyFace::Rest, scale)
             }
         } else {
             let lh = line_box(20.0, BRUSH_LINE);
@@ -803,7 +823,7 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
     } else if is_off {
         off_trigger_row(inner_w, scale)
     } else if let Some(trig) = saved {
-        trigger_visual(trig, action, inner_w, KeyFace::Pink, scale)
+        trigger_visual(trig, action, inner_w, KeyFace::Chosen, scale)
     } else {
         off_trigger_row(inner_w, scale)
     };
@@ -975,7 +995,7 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
     let l = live::get().unwrap_or_else(Live::still);
     let scrap_id = format!("scrap-{action}");
     let spoken = match saved {
-        Some(t) => format!("{tape_title}, {}. Click to change.", crate::tones::spoken_trigger(t)),
+        Some(t) => format!("{tape_title}, {}. Click to change.", crate::keys::spoken_trigger(t)),
         None => format!("{tape_title}, off. Click to set."),
     };
     let focus_handle = v.fields.as_ref().map(|f| f.keys[(action - 1) as usize].clone());
@@ -1086,9 +1106,9 @@ fn held_mods_row(mods: u32, max_w: f32, scale: f32) -> Div {
     with_zoom(zoom() * k, || {
         let mut r = row().gap(z(5.0)).items_center().h(z(38.0));
         for (i, (sym, word)) in caps.iter().enumerate() {
-            r = r.child(labeled_keycap_face(word, *sym, 70 + i as i64 * 7, KeyFace::Pink, scale));
+            r = r.child(labeled_keycap_face(word, *sym, 70 + i as i64 * 7, KeyFace::Chosen, scale));
         }
-        r.child(labeled_keycap_face("…", None, 97, KeyFace::Paper, scale))
+        r.child(labeled_keycap_face("…", None, 97, KeyFace::Bare, scale))
     })
 }
 
@@ -1096,18 +1116,18 @@ fn held_mods_row(mods: u32, max_w: f32, scale: f32) -> Div {
 fn trigger_row_width(trigger: Trigger) -> f32 {
     match trigger {
         Trigger::Keys(combo) => {
-            let caps = crate::tones::caps(combo);
+            let caps = crate::keys::labelled_caps(combo);
             caps.iter().map(|(s, w)| labeled_w(w, *s)).sum::<f32>() + 5.0 * caps.len().saturating_sub(1) as f32
         }
         Trigger::TapTwice(key) => {
-            let (sym, _) = crate::tones::single_key_cap(key);
+            let (sym, _) = crate::keys::labelled_single_key_cap(key);
             let label = crate::keys::single_key_side_word(key);
-            labeled_w(&label, sym) + 8.0 + toast::shaped_brush_w("×2", 19.0)
+            labeled_w(&label, sym) + 8.0 + brush_w("×2", 19.0)
         }
         Trigger::Hold(key) => {
-            let (sym, _) = crate::tones::single_key_cap(key);
+            let (sym, _) = crate::keys::labelled_single_key_cap(key);
             let label = crate::keys::single_key_side_word(key);
-            labeled_w(&label, sym) + 8.0 + 18.0 + 5.0 + toast::shaped_brush_w("hold", 18.0)
+            labeled_w(&label, sym) + 8.0 + 18.0 + 5.0 + brush_w("hold", 18.0)
         }
     }
 }
@@ -1118,7 +1138,7 @@ fn crossed_trigger_row(trigger: Trigger, action: i64, max_w: f32, rgb: crate::ri
     let raw_w = trigger_row_width(trigger);
     let k = if raw_w > max_w - 16.0 { ((max_w - 16.0) / raw_w).clamp(0.72, 1.0) } else { 1.0 };
     let drawn_w = raw_w * k;
-    let keys_el = with_zoom(zoom() * k, || trigger_visual_raw(trigger, action, KeyFace::Paper, scale));
+    let keys_el = with_zoom(zoom() * k, || trigger_visual_raw(trigger, action, KeyFace::Bare, scale));
     let x_w = drawn_w + 14.0;
     let x_h = 44.0;
     let stroke_w = (3.3 / x_w.hypot(x_h)).clamp(0.015, 0.042);
@@ -1133,12 +1153,12 @@ fn crossed_trigger_row(trigger: Trigger, action: i64, max_w: f32, rgb: crate::ri
 fn off_trigger_row(max_w: f32, scale: f32) -> Div {
     let trig = crate::keys::quick_fix_default_trigger();
     let off_h = line_box(20.0, BRUSH_LINE);
-    let off_w = toast::shaped_brush_w("off", 20.0);
+    let off_w = brush_w("off", 20.0);
     let avail = (max_w - off_w - 16.0).max(140.0);
     let raw_w = trigger_row_width(trig);
     let k = (avail / raw_w).min(0.86);
     let drawn_w = raw_w * k;
-    let caps_el = with_zoom(zoom() * k, || trigger_visual_raw(trig, ACTION_QUICK_FIX, KeyFace::Paper, scale));
+    let caps_el = with_zoom(zoom() * k, || trigger_visual_raw(trig, ACTION_QUICK_FIX, KeyFace::Bare, scale));
     let x_w = drawn_w + 14.0;
     let x_h = 44.0;
     let stroke_w = (2.9 / x_w.hypot(x_h)).clamp(0.012, 0.025);
@@ -1165,21 +1185,21 @@ fn trigger_visual(trigger: Trigger, action: i64, max_w: f32, face: KeyFace, scal
 fn trigger_visual_raw(trigger: Trigger, action: i64, face: KeyFace, scale: f32) -> Div {
     match trigger {
         Trigger::Keys(combo) => {
-            let caps = crate::tones::caps(combo);
+            let caps = crate::keys::labelled_caps(combo);
             caps.iter().enumerate().fold(row().gap(z(5.0)).items_center().h(z(38.0)), |r, (i, (sym, word))| {
                 r.child(labeled_keycap_face(word, *sym, 11 + i as i64 * 13 + action * 5, face, scale))
             })
         }
         Trigger::TapTwice(key) => {
-            let (sym, _) = crate::tones::single_key_cap(key);
+            let (sym, _) = crate::keys::labelled_single_key_cap(key);
             let label = crate::keys::single_key_side_word(key);
             let x2_h = line_box(19.0, BRUSH_LINE);
             row().gap(z(8.0)).items_center().h(z(38.0))
                 .child(labeled_keycap_face(&label, sym, 21 + action * 5, face, scale))
-                .child(t("×2", toast::brush_line(19.0, x2_h), if matches!(face, KeyFace::Pink) { ink::PINK_TEXT } else { hue::I11 }))
+                .child(t("×2", toast::brush_line(19.0, x2_h), if matches!(face, KeyFace::Chosen) { ink::PINK_TEXT } else { hue::I11 }))
         }
         Trigger::Hold(key) => {
-            let (sym, _) = crate::tones::single_key_cap(key);
+            let (sym, _) = crate::keys::labelled_single_key_cap(key);
             let label = crate::keys::single_key_side_word(key);
             let hold_h = line_box(18.0, BRUSH_LINE);
             row().gap(z(8.0)).items_center().h(z(38.0))
@@ -1333,7 +1353,7 @@ fn heard_key(action: i64, e: &gpui::KeyDownEvent, window: &mut gpui::Window) {
         window.refresh();
         return;
     }
-    let Some(code) = crate::app::key_code(&k.key) else { return };
+    let Some(code) = crate::keys::key_code(&k.key) else { return };
     let combo = KeyCombo { key_code: code, modifiers: mods_from_gpui(m) };
     commit_trigger(action, Trigger::Keys(combo));
     window.refresh();
@@ -1399,43 +1419,4 @@ pub fn save_trigger(action: i64, trigger: Option<Trigger>) -> bool {
     });
     crate::hotkey::refresh();
     true
-}
-
-// MARK: - Labelled keycaps (shared with Setup and Controls)
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeyFace {
-    Pink,
-    Crema,
-    Paper,
-}
-
-fn lone_letter(key: &str, symbol: Option<&str>) -> bool {
-    symbol.is_none() && key.chars().count() <= 2
-}
-
-pub fn labeled_w(key: &str, symbol: Option<&str>) -> f32 {
-    if lone_letter(key, symbol) { 30.0 } else { (14.0 + key.chars().count() as f32 * 6.6).max(40.0) }
-}
-
-/// `Keycap(size: .labeled)`, 32 pt: the symbol small at the top left and the word along the
-/// bottom; a lone letter sits large in the middle (`keycap::keycap`). Pink when it's set.
-pub fn labeled_keycap(key: &str, sym: Option<&str>, seed: i64, printed: bool, scale: f32) -> Div {
-    labeled_keycap_face(key, sym, seed, if printed { KeyFace::Pink } else { KeyFace::Crema }, scale)
-}
-
-/// A bare labeled key (nothing printed): waiting, crossed out or off (the components sheet).
-pub fn bare_keycap(key: &str, sym: Option<&str>, seed: i64, scale: f32) -> Div {
-    labeled_keycap_face(key, sym, seed, KeyFace::Paper, scale)
-}
-
-fn labeled_keycap_face(key: &str, sym: Option<&str>, seed: i64, face: KeyFace, scale: f32) -> Div {
-    use crate::keycap::{Face, Label};
-    let face = match face {
-        KeyFace::Pink => Face::Chosen,
-        KeyFace::Crema => Face::Rest,
-        KeyFace::Paper => Face::Bare,
-    };
-    let label = if lone_letter(key, sym) { Label::Centre(key) } else { Label::Key(sym, key) };
-    crate::keycap::keycap(label, labeled_w(key, sym), 32.0, face, 0.0, seed, scale)
 }

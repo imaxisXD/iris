@@ -1,0 +1,27 @@
+# llama.cpp as Iris pins it: the one source of truth for scripts/llama/build-stripped.sh,
+# gpui/windows/fetch-llama.ps1, gpui/windows/build-llama.ps1 and Sources/CIrisLlama.
+# key=value, one per line, read as data (never sourced); lines starting with # are comments.
+# Changing the pin: change every value here in one commit, copy the new commit's headers into
+# Sources/CIrisLlama/llama-include, and re-measure (docs: the Phase 3 blueprint).
+
+LLAMA_TAG=b12110
+LLAMA_COMMIT=cd959bae99ff4bed22bef2604f45241c09bbb8c8
+
+# Upstream's prebuilt Windows CPU build (clang, /MD, LLVM OpenMP, all 14 x64 CPU variants).
+WIN_CPU_X64_ZIP=llama-b12110-bin-win-cpu-x64.zip
+WIN_CPU_X64_SHA256=98901e327c252875accaf2d1bf364e10e868843b0b63468baad1aa945cdc5da2
+
+# The only DLLs Iris ships from it (18), space-separated.
+WIN_RUNTIME_ALLOWLIST=llama.dll ggml.dll ggml-base.dll libomp.dll ggml-cpu-x64.dll ggml-cpu-sse42.dll ggml-cpu-sandybridge.dll ggml-cpu-ivybridge.dll ggml-cpu-piledriver.dll ggml-cpu-haswell.dll ggml-cpu-skylakex.dll ggml-cpu-cannonlake.dll ggml-cpu-cascadelake.dll ggml-cpu-icelake.dll ggml-cpu-cooperlake.dll ggml-cpu-zen4.dll ggml-cpu-alderlake.dll ggml-cpu-sapphirerapids.dll
+
+# SHA-256 of every file in Sources/CIrisLlama/llama-include, exactly as in LLAMA_COMMIT
+# (include/llama.h, ggml/include/*.h, LICENSE). Key: HEADER_SHA256_ + the file name with every
+# character other than A-Z a-z 0-9 turned into _ (llama.h -> HEADER_SHA256_llama_h).
+HEADER_SHA256_llama_h=f07ffbabd3fbe9ef21d97b4d4ce8328d9c2a123ccbf5266f04a3146d70ce4f91
+HEADER_SHA256_ggml_h=1aef7a5f465b1c19de305dd6f9a0c303f88e485133a94b9a0ee1cce6345c9101
+HEADER_SHA256_ggml_alloc_h=d114067f9099c4a0e2bbc0625c676d4894d9cf0ea27168ee072c7de0e71bb51d
+HEADER_SHA256_ggml_backend_h=34464da4b46314c710cd634626578c6f2a6811431d41eddaf5e8aa77082fea2a
+HEADER_SHA256_ggml_cpu_h=316279e004cdeb8e6ef78599acb602bf79a8abdf897fed9fd1914808c1518c6e
+HEADER_SHA256_ggml_opt_h=3586de1bc8a934b5c72339e2b6937b0641e8f149b512231e666f67de0736eea2
+HEADER_SHA256_gguf_h=e56714aab702e5ce62ee587a409643c08f7e93e8fbb77f48ef7cc85075f96fa4
+HEADER_SHA256_LICENSE=94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d

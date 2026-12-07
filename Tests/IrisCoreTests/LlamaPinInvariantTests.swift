@@ -1,0 +1,98 @@
+import Foundation
+import Testing
+@testable import IrisCore
+
+/// scripts/llama/PIN is the one source of truth for the llama.cpp Iris builds against: the Mac's
+/// stripped build, Windows' DLLs and the headers the shim compiles with. These hold it to what is
+/// actually in the repository, so a header copied from another commit, or a DLL list that drifts,
+/// fails here rather than as a crash on someone's PC.
+@Suite struct LlamaPinInvariantTests {
+    static let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    static let headers = root.appendingPathComponent("Sources/CIrisLlama/llama-include")
+
+    /// PIN's key=value lines (comments and blank lines skipped), read as data.
+    static func pin() throws -> [String: String] {
+        let text = try String(contentsOf: root.appendingPathComponent("scripts/llama/PIN"), encoding: .utf8)
+        var values: [String: String] = [:]
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            guard let eq = line.firstIndex(of: "=") else {
+                Issue.record("PIN line without '=': \(line)")
+                continue
+            }
+            let key = String(line[..<eq])
+            #expect(values[key] == nil, "PIN sets \(key) twice")
+            values[key] = String(line[line.index(after: eq)...])
+        }
+        return values
+    }
+
+    /// PIN's key for a header file: every character other than A-Z a-z 0-9 becomes `_`.
+    static func headerKey(_ fileName: String) -> String {
+        "HEADER_SHA256_" + String(fileName.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "_" })
+    }
+
+    @Test func pinnedTagAndCommit() throws {
+        let pin = try Self.pin()
+        #expect(pin["LLAMA_TAG"] == "b12110")
+        let commit = try #require(pin["LLAMA_COMMIT"])
+        #expect(commit.count == 40)
+        #expect(commit.allSatisfy { $0.isHexDigit && !$0.isUppercase })
+        // The shim's header names the same pin in its first line.
+        let header = try String(
+            contentsOf: Self.root.appendingPathComponent("Sources/CIrisLlama/include/iris_llama.h"), encoding: .utf8)
+        #expect(header.contains("b12110"))
+        #expect(header.contains(String(commit.prefix(12))))
+    }
+
+    @Test func everyHeaderMatchesItsPinnedHash() throws {
+        let pin = try Self.pin()
+        let files = try FileManager.default.contentsOfDirectory(atPath: Self.headers.path).filter { !$0.hasPrefix(".") }
+        #expect(!files.isEmpty)
+        for file in files.sorted() {
+            let key = Self.headerKey(file)
+            guard let pinned = pin[key] else {
+                Issue.record("\(file) in llama-include has no \(key) in PIN")
+                continue
+            }
+            let bytes = try Data(contentsOf: Self.headers.appendingPathComponent(file))
+            #expect(IrisSHA256.hex(IrisSHA256.hash(bytes)) == pinned.lowercased(), "\(file) differs from the pinned commit's")
+        }
+        // And no pinned hash names a file that isn't there.
+        let expectedKeys = Set(files.map(Self.headerKey))
+        for key in pin.keys where key.hasPrefix("HEADER_SHA256_") {
+            #expect(expectedKeys.contains(key), "PIN has \(key) but llama-include has no such file")
+        }
+    }
+
+    @Test func theHeadersAreLlamaAndGgmlsPublicOnes() throws {
+        let files = Set(try FileManager.default.contentsOfDirectory(atPath: Self.headers.path).filter { !$0.hasPrefix(".") })
+        #expect(files == ["llama.h", "ggml.h", "ggml-alloc.h", "ggml-backend.h", "ggml-cpu.h", "ggml-opt.h", "gguf.h", "LICENSE"])
+    }
+
+    @Test func windowsRuntimeAllowlistIsExactlyTheEighteenDLLs() throws {
+        let pin = try Self.pin()
+        let list = try #require(pin["WIN_RUNTIME_ALLOWLIST"]).split(separator: " ").map(String.init)
+        #expect(list.count == 18)
+        #expect(Set(list).count == list.count, "a DLL is listed twice")
+        let core: Set = ["llama.dll", "ggml.dll", "ggml-base.dll", "libomp.dll"]
+        let variants: Set = [
+            "x64", "sse42", "sandybridge", "ivybridge", "piledriver", "haswell", "skylakex", "cannonlake",
+            "cascadelake", "icelake", "cooperlake", "zen4", "alderlake", "sapphirerapids",
+        ]
+        #expect(Set(list) == core.union(variants.map { "ggml-cpu-\($0).dll" }))
+        // Never a tool or server binary.
+        #expect(!list.contains { $0.hasSuffix(".exe") })
+    }
+
+    @Test func windowsZipIsPinnedByTagAndHash() throws {
+        let pin = try Self.pin()
+        let tag = try #require(pin["LLAMA_TAG"])
+        #expect(pin["WIN_CPU_X64_ZIP"] == "llama-\(tag)-bin-win-cpu-x64.zip")
+        let sha = try #require(pin["WIN_CPU_X64_SHA256"])
+        #expect(sha.count == 64)
+        #expect(sha.allSatisfy { $0.isHexDigit && !$0.isUppercase })
+    }
+}

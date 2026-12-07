@@ -39,9 +39,14 @@ pub fn shortcut_taken() -> bool {
     TAKEN.with(|x| x.get())
 }
 
+/// Borrows the settings without cloning (preferred on render and hot paths).
+pub fn with_settings<R>(f: impl FnOnce(&Settings) -> R) -> R {
+    SETTINGS.with(|s| f(&s.borrow()))
+}
+
 /// The settings as they stand.
 pub fn settings() -> Settings {
-    SETTINGS.with(|s| s.borrow().clone())
+    with_settings(Settings::clone)
 }
 
 /// Changes the settings and saves them.
@@ -59,41 +64,7 @@ pub fn change(f: impl FnOnce(&mut Settings)) {
 /// Tells the slip which keys the shortcuts are, as the settings have them: on every load and
 /// change, so the slip, setup and Settings never show different keys.
 pub fn tell_keys() {
-    let s = settings();
-    crate::slip::set_triggers(s.open_shortcut, s.quick_fix_shortcut);
-}
-
-/// A shortcut's keys as caps, the way this system prints them (`keys::trigger_caps`).
-pub fn shortcut_caps(t: store::Trigger) -> Vec<String> {
-    crate::keys::trigger_caps(t)
-}
-
-/// The Carbon key code of a key as GPUI names it (`a`, `5`, `space`, `f3`…), for a recorded
-/// shortcut; none for keys a shortcut can't use (arrows, punctuation).
-pub fn key_code(key: &str) -> Option<u32> {
-    let named = [
-        ("space", 49), ("enter", 36), ("tab", 48), ("escape", 53), ("backspace", 51),
-        ("f1", 122), ("f2", 120), ("f3", 99), ("f4", 118), ("f5", 96), ("f6", 97),
-        ("f7", 98), ("f8", 100), ("f9", 101), ("f10", 109), ("f11", 103), ("f12", 111),
-    ];
-    if let Some((_, c)) = named.iter().find(|(n, _)| *n == key) {
-        return Some(*c);
-    }
-    let upper = key.to_uppercase();
-    (0..128).find(|c| key.chars().count() == 1 && key_name(*c) == upper)
-}
-
-/// A Carbon key code's letter or name.
-pub fn key_name(code: u32) -> String {
-    const LETTERS: [(u32, &str); 36] = [(0, "A"), (11, "B"), (8, "C"), (2, "D"), (14, "E"), (3, "F"), (5, "G"), (4, "H"), (34, "I"), (38, "J"),
-        (40, "K"), (37, "L"), (46, "M"), (45, "N"), (31, "O"), (35, "P"), (12, "Q"), (15, "R"), (1, "S"), (17, "T"), (32, "U"), (9, "V"),
-        (13, "W"), (7, "X"), (16, "Y"), (6, "Z"), (29, "0"), (18, "1"), (19, "2"), (20, "3"), (21, "4"), (23, "5"), (22, "6"), (26, "7"), (28, "8"), (25, "9")];
-    let named = [
-        (49, "Space"), (36, "↩"), (48, "⇥"), (53, "esc"), (51, "⌫"),
-        (122, "F1"), (120, "F2"), (99, "F3"), (118, "F4"), (96, "F5"), (97, "F6"),
-        (98, "F7"), (100, "F8"), (101, "F9"), (109, "F10"), (103, "F11"), (111, "F12"),
-    ];
-    LETTERS.iter().chain(named.iter()).find(|(c, _)| *c == code).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("key {code}"))
+    with_settings(|s| crate::slip::set_triggers(s.open_shortcut, s.quick_fix_shortcut));
 }
 
 /// Starts Iris.
@@ -133,6 +104,42 @@ pub fn run() {
             change(|_| {});
         }
         crate::start(cx);
+        // Once the brain has said which models are on disk: recompute cached update posture now
+        // that setup completeness is known, then open setup if incomplete or load the model.
+        let finish_boot = |cx: &mut App| {
+            crate::update_watch::on_brain_ready(cx);
+            if !crate::live_setup::progress(cx).is_complete() {
+                crate::live_setup::show(cx);
+            } else if with_settings(|s| s.load_at_launch) {
+                crate::brain::load(false);
+            }
+        };
+        let watch_brain_boot = move |cx: &mut App| {
+            if let Some(brain) = crate::brain::get(cx) {
+                let ready_now = {
+                    let b = brain.read(cx);
+                    !b.models.is_empty() || !b.alive
+                };
+                if ready_now {
+                    finish_boot(cx);
+                } else {
+                    let booted = std::rc::Rc::new(std::cell::Cell::new(false));
+                    cx.observe(&brain, move |b, cx| {
+                        if booted.get() {
+                            return;
+                        }
+                        let br = b.read(cx);
+                        if !br.models.is_empty() || !br.alive {
+                            booted.set(true);
+                            finish_boot(cx);
+                        }
+                    })
+                    .detach();
+                }
+            } else {
+                finish_boot(cx);
+            }
+        };
         let update_report = crate::update_watch::init(cx);
         if update_report.crash_loop {
             // Two consecutive early crashes before 15 s boot confirmation: hold brain/model
@@ -143,6 +150,7 @@ pub fn run() {
                 let _ = cx.update(|cx| {
                     if !crate::update_watch::verdict(cx).is_unsafe() {
                         crate::brain::start(cx);
+                        watch_brain_boot(cx);
                     } else {
                         crate::open_settings(crate::settings::Page::Updates, cx);
                     }
@@ -151,40 +159,7 @@ pub fn run() {
             .detach();
         } else {
             crate::brain::start(cx);
-        }
-        // Once the brain has said which models are on disk: setup at its step if it isn't
-        // complete, else the model loads in the background so the first check is fast (never a
-        // download: the model is on disk, or setup would be open). Event-driven via observe.
-        let finish_boot = |cx: &mut App| {
-            if !crate::live_setup::progress(cx).is_complete() {
-                crate::live_setup::show(cx);
-            } else if crate::app::settings().load_at_launch {
-                crate::brain::load(false);
-            }
-        };
-        if let Some(brain) = crate::brain::get(cx) {
-            let ready_now = {
-                let b = brain.read(cx);
-                !b.models.is_empty() || !b.alive
-            };
-            if ready_now {
-                finish_boot(cx);
-            } else {
-                let booted = std::rc::Rc::new(std::cell::Cell::new(false));
-                cx.observe(&brain, move |b, cx| {
-                    if booted.get() {
-                        return;
-                    }
-                    let br = b.read(cx);
-                    if !br.models.is_empty() || !br.alive {
-                        booted.set(true);
-                        finish_boot(cx);
-                    }
-                })
-                .detach();
-            }
-        } else {
-            finish_boot(cx);
+            watch_brain_boot(cx);
         }
         cx.on_app_quit(|_| async { crate::brain::stop() }).detach();
         if std::env::var("IRIS_OPEN_SETTINGS").is_ok() {
@@ -199,7 +174,7 @@ pub fn run() {
         // Another app holds the shortcut: said under the menu bar flower, where Iris lives, a
         // moment after launch once the flower has its place (and kept in the slip after).
         if shortcut_taken() {
-            let keys = crate::keys::trigger_inline(settings().open_shortcut);
+            let keys = with_settings(|s| crate::keys::trigger_inline(s.open_shortcut));
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let _ = cx.update(|cx| crate::live_hint::show(vec![], Some("shortcut taken".into()),
@@ -212,13 +187,14 @@ pub fn run() {
         if let Some(brain) = crate::brain::get(cx) {
             let downloaded = std::rc::Rc::new(std::cell::Cell::new(false));
             cx.observe(&brain, move |b, cx| {
-                match b.read(cx).engine {
-                    crate::brain::Engine::Downloading(_) => downloaded.set(true),
+                match &b.read(cx).engine {
+                    crate::brain::Engine::Downloading { .. } => downloaded.set(true),
                     crate::brain::Engine::Ready(_) if downloaded.get() && !crate::live_setup::is_open()
                         && !crate::live_setup::progress(cx).is_complete() => {
                         downloaded.set(false);
                         crate::live_hint::show(vec![], Some("model's in".into()), Some(crate::words::w("Open the menu bar flower to finish setup.").into()), cx);
                     }
+                    crate::brain::Engine::Idle | crate::brain::Engine::Failed { .. } => downloaded.set(false),
                     _ => {}
                 }
             })
@@ -248,6 +224,7 @@ pub fn run() {
 /// `--live-settings`: Settings on its own, working as in the app. The settings saved on this Mac
 /// (`IRIS_HOME`), the brain started so a change reaches it (the model is never loaded at start
 /// here), and the control socket when `IRIS_CONTROL` is set.
+#[cfg(feature = "tooling")]
 pub fn serve_settings(cx: &mut App) {
     SETTINGS.with(|s| *s.borrow_mut() = Settings::load());
     tell_keys();
@@ -285,9 +262,11 @@ fn listen(cx: &mut App) {
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     let (tx, rx): (Sender<Command>, Receiver<Command>) = channel();
+    let wake = std::sync::Arc::new(crate::brain::WakeSignal::new());
+    let wake_accept = wake.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let tx = tx.clone();
+            let (tx, wake) = (tx.clone(), wake_accept.clone());
             std::thread::spawn(move || {
                 let Ok(mut out) = stream.try_clone() else { return };
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
@@ -295,6 +274,7 @@ fn listen(cx: &mut App) {
                     if tx.send((line, atx)).is_err() {
                         return;
                     }
+                    wake.notify();
                     let answer = arx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| "timeout".into());
                     if writeln!(out, "{answer}").is_err() {
                         return;
@@ -306,7 +286,7 @@ fn listen(cx: &mut App) {
     eprintln!("control: listening at {}", path.display());
     cx.spawn(async move |cx| {
         loop {
-            cx.background_executor().timer(Duration::from_millis(30)).await;
+            wake.wait().await;
             while let Ok((line, answer)) = rx.try_recv() {
                 let reply = cx.update(|cx| command(&line, cx));
                 let _ = answer.send(reply);
@@ -344,6 +324,7 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
             if crate::interact::poke(what, &id, on, cx) { "ok".into() } else { format!("no control {id:?} (yet: it shows once drawn)") }
         }
         // The component workbench (every control, every state), on the test display.
+        #[cfg(feature = "tooling")]
         Some("components") => {
             let (x, y) = crate::test_display().map(|(x, y)| (x + 900.0, y + 30.0)).unwrap_or((200.0, 120.0));
             crate::components::open(gpui::point(gpui::px(x as f32), gpui::px(y as f32)), cx);
@@ -431,14 +412,16 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
                 p.gate, p.ambient, p.slip_command, p.slip_header_line, crate::update_gate::is_open()
             )
         }
-        Some("state") => serde_json::to_string(&settings()).unwrap_or_default(),
+        Some("state") => with_settings(|s| serde_json::to_string(s).unwrap_or_default()),
         // What the brain last said: the model's state, the models, the panel's tones.
         Some("brain") => match crate::brain::get(cx) {
             Some(b) => {
                 let b = b.read(cx);
+                let list = with_settings(crate::tones::ToneList::from_settings);
+                let shown = list.shown();
                 format!("engine {:?} chosen {:?} models {:?} tones {:?} starting {}", b.engine, b.chosen,
                         b.models.iter().map(|m| (m.id.as_str(), m.downloaded)).collect::<Vec<_>>(),
-                        b.tones.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), b.starting)
+                        shown.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), list.starting_for(None))
             }
             None => "no brain".into(),
         },
@@ -447,24 +430,5 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
             "ok".into()
         }
         _ => format!("unknown: {line}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{key_code, key_name};
-
-    #[test]
-    fn key_codes_round_trip() {
-        for k in ["a", "g", "k", "z", "0", "9"] {
-            let code = key_code(k).unwrap();
-            assert_eq!(key_name(code), k.to_uppercase());
-        }
-        assert_eq!(key_code("k"), Some(40));
-        assert_eq!(key_code("space"), Some(49));
-        assert_eq!(key_code("f3"), Some(99));
-        // Keys a shortcut can't use.
-        assert_eq!(key_code("left"), None);
-        assert_eq!(key_code("["), None);
     }
 }

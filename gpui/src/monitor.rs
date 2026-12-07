@@ -18,7 +18,7 @@ pub enum Watch {
 }
 
 /// Starts watching; `on` runs (on the main thread) for each event. Returns a number for `stop`.
-pub fn watch(what: Watch, on: impl Fn() + 'static) -> u64 {
+fn watch(what: Watch, on: impl Fn() + 'static) -> u64 {
     let id = NEXT.with(|n| {
         n.set(n.get() + 1);
         n.get()
@@ -38,6 +38,37 @@ pub fn watch(what: Watch, on: impl Fn() + 'static) -> u64 {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (what, on);
+    id
+}
+
+/// Watches for the first matching event and runs `on_hit` once on GPUI's main loop, stopping the
+/// monitor immediately on arrival. Returns a monitor ID so callers can cancel early via `stop`.
+pub fn watch_once(what: Watch, cx: &gpui::App, on_hit: impl FnOnce(&mut gpui::App) + 'static) -> u64 {
+    let id_cell = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+    let on_hit = std::rc::Rc::new(RefCell::new(Some(on_hit)));
+    let acx = cx.to_async();
+    let (id_cb, fired_cb) = (id_cell.clone(), fired.clone());
+    let id = watch(what, move || {
+        if fired_cb.replace(true) {
+            return;
+        }
+        stop(id_cb.get());
+        let acx_exec = acx.clone();
+        let acx_move = acx.clone();
+        let on_hit = on_hit.clone();
+        acx_exec
+            .foreground_executor()
+            .spawn(async move {
+                let _ = acx_move.update(|cx| {
+                    if let Some(f) = on_hit.borrow_mut().take() {
+                        f(cx);
+                    }
+                });
+            })
+            .detach();
+    });
+    id_cell.set(id);
     id
 }
 

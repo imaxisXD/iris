@@ -50,23 +50,8 @@ pub enum SingleKey {
     Fn,
 }
 
-#[allow(dead_code)]
 impl SingleKey {
-    /// macOS hardware keycode (`kCGKeyboardEventKeycode` / `NSEvent.keyCode`).
-    pub const fn mac_keycode(self) -> u16 {
-        match self {
-            SingleKey::LeftOption => 0x3A,
-            SingleKey::RightOption => 0x3D,
-            SingleKey::LeftControl => 0x3B,
-            SingleKey::RightControl => 0x3E,
-            SingleKey::LeftShift => 0x38,
-            SingleKey::RightShift => 0x3C,
-            SingleKey::LeftCommand => 0x37,
-            SingleKey::RightCommand => 0x36,
-            SingleKey::Fn => 0x3F,
-        }
-    }
-
+    #[cfg(target_os = "macos")]
     pub const fn from_mac_keycode(code: u16) -> Option<SingleKey> {
         match code {
             0x3A => Some(SingleKey::LeftOption),
@@ -82,21 +67,7 @@ impl SingleKey {
         }
     }
 
-    /// Windows virtual-key code (`KBDLLHOOKSTRUCT.vkCode`).
-    pub const fn win_vk(self) -> Option<u32> {
-        match self {
-            SingleKey::LeftControl => Some(0xA2),  // VK_LCONTROL
-            SingleKey::RightControl => Some(0xA3), // VK_RCONTROL
-            SingleKey::LeftShift => Some(0xA0),    // VK_LSHIFT
-            SingleKey::RightShift => Some(0xA1),   // VK_RSHIFT
-            SingleKey::LeftOption => Some(0xA4),   // VK_LMENU
-            SingleKey::RightOption => Some(0xA5),  // VK_RMENU
-            SingleKey::LeftCommand => Some(0x5B),  // VK_LWIN
-            SingleKey::RightCommand => Some(0x5C), // VK_RWIN
-            SingleKey::Fn => None,
-        }
-    }
-
+    #[cfg(windows)]
     pub const fn from_win_vk(vk: u32) -> Option<SingleKey> {
         match vk {
             0xA2 => Some(SingleKey::LeftControl),
@@ -111,18 +82,8 @@ impl SingleKey {
         }
     }
 
-    /// Carbon modifier bit corresponding to this key (0 for Fn).
-    pub const fn carbon_bit(self) -> u32 {
-        match self {
-            SingleKey::LeftOption | SingleKey::RightOption => carbon::OPTION,
-            SingleKey::LeftControl | SingleKey::RightControl => carbon::CONTROL,
-            SingleKey::LeftShift | SingleKey::RightShift => carbon::SHIFT,
-            SingleKey::LeftCommand | SingleKey::RightCommand => carbon::CMD,
-            SingleKey::Fn => 0,
-        }
-    }
-
     /// macOS `CGEventFlags` / `NSEventModifierFlags` mask bit for this key's modifier family.
+    #[cfg(target_os = "macos")]
     pub const fn mac_flag_mask(self) -> u64 {
         match self {
             SingleKey::LeftShift | SingleKey::RightShift => 1 << 17,     // kCGEventFlagMaskShift
@@ -135,6 +96,7 @@ impl SingleKey {
 
     /// macOS device-dependent `NX_DEVICEL*KEYMASK` / `NX_DEVICER*KEYMASK` bit so we can tell
     /// whether this exact physical side went down or up even if the opposite side is held.
+    #[cfg(target_os = "macos")]
     pub const fn mac_device_mask(self) -> u64 {
         match self {
             SingleKey::LeftControl => 0x0001,
@@ -170,8 +132,8 @@ pub enum Trigger {
     Hold(SingleKey),
 }
 
-#[allow(dead_code)]
 impl Trigger {
+    #[cfg(test)]
     pub const fn as_keys(self) -> Option<KeyCombo> {
         match self {
             Trigger::Keys(k) => Some(k),
@@ -388,6 +350,7 @@ impl Settings {
     /// (`Ctrl+Win+G` / `Ctrl+Win+Shift+G`, or `Ctrl+Win+I` / `Ctrl+Win+Shift+I` for dev builds)
     /// to `Ctrl+Alt+G` / `Ctrl+Alt+Shift+G`. Custom shortcuts stay untouched, and once marked
     /// migrated, an explicit choice of `Ctrl+Win+G` later is preserved.
+    #[cfg(any(windows, test))]
     pub fn migrate_windows_shortcuts(&mut self, installed: bool) -> bool {
         if self.migrated_win_ctrl_alt {
             return false;
@@ -469,17 +432,6 @@ impl Settings {
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(tmp, path)
     }
-}
-
-/// The Swift app's count of the flower's arrivals and the day of the last one, for an Iris
-/// that moved over before it counted them itself (its settings came along without them).
-pub fn swift_bud_arrivals() -> (Option<u32>, Option<f64>) {
-    if !is_installed_iris() || std::env::var("IRIS_HOME").is_ok() {
-        return (None, None);
-    }
-    swift_preferences("local.iris.app")
-        .and_then(swift_shapes)
-        .map_or((None, None), |s| (s.bud_arrivals, s.bud_last_day))
 }
 
 /// The settings the Swift app kept in its preferences (`AppSettings`, domain `local.iris.app`),
@@ -606,15 +558,19 @@ impl SamePath for PathBuf {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn read_bundle_id() -> String {
-    std::env::current_exe().ok()
-        .and_then(|exe| {
-            let plist = exe.parent()?.parent()?.join("Info.plist");
-            let out = std::process::Command::new("/usr/libexec/PlistBuddy").args(["-c", "Print :CFBundleIdentifier"]).arg(&plist).output().ok()?;
-            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        })
-        .unwrap_or_else(|| "local.iris.gpui".into())
+    objc2::rc::autoreleasepool(|_| {
+        objc2_foundation::NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|id| id.to_string())
+    })
+    .unwrap_or_else(|| "local.iris.gpui".into())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn read_bundle_id() -> String {
+    "local.iris.gpui".into()
 }
 
 /// Where Iris keeps its files on this Mac (`IRIS_HOME` overrides it, for tests).

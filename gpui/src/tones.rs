@@ -1,12 +1,11 @@
-//! The tones and the shortcuts' keys as Settings shows them: `ToneList`'s rules (IrisCore's
-//! ToneList.swift) over the parts the settings store, and `KeyCombo`'s keycaps and the rules a
-//! recorded shortcut is checked against (`ShortcutProblem`, Hotkey.swift).
+//! Tone configuration (`ToneList`): built-in tones, custom tones, ordering, visibility,
+//! default tone, and per-app starting tones.
 
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brain::Mode;
-use crate::store::{KeyCombo, Settings, SingleKey, Trigger, carbon};
+use crate::store::Settings;
 
 /// `Mode.builtInTones` (Prompts.swift), in their order.
 pub fn built_in() -> Vec<Mode> {
@@ -120,6 +119,7 @@ impl ToneList {
     }
 
     /// The number key that picks this tone in the panel, if the panel shows it.
+    #[cfg(test)]
     pub fn key(&self, id: &str) -> Option<usize> {
         self.shown().iter().position(|m| m.id == id).map(|i| i + 1)
     }
@@ -167,264 +167,13 @@ impl ToneList {
     }
 }
 
-/// Changes the tones, saves them, and tells the brain (the panel's tones come from it).
+/// Changes the tones and saves them.
 pub fn change(f: impl FnOnce(&mut ToneList)) {
     crate::app::change(|s| {
         let mut list = ToneList::from_settings(s);
         f(&mut list);
         list.store(s);
     });
-    crate::brain::tones(None);
-}
-
-// MARK: - Keys
-
-/// One key as the keyboard prints it: its symbol, if it has one, and its word.
-pub type Cap = crate::pages::notes::Cap;
-
-/// A word that lives for the whole run (keys named once, kept).
-fn keep(s: String) -> &'static str {
-    thread_local! { static WORDS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) }; }
-    WORDS.with(|w| {
-        if let Some(found) = w.borrow().iter().find(|x| **x == s) {
-            return *found;
-        }
-        let leaked: &'static str = Box::leak(s.into_boxed_str());
-        w.borrow_mut().push(leaked);
-        leaked
-    })
-}
-
-/// `KeyCombo.keycaps`: the modifiers with their words, then the key, as this system writes them
-/// (`keys::caps`: ⌃ ⌥ ⇧ ⌘ on the Mac, Ctrl Alt Shift Win on Windows).
-pub fn caps(k: KeyCombo) -> Vec<Cap> {
-    crate::keys::caps(k).into_iter().map(cap_from_label).collect()
-}
-
-pub fn cap_from_label(cap: String) -> Cap {
-    match cap.as_str() {
-        "⌃" => (Some("⌃"), "control"),
-        "⌥" => (Some("⌥"), "option"),
-        "⇧" => (Some("⇧"), "shift"),
-        "⌘" => (Some("⌘"), "command"),
-        "↩" => (Some("↩"), "return"),
-        "⇥" => (Some("⇥"), "tab"),
-        "⌫" => (Some("⌫"), "delete"),
-        _ => (None, keep(cap)),
-    }
-}
-
-/// Keycaps for any `Trigger` (used by Try Bench, NoteDemo, and Setup).
-pub fn trigger_caps(t: Trigger) -> Vec<Cap> {
-    match t {
-        Trigger::Keys(k) => caps(k),
-        Trigger::TapTwice(k) => {
-            let c = cap_from_label(crate::keys::single_key_cap(k).to_string());
-            vec![c, c]
-        }
-        Trigger::Hold(k) => vec![cap_from_label(crate::keys::single_key_cap(k).to_string())],
-    }
-}
-
-/// One cap for a physical modifier key.
-pub fn single_key_cap(k: SingleKey) -> Cap {
-    cap_from_label(crate::keys::single_key_cap(k).to_string())
-}
-
-/// `KeyCombo.spoken`.
-pub fn spoken(k: KeyCombo) -> String {
-    crate::keys::caps(k).iter().map(|c| crate::keys::spoken_cap(c)).collect::<Vec<_>>().join(" + ")
-}
-
-/// A trigger read aloud (accessibility).
-pub fn spoken_trigger(t: Trigger) -> String {
-    match t {
-        Trigger::Keys(k) => spoken(k),
-        Trigger::TapTwice(k) => {
-            let cap = crate::keys::spoken_cap(crate::keys::single_key_cap(k));
-            match k.side() {
-                Some(side) => format!("tap {side} {cap} twice"),
-                None => format!("tap {cap} twice"),
-            }
-        }
-        Trigger::Hold(k) => {
-            let cap = crate::keys::spoken_cap(crate::keys::single_key_cap(k));
-            match k.side() {
-                Some(side) => format!("hold {side} {cap}"),
-                None => format!("hold {cap}"),
-            }
-        }
-    }
-}
-
-/// `ShortcutProblem`: what's wrong with a shortcut, if anything.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Problem {
-    NeedsModifier,
-    ReservedBySystem(&'static str),
-    CommonConflict(&'static str),
-    UsedByOtherIrisShortcut,
-    TakenByAnotherApp,
-    ShiftTwiceQuickFix,
-    NearClash,
-}
-
-impl Problem {
-    /// Short lowercase lead in Iris's brush voice (never repeats `detail`).
-    pub fn lead(&self) -> String {
-        match self {
-            Problem::NeedsModifier => {
-                if crate::keys::is_mac() {
-                    "add control, option or command".into()
-                } else {
-                    "add ctrl, alt or win".into()
-                }
-            }
-            Problem::ReservedBySystem(_) | Problem::ShiftTwiceQuickFix => "can't use that one".into(),
-            Problem::CommonConflict(_) | Problem::NearClash => "heads up".into(),
-            Problem::UsedByOtherIrisShortcut => "already your other shortcut".into(),
-            Problem::TakenByAnotherApp => "another app uses that".into(),
-        }
-    }
-
-    /// Plain detail line paired with `lead` (no repeated wording).
-    pub fn detail(&self) -> String {
-        match self {
-            Problem::NeedsModifier => "So it doesn't fire while you type.".into(),
-            Problem::ReservedBySystem(w) => format!("{} uses this for {w}. Pick another.", if crate::keys::is_mac() { "macOS" } else { "Windows" }),
-            Problem::CommonConflict(w) => format!("Usually taken by {w}."),
-            Problem::UsedByOtherIrisShortcut => "Pick different keys so they don't clash.".into(),
-            Problem::TakenByAnotherApp => "Pick another shortcut so it reaches Iris.".into(),
-            Problem::ShiftTwiceQuickFix => "Shift twice fires while you type.".into(),
-            Problem::NearClash => "Same key as your other shortcut.".into(),
-        }
-    }
-
-    pub fn message(&self) -> String {
-        match self {
-            Problem::NeedsModifier => format!("Add {} so it doesn't fire while you type.", crate::keys::needed_modifiers()),
-            Problem::ReservedBySystem(w) => format!("{} uses this for {w}. Pick another.", if crate::keys::is_mac() { "macOS" } else { "Windows" }),
-            Problem::CommonConflict(w) => format!("Usually taken by {w}."),
-            Problem::UsedByOtherIrisShortcut => "Your other Iris shortcut already uses this.".into(),
-            Problem::TakenByAnotherApp => "Another app already uses this shortcut.".into(),
-            Problem::ShiftTwiceQuickFix => "Shift twice fires while you type.".into(),
-            Problem::NearClash => "Same key as your other shortcut.".into(),
-        }
-    }
-    /// Warnings can still be saved; errors can't.
-    pub fn is_blocking(&self) -> bool {
-        !matches!(self, Problem::CommonConflict(_) | Problem::NearClash)
-    }
-
-    pub fn check_trigger(trigger: Trigger, other: Option<Trigger>, is_quick_fix: bool) -> Option<Problem> {
-        Self::check_trigger_for(crate::keys::os(), trigger, other, is_quick_fix)
-    }
-
-    pub fn check_trigger_for(os: crate::keys::Os, trigger: Trigger, other: Option<Trigger>, is_quick_fix: bool) -> Option<Problem> {
-        if other == Some(trigger) {
-            return Some(Problem::UsedByOtherIrisShortcut);
-        }
-        match trigger {
-            Trigger::Keys(combo) => {
-                if os == crate::keys::Os::Mac {
-                    Self::check_mac(combo)
-                } else {
-                    if combo.modifiers & (carbon::CONTROL | carbon::OPTION | carbon::CMD) == 0 {
-                        return Some(Problem::NeedsModifier);
-                    }
-                    Self::check_windows(combo)
-                }
-            }
-            Trigger::TapTwice(key) | Trigger::Hold(key) => {
-                let is_tap = matches!(trigger, Trigger::TapTwice(_));
-                if is_quick_fix && is_tap && matches!(key, SingleKey::LeftShift | SingleKey::RightShift) {
-                    return Some(Problem::ShiftTwiceQuickFix);
-                }
-                match os {
-                    crate::keys::Os::Mac => {
-                        if key == SingleKey::Fn {
-                            return Some(if is_tap {
-                                Problem::ReservedBySystem("dictation and emoji")
-                            } else {
-                                Problem::CommonConflict("dictation")
-                            });
-                        }
-                        if is_tap && matches!(key, SingleKey::LeftCommand | SingleKey::RightCommand) {
-                            return Some(Problem::CommonConflict("Type to Siri and Dictation"));
-                        }
-                    }
-                    crate::keys::Os::Windows => match key {
-                        SingleKey::LeftOption | SingleKey::RightOption => return Some(Problem::ReservedBySystem("app menus")),
-                        SingleKey::LeftCommand | SingleKey::RightCommand => return Some(Problem::ReservedBySystem("the Start menu")),
-                        SingleKey::Fn => return Some(Problem::ReservedBySystem("keyboard controls")),
-                        _ => {}
-                    },
-                }
-                if let Some(other_t) = other
-                    && let Some(ok) = other_t.single_key()
-                    && ok == key
-                {
-                    return Some(Problem::NearClash);
-                }
-                None
-            }
-        }
-    }
-
-    pub fn check(combo: KeyCombo, other: Option<KeyCombo>) -> Option<Problem> {
-        Self::check_trigger(Trigger::Keys(combo), other.map(Trigger::Keys), false)
-    }
-
-    fn check_mac(combo: KeyCombo) -> Option<Problem> {
-        use carbon::{CMD, CONTROL, OPTION};
-        if combo.modifiers & (CONTROL | OPTION | CMD) == 0 {
-            return Some(Problem::NeedsModifier);
-        }
-        // Carbon key codes: Space 49, Tab 48, Q 12, W 13, C 8, V 9, X 7, Z 6, A 0, S 1, H 4, M 46, K 40, B 11, I 34.
-        let reserved: [(u32, u32, &str); 14] = [
-            (49, CMD, "Spotlight"), (49, CONTROL, "switching input languages"), (49, CONTROL | OPTION, "switching input languages"),
-            (48, CMD, "switching apps"), (12, CMD, "Quit"), (13, CMD, "Close window"), (8, CMD, "Copy"), (9, CMD, "Paste"), (7, CMD, "Cut"),
-            (6, CMD, "Undo"), (0, CMD, "Select All"), (1, CMD, "Save"), (4, CMD, "Hide"), (46, CMD, "Minimize"),
-        ];
-        if let Some(r) = reserved.iter().find(|r| r.0 == combo.key_code && r.1 == combo.modifiers) {
-            return Some(Problem::ReservedBySystem(r.2));
-        }
-        let common: [(u32, u32, &str); 5] = [
-            (49, OPTION, "ChatGPT and Raycast"), (49, CMD | OPTION, "Finder search"), (40, CMD, "Slack's quick switcher"),
-            (11, CMD, "Bold in Slack and most editors"), (34, CMD, "Italic in Slack and most editors"),
-        ];
-        if let Some(c) = common.iter().find(|c| c.0 == combo.key_code && c.1 == combo.modifiers) {
-            return Some(Problem::CommonConflict(c.2));
-        }
-        None
-    }
-
-    /// Windows' own keys, by the same Carbon codes (the ⌘ bit is the Windows key there). Win+G,
-    /// Win+V, Ctrl+Win+V and Win+Alt+G were measured taken with RegisterHotKey on Windows 11.
-    fn check_windows(combo: KeyCombo) -> Option<Problem> {
-        use carbon::{CMD as WIN, CONTROL as CTRL, OPTION as ALT, SHIFT};
-        // Carbon key codes: L 37, D 2, E 14, R 15, V 9, G 5, I 34, S 1, A 0, Tab 48, Space 49, esc 53, F4 118,
-        // C 8, X 7, Z 6.
-        let reserved: [(u32, u32, &str); 21] = [
-            (37, WIN, "locking the PC"), (2, WIN, "showing the desktop"), (14, WIN, "File Explorer"), (15, WIN, "Run"),
-            (9, WIN, "clipboard history"), (9, CTRL | WIN, "choosing where sound plays"), (5, WIN, "the Game Bar"),
-            (5, WIN | ALT, "the Game Bar's recording"), (34, WIN, "Settings"), (1, WIN, "Search"), (1, WIN | SHIFT, "screenshots"),
-            (0, WIN, "quick settings"), (48, WIN, "Task view"), (48, ALT, "switching apps"), (49, WIN, "switching input languages"),
-            (53, CTRL | SHIFT, "Task Manager"), (118, ALT, "closing windows"),
-            (8, CTRL, "Copy"), (9, CTRL, "Paste"), (7, CTRL, "Cut"), (6, CTRL, "Undo"),
-        ];
-        if let Some(r) = reserved.iter().find(|r| r.0 == combo.key_code && r.1 == combo.modifiers) {
-            return Some(Problem::ReservedBySystem(r.2));
-        }
-        let common: [(u32, u32, &str); 5] = [
-            (49, ALT, "PowerToys Run and the window menu"), (49, CTRL, "switching input languages"),
-            (0, CTRL, "Select All"), (1, CTRL, "Save"), (11, CTRL, "Bold in most editors"),
-        ];
-        if let Some(c) = common.iter().find(|c| c.0 == combo.key_code && c.1 == combo.modifiers) {
-            return Some(Problem::CommonConflict(c.2));
-        }
-        None
-    }
 }
 
 #[cfg(test)]
@@ -479,33 +228,5 @@ mod tests {
         l.set_hidden("funny", true);
         assert_eq!(l.starting_for(Some("com.apple.mail")), "fix");
         assert_eq!(l.starting_for(None), "fix");
-    }
-
-    #[test]
-    fn shortcut_problems() {
-        let cmd_c = KeyCombo { key_code: 8, modifiers: carbon::CMD };
-        assert_eq!(Problem::check(cmd_c, None), Some(Problem::ReservedBySystem("Copy")));
-        assert_eq!(Problem::check(KeyCombo { key_code: 5, modifiers: 0 }, None), Some(Problem::NeedsModifier));
-        assert!(!Problem::check(KeyCombo { key_code: 40, modifiers: carbon::CMD }, None).unwrap().is_blocking());
-        assert_eq!(Problem::check(KeyCombo::OPEN, None), None);
-        assert_eq!(Problem::check_windows(crate::keys::open_default_for(crate::keys::Os::Windows)), None);
-        assert_eq!(Problem::check_windows(crate::keys::quick_fix_default_for(crate::keys::Os::Windows)), None);
-        // TapTwice & Hold validation rules (Mac & Windows).
-        use crate::keys::Os;
-        assert_eq!(Problem::check_trigger_for(Os::Mac, Trigger::TapTwice(SingleKey::RightOption), None, false), None);
-        assert_eq!(Problem::check_trigger_for(Os::Mac, crate::keys::quick_fix_default_trigger(), Some(Trigger::Keys(KeyCombo::OPEN)), true), None);
-        assert_eq!(Problem::check_trigger_for(Os::Windows, crate::keys::quick_fix_default_trigger(), Some(Trigger::Keys(crate::keys::open_default_for(Os::Windows))), true), None);
-        assert_eq!(Problem::check_trigger_for(Os::Mac, Trigger::TapTwice(SingleKey::Fn), None, false), Some(Problem::ReservedBySystem("dictation and emoji")));
-        assert!(Problem::check_trigger_for(Os::Mac, Trigger::TapTwice(SingleKey::Fn), None, false).unwrap().is_blocking());
-        assert!(!Problem::check_trigger_for(Os::Mac, Trigger::TapTwice(SingleKey::LeftCommand), None, false).unwrap().is_blocking());
-        assert_eq!(Problem::check_trigger_for(Os::Mac, Trigger::TapTwice(SingleKey::LeftShift), None, true), Some(Problem::ShiftTwiceQuickFix));
-        assert_eq!(Problem::check_trigger_for(Os::Mac, Trigger::TapTwice(SingleKey::LeftShift), None, false), None);
-        let near = Problem::check_trigger_for(Os::Mac, Trigger::Hold(SingleKey::RightOption), Some(Trigger::TapTwice(SingleKey::RightOption)), false);
-        assert_eq!(near, Some(Problem::NearClash));
-        assert!(!near.unwrap().is_blocking());
-        assert_eq!(Problem::check_trigger_for(Os::Mac, Trigger::Hold(SingleKey::LeftOption), Some(Trigger::TapTwice(SingleKey::RightOption)), false), None);
-        assert_eq!(Problem::check_trigger_for(Os::Windows, Trigger::TapTwice(SingleKey::LeftOption), None, false), Some(Problem::ReservedBySystem("app menus")));
-        assert_eq!(Problem::check_trigger_for(Os::Windows, Trigger::Hold(SingleKey::LeftCommand), None, false), Some(Problem::ReservedBySystem("the Start menu")));
-        assert_eq!(Problem::check_trigger_for(Os::Windows, Trigger::TapTwice(SingleKey::RightControl), None, false), None);
     }
 }

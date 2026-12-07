@@ -21,8 +21,8 @@ public struct LlamaBudget: Equatable, Sendable {
     public var totalContext: Int { slots * contextPerSlot }
 
     public init(slots: Int, contextPerSlot: Int = 6144, cacheRamMB: Int, noRepack: Bool, q8KV: Bool = false) {
-        self.slots = max(1, slots)
-        self.contextPerSlot = max(2048, contextPerSlot)
+        self.slots = min(max(1, slots), 64)
+        self.contextPerSlot = min(max(2048, contextPerSlot), 1_048_576)
         self.cacheRamMB = max(0, cacheRamMB)
         self.noRepack = noRepack
         self.q8KV = q8KV

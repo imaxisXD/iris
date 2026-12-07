@@ -1,0 +1,13 @@
+(set-logic QF_LRA)
+(declare-const waited Real)
+(declare-const bloomed Bool)
+(declare-const full Bool)
+(define-fun budMoment () Real (ite full 0.6 0.1))
+(define-fun afterBloom () Real (ite full 0.26 0.06))
+(define-fun rmax ((a Real) (b Real)) Real (ite (>= a b) a b))
+(define-fun clampedWaited () Real (rmax 0.0 waited))
+(define-fun delay () Real (+ (rmax 0.0 (- budMoment clampedWaited)) (ite bloomed afterBloom 0.0)))
+
+(assert (not (and (>= delay 0.0)
+                  (<= delay (+ budMoment (ite bloomed afterBloom 0.0))))))
+(check-sat)

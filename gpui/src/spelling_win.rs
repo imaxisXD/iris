@@ -121,6 +121,7 @@ fn finish_foreign(words: &[String], hinglish: f64, dict: &Dictionaries) -> bool 
 /// `LanguageCheck.looksNonEnglish` for Windows, without the Mac's language recognizer: a
 /// non-Latin script, or (romanized Hindi) enough Hinglish words and words no English dictionary
 /// knows. The thresholds are tuned against the Mac's own answers.
+#[cfg(feature = "tooling")]
 pub fn looks_foreign(text: &str, dict: &Dictionaries) -> bool {
     match precheck_foreign(text) {
         Ok(result) => result,

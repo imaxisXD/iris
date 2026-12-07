@@ -220,18 +220,6 @@ import Testing
                 self.init(strings.map { $0.map(TextStreamEvent.text) })
             }
 
-            func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
-                let events = stream(turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey, logitBiases: [], sectionTokenId: nil)
-                return AsyncThrowingStream { c in
-                    Task {
-                        for try await ev in events {
-                            if case .text(let s) = ev { c.yield(s) }
-                        }
-                        c.finish()
-                    }
-                }
-            }
-
             func stream(
                 _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
                 logitBiases: [(Int, Float)], sectionTokenId: Int?
@@ -249,7 +237,7 @@ import Testing
 
         // 1) Clean draft emits ✓ -> stops early, restores literal §/✅/✔, bans § + aliases on 1-chunk, applies capitalizingI!
         let g1 = MockGen(strings: [["✓", "extra_should_not_matter"]])
-        let r1 = Rewriter(generator: g1, promptStyle: .trained, fixProtocol: .hybridEdit(cfg))
+        let r1 = Rewriter(generator: g1, fixProtocol: .hybridEdit(cfg))
         let res1 = try await r1.check("Shipped ✅ — see §12, i checked it.", mode: .fix)
         #expect(res1.text == "Shipped ✅ — see §12, I checked it.")
         #expect(g1.calls.count == 1)
@@ -268,7 +256,7 @@ import Testing
             ["§99 bad index\n"], // malformed Attempt 1
             ["First sentence fixed. Second sentence looks fine."], // Attempt 2 unmarked plain Fix
         ])
-        let r2 = Rewriter(generator: g2, promptStyle: .trained, fixProtocol: .hybridEdit(cfg))
+        let r2 = Rewriter(generator: g2, fixProtocol: .hybridEdit(cfg))
         let res2 = try await r2.check("First sentance fixed. Second sentence looks fine.", mode: .fix)
         #expect(res2.text == "First sentence fixed. Second sentence looks fine.")
         #expect(g2.calls.count == 2)
@@ -283,7 +271,7 @@ import Testing
 
         // 3) Retry ("Try again") hard-bans ✓ (-100) so it never repeats "Nothing to fix".
         let g3 = MockGen(strings: [["§1 First sentence fixed.\n"]])
-        let r3 = Rewriter(generator: g3, promptStyle: .trained, fixProtocol: .hybridEdit(cfg))
+        let r3 = Rewriter(generator: g3, fixProtocol: .hybridEdit(cfg))
         var res3: RewriteResult?
         for try await ev in r3.run("First sentance fixed. Second sentence looks fine.", mode: .fix, retry: true) {
             if case .finished(let r) = ev { res3 = r }
@@ -296,7 +284,7 @@ import Testing
         //    instead of overwriting the user's draft with literal `"✓"`.
         for leak in ["<think>looks ok</think>✓", "<message>\n✓\n</message>", "\"✓\""] {
             let g = MockGen(strings: [[leak]])
-            let r = Rewriter(generator: g, promptStyle: .trained, fixProtocol: .hybridEdit(cfg))
+            let r = Rewriter(generator: g, fixProtocol: .hybridEdit(cfg))
             let out = try await r.check("Looks good!", mode: .fix)
             #expect(out.text == "Looks good!", "Leak \(leak) must resolve to clean draft")
             #expect(g.calls.count == 1)
@@ -306,14 +294,14 @@ import Testing
         //    are rejected on Attempt 1 and fall back cleanly to Attempt 2!
         for badLeak in ["§", "Looks good! ✓"] {
             let g = MockGen(strings: [[badLeak], ["Looks great!"]])
-            let r = Rewriter(generator: g, promptStyle: .trained, fixProtocol: .hybridEdit(cfg))
+            let r = Rewriter(generator: g, fixProtocol: .hybridEdit(cfg))
             let out = try await r.check("Looks gr8!", mode: .fix)
             #expect(out.text == "Looks great!")
             #expect(g.calls.count == 2)
         }
         let draft24 = (1...24).map { "Line \($0) is here." }.joined(separator: "\n")
         let g24 = MockGen(strings: [["§3 Line 3 fixed."], [draft24]])
-        let r24 = Rewriter(generator: g24, promptStyle: .trained, fixProtocol: .hybridEdit(cfg))
+        let r24 = Rewriter(generator: g24, fixProtocol: .hybridEdit(cfg))
         let out24 = try await r24.check(draft24, mode: .fix)
         #expect(out24.text == draft24)
         #expect(g24.calls.count == 2)
@@ -327,7 +315,7 @@ import Testing
             .text("§3 Third sent"),
             .truncated,
         ]])
-        let rTrunc = Rewriter(generator: gTrunc, promptStyle: .trained, fixProtocol: .hybridEdit(cfg))
+        let rTrunc = Rewriter(generator: gTrunc, fixProtocol: .hybridEdit(cfg))
         let outTrunc = try await rTrunc.check("First sentance fixed. Second sentence ok. Third sentence ok.", mode: .fix)
         #expect(outTrunc.text == "First sentence fixed. Second sentence ok. Third sentence ok.")
     }
@@ -371,10 +359,13 @@ import Testing
                 }
                 self.chunks = out
             }
-            func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
+            func stream(
+                _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
+                logitBiases: [(Int, Float)], sectionTokenId: Int?
+            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
                 let chunks = self.chunks
                 return AsyncThrowingStream { c in
-                    for s in chunks { c.yield(s) }
+                    for s in chunks { c.yield(.text(s)) }
                     c.finish()
                 }
             }
@@ -405,7 +396,7 @@ import Testing
 
             // 2) Full Rewriter pipeline parity (Protector -> Parser -> answer -> capitalizingI -> isOffTask -> restore -> FixGuard).
             let gen = SingleReplayGen(vec.raw)
-            let rewriter = Rewriter(generator: gen, promptStyle: .trained, fixProtocol: .hybridEdit(cfg))
+            let rewriter = Rewriter(generator: gen, fixProtocol: .hybridEdit(cfg))
             let result = try await rewriter.check(vec.src, mode: .fix)
             let expectedAfterGuards = FixGuard.evaluate(
                 original: vec.src,

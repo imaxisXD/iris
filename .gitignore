@@ -21,3 +21,6 @@ dist/
 
 # The private words public-copy.sh searches for (the words themselves are private)
 .public-deny
+
+# llama.cpp built or fetched from scripts/llama/PIN (scripts/llama/build-stripped.sh)
+Vendor/llama.cpp/

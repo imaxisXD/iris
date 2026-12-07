@@ -1,0 +1,277 @@
+/* iris_llama.h: Iris's C ABI over llama.cpp (pinned b12110 = cd959bae99ff, scripts/llama/PIN).
+ * Pure C99. No llama.cpp or ggml type appears here: every handle is opaque, and Swift imports
+ * only this header (module CIrisLlama). Upstream API churn is absorbed in iris_llama.cpp.
+ *
+ * BUILD MODES
+ *   IRIS_HAVE_LLAMA undefined (stub): iris_abi_version, iris_last_error, iris_set_log,
+ *     iris_sha256 and the iris_cancel_* tokens work; every backend, model and session function
+ *     returns IRIS_E_UNAVAILABLE (or the documented empty value) and touches nothing.
+ *   IRIS_HAVE_LLAMA: the real engine.
+ *     + IRIS_GGML_DL: ggml was built with GGML_BACKEND_DL (Windows: upstream's DLLs); the CPU
+ *       backend is one of the ggml-cpu-<variant> libraries in `dir`, chosen by iris_backend_init.
+ *     + IRIS_GGML_DELAYLOAD (Windows only): the exe links llama.dll, ggml.dll and ggml-base.dll
+ *       with /DELAYLOAD and delayimp.lib; iris_backend_init preflights the imports.
+ *
+ * THREADING
+ *   ANY THREAD, ANY TIME: iris_abi_version, iris_last_error (per-thread), iris_set_log,
+ *     iris_sha256, iris_cancel_new/fire/fired, and iris_session_request_shutdown (while the
+ *     session is alive). iris_cancel_free only once no call can still read the token.
+ *   ONE THREAD AT A TIME: iris_backend_init (internally serialised).
+ *   WORKER-CONFINED: every iris_model_* / iris_token* / iris_session_* function except
+ *     iris_session_request_shutdown. Call them from the one thread that created the model and its
+ *     sessions; nothing here is safe to call concurrently on the same handle.
+ *   No function throws, longjmps or calls back into the caller except the log hook. llama.cpp's
+ *   own GGML_ASSERT/GGML_ABORT still abort the process: the shim validates arguments first so
+ *   that misuse returns IRIS_E_INVALID instead.
+ *
+ * OWNERSHIP
+ *   Every object the shim allocates is freed only by the shim (iris_*_free). Every buffer
+ *   crossing the boundary is caller-owned with an explicit capacity; nothing here retains a
+ *   caller pointer past the call, except the cancel token an in-flight call is polling and the
+ *   log hook's `user`. Order of teardown: sessions, then their model.
+ *
+ * PRIVACY
+ *   iris_last_error and the log hook never carry prompt, draft or answer text, or file paths.
+ *   llama.cpp's own messages at IRIS_LOG_WARN and above don't either; keep min_level >= WARN in
+ *   release builds.
+ */
+#ifndef IRIS_LLAMA_H
+#define IRIS_LLAMA_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define IRIS_LLAMA_ABI 1u
+
+typedef int32_t iris_status;
+#define IRIS_OK              0
+#define IRIS_CANCELLED       1  /* the token fired or the session is shutting down; session DIRTY */
+#define IRIS_E_INVALID      -1  /* misuse: bad arguments, dirty session, verify with temperature > 0 */
+#define IRIS_E_UNAVAILABLE  -2  /* built without llama.cpp, backend not initialised, a library or
+                                   CPU variant missing or unloadable */
+#define IRIS_E_LOAD         -3  /* model file unreadable or unsupported */
+#define IRIS_E_NOMEM        -4  /* context / KV / compute allocation failed */
+#define IRIS_E_CONTEXT_FULL -5  /* n_past + n > n_ctx (checked first: nothing touched, still clean),
+                                   or llama found no KV slot (decode == 1: session DIRTY) */
+#define IRIS_E_DECODE       -6  /* llama_decode failed; session DIRTY */
+#define IRIS_E_STATE        -7  /* snapshot refused or rollback refused; session DIRTY (except from
+                                   iris_session_snapshot, which never changes the session) */
+#define IRIS_E_INTERNAL     -8  /* caught exception or broken invariant; session DIRTY */
+
+typedef int32_t iris_token;
+typedef struct iris_cancel  iris_cancel;
+typedef struct iris_model   iris_model;
+typedef struct iris_session iris_session;
+
+/* ---- library ------------------------------------------------------------------------------ */
+
+/* IRIS_LLAMA_ABI of the compiled shim; compare before anything else. */
+uint32_t     iris_abi_version(void);
+/* Bounded, sanitised English sentence for the last error on THIS thread ("" if none). The pointer
+ * stays valid until the next iris_* call on this thread. Never user text. */
+const char * iris_last_error(void);
+/* 1 if this shim was compiled with llama.cpp (IRIS_HAVE_LLAMA), else 0. */
+int32_t      iris_has_llama(void);
+
+/* SHA-256 (FIPS 180-4) of `n` bytes, self-contained (no OpenSSL / CommonCrypto / BCrypt).
+ * Works in both build modes; `data` may be NULL when n == 0. */
+void         iris_sha256(const void * data, size_t n, uint8_t out[32]);
+
+/* ---- logging ------------------------------------------------------------------------------ */
+
+#define IRIS_LOG_DEBUG 0
+#define IRIS_LOG_INFO  1
+#define IRIS_LOG_WARN  2
+#define IRIS_LOG_ERROR 3
+/* `msg` is one fragment of llama.cpp's output (it may lack or end in '\n'), valid only during the
+ * call. Called from any thread, including ggml's compute threads: never block, never call back
+ * into the shim. A message from ggml just before it aborts the process arrives at
+ * IRIS_LOG_ERROR prefixed "ggml abort: ". */
+typedef void (*iris_log_fn)(int32_t level, const char * msg, void * user);
+/* Routes llama.cpp and ggml's logging, and ggml's abort message, to `fn` for messages at
+ * `min_level` and above. NULL `fn` silences everything (the default). Never writes to stdout.
+ * Any thread, any time; the hook is attached to llama.cpp inside iris_backend_init, so calling
+ * this first loads nothing. */
+void         iris_set_log(iris_log_fn fn, void * user, int32_t min_level);
+
+/* ---- backend ------------------------------------------------------------------------------ */
+
+/* Initialises llama.cpp with exactly one CPU backend. Must succeed before any model call.
+ *
+ * IRIS_GGML_DL builds: `dir` is the absolute UTF-8 directory holding the libraries (Windows:
+ *   llama.dll, ggml.dll, ggml-base.dll, libomp.dll and ggml-cpu-<variant>.dll; elsewhere
+ *   libggml-cpu-<variant>.so). Only files in `dir` are loaded, by absolute path: never the current
+ *   directory, PATH, GGML_BACKEND_DIR or GGML_BACKEND_PATH. Windows preloads libomp, ggml-base,
+ *   ggml and llama in dependency order first. Every ggml-cpu-<variant> is scored on this CPU;
+ *   the best (or `force_variant`, e.g. "haswell", which must exist and run here) is registered,
+ *   the others unloaded.
+ * Static builds (the Mac): `dir` is ignored; `force_variant` must be NULL or "".
+ *
+ * First success wins: later calls return IRIS_OK and the same `desc` without reloading (their
+ * arguments are ignored). A failed call loads nothing and may be retried.
+ * `desc` (may be NULL) receives "<variant>: <features>", e.g. "haswell: SSE3 SSSE3 AVX AVX2 F16C
+ * FMA BMI2 ...", or "cpu: NEON ARM_FMA DOTPROD ..." for a static build; truncated to cap-1. */
+iris_status iris_backend_init(const char * dir, const char * force_variant, char * desc, size_t cap);
+
+/* ---- cancel tokens: ANY THREAD ------------------------------------------------------------- */
+
+/* NULL only when out of memory. */
+iris_cancel * iris_cancel_new(void);
+/* Idempotent, lock-free, never blocks. A call polling this token returns IRIS_CANCELLED within
+ * one graph node of compute. */
+void          iris_cancel_fire(iris_cancel * c);
+bool          iris_cancel_fired(const iris_cancel * c);   /* false for NULL */
+/* Only once no in-flight call can still read it. NULL is a no-op. */
+void          iris_cancel_free(iris_cancel * c);
+
+/* ---- model --------------------------------------------------------------------------------- */
+
+typedef struct {
+    const char *  path;          /* UTF-8, absolute */
+    bool          repack;        /* weight repacking (llama's use_extra_bufts) = !LlamaBudget.noRepack */
+    bool          vocab_only;    /* tokenizer, metadata and template only: no weights, no sessions */
+    iris_cancel * cancel;        /* polled by the load progress callback; may be NULL */
+} iris_model_params;
+
+typedef struct {
+    int32_t n_vocab;             /* tokens in the vocabulary */
+    int32_t n_ctx_train;
+    int32_t n_layer;
+    int32_t n_swa;               /* sliding-window size; 0 if none */
+    int32_t default_top_k;       /* GGUF general.sampling.top_k, or 40 when absent (Gemma 4: 64) */
+    bool    recurrent;           /* llama_model_is_recurrent */
+    bool    hybrid;              /* llama_model_is_hybrid (Qwen 3.5: attention + gated delta net) */
+    bool    add_bos;             /* the tokenizer adds BOS when add_special is true */
+    char    arch[32];            /* general.architecture, e.g. "qwen35", "gemma4"; NUL-terminated */
+    uint8_t template_sha256[32]; /* SHA-256 of tokenizer.chat_template's bytes; zeros if none */
+} iris_model_info;
+
+/* mmap, CPU only (no GPU/Metal device is ever used), no compute. IRIS_CANCELLED if `cancel`
+ * fired during the load (nothing is left allocated). On success *out is a new model. */
+iris_status iris_model_load(const iris_model_params * params, iris_model ** out);
+void        iris_model_get_info(const iris_model * m, iris_model_info * out);
+/* After every session on it is freed. NULL is a no-op. */
+void        iris_model_free(iris_model * m);
+
+/* Tokenizes `n_bytes` of UTF-8 (no NUL needed). Returns the token count (<= cap), or -(needed)
+ * when cap is too small (`out` may be NULL with cap 0 to ask), or INT32_MIN on invalid
+ * arguments or overflow (see iris_last_error). add_special: BOS/EOS as the model wants;
+ * parse_special: control-token text becomes control tokens (what llama-server does). */
+int32_t iris_tokenize(const iris_model * m, const char * utf8, int32_t n_bytes, bool add_special,
+                      bool parse_special, iris_token * out, int32_t cap);
+/* The token's raw bytes (special=false: control tokens render as nothing), possibly a partial
+ * UTF-8 sequence. Returns the byte count (<= cap), -(needed) when cap is too small, or
+ * INT32_MIN for an invalid model or token. Not NUL-terminated. */
+int32_t iris_token_bytes(const iris_model * m, iris_token t, char * buf, int32_t cap);
+bool    iris_token_is_eog(const iris_model * m, iris_token t);      /* false when out of range */
+bool    iris_token_is_control(const iris_model * m, iris_token t);  /* false when out of range */
+
+/* ---- session: one llama_context, one sequence ---------------------------------------------- */
+
+#define IRIS_KV_F16  0
+#define IRIS_KV_Q8_0 1   /* quantised V needs flash attention, which AUTO turns on */
+
+typedef struct {
+    uint32_t n_ctx;            /* tokens of context, e.g. 6144 */
+    uint32_t n_ubatch;         /* tokens per decode step (n_batch = n_ubatch), e.g. 256 */
+    uint32_t n_outputs_max;    /* rows with logits per decode: 1 + the largest PLD draft (32);
+                                  1 <= n_outputs_max <= n_ubatch */
+    int32_t  n_threads;        /* generation threads; <= 0: physical cores */
+    int32_t  n_threads_batch;  /* prefill threads; <= 0: same as n_threads */
+    int32_t  kv_type;          /* IRIS_KV_F16 or IRIS_KV_Q8_0 */
+    uint32_t n_rs_seq;         /* recurrent-state rollback snapshots (hybrid models only; others
+                                  clamp to 0). 0 = checkpoint + replay rollback. Needs
+                                  n_ubatch >= n_rs_seq + 2. */
+    bool     keep_logits;      /* test hook: keep every biased logits row of the last
+                                  prefill/step/verify for iris_session_last_logits (costs
+                                  rows x n_vocab floats per decode); false in production */
+} iris_session_params;
+
+/* Threads: IRIS_LLAMA_THREADS in the environment (a positive integer) overrides n_threads and
+ * n_threads_batch, for benchmarks. The session owns a persistent thread pool, freed with it. */
+iris_status iris_session_new(iris_model * m, const iris_session_params * params, iris_session ** out);
+/* NULL is a no-op. Never concurrently with a call on the session. */
+void        iris_session_free(iris_session * s);
+/* Tokens in the sequence (the next decoded token lands at this position); -1 for NULL. */
+int32_t     iris_session_n_past(const iris_session * s);
+/* A dirty session refuses prefill/step/verify/snapshot until iris_session_clear or a successful
+ * iris_session_restore. True for NULL. */
+bool        iris_session_is_dirty(const iris_session * s);
+/* Empties the sequence: n_past 0, clean. Keeps sampling settings. */
+iris_status iris_session_clear(iris_session * s);
+
+/* ANY THREAD while `s` is alive (lock-free, one atomic store): every decode on `s`, in flight or
+ * later, aborts within one graph node and returns IRIS_CANCELLED. Permanent; for unload. */
+void        iris_session_request_shutdown(iris_session * s);
+
+/* How iris_session_verify takes back rejected draft tokens in this session. */
+#define IRIS_ROLLBACK_ATTN        0  /* attention-only memory (Gemma 4, incl. SWA): trim the tail */
+#define IRIS_ROLLBACK_CHECKPOINT  1  /* recurrent/hybrid with n_rs_seq 0 (Qwen 3.5 default):
+                                        partial checkpoint before verify, restore + replay after */
+#define IRIS_ROLLBACK_RS          2  /* recurrent/hybrid with n_rs_seq > 0: llama's per-token
+                                        snapshots; drafts longer than n_rs_seq use the checkpoint */
+#define IRIS_ROLLBACK_UNSUPPORTED 3  /* verify refuses (IRIS_E_INVALID): use step */
+int32_t     iris_session_rollback_kind(const iris_session * s);   /* UNSUPPORTED for NULL */
+
+/* Pages in the weights and measures speed with this session's threads and KV type: clears,
+ * decodes a 64-token synthetic batch (fewer if n_ctx is small), then 4 single steps, then clears.
+ * OK: clean, n_past 0, `out` filled (may be NULL). CANCELLED: dirty, `out` untouched. */
+typedef struct { double prefill_tok_s, decode_tok_s; } iris_rates;
+iris_status iris_session_warmup(iris_session * s, iris_cancel * cancel, iris_rates * out);
+
+/* Sampling for prefill(next) / step from now on. `biases` is copied: entries with a token
+ * outside [0, n_vocab), a non-finite or zero bias are dropped; duplicates are summed (as MLX's
+ * TokenLogitBias). temperature <= 0: greedy, argmax(logits + bias), first maximum on ties.
+ * temperature > 0: llama-server's chain logit_bias -> top_k -> top_p -> min_p -> temp -> dist(seed);
+ * top_k <= 0 disables top_k, top_p >= 1 and min_p <= 0 are no-ops. The default (before any call)
+ * is greedy with no biases. Verify always uses greedy with these biases. */
+typedef struct { iris_token token; float bias; } iris_bias;
+typedef struct {
+    float             temperature;
+    float             top_p;
+    float             min_p;
+    int32_t           top_k;
+    uint32_t          seed;
+    const iris_bias * biases;
+    int32_t           n_biases;
+} iris_sampling;
+iris_status iris_session_set_sampling(iris_session * s, const iris_sampling * p);
+
+/* The whole sequence's memory state (attention KV, SWA, recurrent), as caller-owned bytes.
+ * Only for the same model with the same n_ctx, KV type and n_rs_seq. A clean session only. */
+size_t      iris_session_snapshot_size(iris_session * s);              /* 0 on error */
+iris_status iris_session_snapshot(iris_session * s, uint8_t * dst, size_t cap, size_t * written);
+/* Replaces the sequence with `src` and sets n_past (must equal the snapshot's token count).
+ * OK: clean. IRIS_E_STATE: the bytes were refused or don't hold n_past tokens; session dirty. */
+iris_status iris_session_restore(iris_session * s, const uint8_t * src, size_t n, int32_t n_past);
+
+/* Appends toks[0..n) at n_past, in chunks of n_ubatch; the cancel token is checked between
+ * chunks and after every graph node. If `next` is non-NULL (needs n >= 1) samples the token after
+ * the last one. Clean session, n_past + n <= n_ctx (else IRIS_E_CONTEXT_FULL, nothing touched). */
+iris_status iris_session_prefill(iris_session * s, const iris_token * toks, int32_t n,
+                                 iris_cancel * cancel, iris_token * next);
+/* Decodes y (the last sampled token, not yet in the sequence) and samples the next. */
+iris_status iris_session_step(iris_session * s, iris_token y, iris_cancel * cancel, iris_token * next);
+/* Prompt-lookup verify, GREEDY ONLY (temperature <= 0, else IRIS_E_INVALID). Decodes
+ * [y, d[0] .. d[n-1]] in one batch (1 <= n, 1 + n <= n_outputs_max, n_past + 1 + n <= n_ctx),
+ * applies the biases to every row, takes argmax (first maximum) into targets[0..n] (cap n + 1),
+ * sets *accepted to the longest prefix with targets[i] == d[i], and leaves the sequence at exactly
+ * n_past_before + *accepted + 1 tokens (rollback done inside, by iris_session_rollback_kind).
+ * The caller emits targets[0 .. *accepted]; targets[*accepted] is the new y (not yet decoded). */
+iris_status iris_session_verify(iris_session * s, iris_token y, const iris_token * d, int32_t n,
+                                iris_cancel * cancel, iris_token * targets, int32_t * accepted);
+/* Test hook (needs keep_logits): copies biased logits row `row` of the last decode that produced
+ * logits (prefill with next: row 0; step: row 0; verify: rows 0..n) into dst[0..n_vocab).
+ * cap must be >= n_vocab. */
+iris_status iris_session_last_logits(iris_session * s, int32_t row, float * dst, int32_t cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* IRIS_LLAMA_H */

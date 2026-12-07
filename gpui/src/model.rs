@@ -2,6 +2,8 @@
 //! (`PanelFooter`) and the made-up states the Swift app draws for its design check
 //! (`PanelStates`), ported from IrisCore so both apps draw the same states from the same rules.
 
+use unicode_segmentation::UnicodeSegmentation;
+
 /// A piece of the answer against the draft.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Seg {
@@ -10,53 +12,132 @@ pub enum Seg {
     Added(String),
 }
 
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+fn is_word_cluster(g: &str) -> bool {
+    g.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// `WordDiff.tokenize`: whitespace runs, words (keeping apostrophes: "it's", "don’t"),
-/// `{{n}}` placeholders, and single punctuation marks.
+fn is_space_cluster(g: &str) -> bool {
+    !g.is_empty() && g.chars().all(char::is_whitespace)
+}
+
+/// `WordDiff.tokenize`: whitespace runs, words (keeping apostrophes: "it's", "don’t" and Unicode
+/// combining marks / Devanagari matras), `{{n}}` placeholders, and single extended grapheme clusters.
 pub fn tokenize(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
+    let clusters: Vec<&str> = text.graphemes(true).collect();
     let mut out = Vec::new();
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    while i < clusters.len() {
+        let g = clusters[i];
         let start = i;
-        if c.is_whitespace() {
-            while i < chars.len() && chars[i].is_whitespace() {
+        if is_space_cluster(g) {
+            while i < clusters.len() && is_space_cluster(clusters[i]) {
                 i += 1;
             }
-        } else if is_word(c) {
+        } else if is_word_cluster(g) {
             loop {
-                while i < chars.len() && is_word(chars[i]) {
+                while i < clusters.len() && is_word_cluster(clusters[i]) {
                     i += 1;
                 }
-                if i + 1 < chars.len() && (chars[i] == '\'' || chars[i] == '’') && is_word(chars[i + 1]) {
+                if i + 1 < clusters.len()
+                    && (clusters[i] == "'" || clusters[i] == "’")
+                    && is_word_cluster(clusters[i + 1])
+                {
                     i += 1;
                     continue;
                 }
                 break;
             }
-        } else if c == '{' && placeholder_len(&chars[i..]).is_some() {
-            i += placeholder_len(&chars[i..]).unwrap();
+        } else if g == "{" && placeholder_len(&clusters[i..]).is_some() {
+            i += placeholder_len(&clusters[i..]).unwrap();
         } else {
             i += 1;
         }
-        out.push(chars[start..i].iter().collect());
+        out.push(clusters[start..i].concat());
     }
     out
 }
 
-fn placeholder_len(c: &[char]) -> Option<usize> {
-    if c.len() < 5 || c[0] != '{' || c[1] != '{' {
+fn placeholder_len(c: &[&str]) -> Option<usize> {
+    if c.len() < 5 || c[0] != "{" || c[1] != "{" {
         return None;
     }
     let mut i = 2;
-    while i < c.len() && c[i].is_ascii_digit() {
+    while i < c.len() && c[i].len() == 1 && c[i].as_bytes()[0].is_ascii_digit() {
         i += 1;
     }
-    (i > 2 && i + 1 < c.len() && c[i] == '}' && c[i + 1] == '}').then_some(i + 2)
+    (i > 2 && i + 1 < c.len() && c[i] == "}" && c[i + 1] == "}").then_some(i + 2)
+}
+
+/// Bounded Myers `O(ND)` diff used when the full LCS table exceeds `MAX_DP_CELLS`, so long drafts
+/// with few edits still produce exact minimal word diffs instead of falling back to replace-all.
+fn myers_diff(a: &[String], b: &[String], max_d: usize) -> Option<Vec<Seg>> {
+    let (n, m) = (a.len(), b.len());
+    let limit = max_d.min(n + m);
+    let offset = limit as isize;
+    let width = 2 * limit + 1;
+    let mut v = vec![0usize; width];
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+    let mut found_d: Option<usize> = None;
+
+    'outer: for d in 0..=limit {
+        trace.push(v.clone());
+        let d_i = d as isize;
+        let mut k = -d_i;
+        while k <= d_i {
+            let idx = (k + offset) as usize;
+            let mut x = if k == -d_i || (k != d_i && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1]
+            } else {
+                v[idx - 1] + 1
+            };
+            let mut y = (x as isize - k) as usize;
+            while x < n && y < m && a[x] == b[y] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if x == n && y == m {
+                found_d = Some(d);
+                break 'outer;
+            }
+            k += 2;
+        }
+    }
+
+    let d_final = found_d?;
+    let mut out = Vec::with_capacity(n + m);
+    let (mut x, mut y) = (n, m);
+    for d in (1..=d_final).rev() {
+        let prev = &trace[d];
+        let k = x as isize - y as isize;
+        let d_i = d as isize;
+        let prev_k = if k == -d_i || (k != d_i && prev[(k - 1 + offset) as usize] < prev[(k + 1 + offset) as usize]) {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = prev[(prev_k + offset) as usize];
+        let prev_y = (prev_x as isize - prev_k) as usize;
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            out.push(Seg::Same(a[x].clone()));
+        }
+        if x == prev_x {
+            y -= 1;
+            out.push(Seg::Added(b[y].clone()));
+        } else {
+            x -= 1;
+            out.push(Seg::Removed(a[x].clone()));
+        }
+    }
+    while x > 0 && y > 0 {
+        x -= 1;
+        y -= 1;
+        out.push(Seg::Same(a[x].clone()));
+    }
+    out.reverse();
+    Some(out)
 }
 
 /// `WordDiff.diff`: the longest common run of words, a lone space between two changes folded
@@ -89,8 +170,12 @@ pub fn diff(old: &str, new: &str) -> Vec<Seg> {
     } else if m == 0 {
         raw.extend(a_mid.iter().map(|s| Seg::Removed(s.clone())));
     } else if (n + 1) > MAX_DP_CELLS / (m + 1) {
-        raw.extend(a_mid.iter().map(|s| Seg::Removed(s.clone())));
-        raw.extend(b_mid.iter().map(|s| Seg::Added(s.clone())));
+        if let Some(myers) = myers_diff(a_mid, b_mid, 256) {
+            raw.extend(myers);
+        } else {
+            raw.extend(a_mid.iter().map(|s| Seg::Removed(s.clone())));
+            raw.extend(b_mid.iter().map(|s| Seg::Added(s.clone())));
+        }
     } else {
         let stride = m + 1;
         let mut lcs = vec![0u32; (n + 1) * stride];
@@ -211,8 +296,11 @@ pub struct Failure {
     pub can_retry: bool,
 }
 
+#[cfg(any(test, feature = "tooling"))]
 pub const TIMED_OUT: Failure = Failure { note: std::borrow::Cow::Borrowed("ran out of time. one more go?"), can_retry: true };
+#[cfg(any(test, feature = "tooling"))]
 pub const TOO_LONG: Failure = Failure { note: std::borrow::Cow::Borrowed("that's a lot. select a part and call me again"), can_retry: false };
+#[cfg(any(test, feature = "tooling"))]
 pub const NOT_DOWNLOADED: Failure = Failure { note: std::borrow::Cow::Borrowed("i need my model first. open setup from the menu bar"), can_retry: false };
 
 #[derive(Clone, Debug)]
@@ -346,14 +434,19 @@ impl Panel {
 
 // MARK: - The design check's states (`PanelStates.run`)
 
+#[cfg(any(test, feature = "tooling"))]
 pub const SLACK: (&str, &str) = ("Slack", "com.tinyspeck.slackmacgap");
+#[cfg(any(test, feature = "tooling"))]
 pub const LONG: (&str, &str) = ("T3 Code (Nightly) Preview Edition", "com.t3tools.t3code");
 
+#[cfg(any(test, feature = "tooling"))]
 pub struct State {
+    #[cfg_attr(not(feature = "tooling"), allow(dead_code))]
     pub caption: String,
     pub panel: Panel,
 }
 
+#[cfg(any(test, feature = "tooling"))]
 pub fn states() -> Vec<State> {
     let original = "hey, i have checked the PR and its look fine but one thing need to change before merge @lead";
     let fixed = "hey, I have checked the PR and it looks fine, but one thing needs to change before merge @lead";
@@ -426,6 +519,7 @@ pub fn states() -> Vec<State> {
     ]
 }
 
+#[cfg(any(test, feature = "tooling"))]
 fn failed(note: &'static str, can_retry: bool) -> Phase {
     Phase::Failed(Failure { note: std::borrow::Cow::Borrowed(note), can_retry })
 }

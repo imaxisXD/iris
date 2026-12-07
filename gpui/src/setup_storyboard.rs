@@ -106,7 +106,6 @@ pub const PLATE_SPRING: SpringCfg = SpringCfg { visual_duration: 0.42, bounce: 0
 
 /// Shrinking non-uniform stagger helpers (Emil Kowalski: uniform stagger feels mechanical).
 pub const WAVE_THREE_COLS_MS: [f64; 3] = [0.0, 65.0, 115.0];
-pub const WAVE_THREE_SCRAPS_MS: [f64; 3] = [0.0, 80.0, 145.0];
 pub const WAVE_SWIPES_MS: [f64; 4] = [0.0, 95.0, 175.0, 240.0];
 
 // MARK: - Per-Act TIMING Objects (ms after act trigger)
@@ -117,7 +116,6 @@ pub mod timing {
         pub const HEADLINE_LINE_1: f64 = 110.0; // FIX YOUR GRAMMAR. riso snap
         pub const HEADLINE_LINE_2: f64 = 185.0; // ✻ KEEP YOUR VOICE. riso snap
         pub const SUBTITLE: f64 = 260.0;        // subtitle + running head settle together
-        pub const FLOWER_BLOOM: f64 = 290.0;    // hero bloom unfolds petals (`bloomed`)
         pub const DEMO_SHEET: f64 = 330.0;      // interactive tone demo sheet rises
         pub const CTA: f64 = 415.0;             // Start setup CTA arrives last
     }
@@ -131,8 +129,6 @@ pub mod timing {
         pub const CLICK_END: f64 = 1040.0;      // press squash + pink tap ripple peak
         pub const SWITCH_HOLD_END: f64 = 3250.0;// hold settled ON state clearly
         pub const CURSOR_RETURN: f64 = 3850.0;  // cursor returns cleanly to rest corner
-        pub const GRANT_BLOOM: f64 = 60.0;      // bud starts blooming after macOS grant
-        pub const GRANT_BUTTERFLY: f64 = 340.0; // first butterfly enters after grant
     }
 
     pub mod model {
@@ -203,7 +199,6 @@ pub const SCRAP_SPRING: SpringCfg = SpringCfg { visual_duration: 0.40, bounce: 0
 pub const RING_SPRING: SpringCfg = SpringCfg { visual_duration: 0.30, bounce: 0.30 };
 pub const SWITCH_SPRING: SpringCfg = SpringCfg { visual_duration: 0.28, bounce: 0.26 };
 pub const STAMP_SPRING: SpringCfg = SpringCfg { visual_duration: 0.24, bounce: 0.34 };
-pub const PLACEMENT_SPRING: SpringCfg = SpringCfg { visual_duration: 0.32, bounce: 0.22 };
 pub const YOURS_STAGE_SPRING: SpringCfg = SpringCfg { visual_duration: 0.34, bounce: 0.16 };
 
 pub const CARD_OFFSET_Y: f32 = 16.0;
@@ -216,17 +211,16 @@ pub const MODEL_HOVER_LIFT_Y: f32 = 3.0;
 /// Data-driven metadata for one `MAKE IT ✻ YOURS` framed Settings showcase chapter.
 #[derive(Clone, Copy, Debug)]
 pub struct YoursFeatureMeta {
-    pub folio: &'static str,
     pub rail_title: &'static str,
     pub compact_title: &'static str,
     pub cue: &'static str,
 }
 
 pub const YOURS_FEATURES: [YoursFeatureMeta; 4] = [
-    YoursFeatureMeta { folio: "01", rail_title: "Tones", compact_title: "Tones", cue: "Match any voice" },
-    YoursFeatureMeta { folio: "02", rail_title: "Words", compact_title: "Words", cue: "Names stay untouched" },
-    YoursFeatureMeta { folio: "03", rail_title: "Apps", compact_title: "Apps", cue: "Quiet where you want" },
-    YoursFeatureMeta { folio: "04", rail_title: "Shortcuts", compact_title: "Keys", cue: "Your own keys" },
+    YoursFeatureMeta { rail_title: "Tones", compact_title: "Tones", cue: "Match any voice" },
+    YoursFeatureMeta { rail_title: "Words", compact_title: "Words", cue: "Names stay untouched" },
+    YoursFeatureMeta { rail_title: "Apps", compact_title: "Apps", cue: "Quiet where you want" },
+    YoursFeatureMeta { rail_title: "Shortcuts", compact_title: "Keys", cue: "Your own keys" },
 ];
 
 // MARK: - Sampled Output Types (Pure, Reversible, Scrubbable)
@@ -268,11 +262,6 @@ pub struct WelcomeFrame {
     pub cta: EnterSample,
     /// Seconds since hero flower started rising (`None` before sprout marker).
     pub flower_arrived_age: Option<f64>,
-    /// Seconds since hero flower started blooming (`None` before bloom marker).
-    pub flower_bloomed_age: Option<f64>,
-    /// Reversible timeline markers.
-    #[allow(dead_code)]
-    pub bloom_started: bool,
 }
 
 /// Complete sampled frame for Act 1 (`1-allow` Allow).
@@ -290,9 +279,6 @@ pub struct AllowFrame {
     pub tap_ripple: f32,
     /// Extra downward gaze bias when the demo cursor clicks the Iris toggle.
     pub bud_peek_bias: (f64, f64),
-    /// Real macOS grant choreography ages (`None` until granted).
-    pub grant_bloom_age: Option<f64>,
-    pub grant_butterfly_started: bool,
 }
 
 /// Complete sampled frame for Act 2a (`2-model` Model).
@@ -311,7 +297,7 @@ pub struct ModelFrame {
 pub struct DownloadFrame {
     pub headline: HeadlineSample,
     pub progress_row: EnterSample,
-    pub studio_cols: [EnterSample; 3],
+    pub studio_cols: [EnterSample; 2],
 }
 
 /// Complete sampled frame for the `MAKE IT ✻ YOURS` framed Iris Settings showcase during download.
@@ -354,15 +340,9 @@ pub struct TryFrame {
 #[derive(Clone, Copy, Debug)]
 pub struct FinaleFrame {
     pub headline: HeadlineSample,
-    pub scraps: [EnterSample; 3],
-    /// Butterfly flight progress along its Bézier arc (`0.0..1.0`).
-    pub flight_t: f64,
+    pub sheet: EnterSample,
     /// Pink `BrushRing` reveal opacity/progress (`0.0..1.0`).
     pub ring_p: f32,
-    /// Reversible discrete markers.
-    pub butterfly_airborne: bool,
-    #[allow(dead_code)]
-    pub butterfly_landed: bool,
 }
 
 // MARK: - Core Pure Sampling Primitives
@@ -449,19 +429,6 @@ pub fn swipe_delay_secs(idx: usize) -> f64 {
     ms / 1000.0
 }
 
-/// Stamp squash-pop scale for turning off a quiet app (`1.28 → 0.96 → 1.0`).
-pub fn stamp_scale(dt_secs: Option<f64>, rest: bool) -> f32 {
-    if rest {
-        return 1.0;
-    }
-    let Some(dt) = dt_secs else { return 1.0 };
-    if dt >= 0.7 {
-        return 1.0;
-    }
-    let s = curve::spring(dt, STAMP_SPRING.visual_duration, STAMP_SPRING.bounce);
-    (1.28 - 0.28 * s).clamp(0.94, 1.32) as f32
-}
-
 // MARK: - Per-Act Storyboard Samplers
 
 pub fn welcome(act_elapsed: f64, rest: bool) -> WelcomeFrame {
@@ -473,18 +440,11 @@ pub fn welcome(act_elapsed: f64, rest: bool) -> WelcomeFrame {
             demo: EnterSample::REST,
             cta: EnterSample::REST,
             flower_arrived_age: Some(10.0),
-            flower_bloomed_age: Some(9.0),
-            bloom_started: true,
         };
     }
     let t = (act_elapsed * 1000.0).max(0.0);
     let arrived_age = if t >= timing::welcome::FLOWER_SPROUT {
         Some((t - timing::welcome::FLOWER_SPROUT) / 1000.0)
-    } else {
-        None
-    };
-    let bloomed_age = if t >= timing::welcome::FLOWER_BLOOM {
-        Some((t - timing::welcome::FLOWER_BLOOM) / 1000.0)
     } else {
         None
     };
@@ -495,8 +455,6 @@ pub fn welcome(act_elapsed: f64, rest: bool) -> WelcomeFrame {
         demo: sample_enter(t, timing::welcome::DEMO_SHEET, CARD_OFFSET_Y, CARD_SPRING, false),
         cta: sample_enter(t, timing::welcome::CTA, 12.0, CARD_SPRING, false),
         flower_arrived_age: arrived_age,
-        flower_bloomed_age: bloomed_age,
-        bloom_started: bloomed_age.is_some(),
     }
 }
 
@@ -511,8 +469,6 @@ pub fn allow(act_elapsed: f64, loop_time: f64, granted: bool, stuck: bool, grant
             cursor_press: 0.0,
             tap_ripple: 0.0,
             bud_peek_bias: (0.0, 0.25),
-            grant_bloom_age: grant_elapsed,
-            grant_butterfly_started: granted,
         };
     }
     let t = (act_elapsed * 1000.0).max(0.0);
@@ -561,12 +517,6 @@ pub fn allow(act_elapsed: f64, loop_time: f64, granted: bool, stuck: bool, grant
         (sw, cursor_p, press, ripple, peek)
     };
 
-    let grant_ms = grant_elapsed.map(|g| g * 1000.0);
-    let grant_bloom_age = grant_ms
-        .filter(|&gm| gm >= timing::allow::GRANT_BLOOM)
-        .map(|gm| (gm - timing::allow::GRANT_BLOOM) / 1000.0);
-    let grant_butterfly_started = granted || grant_ms.is_some_and(|gm| gm >= timing::allow::GRANT_BUTTERFLY);
-
     AllowFrame {
         headline: sample_headline(t, timing::allow::HEADLINE, false),
         copy: sample_enter(t, timing::allow::COPY_AND_CTA, 10.0, CARD_SPRING, false),
@@ -576,8 +526,6 @@ pub fn allow(act_elapsed: f64, loop_time: f64, granted: bool, stuck: bool, grant
         cursor_press,
         tap_ripple,
         bud_peek_bias: bud_peek,
-        grant_bloom_age,
-        grant_butterfly_started,
     }
 }
 
@@ -616,7 +564,7 @@ pub fn download(act_elapsed: f64, rest: bool) -> DownloadFrame {
         return DownloadFrame {
             headline: HeadlineSample::REST,
             progress_row: EnterSample::REST,
-            studio_cols: [EnterSample::REST; 3],
+            studio_cols: [EnterSample::REST; 2],
         };
     }
     let t = (act_elapsed * 1000.0).max(0.0);
@@ -626,7 +574,6 @@ pub fn download(act_elapsed: f64, rest: bool) -> DownloadFrame {
         studio_cols: [
             sample_enter(t, timing::download::STUDIO_BASE + WAVE_THREE_COLS_MS[0], CARD_OFFSET_Y, CARD_SPRING, false),
             sample_enter(t, timing::download::STUDIO_BASE + WAVE_THREE_COLS_MS[1], CARD_OFFSET_Y, CARD_SPRING, false),
-            sample_enter(t, timing::download::STUDIO_BASE + WAVE_THREE_COLS_MS[2], CARD_OFFSET_Y, CARD_SPRING, false),
         ],
     }
 }
@@ -776,29 +723,16 @@ pub fn finale(finale_elapsed: f64, rest: bool) -> FinaleFrame {
     if rest {
         return FinaleFrame {
             headline: HeadlineSample::REST,
-            scraps: [EnterSample::REST; 3],
-            flight_t: 1.0,
+            sheet: EnterSample::REST,
             ring_p: 1.0,
-            butterfly_airborne: true,
-            butterfly_landed: true,
         };
     }
     let t = (finale_elapsed * 1000.0).max(0.0);
-    let flight_span = (timing::finale::FLIGHT_END - timing::finale::FLIGHT_START).max(1.0);
-    let flight_raw = ((t - timing::finale::FLIGHT_START) / flight_span).clamp(0.0, 1.0);
-    let flight_t = curve::ease_in_out(flight_raw);
     let ring_p = ease_out_at(t, timing::finale::RING_DRAW, timing::finale::RING_DUR) as f32;
     FinaleFrame {
         headline: sample_headline(t, timing::finale::HEADLINE, false),
-        scraps: [
-            sample_enter(t, timing::finale::SCRAPS_BASE + WAVE_THREE_SCRAPS_MS[0], SCRAP_OFFSET_Y, SCRAP_SPRING, false),
-            sample_enter(t, timing::finale::SCRAPS_BASE + WAVE_THREE_SCRAPS_MS[1], SCRAP_OFFSET_Y, SCRAP_SPRING, false),
-            sample_enter(t, timing::finale::SCRAPS_BASE + WAVE_THREE_SCRAPS_MS[2], SCRAP_OFFSET_Y, SCRAP_SPRING, false),
-        ],
-        flight_t,
+        sheet: sample_enter(t, timing::finale::SCRAPS_BASE, SCRAP_OFFSET_Y, SCRAP_SPRING, false),
         ring_p,
-        butterfly_airborne: t >= timing::finale::FLIGHT_START,
-        butterfly_landed: t >= timing::finale::FLIGHT_END,
     }
 }
 
@@ -807,7 +741,7 @@ pub fn finale(finale_elapsed: f64, rest: bool) -> FinaleFrame {
 /// How near the camera one flock butterfly flies. Depth reads through size, focus and haze:
 /// `Back` small, hazed toward the far hill and softly out of focus; `Mid` small and sharp (the
 /// ones your eye follows); `Front` big, translucent and blurred, passing right in front of the lens.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum FlockPlane {
     Back,
     Mid,
@@ -861,7 +795,7 @@ pub const FLOCK: [FlockSpec; 8] = [
     FlockSpec { species: FlySpecies::White, plane: FlockPlane::Back, start: FlockStart::Stage(0.82, -0.08), depart_ms: 520.0, travel_ms: 3600.0, rx: 78.0, ry: 40.0, cx: 4.0, cy: -4.0, lap_s: 10.8, phase: 5.4, flap_ms: 210.0, size: 14.0, lift: 18.0 },
     FlockSpec { species: FlySpecies::Rose, plane: FlockPlane::Back, start: FlockStart::Stage(1.06, 0.30), depart_ms: 900.0, travel_ms: 3300.0, rx: 70.0, ry: 24.0, cx: -10.0, cy: 8.0, lap_s: -9.6, phase: 1.2, flap_ms: 220.0, size: 15.0, lift: 26.0 },
     // Mid: sharp, the ones the eye follows. The monarch leads.
-    FlockSpec { species: FlySpecies::Monarch, plane: FlockPlane::Mid, start: FlockStart::Iris(12.0, -96.0), depart_ms: 300.0, travel_ms: 2500.0, rx: 44.0, ry: 19.0, cx: 0.0, cy: -4.0, lap_s: 6.4, phase: 4.4, flap_ms: 175.0, size: 28.0, lift: 44.0 },
+    FlockSpec { species: FlySpecies::Monarch, plane: FlockPlane::Mid, start: FlockStart::Iris(12.0, -96.0), depart_ms: timing::finale::FLIGHT_START, travel_ms: timing::finale::FLIGHT_END - timing::finale::FLIGHT_START, rx: 44.0, ry: 19.0, cx: 0.0, cy: -4.0, lap_s: 6.4, phase: 4.4, flap_ms: 175.0, size: 28.0, lift: 44.0 },
     FlockSpec { species: FlySpecies::Rose, plane: FlockPlane::Mid, start: FlockStart::Iris(-84.0, -108.0), depart_ms: 640.0, travel_ms: 2800.0, rx: 62.0, ry: 27.0, cx: -4.0, cy: -6.0, lap_s: -7.8, phase: 0.6, flap_ms: 190.0, size: 24.0, lift: 36.0 },
     FlockSpec { species: FlySpecies::Swallowtail, plane: FlockPlane::Mid, start: FlockStart::Stage(1.08, 0.34), depart_ms: 1050.0, travel_ms: 2900.0, rx: 52.0, ry: 23.0, cx: 2.0, cy: -2.0, lap_s: 8.6, phase: 2.5, flap_ms: 200.0, size: 26.0, lift: 64.0 },
     // Front: big, translucent, blurred, looping high so they never sit on the words or the buttons.
@@ -1033,11 +967,7 @@ fn gust_spawn(i: usize) -> f64 {
 
 /// A petal's own dice, the same every time (so scrubbing, snapshots and the live window agree).
 fn gust_dice(i: usize, k: u32) -> f32 {
-    let mut h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (k as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    h ^= h >> 29;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 32;
-    (h % 10_000) as f32 / 10_000.0
+    (crate::meadow_kit::noise((i as i64).wrapping_mul(37).wrapping_add(k as i64 * 1009)) * 0.5 + 0.5) as f32
 }
 
 /// Every petal in the air `finale_elapsed` seconds into Done. Pure in time; under Reduce Motion
@@ -1137,7 +1067,6 @@ pub enum FlySpecies {
 pub enum FlyPlane {
     P2Far,
     P3Sharp,
-    P4Bokeh,
 }
 
 /// Positioning coordinate space for one butterfly in `SkyFrame`.
@@ -1149,8 +1078,6 @@ pub enum FlyCoord {
     FromIrisRelY,
     /// Column-relative band (`x = col_x + pos_x * col_w`, `y = plate_h + pos_y` in pt).
     ColumnBand,
-    /// Full window-normalized (`x = pos_x * win_w`, `y = pos_y * plate_h`).
-    PlateFrac,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1191,15 +1118,11 @@ pub struct SkyFacts {
     pub station: SkyStation,
     pub prev_station: Option<SkyStation>,
     pub download_frac: f32,
-    pub download_paused: bool,
     pub granted: bool,
     pub stuck: bool,
     pub returning: bool,
-    pub model_failed: bool,
     pub loading_failed: bool,
-    pub model_on_disk: bool,
     pub tried: bool,
-    pub shortcut_taken: bool,
     /// True while pointer hovers `Start setup` on Welcome (anticipation: petals loosen 0 -> 0.15).
     pub hover_start_cta: bool,
     pub hover_cta_elapsed: f64,
@@ -1207,21 +1130,18 @@ pub struct SkyFacts {
     pub session_max_open: f32,
 }
 
+#[cfg(test)]
 impl SkyFacts {
     pub fn rest_for(station: SkyStation) -> Self {
         Self {
             station,
             prev_station: None,
             download_frac: if station == SkyStation::Downloading { 0.37 } else { 0.0 },
-            download_paused: false,
             granted: false,
             stuck: false,
             returning: false,
-            model_failed: false,
             loading_failed: false,
-            model_on_disk: matches!(station, SkyStation::TryIt | SkyStation::Done),
             tried: station == SkyStation::Done,
-            shortcut_taken: false,
             hover_start_cta: false,
             hover_cta_elapsed: 10.0,
             session_max_open: 0.0,
@@ -1270,8 +1190,7 @@ fn rest_sky_base(f: &SkyFacts) -> (f32, f32, bool, f32, f32, f32) {
         SkyStation::Model => (0.50, 0.50, false, 0.0, 0.50, 0.70),
         SkyStation::Downloading => {
             let open = (0.70 + 0.25 * f.download_frac.clamp(0.0, 1.0)).clamp(0.70, 0.95);
-            let rain = if f.download_paused { 0.0 } else { 1.0 };
-            (0.50, 0.15, false, rain, 1.0, open)
+            (0.50, 0.15, false, 1.0, 1.0, open)
         }
         SkyStation::Loading => {
             let sun = if f.loading_failed { 0.50 } else { 0.75 };
@@ -1354,14 +1273,9 @@ pub fn sky(facts: &SkyFacts, act_elapsed: f64, sub_elapsed: Option<f64>, live_t:
                 rain_cloud_alpha = 0.50 * ease_out_at(t_ms, 180.0, 420.0) as f32;
             }
             SkyStation::Downloading => {
-                // 0..600ms: cloud swells to full; 120ms: rain streaks 0 -> 1 (or 1 -> 0 over 500ms if paused).
+                // 0..600ms: cloud swells to full; 120ms: rain streaks 0 -> 1.
                 rain_cloud_alpha = (0.50 + 0.50 * ease_out_at(t_ms, 0.0, 600.0) as f32).clamp(0.0, 1.0);
-                if facts.download_paused {
-                    let sub = sub_elapsed.unwrap_or(1.0);
-                    rain = (1.0 - curve::ease_out((sub / 0.5).clamp(0.0, 1.0))) as f32;
-                } else {
-                    rain = ease_out_at(t_ms, 120.0, 380.0) as f32;
-                }
+                rain = ease_out_at(t_ms, 120.0, 380.0) as f32;
             }
             SkyStation::Loading => {
                 if !facts.loading_failed {
@@ -1838,23 +1752,20 @@ mod tests {
         let w = welcome(0.0, true);
         assert_eq!(w.line1.dy, 0.0);
         assert_eq!(w.line1.reg_alpha, 0.0);
-        assert!(w.bloom_started);
+        assert!(w.flower_arrived_age.is_some());
 
         let f = finale(0.0, true);
-        assert_eq!(f.flight_t, 1.0);
         assert_eq!(f.ring_p, 1.0);
-        assert!(f.butterfly_landed);
+        assert_eq!(f.sheet.opacity, 1.0);
     }
 
     #[test]
     fn welcome_storyboard_markers_are_reversible_and_ordered() {
         let early = welcome(0.15, false);
         assert!(early.flower_arrived_age.is_some());
-        assert!(!early.bloom_started);
         assert!(early.line1.reg_alpha > 0.0);
 
         let mid = welcome(0.45, false);
-        assert!(mid.bloom_started);
         assert!(mid.demo.opacity > 0.5);
 
         let settled = welcome(2.5, false);
@@ -1865,14 +1776,9 @@ mod tests {
     #[test]
     fn finale_ring_triggers_right_as_butterfly_lands() {
         let mid = finale(1.5, false);
-        assert!(mid.butterfly_airborne);
-        assert!(!mid.butterfly_landed);
-        assert!(mid.flight_t > 0.2 && mid.flight_t < 0.8);
         assert_eq!(mid.ring_p, 0.0);
 
         let landed = finale(3.4, false);
-        assert!(landed.butterfly_landed);
-        assert_eq!(landed.flight_t, 1.0);
         assert_eq!(landed.ring_p, 1.0);
     }
 

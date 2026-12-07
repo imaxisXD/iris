@@ -6,7 +6,7 @@
 //! drawn by GPUI as images (`Img`); pen lines are GPUI vector paths (`pen.rs`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use std::sync::Arc;
 
@@ -63,6 +63,10 @@ pub fn image(w: u32, h: u32, mut rgba: Vec<u8>) -> Img {
     Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
 }
 
+/// Maximum queued evicted textures per idle window so a window that never re-renders cannot
+/// retain an unbounded CPU-side `RenderImage` backlog.
+const WINDOW_EVICTED_CAP: usize = 256;
+
 thread_local! {
     /// The window currently building its frame (`let_go_of_last_frame` sets it).
     static CURRENT_WINDOW: Cell<Option<gpui::WindowId>> = const { Cell::new(None) };
@@ -70,7 +74,7 @@ thread_local! {
     static FRAME_PICTURES: RefCell<HashMap<Option<gpui::WindowId>, (Vec<Img>, Vec<Img>)>> = RefCell::new(HashMap::new());
     /// Evicted `PRINTS` queued per window that previously rendered them, drained only when that
     /// window itself starts its next frame (never dropping textures out from under an idle window).
-    static WINDOW_EVICTED: RefCell<HashMap<gpui::WindowId, Vec<Img>>> = RefCell::new(HashMap::new());
+    static WINDOW_EVICTED: RefCell<HashMap<gpui::WindowId, VecDeque<Img>>> = RefCell::new(HashMap::new());
 }
 
 /// A picture for this frame only: GPUI keeps every picture it has drawn in its texture atlas
@@ -361,12 +365,13 @@ impl<V: Clone> ByteLru<V> {
         let tick = self.tick.wrapping_add(1);
         self.tick = tick;
         let mut evicted = Vec::new();
-        if let Some((old_val, old_size, _)) = self.map.insert(key, (val, size, tick)) {
+        if let Some((old_val, old_size, _)) = self.map.remove(&key) {
             self.bytes = self.bytes.saturating_sub(old_size);
             evicted.push(old_val);
         }
-        self.bytes = self.bytes.saturating_add(size);
-        while self.bytes > self.limit && self.map.len() > 1 {
+        // Evict before adding `size` so `self.bytes + size` can never overflow `usize` and desync
+        // `self.bytes` from the true sum of entries in `self.map`.
+        while !self.map.is_empty() && self.bytes.checked_add(size).is_none_or(|sum| sum > self.limit) {
             let Some(oldest) = self.map.iter().min_by_key(|(_, (_, _, t))| *t).map(|(k, _)| k.clone()) else {
                 break;
             };
@@ -375,6 +380,8 @@ impl<V: Clone> ByteLru<V> {
                 evicted.push(old_val);
             }
         }
+        self.map.insert(key, (val, size, tick));
+        self.bytes += size;
         evicted
     }
 }
@@ -417,12 +424,13 @@ impl<V: Clone, W: Eq + std::hash::Hash + Copy> PrintLru<V, W> {
             windows.insert(w);
         }
         let mut evicted = Vec::new();
-        if let Some(old) = self.map.insert(key, PrintEntry { val, bytes: size, tick, windows }) {
+        if let Some(old) = self.map.remove(&key) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
             evicted.push((old.val, old.windows));
         }
-        self.bytes = self.bytes.saturating_add(size);
-        while self.bytes > self.limit && self.map.len() > 1 {
+        // Evict before adding `size` so `self.bytes + size` can never overflow `usize` and desync
+        // `self.bytes` from the true sum of entries in `self.map`.
+        while !self.map.is_empty() && self.bytes.checked_add(size).is_none_or(|sum| sum > self.limit) {
             let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
                 break;
             };
@@ -431,6 +439,8 @@ impl<V: Clone, W: Eq + std::hash::Hash + Copy> PrintLru<V, W> {
                 evicted.push((old.val, old.windows));
             }
         }
+        self.map.insert(key, PrintEntry { val, bytes: size, tick, windows });
+        self.bytes += size;
         evicted
     }
 
@@ -458,7 +468,11 @@ fn cache_insert(key: String, img: Img, bytes: usize) {
             let mut queues = e.borrow_mut();
             for (img, windows) in evicted {
                 for w in windows {
-                    queues.entry(w).or_default().push(img.clone());
+                    let q = queues.entry(w).or_default();
+                    if q.len() >= WINDOW_EVICTED_CAP {
+                        q.pop_front();
+                    }
+                    q.push_back(img.clone());
                 }
             }
         });
@@ -797,6 +811,21 @@ mod tests {
         assert_eq!(lru.get("a"), Some(1));
         assert_eq!(lru.get("c"), Some(3));
         assert_eq!(lru.bytes, 80);
+    }
+
+    #[test]
+    fn byte_lru_overflow_never_desyncs_accounting() {
+        let mut lru = ByteLru::new(100);
+        assert!(lru.insert("a".into(), 1, 60).is_empty());
+        // Inserting an oversized entry near usize::MAX evicts "a" first without saturating_add drift.
+        let huge = usize::MAX - 10;
+        let evicted = lru.insert("b".into(), 2, huge);
+        assert_eq!(evicted, vec![1]);
+        assert_eq!(lru.bytes, huge);
+        let evicted2 = lru.insert("c".into(), 3, 25);
+        assert_eq!(evicted2, vec![2]);
+        assert_eq!(lru.bytes, 25);
+        assert_eq!(lru.get("c"), Some(3));
     }
 
     #[test]

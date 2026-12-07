@@ -15,7 +15,7 @@ use crate::textbridge::under_test;
 use crate::update_feed::{self, CheckOutcome, LocalUpdateState};
 use crate::update_install::{self, StartupReport};
 use crate::update_policy::{
-    self, Ambient, GatePolicy, Posture, PostureInput, SemVer, Verdict,
+    self, Ambient, GatePolicy, Posture, PostureInput, Verdict,
 };
 
 /// Set by the macOS `NSWorkspaceDidWakeNotification` observer; polled by the scheduler heartbeat.
@@ -33,7 +33,10 @@ pub struct WatchState {
     pub checking: bool,
     pub crash_loop: bool,
     pub just_updated: bool,
-    pub bundle_replaced_externally: bool,
+    /// Set when a launch/wake check came while setup was incomplete (or `brain` hadn't said which
+    /// models are on disk yet): still owed, and run by `on_brain_ready` or the first heartbeat
+    /// after setup completes.
+    pub deferred_boot_check: bool,
     /// Under test: overrides the verdict via control socket (`update-policy <mode>`).
     pub test_override: Option<Verdict>,
     /// Under test: pretends offline for bypass testing (`update-offline on|off`).
@@ -63,7 +66,7 @@ pub fn state(cx: &mut App) -> Entity<WatchState> {
             checking: false,
             crash_loop: false,
             just_updated: false,
-            bundle_replaced_externally: false,
+            deferred_boot_check: false,
             test_override: None,
             test_offline: false,
             _watch_install: sub,
@@ -219,26 +222,16 @@ pub fn init(cx: &mut App) -> StartupReport {
         }
         let _ = cx.update(|cx| maybe_check_if_due(true, cx));
 
-        // Heartbeat every 10 minutes against wall-clock `SystemTime` (macOS `Instant` pauses during sleep)
-        // plus immediate wakeup check when `NSWorkspaceDidWakeNotification` fires.
+        // Heartbeat every minute against wall-clock `SystemTime` (timers pause during sleep on
+        // macOS and Windows), plus macOS `NSWorkspaceDidWakeNotification` for immediate wakeups.
+        let mut last_tick_wall = update_feed::now_epoch();
         loop {
             cx.background_executor().timer(Duration::from_secs(60)).await;
-            let woke = WOKE_FROM_SLEEP.swap(false, Ordering::SeqCst);
-            let _ = cx.update(|cx| {
-                // Multi-user Mac check: notice if another account updated `/Applications/Iris.app`.
-                if update_install::bundle_replaced_on_disk() {
-                    let st = state(cx);
-                    st.update(cx, |v, cx| {
-                        v.bundle_replaced_externally = true;
-                        cx.notify();
-                    });
-                }
-                if woke {
-                    maybe_check_if_due(true, cx);
-                } else {
-                    maybe_check_if_due(false, cx);
-                }
-            });
+            let now_wall = update_feed::now_epoch();
+            let wall_woke = update_policy::sleep_wake_detected(last_tick_wall, now_wall);
+            last_tick_wall = now_wall;
+            let woke = WOKE_FROM_SLEEP.swap(false, Ordering::SeqCst) || wall_woke;
+            let _ = cx.update(|cx| maybe_check_if_due(woke, cx));
         }
     })
     .detach();
@@ -246,24 +239,51 @@ pub fn init(cx: &mut App) -> StartupReport {
     report
 }
 
-/// Checks the policy feed if wall-clock schedule says it's due (or immediately on wake/first boot).
+/// Checks the policy feed if wall-clock schedule says it's due (or on launch/wake after the short
+/// ETag cooldown so newly pushed hard updates don't wait 4–6 hours).
 fn maybe_check_if_due(allow_immediate_boot: bool, cx: &mut App) {
     if !crate::app::settings().auto_check_updates {
         return;
     }
-    if !crate::live_setup::progress(cx).is_complete() && !is_crash_loop(cx) {
+    let st = state(cx);
+    let setup_complete = crate::live_setup::progress(cx).is_complete();
+    if !setup_complete && allow_immediate_boot {
+        // Owed even when a crash loop lets the check through now: posture is quiet until setup is
+        // known complete, so that check can't show its notice.
+        st.update(cx, |v, _| v.deferred_boot_check = true);
+    }
+    if !setup_complete && !is_crash_loop(cx) {
         return;
     }
-    let st = state(cx);
     if st.read(cx).checking || st.read(cx).test_override.is_some() {
         return;
+    }
+    let allow_immediate_boot = allow_immediate_boot || st.read(cx).deferred_boot_check;
+    if setup_complete {
+        st.update(cx, |v, _| v.deferred_boot_check = false);
     }
     let local = LocalUpdateState::load();
     let now = update_feed::now_epoch();
     let jitter = fastrand::f64();
     let delay = update_policy::next_check_delay(local.last_check_epoch, now, local.consecutive_failures, jitter);
-    if delay == 0 || (allow_immediate_boot && (local.just_updated || local.cached_at_epoch.is_none())) {
+    let just_updated = local.just_updated || st.read(cx).just_updated;
+    let launch_or_wake_due = allow_immediate_boot
+        && update_policy::launch_or_wake_check_due(
+            local.last_check_epoch,
+            local.cached_at_epoch.is_some(),
+            just_updated,
+            now,
+        );
+    if delay == 0 || launch_or_wake_due {
         check_background(15, false, true, cx);
+    } else if allow_immediate_boot {
+        // Recent check (< 5 min): keep cached posture active and still deliver the once-daily
+        // ambient hard-update nudge if it hasn't been shown yet.
+        recompute_now(cx);
+        maybe_start_staging(cx);
+        if posture(cx).ambient == Ambient::HardNudge {
+            show_ambient_nudge(true, cx);
+        }
     }
 }
 
@@ -350,6 +370,17 @@ pub fn recompute_now(cx: &mut App) {
     sync_flower_visibility(cx);
 }
 
+/// Called once `iris-brain` answers `hello` with models on disk: recomputes cached update posture
+/// (which `init` had to leave quiet before `brain` started), starts background staging if a cached
+/// hard update needs it, and runs any immediate boot check that arrived before `brain` was ready.
+pub fn on_brain_ready(cx: &mut App) {
+    recompute_now(cx);
+    maybe_start_staging(cx);
+    if state(cx).read(cx).deferred_boot_check {
+        maybe_check_if_due(true, cx);
+    }
+}
+
 /// Called when the user toggles Settings › Updates › "Check for updates automatically".
 /// Turning it OFF immediately silences all background behavior (including hard updates), cancels
 /// any background staging, closes any active gate, and restores the user's menu bar icon preference.
@@ -424,7 +455,7 @@ fn maybe_start_staging(cx: &mut App) {
         return;
     }
     // Never compete with an active model download.
-    if crate::brain::get(cx).is_some_and(|b| matches!(b.read(cx).engine, crate::brain::Engine::Downloading(_))) {
+    if crate::brain::get(cx).is_some_and(|b| b.read(cx).engine.is_downloading()) {
         return;
     }
     let v = verdict(cx);
@@ -438,7 +469,8 @@ fn maybe_start_staging(cx: &mut App) {
 }
 
 fn show_ambient_nudge(hard: bool, cx: &mut App) {
-    if is_fullscreen_or_presenting() {
+    // Nobody would see it: keep today's notice for the next wake or Replace.
+    if is_fullscreen_or_presenting() || is_locked_or_asleep() {
         return;
     }
     let v = verdict(cx);
@@ -477,7 +509,7 @@ fn show_ambient_nudge(hard: bool, cx: &mut App) {
 pub fn sync_flower_visibility(cx: &App) {
     #[cfg(target_os = "macos")]
     {
-        let hide = crate::app::settings().hide_menu_bar_icon;
+        let hide = crate::app::with_settings(|s| s.hide_menu_bar_icon);
         let force_show = posture(cx).restore_hidden_flower;
         crate::menubar::set_visible(!hide || force_show);
     }
@@ -491,29 +523,12 @@ pub fn set_test_policy(kind: &str, cx: &mut App) -> bool {
     if !under_test() {
         return false;
     }
-    let target = SemVer::parse("0.9.0").unwrap();
     let next = match kind {
-        "soft" | "available" => Some(Verdict::Available {
-            target,
-            notes: vec!["Faster fixes when waking from sleep.".into(), "Cleaner menu bar slip on Windows.".into()],
-        }),
-        "required" | "hard" => Some(Verdict::Required {
-            target,
-            why: "This version can paste the wrong text in some chat apps. Updating takes about a minute.".into(),
-            notes: vec!["Fixes Replace pasting the wrong line.".into()],
-        }),
-        "unsafe" => Some(Verdict::Unsafe {
-            target,
-            why: "This copy of Iris has a serious text-handling bug and needs an update before checking text.".into(),
-            notes: vec!["Fixes text replacement safety.".into()],
-        }),
-        "recalled" => Some(Verdict::Recalled {
-            is_unsafe: false,
-            why: "This copy of Iris has a known issue. A fix is on the way.".into(),
-        }),
-        "up-to-date" => Some(Verdict::UpToDate),
         "clear" | "off" => None,
-        _ => return false,
+        other => match update_feed::mock_verdict(other) {
+            Some(v) => Some(v),
+            None => return false,
+        },
     };
     let st = state(cx);
     st.update(cx, |v, cx| {
@@ -567,11 +582,73 @@ pub fn is_fullscreen_or_presenting() -> bool {
     #[cfg(target_os = "macos")]
     unsafe {
         use objc2::msg_send;
-        use objc2::runtime::{AnyClass, Bool};
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        use objc2_foundation::NSString;
+        // When the user enabled "Automatically hide and show the menu bar", `NSMenu.menuBarVisible`
+        // is `NO` on the normal desktop too — ask what the app in front does to the screen instead
+        // (full screen, a hidden menu bar, or a game that captured the display).
+        let auto_hide_menu_bar = AnyClass::get(c"NSUserDefaults").is_some_and(|ud_cls| {
+            let defaults: *mut AnyObject = msg_send![ud_cls, standardUserDefaults];
+            if defaults.is_null() {
+                return false;
+            }
+            let key = NSString::from_str("_HIHideMenuBar");
+            let hidden: Bool = msg_send![defaults, boolForKey: &*key];
+            hidden.as_bool()
+        });
+        if auto_hide_menu_bar {
+            unsafe extern "C" {
+                fn CGDisplayIsCaptured(display: u32) -> i32;
+            }
+            // NSApplicationPresentationHideMenuBar | NSApplicationPresentationFullScreen
+            const COVERED: usize = 1 << 3 | 1 << 10;
+            let options: usize = AnyClass::get(c"NSApplication").map_or(0, |cls| {
+                let app: *mut AnyObject = msg_send![cls, sharedApplication];
+                msg_send![app, currentSystemPresentationOptions]
+            });
+            return options & COVERED != 0 || CGDisplayIsCaptured(core_graphics::display::CGDisplay::main().id) != 0;
+        }
         // When any app is in native macOS full-screen (or Keynote presentation), the menu bar is hidden.
         let Some(cls) = AnyClass::get(c"NSMenu") else { return false };
         let visible: Bool = msg_send![cls, menuBarVisible];
         !visible.as_bool()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    false
+}
+
+/// True when the screen is locked or off, as when a computer wakes by itself in its bag.
+fn is_locked_or_asleep() -> bool {
+    if under_test() {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Shell::{QUNS_NOT_PRESENT, SHQueryUserNotificationState};
+        SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_NOT_PRESENT)
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use core_foundation::base::{CFType, TCFType};
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+        use core_foundation::string::CFString;
+        unsafe extern "C" {
+            fn CGDisplayIsAsleep(display: u32) -> i32;
+            fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+        }
+        if CGDisplayIsAsleep(core_graphics::display::CGDisplay::main().id) != 0 {
+            return true;
+        }
+        let session = CGSessionCopyCurrentDictionary();
+        if session.is_null() {
+            return false;
+        }
+        let session: CFDictionary<CFString, CFType> = CFDictionary::wrap_under_create_rule(session);
+        session
+            .find(CFString::from_static_string("CGSSessionScreenIsLocked"))
+            .and_then(|v| v.downcast::<CFBoolean>())
+            .is_some_and(bool::from)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     false
