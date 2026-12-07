@@ -122,6 +122,96 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 .flex().items_center().justify_center().p(px(20.0))
                 .child(slip::slip(&st, 1000.0, scale)).into_any_element()
         }
+        "slip-updates-updating" => {
+            let st = Slip {
+                engine: Engine::Ready,
+                groups: slip::rows_for_engine(false, true, Engine::Ready, None),
+                highlighted: None,
+                busy: vec![],
+                setup_line: None,
+                setup_garden: None,
+                update_line: None,
+                problem_line: None,
+                updating: Some(0.54),
+                page: Some(Page {
+                    title: "Updating".into(),
+                    lead: "Iris quits and reopens when the new version is ready. About a minute.".into(),
+                    outcome: Outcome::Updating,
+                    changes: vec![],
+                    button: None,
+                    warning: false,
+                    progress: Some(0.54),
+                }),
+            };
+            div().size_full().bg(crate::riso::col(crate::riso::hue::GROUND))
+                .flex().items_center().justify_center().p(px(20.0))
+                .child(slip::slip(&st, 1000.0, scale)).into_any_element()
+        }
+        "slip-updates-failed" => {
+            let st = Slip {
+                engine: Engine::Ready,
+                groups: slip::rows_for_engine(false, true, Engine::Ready, None),
+                highlighted: None,
+                busy: vec![],
+                setup_line: None,
+                setup_garden: None,
+                update_line: None,
+                problem_line: Some("Couldn't reach GitHub. Check your connection and try again.".into()),
+                updating: None,
+                page: Some(Page {
+                    title: "Update failed".into(),
+                    lead: "Couldn't reach GitHub. Check your connection and try again.".into(),
+                    outcome: Outcome::Failed,
+                    changes: vec![],
+                    button: Some("Download"),
+                    warning: true,
+                    progress: None,
+                }),
+            };
+            div().size_full().bg(crate::riso::col(crate::riso::hue::GROUND))
+                .flex().items_center().justify_center().p(px(20.0))
+                .child(slip::slip(&st, 1000.0, scale)).into_any_element()
+        }
+        "slip-model-not-downloaded" => {
+            let st = Slip {
+                engine: Engine::NotDownloaded,
+                groups: slip::rows_for_engine(false, true, Engine::NotDownloaded, None),
+                highlighted: Some("model"),
+                busy: vec![],
+                setup_line: None,
+                setup_garden: None,
+                update_line: None,
+                problem_line: Some("Fast isn't on this Mac yet. Download it below or in Settings.".into()),
+                updating: None,
+                page: None,
+            };
+            div().size_full().bg(crate::riso::col(crate::riso::hue::GROUND))
+                .flex().items_center().justify_center().p(px(20.0))
+                .child(slip::slip(&st, 1000.0, scale)).into_any_element()
+        }
+        "settings-updates-updating" => {
+            let page = crate::settings::Page::Updates;
+            let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
+            let mut v = crate::settings::Values::default();
+            v.update_check = Some(crate::pages::updates::Check::Updating);
+            v.update_progress = Some(0.54);
+            crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
+        }
+        "settings-updates-failed" => {
+            let page = crate::settings::Page::Updates;
+            let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
+            let mut v = crate::settings::Values::default();
+            v.update_check = Some(crate::pages::updates::Check::Release);
+            v.last_install_error = Some("Couldn't replace Iris in Applications. Download the new copy instead.".into());
+            crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
+        }
+        "settings-shortcuts-taken" => {
+            let page = crate::settings::Page::Shortcuts;
+            let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
+            let mut v = crate::settings::Values::default();
+            v.shortcut_taken = true;
+            crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
+        }
         "settings-updates-downloading" => {
             let page = crate::settings::Page::Updates;
             let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
@@ -341,10 +431,10 @@ fn slips_sheet(scale: f32) -> gpui::Div {
     for st in [resting, downloading, taken, setup] {
         first = first.child(slip::slip(&st, t, scale));
     }
-    let up_to_date = Slip { page: Some(Page { title: "Up to date".into(), lead: "You have the latest Iris.".into(), outcome: Outcome::UpToDate, changes: vec![], button: None, warning: false }),
+    let up_to_date = Slip { page: Some(Page { title: "Up to date".into(), lead: "You have the latest Iris.".into(), outcome: Outcome::UpToDate, changes: vec![], button: None, warning: false, progress: None }),
         ..base(Engine::Ready, rows(false, true, true), None) };
     let changes = Slip { page: Some(Page { title: "2 new changes".into(), lead: "Ready to install.".into(), outcome: Outcome::Changes(2),
-        changes: vec!["The menu bar flower in pen, with the pink plate".into(), "Names each fix in the margin".into()], button: None, warning: false }),
+        changes: vec!["The menu bar flower in pen, with the pink plate".into(), "Names each fix in the margin".into()], button: None, warning: false, progress: None }),
         ..base(Engine::Ready, rows(false, true, true), None) };
     let second = row()
         .child(slip::slip(&up_to_date, t, scale))

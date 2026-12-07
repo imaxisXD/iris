@@ -25,6 +25,8 @@ pub enum Outcome {
     Failed,
     /// Still looking: the letter hasn't come yet (drawn blank, the flower closed).
     Looking,
+    /// Installing an update: resting open flower + perched butterfly, no letter.
+    Updating,
 }
 
 #[derive(Clone, Debug)]
@@ -34,10 +36,12 @@ pub struct Page {
     pub outcome: Outcome,
     /// What's new, ticked off (`UpdateChanges`), with Update & reopen under them.
     pub changes: Vec<String>,
-    /// The answer's own button, when it has one ("Download", "Try again").
+    /// The answer's own button, when it has one ("Download", "Try again", "Cancel").
     pub button: Option<&'static str>,
     /// A warning (red title).
     pub warning: bool,
+    /// Live install progress (0.0..=1.0), rendered as `ProgressTrack` on the slip's Updates page.
+    pub progress: Option<f64>,
 }
 
 /// `PenArrow`'s strokes as a mask's printed ink: (straight RGBA) at `scale`.
@@ -279,7 +283,7 @@ fn page_button_spec(p: &Page, has_changes: bool) -> Option<(&'static str, bool)>
     } else {
         p.button?
     };
-    let primary = title != "Try again" && title != "Cancel";
+    let primary = !matches!(title, "Try again" | "Cancel" | "Check again");
     Some((title, primary))
 }
 
@@ -344,15 +348,24 @@ pub fn view_live_w(p: &Page, press: Press, slip_w: f32, scale: f32) -> Div {
     if let Some(lead_el) = para_clamped("page-lead", &p.lead, body(), hue::I11, text_col_w, LEAD_MAX_LINES) {
         words = words.child(lead_el);
     }
-    // Live, the letter plays from the update check's clocks; else its settled moment.
+    // Live, the letter plays from the update check's clocks; during an active install/build
+    // (`Outcome::Updating` or `progress.is_some()`), hold the calm resting bloom rather than
+    // replaying a stale check scene.
     let live = crate::interact::get().filter(|l| l.view.is_some());
-    let moment = live.as_ref().and_then(|l| PHASE.with(|ph| ph.borrow().as_ref().and_then(|ph| Moment::of(ph, l.reduce_motion))));
+    let moment = if matches!(p.outcome, Outcome::Updating) || p.progress.is_some() {
+        None
+    } else {
+        live.as_ref().and_then(|l| PHASE.with(|ph| ph.borrow().as_ref().and_then(|ph| Moment::of(ph, l.reduce_motion))))
+    };
     let art = match (&live, &moment) {
         (Some(l), Some(m)) => compact_scene(&p.outcome, l, m, scale),
         _ => div().flex_none().child(printed(SIZE.0, SIZE.1, &scene(&p.outcome, scale))),
     };
     let top = div().flex().flex_row().items_end().gap(z(8.0)).child(words).child(art);
     let mut v = div().flex().flex_col().gap(z(10.0)).px(z(16.0)).pt(z(14.0)).pb(z(10.0)).child(top);
+    if let Some(frac) = p.progress {
+        v = v.child(crate::slip::progress_track(frac, inner, scale));
+    }
     // The answer's button: the shared kit's (hover, press), the slip hearing the press.
     let button = |title: &'static str, primary: bool| -> AnyElement {
         use crate::controls::{self, Button};
@@ -458,12 +471,14 @@ fn scene(outcome: &Outcome, scale: f32) -> Img {
         let (spw, sph) = Plate { w: sw, h: shh, scale }.px();
         sh.picture_at(&sky_rgba, spw, sph, sw, shh, id.pre_translate(SKY.0, SKY.1), 1.0);
 
-        // The way back, a faint dotted trail fading.
-        let dots_opacity = 0.3 * (1.0 - seg(A, 1.2, 0.5));
-        for i in 0..14 {
-            let k = (i as f64 + 0.5) / 14.0;
-            let q = along(&BACK, k);
-            sh.fill_at(&crate::icons::circle(q.0 as f32, q.1 as f32, 1.0), id, hue::I12, dots_opacity as f32);
+        // The way back, a faint dotted trail fading (none while updating: resting bloom only).
+        if !matches!(outcome, Outcome::Updating) {
+            let dots_opacity = 0.3 * (1.0 - seg(A, 1.2, 0.5));
+            for i in 0..14 {
+                let k = (i as f64 + 0.5) / 14.0;
+                let q = along(&BACK, k);
+                sh.fill_at(&crate::icons::circle(q.0 as f32, q.1 as f32, 1.0), id, hue::I12, dots_opacity as f32);
+            }
         }
 
         // The flower: the bud opening into bloom, swaying from its root.
@@ -476,10 +491,12 @@ fn scene(outcome: &Outcome, scale: f32) -> Img {
         let popped = plant.pre_translate(bud / 2.0, bud).pre_scale(pop, pop).pre_translate(-bud / 2.0, -bud);
         sh.picture_at(&opened.1, opened.0, opened.0, bud, bud, popped, open as f32);
 
-        // The letter, leaning.
-        let (lw, lh) = LETTER;
-        let lean = id.pre_translate(LETTER_AT.0 - lw / 2.0, LETTER_AT.1 - lh / 2.0).pre_concat(Transform::from_rotate_at(-3.0, lw / 2.0, lh / 2.0));
-        letter(&mut sh, lean, outcome, scale);
+        // The letter, leaning (none while actively updating: resting bloom only).
+        if !matches!(outcome, Outcome::Updating) {
+            let (lw, lh) = LETTER;
+            let lean = id.pre_translate(LETTER_AT.0 - lw / 2.0, LETTER_AT.1 - lh / 2.0).pre_concat(Transform::from_rotate_at(-3.0, lw / 2.0, lh / 2.0));
+            letter(&mut sh, lean, outcome, scale);
+        }
 
         let b = 20.0f32;
         let wings = garden::butterfly_raw();
@@ -1092,9 +1109,10 @@ pub fn scene_element(st: &Stage, m: &Moment, art: &Art, live: &crate::interact::
         el = el.child(gpui::deferred(at(printed(w, h, &wings), x, y)).with_priority(2));
     }
     // Settled, the wings still beat (Swift draws them thirty times a second); under Reduce
-    // Motion nothing moves once the letter is in and the words and button have changed
-    // (1.25 s after the answer).
-    if !(settled && m.reduce && m.a.is_some_and(|a| a > 1.3)) {
+    // Motion or light mode nothing keeps repainting once the letter is in and the words and
+    // button have changed (1.25 s after the answer).
+    let light = crate::app::with_settings(|s| s.light_mode_active());
+    if !(settled && (m.reduce || light) && m.a.is_some_and(|a| a > 1.3)) {
         live.anim.borrow_mut().moving = true;
     }
     el
@@ -1258,6 +1276,7 @@ mod tests {
             changes: vec!["".into(), "   ".into()],
             button: None,
             warning: false,
+            progress: None,
         };
         assert!(!has_action_button(&blank_only));
 
@@ -1269,6 +1288,7 @@ mod tests {
             changes: vec!["Item 1".into()],
             button: Some("Cancel"),
             warning: false,
+            progress: None,
         };
         assert_eq!(page_button_spec(&cancel_with_changes, true), Some(("Cancel", false)));
         assert!(has_action_button(&cancel_with_changes));

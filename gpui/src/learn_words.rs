@@ -52,10 +52,12 @@ pub fn watch(captured: Captured, keep: Vec<(String, String)>, cx: &mut App) {
         w.get()
     });
     cx.spawn(async move |cx| {
-        // First see Iris's version land, so a paste that failed isn't read as "put back".
+        // First see Iris's version land quickly (200 ms) so an immediate ⌘Z revert within the
+        // first second isn't missed, then check once a second for up to WATCH_SECONDS.
         let mut landed = false;
-        for _ in 0..WATCH_SECONDS {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
+        for step in 0..(WATCH_SECONDS + 1) {
+            let wait = if step == 0 { Duration::from_millis(200) } else { Duration::from_secs(1) };
+            cx.background_executor().timer(wait).await;
             if WATCHING.with(|w| w.get()) != id {
                 return;
             }
@@ -118,7 +120,8 @@ impl Render for KeepView {
                 .child(t(lead(&word), brush(22.0), hue::I12))
                 .child(t(CAPTION, caption(), hue::I10));
             let w1 = word.clone();
-            let keep = controls::button(&Button::secondary("Keep it").compact().id("keep-it"), scale, live::act(move |_, cx| {
+            let leaving = self.leaving.is_some();
+            let keep = controls::button(&Button::secondary("Keep it").compact().enabled(!leaving).id("keep-it"), scale, live::act(move |_, cx| {
                 // `AppSettings.learn`: into Words, once.
                 let w = w1.clone();
                 crate::app::change(|s| if !s.glossary.contains(&w) { s.glossary.push(w.clone()) });
@@ -127,7 +130,7 @@ impl Render for KeepView {
                 close(cx);
                 crate::notes_live::show(crate::toast::Message::kept(&w1), None, near, cx);
             })).0;
-            let no = controls::button(&Button::ghost("No").compact().id("keep-no"), scale, live::act(|_, cx| {
+            let no = controls::button(&Button::ghost("No").compact().enabled(!leaving).id("keep-no"), scale, live::act(|_, cx| {
                 news("keep: no");
                 close(cx);
             })).0;

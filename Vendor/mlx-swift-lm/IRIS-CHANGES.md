@@ -76,8 +76,9 @@ stock model on 732 test drafts, at the same speed, with 1.6 to 1.9 GB less memor
     cleaning up lookahead on early EOS/cancel via `finalizeGeneration()`, and skipping round-1 `§1` drafting when
     Token 0 matches `skipFirstTokenId` (`§`).
   - `TokenLogitBias` (`GenerateParameters.tokenLogitBiases`) applies sparse additive per-token logit shifts across
-    both single-token (`TokenIterator`) and batched PLD verify (`PromptLookupTokenIterator`) passes while keeping
-    stateless greedy PLD active.
+    single-token (`TokenIterator`), batched PLD verify (`PromptLookupTokenIterator`), and batched MTP + hybrid PLD
+    verify (`MTPSpeculativeTokenIterator`, keeping Gemma 4's logit softcap enabled whenever `tokenLogitBias` is
+    active and honoring `promptLookupSkipFirstTokenId` on `§` prefixes) while keeping stateless greedy speculation active.
 - **Batched raw token emission (`TokenLoopHandler.swift`, `Evaluate.swift`, `MTPSpeculativeTokenIterator.swift`)**:
   - `BufferedTokenIterator` + `BatchRawTokenLoopHandler` (`generateTokenBatchesTask`) flush each verified
     speculative burst in a single `.tokens([Int])` event so downstream detokenizers decode once per burst instead of

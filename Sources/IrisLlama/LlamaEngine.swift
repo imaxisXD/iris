@@ -36,7 +36,7 @@ public enum LlamaModel: String, CaseIterable, Sendable {
 
     var fileName: String {
         switch self {
-        case .best: "iris-gemma-4-e4b-it-Q4_K_M.gguf"
+        case .best: "iris-gemma-4-e4b-it-v0.8-Q4_K_M.gguf"
         case .fast: "iris-qwen-3.5-2b-v0.8-Q4_K_S.gguf"
         case .tiny: "iris-qwen-3.5-0.8b-v0.8-Q4_K_S.gguf"
         case .lighter: "iris-gemma-4-e2b-it-Q4_K_M.gguf"
@@ -46,7 +46,7 @@ public enum LlamaModel: String, CaseIterable, Sendable {
     /// The file's size: a download that ends at another size is thrown away.
     public var downloadBytes: Int64 {
         switch self {
-        case .best: 4_575_609_696
+        case .best: 4_608_623_680
         case .fast: 1_212_055_424
         case .tiny: 471_482_240
         case .lighter: 2_810_565_568
@@ -77,19 +77,20 @@ public enum LlamaModel: String, CaseIterable, Sendable {
     /// mmap-backed) for +65-74% faster prefill; larger models stay `--no-repack` below 12 GB.
     var allowLightRepack: Bool { self == .tiny }
 
-    /// Fix wire protocol: `.hybridEdit` for v0.8.0 Qwen 3.5 `Fast` and `Tiny`; `.plain` for Gemma.
+    /// Fix wire protocol: `.hybridEdit` for v0.8.0 `Best`, `Fast`, and `Tiny`; `.plain` for earlier `Lighter`.
     public var fixProtocol: FixProtocol {
         switch self {
+        case .best: .hybridEdit(.gemma4Best)
         case .fast: .hybridEdit(.qwen35Fast)
         case .tiny: .hybridEdit(.qwen35Tiny)
-        case .best, .lighter: .plain
+        case .lighter: .plain
         }
     }
 
     /// The file's SHA-256, as Hugging Face lists it: a download that doesn't match is thrown away.
     var sha256: String {
         switch self {
-        case .best: "467320c9e7dc9fd5a2935a90ac4cd433d90d6f3b6b057044de9b303afee0c54d"
+        case .best: "961bf3131828df4fba479235cac5c933edba4c0e6270c3960b08ff5b25eb778e"
         case .fast: "84937207d9ef6bbd7b2efeb156a41bf693f163e5e08720c089cce30b93a09871"
         case .tiny: "23c7dc52baaf59bf4cf4edba469416787be68b87bbba6f57dacec91fd6fdcc43"
         case .lighter: "729a89ccf950f17cdf85daef79cd8d474ccad52ac049ef37da51e5b21ee93bdd"
@@ -107,9 +108,10 @@ public enum LlamaModel: String, CaseIterable, Sendable {
     /// passes hash verification (or when deleting this model) so upgraders don't strand ~1.75 GB.
     var legacyFileNames: [String] {
         switch self {
+        case .best: fileName == "iris-gemma-4-e4b-it-Q4_K_M.gguf" ? [] : ["iris-gemma-4-e4b-it-Q4_K_M.gguf"]
         case .fast: fileName == "iris-qwen-3.5-2b-Q4_K_S.gguf" ? [] : ["iris-qwen-3.5-2b-Q4_K_S.gguf"]
         case .tiny: fileName == "iris-qwen-3.5-0.8b-Q4_K_S.gguf" ? [] : ["iris-qwen-3.5-0.8b-Q4_K_S.gguf"]
-        case .best, .lighter: []
+        case .lighter: []
         }
     }
 
@@ -124,9 +126,10 @@ public enum LlamaModel: String, CaseIterable, Sendable {
 
     var revision: String {
         switch self {
+        case .best: "c232def48ca04ac5af686bdc549afec9bcb429ad"
         case .fast: "674d47356ed3b4ffef1a9ee6b4649f2f5532893a"
         case .tiny: "1a7b74dbdf1c397c27809f4e83511d3f348cbfca"
-        case .best, .lighter: "main"
+        case .lighter: "main"
         }
     }
 

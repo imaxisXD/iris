@@ -4,6 +4,7 @@ import Testing
 import MLX
 import MLXLLM
 import MLXLMCommon
+import MLXNN
 
 @Suite(.serialized) struct QwenGDNReplayTests {
 
@@ -451,5 +452,147 @@ import MLXLMCommon
         _ = skipIter.next()
         _ = skipIter.next()
         #expect((skipIter.speculativeDecodingTelemetry?.roundCount ?? 0) == 0)
+    }
+
+    /// Minimal softcap target model that mimics Gemma 4's `final_logit_softcapping = 30.0`
+    /// and honors `mtpSkipLogitSoftcapKey` + `mtpEmitFlagKey` so we can verify that
+    /// `MTPSpeculativeTokenIterator` keeps softcap ON whenever `tokenLogitBiases` is non-empty,
+    /// matches `TokenIterator` bit-for-bit, and honors `promptLookupSkipFirstTokenId`.
+    private final class SoftcapTestTarget: Module, LanguageModel, @unchecked Sendable {
+        let vocabSize = 32
+        let softcap: Float = 30.0
+        var observedSkipSoftcapFlags: [Bool] = []
+
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            .tokens(input.text)
+        }
+
+        func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+            callAsFunction(LMInput.Text(tokens: inputs), cache: cache, state: nil).logits
+        }
+
+        func callAsFunction(
+            _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+        ) -> LMOutput {
+            let skipSoftcap = state?[mtpSkipLogitSoftcapKey] ?? false
+            observedSkipSoftcapFlags.append(skipSoftcap)
+            let tokens = input.tokens.asArray(Int32.self).map(Int.init)
+            let seqLen = tokens.count
+            // Advance cache so KVCacheStorage tracks sequence length and round rollback cleanly.
+            if let kv = cache?.first {
+                let dummy = MLXArray.zeros([1, 1, seqLen, 4], dtype: .float32)
+                _ = kv.update(keys: dummy, values: dummy)
+            }
+            // Build raw logits [1, seqLen, vocabSize]:
+            // At every position, token 0 has raw 45.0 and token 1 has raw 35.0.
+            // Without softcap: 45 - 35 = 10.0, so a -3.0 bias on token 0 still picks token 0!
+            // With softcap (30*tanh(x/30)): 27.152 - 24.694 = 2.458, so -3.0 bias flips winner to token 1!
+            var raw = [Float](repeating: -10.0, count: seqLen * vocabSize)
+            for t in 0 ..< seqLen {
+                raw[t * vocabSize + 0] = 45.0
+                raw[t * vocabSize + 1] = 35.0
+                raw[t * vocabSize + 2] = 10.0
+            }
+            var logits = MLXArray(raw, [1, seqLen, vocabSize])
+            if !skipSoftcap {
+                logits = tanh(logits / softcap) * softcap
+            }
+            var outState: LMOutput.State? = nil
+            if state?[mtpEmitFlagKey] == true {
+                var s = LMOutput.State()
+                s[mtpLastHiddenStatesKey] = MLXArray.zeros([1, seqLen, 4], dtype: .float32)
+                s[mtpSharedKVSourceIndicesKey] = [:]
+                outState = s
+            }
+            return LMOutput(logits: logits, state: outState)
+        }
+
+        func newCache(parameters: GenerateParameters?) -> [KVCache] {
+            [KVCacheSimple()]
+        }
+    }
+
+    private final class StubMTPDrafter: Module, MTPDrafterModel, @unchecked Sendable {
+        let draftToken: Int32
+        var draftCalls = 0
+
+        init(draftToken: Int32) {
+            self.draftToken = draftToken
+            super.init()
+        }
+
+        var requiresSharedTargetKV: Bool { false }
+        func validateCompatibility(with target: any LanguageModel) throws {}
+
+        func draftBlock(
+            target: any LanguageModel,
+            lastToken: MLXArray,
+            lastHidden: MLXArray,
+            sharedKV: [String: (MLXArray, MLXArray)],
+            positionDeltas: MLXArray?,
+            queryOffset: Int,
+            blockSize: Int,
+            sampler: any LogitSampler
+        ) -> MLXArray {
+            draftCalls += 1
+            return MLXArray([Int32](repeating: draftToken, count: blockSize - 1), [1, blockSize - 1])
+        }
+    }
+
+    @Test func mtpLogitBiasPreservesSoftcapAndSpeculation() throws {
+        let prompt = LMInput(tokens: MLXArray([Int32(5), Int32(6), Int32(7)]))
+
+        // 1) No bias: skipSoftcap == true on prefill + verify rounds, argmax is token 0, MTP stays speculative.
+        let modelNoBias = SoftcapTestTarget()
+        let drafterNoBias = StubMTPDrafter(draftToken: 0)
+        var mtpNoBias = try MTPSpeculativeTokenIterator(
+            input: prompt, mainModel: modelNoBias, drafter: drafterNoBias,
+            parameters: GenerateParameters(maxTokens: 5, temperature: 0), blockSize: 4)
+        var seqNoBias: [Int] = []
+        while let t = mtpNoBias.next() { seqNoBias.append(t) }
+        #expect(seqNoBias == [0, 0, 0, 0, 0])
+        #expect(modelNoBias.observedSkipSoftcapFlags.count == 2)
+        #expect(modelNoBias.observedSkipSoftcapFlags.allSatisfy { $0 == true })
+        #expect(mtpNoBias.passthroughReason == nil)
+        #expect(drafterNoBias.draftCalls >= 1)
+
+        // 2) With -3.0 bias on token 0: softcap MUST stay ON (skipSoftcap == false) so
+        //    27.152 - 3.0 = 24.152 < 24.694 flips every token to 1, matching TokenIterator!
+        let biasedParams = GenerateParameters(
+            maxTokens: 6, temperature: 0, tokenLogitBiases: [(0, -3.0)])
+        let refModel = SoftcapTestTarget()
+        var refIter = try TokenIterator(input: prompt, model: refModel, parameters: biasedParams)
+        var refSeq: [Int] = []
+        while let t = refIter.next() { refSeq.append(t) }
+        #expect(refSeq == [1, 1, 1, 1, 1, 1])
+
+        let mtpModel = SoftcapTestTarget()
+        let drafterBiased = StubMTPDrafter(draftToken: 1)
+        var mtpBiased = try MTPSpeculativeTokenIterator(
+            input: prompt, mainModel: mtpModel, drafter: drafterBiased,
+            parameters: biasedParams, blockSize: 4)
+        var mtpSeq: [Int] = []
+        while let t = mtpBiased.next() { mtpSeq.append(t) }
+        #expect(mtpSeq == refSeq)
+        #expect(!mtpModel.observedSkipSoftcapFlags.isEmpty)
+        #expect(mtpModel.observedSkipSoftcapFlags.allSatisfy { $0 == false })
+        #expect(mtpBiased.passthroughReason == nil)
+        #expect(mtpBiased.acceptedCount >= 3)
+
+        // 3) promptLookupSkipFirstTokenId == 1 skips round-1 PLD when token 0 == 1 and uses MTP!
+        let skipModel = SoftcapTestTarget()
+        let skipDrafter = StubMTPDrafter(draftToken: 1)
+        var skipMTP = try MTPSpeculativeTokenIterator(
+            input: prompt, mainModel: skipModel, drafter: skipDrafter,
+            parameters: biasedParams, blockSize: 4,
+            promptLookupTokens: [1, 20, 21, 22, 23, 24],
+            promptLookupMaxDraft: 8,
+            promptLookupSkipFirstTokenId: 1)
+        _ = skipMTP.next()  // prefill token 0 (== 1)
+        _ = skipMTP.next()  // triggers round 1 -> must call MTP drafter, NOT PLD!
+        #expect(skipDrafter.draftCalls == 1)
+        #expect(skipMTP.acceptedCount == 3)
     }
 }

@@ -353,9 +353,11 @@ const LOOP: f64 = 1.4;
 /// Starts a look (one at a time); the slip and Settings follow `State`.
 pub fn start(cx: &mut App) {
     let st = state(cx);
-    if matches!(st.read(cx).phase, Phase::Looking(_)) {
+    if matches!(st.read(cx).phase, Phase::Looking(_) | Phase::Updating(_)) {
         return;
     }
+    crate::update_install::clear_failed(cx);
+    crate::update_watch::clear_install_error(cx);
     let began = Instant::now();
     st.update(cx, |s, cx| {
         s.phase = Phase::Looking(began);
@@ -446,6 +448,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn classify_update_failure_maps_lock_offline_and_generic_errors() {
+        use super::classify_update_failure;
+        assert!(classify_update_failure(3, "Another update is running").contains("Another update"));
+        assert!(classify_update_failure(1, "fatal: Could not resolve host: github.com").contains("GitHub"));
+        assert!(classify_update_failure(1, "cargo build failed").contains("Iris is unchanged"));
+    }
+
     /// `updater::install` strips the same build variables and writes to the same log path as `scripts/lib.sh`.
     #[test]
     #[cfg(not(windows))]
@@ -459,22 +469,111 @@ mod tests {
 
 // MARK: - Installing
 
+/// Classifies a failed `scripts/update.sh` exit code + appended log lines into plain copy.
+pub(crate) fn classify_update_failure(exit_code: i32, log_tail: &str) -> String {
+    if exit_code == 3 || log_tail.contains("Another update is running") {
+        "Another update is already running. Wait a moment and try again.".into()
+    } else if exit_code == 2 && log_tail.contains("No GitHub remote") {
+        "Iris doesn't know where to get updates yet: its project folder isn't linked to GitHub.".into()
+    } else if log_tail.contains("Could not resolve host")
+        || log_tail.contains("Failed to connect")
+        || log_tail.contains("Operation timed out")
+        || log_tail.contains("unable to access")
+    {
+        OFFLINE.into()
+    } else {
+        "The update couldn't finish. Iris is unchanged.".into()
+    }
+}
+
+/// Control-socket test helper (`update-phase <kind>`). Never active outside `under_test()`.
+pub fn set_test_phase(kind: &str, cx: &mut App) -> bool {
+    if !under_test() {
+        return false;
+    }
+    let dl = crate::update_policy::DOWNLOADS_BASE;
+    let next = match kind {
+        "idle" => Phase::Idle,
+        "looking" => Phase::Looking(Instant::now()),
+        "updating" => Phase::Updating(Instant::now()),
+        "up-to-date" => Phase::Answered(Status::UpToDate, Instant::now()),
+        "behind" => Phase::Answered(
+            Status::Behind(2, vec!["The menu bar flower in pen".into(), "Names each fix in the margin".into()]),
+            Instant::now(),
+        ),
+        "release" => Phase::Answered(
+            Status::NewRelease("v0.9.9".into(), RELEASES.into(), Some(format!("{dl}v0.9.9/Iris.zip"))),
+            Instant::now(),
+        ),
+        "required" => Phase::Answered(
+            Status::RequiredRelease(
+                "v0.9.9".into(),
+                RELEASES.into(),
+                Some(format!("{dl}v0.9.9/Iris.zip")),
+                "This version can paste the wrong text in some chat apps.".into(),
+            ),
+            Instant::now(),
+        ),
+        "recalled" => Phase::Answered(
+            Status::Recalled("This copy of Iris has a known issue. A fix is on the way.".into()),
+            Instant::now(),
+        ),
+        "failed" => Phase::Answered(Status::Failed(OFFLINE.into()), Instant::now()),
+        _ => return false,
+    };
+    let st = state(cx);
+    st.update(cx, |s, cx| {
+        s.phase = next;
+        cx.notify();
+    });
+    true
+}
+
 /// Update & reopen (`Updater.install`): the checkout's update script (`scripts/update.sh`) fetches,
 /// builds and reopens Iris, detached (it quits this one), its lines added to the update log.
-/// Never under test: it would replace the app.
+/// Never runs `scripts/update.sh` under test (would replace the app), but still enters
+/// `Phase::Updating` so Settings and the slip can be verified end to end.
 pub fn install(cx: &mut App) {
-    if under_test() {
-        return crate::live::news("updates: an update would have been installed");
+    let st = state(cx);
+    if matches!(st.read(cx).phase, Phase::Updating(_)) {
+        return;
     }
-    let Some(path) = source_path() else { return };
+    if under_test() {
+        crate::live::news("updates: an update would have been installed");
+        st.update(cx, |s, cx| {
+            s.phase = Phase::Updating(Instant::now());
+            cx.notify();
+        });
+        return;
+    }
+    let Some(path) = source_path() else {
+        st.update(cx, |s, cx| {
+            s.phase = Phase::Answered(Status::NoCheckout, Instant::now());
+            cx.notify();
+        });
+        return;
+    };
     let script = std::path::Path::new(&path).join("scripts/update.sh");
     let log = std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Library/Logs/Iris-update.log");
+    let log_offset = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    static RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let status_file = std::env::temp_dir().join(format!("iris-update-{}-{seq}.exit", std::process::id()));
+    let _ = std::fs::remove_file(&status_file);
+    // Detached so `scripts/update.sh` survives `iris_quit`, while still recording its exit code if
+    // it fails before quitting Iris (preventing permanent stuck-at-97% Updating states).
     // Not Iris's own build settings (`UpdateEnvironment.cleaned`): one left over would rebuild
     // the version already installed.
-    let started = Command::new("/bin/zsh").arg("-c").arg("nohup \"$0\" >> \"$1\" 2>&1 &").arg(&script).arg(&log)
+    let started = Command::new("/bin/zsh")
+        .arg("-c")
+        .arg("nohup /bin/zsh -c '\"$1\" >> \"$2\" 2>&1; echo $? > \"$3\"' _ \"$0\" \"$1\" \"$2\" >/dev/null 2>&1 &")
+        .arg(&script)
+        .arg(&log)
+        .arg(&status_file)
         .current_dir(&path)
         .env_remove("IRIS_COMMIT").env_remove("IRIS_SOURCE_PATH").env_remove("SIGN_IDENTITY")
-        .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").spawn();
+        .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE")
+        .spawn();
     match started {
         Ok(mut child) => {
             std::thread::spawn(move || {
@@ -483,15 +582,59 @@ pub fn install(cx: &mut App) {
         }
         Err(_) => {
             crate::live::news("updates: the update couldn't start");
+            st.update(cx, |s, cx| {
+                s.phase = Phase::Answered(Status::Failed("Couldn't start the update. Iris is unchanged.".into()), Instant::now());
+                cx.notify();
+            });
             return;
         }
     }
-    // The slip's header says Updating while the new Iris builds; the script quits and reopens it.
-    let st = state(cx);
+    // Both the slip's header and Settings › Updates show Updating while the new Iris builds;
+    // on success the script quits and reopens Iris, and on failure the watcher reads `status_file`.
+    let began = Instant::now();
     st.update(cx, |s, cx| {
-        s.phase = Phase::Updating(Instant::now());
+        s.phase = Phase::Updating(began);
         cx.notify();
     });
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let still_same = cx.update(|cx| matches!(st.read(cx).phase, Phase::Updating(t) if t == began));
+            if !still_same {
+                let _ = std::fs::remove_file(&status_file);
+                return;
+            }
+            if let Ok(code_text) = std::fs::read_to_string(&status_file) {
+                let code = code_text.trim().parse::<i32>().unwrap_or(1);
+                let _ = std::fs::remove_file(&status_file);
+                let tail = read_log_tail(&log, log_offset);
+                let msg = classify_update_failure(code, &tail);
+                let _ = cx.update(|cx| {
+                    st.update(cx, |s, cx| {
+                        if matches!(s.phase, Phase::Updating(t) if t == began) {
+                            s.phase = Phase::Answered(Status::Failed(msg), Instant::now());
+                            cx.notify();
+                        }
+                    });
+                });
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+fn read_log_tail(path: &std::path::Path, offset: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = if offset <= len { offset } else { len.saturating_sub(4096) };
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = f.take(16 * 1024).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// How far along an update is after `elapsed` seconds (`UpdateRun.progress`): about a minute

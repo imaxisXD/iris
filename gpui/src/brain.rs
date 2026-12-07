@@ -393,7 +393,9 @@ pub fn start(cx: &mut App) {
         return crate::mock::start(&brain, cx);
     }
     RESPAWN.with(|p| *p.borrow_mut() = RespawnPolicy::new());
-    launch(&brain, false, cx);
+    if !launch(&brain, false, cx) {
+        after_stop(&brain, cx);
+    }
 }
 
 /// Starts the brain's program and listens to it: its pipes, its reader thread and the task that
@@ -544,10 +546,25 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
     let decision = RESPAWN.with(|p| p.borrow_mut().crashed(Instant::now()));
     brain.update(cx, |b, cx| {
         b.alive = false;
+        let downloading_model = match &b.engine {
+            Engine::Downloading { model, .. } => Some(model.clone()),
+            _ => None,
+        };
         // The model went with the brain: one started again has nothing loaded, and says so itself
-        // (`state`) when it loads, which is also what fills the prompt in ahead again.
+        // (`state`) when it loads, which is also what fills the prompt in ahead again. If a
+        // download was interrupted by a crash, tell the user instead of silently resetting.
         b.engine = match decision {
             RespawnDecision::Tripped => Engine::Failed { model: String::new(), failure: keeps_stopping_failure() },
+            _ if downloading_model.is_some() => Engine::Failed {
+                model: downloading_model.unwrap_or_default(),
+                failure: ModelFailure {
+                    kind: "other".into(),
+                    sentence: "Iris stopped while downloading. Try again; it picks up where it stopped.".into(),
+                    needed: String::new(),
+                    free: String::new(),
+                    can_retry: true,
+                },
+            },
             _ => Engine::Idle,
         };
         cx.notify();
@@ -768,15 +785,53 @@ pub fn configure(_cx: &mut App) {
     send(request);
 }
 
+/// Surfaces a clear failure if a user-triggered model command couldn't reach a dead brain.
+fn report_send_failed(detail: &'static str) {
+    APP.with(|a| {
+        if let Some(acx) = a.borrow().as_ref() {
+            let acx = acx.clone();
+            acx.clone()
+                .foreground_executor()
+                .spawn(async move {
+                    let _ = acx.update(|cx| {
+                        let tripped = RESPAWN.with(|p| p.borrow().is_tripped());
+                        let failure = if tripped {
+                            keeps_stopping_failure()
+                        } else {
+                            ModelFailure {
+                                kind: "other".into(),
+                                sentence: detail.into(),
+                                needed: String::new(),
+                                free: String::new(),
+                                can_retry: true,
+                            }
+                        };
+                        if let Some(brain) = get(cx) {
+                            brain.update(cx, |b, cx| {
+                                b.engine = Engine::Failed { model: String::new(), failure };
+                                cx.notify();
+                            });
+                        }
+                    });
+                })
+                .detach();
+        }
+    });
+}
+
 /// Loads the model (downloading it only when `allow_download`).
 pub fn load(allow_download: bool) {
-    send(json!({"op": "load", "allowDownload": allow_download}));
+    if !send(json!({"op": "load", "allowDownload": allow_download})) {
+        report_send_failed("Iris stopped. Try again in a moment, or reopen Iris.");
+    }
 }
 
 /// Deletes the model `id` from disk (`ModelDialogs.delete`); the brain lets go of it first if
 /// it's the chosen one, then says which models are on disk.
 pub fn delete(id: &str) {
-    send(json!({"op": "delete", "model": id}));
+    if !send(json!({"op": "delete", "model": id})) {
+        report_send_failed("Iris stopped before it could delete the model. Reopen Iris and try again.");
+    }
 }
 
 pub fn unload() {

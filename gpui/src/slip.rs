@@ -107,6 +107,8 @@ pub fn max_width_for_screen(visible_w: f32) -> f32 {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Engine {
     Idle,
+    /// Chosen model isn't downloaded on this Mac/PC yet (matches Settings › Model & memory).
+    NotDownloaded,
     Downloading(f64),
     /// Waking up: the model loading into memory.
     Loading,
@@ -117,6 +119,7 @@ impl Engine {
     fn title(self) -> &'static str {
         match self {
             Engine::Idle => "Resting",
+            Engine::NotDownloaded => "Not downloaded",
             Engine::Downloading(_) => "Downloading",
             Engine::Loading => "Waking up",
             Engine::Ready => "Ready",
@@ -124,10 +127,18 @@ impl Engine {
     }
     fn stage(self) -> Stage {
         match self {
-            Engine::Idle => Stage::Bud,
+            Engine::Idle | Engine::NotDownloaded => Stage::Bud,
             Engine::Downloading(_) => Stage::Watering,
             Engine::Loading => Stage::Warming,
             Engine::Ready => Stage::Ready,
+        }
+    }
+    pub fn model_command_title(self) -> &'static str {
+        match self {
+            Engine::Ready => "Free model memory",
+            Engine::Downloading(_) => "Stop download",
+            Engine::NotDownloaded => "Download model",
+            Engine::Idle | Engine::Loading => "Load model now",
         }
     }
 }
@@ -206,7 +217,15 @@ pub fn rows(shortcut_taken: bool, setup_complete: bool, model_ready: bool) -> Ve
 
 /// `SlipRows.build` with an optional morphed Updates command title (e.g. `"Get the new Iris…"`).
 /// Respects DESIGN.md Rule 2: rows are commands, never status notes.
+#[cfg(any(test, feature = "tooling"))]
 pub fn rows_with_update(shortcut_taken: bool, setup_complete: bool, model_ready: bool, update_label: Option<&str>) -> Vec<Vec<Command>> {
+    let engine = if model_ready { Engine::Ready } else { Engine::Idle };
+    rows_for_engine(shortcut_taken, setup_complete, engine, update_label)
+}
+
+/// `SlipRows.build` using the exact `Engine` state so the model row matches Settings › Model & memory
+/// (`Download model`, `Stop download`, `Free model memory`, or `Load model now`).
+pub fn rows_for_engine(shortcut_taken: bool, setup_complete: bool, engine: Engine, update_label: Option<&str>) -> Vec<Vec<Command>> {
     use std::borrow::Cow;
     let c = |id, title: &'static str, keys: Vec<String>, key_prefix, icon| Command {
         id,
@@ -240,11 +259,10 @@ pub fn rows_with_update(shortcut_taken: bool, setup_complete: bool, model_ready:
         None => (vec![], None),
     };
     check.push(c("quick", "Quick Fix", qk, qp, Some(Icon::Wand)));
-    let model = c("model", if model_ready { "Free model memory" } else { "Load model now" }, vec![], None, Some(Icon::Model));
+    let model = c("model", engine.model_command_title(), vec![], None, Some(Icon::Model));
     vec![check, vec![model], vec![settings, update], quit]
 }
 
-#[cfg(feature = "tooling")]
 pub fn shortcut_taken_line() -> String {
     format!("Another app uses {}, so it does nothing in Iris. Change it here.", crate::keys::trigger_inline(open_trigger()))
 }
@@ -274,7 +292,11 @@ impl Slip {
         } else if non_blank(&self.update_line).is_some() {
             "Update needed"
         } else if non_blank(&self.problem_line).is_some() {
-            "Something's off"
+            if matches!(self.engine, Engine::NotDownloaded) {
+                self.engine.title()
+            } else {
+                "Something's off"
+            }
         } else {
             self.engine.title()
         }

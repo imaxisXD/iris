@@ -408,4 +408,25 @@ import Testing
             #expect(result.text == expectedAfterGuards, "Vector \(idx) full Rewriter pipeline mismatch")
         }
     }
+
+    @Test func gemma4BestEditFixConfigHasCalibratedIdsAndAliases() {
+        let cfg = EditFixConfig.gemma4Best
+        #expect(cfg.checkTokenId == 240721)
+        #expect(cfg.sectionTokenId == 237630)
+        #expect(cfg.checkAliasTokenIds == [71201, 92646, 113452, 132479, 240273, 240732])
+        #expect(cfg.sectionAliasTokenIds == [7215, 41095, 67760, 103868])
+        #expect(cfg.deltaSingle == 5.0)
+        #expect(cfg.deltaMulti == 4.0)
+
+        let singleBiases = Dictionary(uniqueKeysWithValues: cfg.logitBiases(marked: false, suppressSection: true))
+        #expect(singleBiases[240721] == -5.0)
+        #expect(singleBiases[237630] == -100.0)
+        for id in cfg.checkAliasTokenIds + cfg.sectionAliasTokenIds {
+            #expect(singleBiases[id] == -100.0)
+        }
+
+        let multiBiases = Dictionary(uniqueKeysWithValues: cfg.logitBiases(marked: true))
+        #expect(multiBiases[240721] == -4.0)
+        #expect(multiBiases[237630] == nil)
+    }
 }

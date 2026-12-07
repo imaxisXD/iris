@@ -42,15 +42,24 @@ pub fn open_panel(target: Option<i32>, cx: &mut App) {
     if !crate::live_setup::can_check(cx) {
         return crate::live_setup::show(cx);
     }
+    if !crate::live_setup::chosen_on_disk(cx) {
+        let name = crate::live_setup::chosen_id(cx)
+            .map(|id| crate::model_compare::spec(&id).name)
+            .unwrap_or("This model");
+        let detail = crate::words::ws(format!("{name} isn't on this Mac yet. Open Settings › Model & memory to download it."));
+        notes_live::show(Message::problem("model not downloaded", &detail), None, None, cx);
+        return;
+    }
     // Hard update active: re-check briefly (1.5 s) so a retracted flip clears immediately, then
     // show the non-activating paper-slip gate (with "Use anyway" when offline/unreplaceable).
     if matches!(crate::update_watch::gate_policy(cx), crate::update_policy::GatePolicy::Block { .. }) {
+        let saved_target = target.or_else(|| if textbridge::under_test() { None } else { textbridge::focused_app() });
         crate::update_watch::pre_gate_recheck(cx, move |_verdict, posture, cx| {
             if matches!(posture.gate, crate::update_policy::GatePolicy::Block { .. }) {
-                let bypass = std::rc::Rc::new(move |cx: &mut App| open_panel_unchecked(target, cx));
+                let bypass = std::rc::Rc::new(move |cx: &mut App| open_panel_unchecked(saved_target, cx));
                 crate::update_gate::open(Some(bypass), cx);
             } else {
-                open_panel_unchecked(target, cx);
+                open_panel_unchecked(saved_target, cx);
             }
         });
         return;
@@ -69,6 +78,14 @@ pub fn quick_fix(target: Option<i32>, cx: &mut App) {
     crate::live::pressed();
     if !crate::live_setup::can_check(cx) {
         return crate::live_setup::show(cx);
+    }
+    if !crate::live_setup::chosen_on_disk(cx) {
+        let name = crate::live_setup::chosen_id(cx)
+            .map(|id| crate::model_compare::spec(&id).name)
+            .unwrap_or("This model");
+        let detail = crate::words::ws(format!("{name} isn't on this Mac yet. Open Settings › Model & memory to download it."));
+        notes_live::show(Message::problem("model not downloaded", &detail), None, None, cx);
+        return;
     }
     // Quick Fix's default trigger (tap Control twice) can fire accidentally: show a compact,
     // non-activating clickable Update Card first (never stealing focus), and escalate to the full
@@ -106,14 +123,21 @@ fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
         brain::check(&captured.text, &Mode::fix(), false, move |event, cx| match event {
             Event::Partial(_) => {}
             Event::Finished(answer, changed) => {
-                QUICK_FIXING.with(|q| q.set(false));
+                if panel_took_over(panel_before) {
+                    QUICK_FIXING.with(|q| q.set(false));
+                    notes_live::dismiss(cx);
+                    news("quick fix landing left alone (panel)");
+                    return;
+                }
                 let c = c.clone();
                 let unchanged = answer.verdict == Some(Verdict::Unchanged);
                 let heavy = answer.verdict == Some(Verdict::Heavy);
                 if unchanged {
+                    QUICK_FIXING.with(|q| q.set(false));
                     news("quick fix landing clean");
                     notes_live::show(Message::looks_good(), Some("clean"), c.field_frame, cx);
                 } else if heavy || !c.can_replace || answer.translated {
+                    QUICK_FIXING.with(|q| q.set(false));
                     news("quick fix landing panel");
                     notes_live::dismiss(cx);
                     let frame = c.field_frame;
@@ -121,44 +145,55 @@ fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
                 } else if c.element_known() {
                     // Check `still_holds` off the main thread so Accessibility / UIA IPCs never
                     // block the UI thread (or self-deadlock Windows AccessKit if Iris has focus).
-                    // Still Quick Fixing until it lands, so another press can't cut into the paste.
-                    QUICK_FIXING.with(|q| q.set(true));
+                    // Keep `QUICK_FIXING` armed until the paste lease finishes so nothing cuts in.
                     let text = answer.text.clone();
                     let keep = answer.keep.clone();
                     cx.spawn(async move |cx| {
                         let c_check = c.clone();
                         let still_there = cx.background_executor().spawn(async move { textbridge::still_holds(&c_check) }).await;
                         let _ = cx.update(|cx| {
-                            QUICK_FIXING.with(|q| q.set(false));
                             if panel_took_over(panel_before) {
+                                QUICK_FIXING.with(|q| q.set(false));
+                                notes_live::dismiss(cx);
                                 news("quick fix landing left alone (panel)");
                             } else if !still_there {
+                                QUICK_FIXING.with(|q| q.set(false));
                                 news("quick fix landing left alone");
                                 notes_live::show(Message::left_alone(), None, c.field_frame, cx);
                             } else {
                                 news("quick fix landing paste");
-                                replace_and_say(c, text, keep, Said::Fixed(changed), cx);
+                                replace_and_say_then(c, text, keep, Said::Fixed(changed), cx, || {
+                                    QUICK_FIXING.with(|q| q.set(false));
+                                });
                             }
                         });
                     })
                     .detach();
                 } else if pressed.elapsed().as_secs_f64() >= 4.0 {
+                    QUICK_FIXING.with(|q| q.set(false));
                     news("quick fix landing left alone");
                     notes_live::show(Message::left_alone(), None, c.field_frame, cx);
-                } else if panel_took_over(panel_before) {
-                    news("quick fix landing left alone (panel)");
                 } else {
                     news("quick fix landing paste");
-                    replace_and_say(c, answer.text.clone(), answer.keep.clone(), Said::Fixed(changed), cx);
+                    replace_and_say_then(c, answer.text.clone(), answer.keep.clone(), Said::Fixed(changed), cx, || {
+                        QUICK_FIXING.with(|q| q.set(false));
+                    });
                 }
             }
             Event::Failed(problem) => {
                 QUICK_FIXING.with(|q| q.set(false));
+                if panel_took_over(panel_before) {
+                    notes_live::dismiss(cx);
+                    news("quick fix landing left alone (panel)");
+                    return;
+                }
                 let c = c.clone();
-                // Another try can work when the check itself failed: the panel, with Try again.
+                // Another try can work when the check itself failed: show the panel with the failure
+                // and Try again right away (in Fix mode) rather than silently starting a fresh check.
                 if problem.check_failed && problem.can_retry {
                     notes_live::dismiss(cx);
-                    show(c, cx);
+                    let frame = c.field_frame;
+                    show_with(c, frame, move |captured, cx| OpeningView::with_problem(captured, problem, cx), cx);
                 } else {
                     notes_live::show(Message::problem(&problem.lead, &problem.detail), None, c.field_frame, cx);
                 }
@@ -176,9 +211,21 @@ pub enum Said {
 /// Pastes `text` over what `captured` read and says so by the text ("replaced", "fixed 3
 /// words", with ⌘Z unless that's turned off), or "copied" when it couldn't land.
 pub fn replace_and_say(captured: Captured, text: String, keep: Vec<(String, String)>, said: Said, cx: &mut App) {
+    replace_and_say_then(captured, text, keep, said, cx, || {});
+}
+
+fn replace_and_say_then(
+    captured: Captured,
+    text: String,
+    keep: Vec<(String, String)>,
+    said: Said,
+    cx: &mut App,
+    on_done: impl FnOnce() + 'static,
+) {
     let frame = captured.field_frame;
     let watched = captured.clone();
     crate::paste::replace_then(captured, text, cx, move |landed, cx| {
+        on_done();
         let undo = crate::app::with_settings(|s| s.shows("undoKeys"));
         if landed {
             // Watch for a word put back (`LearnWords`).

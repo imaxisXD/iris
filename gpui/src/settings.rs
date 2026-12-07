@@ -110,6 +110,10 @@ pub struct Values {
     pub login_problem: Option<String>,
     /// macOS: hide the flower from the menu bar (open Iris from Spotlight or Applications to reach Settings).
     pub hide_menu_bar_icon: bool,
+    /// True when a Hard update temporarily overrides `hide_menu_bar_icon` to keep the flower visible.
+    pub flower_forced_visible: bool,
+    /// True when another app holds Iris's Open shortcut (`app::shortcut_taken()`).
+    pub shortcut_taken: bool,
     /// The note demo live: the clip on the stage and how far into it (none: held as the
     /// snapshot holds it).
     pub demo: Option<(crate::pages::notes::Note, f64)>,
@@ -139,6 +143,10 @@ pub struct Values {
     pub fields: Option<Fields>,
     /// What Check for Updates came back with, live.
     pub update_check: Option<crate::pages::updates::Check>,
+    /// Checkout build progress (`Phase::Updating`), 0.0..=1.0 when building a new Iris.
+    pub update_progress: Option<f64>,
+    /// True when the available release is already verified and staged on disk (`Install & reopen`).
+    pub update_staged: bool,
     /// Automatic background update check toggle (default on; opt-out in Settings › Updates).
     pub auto_check_updates: bool,
     /// Single-flight release installer progress (downloads, verifying, safe-to-quit, failed).
@@ -200,7 +208,7 @@ impl Default for Values {
         let qf = crate::keys::quick_fix_default_trigger();
         Values {
             placement: 0, modes: vec![("fix".into(), "Fix".into())], starts_in: 0, show_changes: true, panel_when_clean: true, answer_cache: 2,
-            notes: [true; 5], open_at_login: false, login_problem: None, hide_menu_bar_icon: false, demo: None,
+            notes: [true; 5], open_at_login: false, login_problem: None, hide_menu_bar_icon: false, flower_forced_visible: false, shortcut_taken: false, demo: None,
             demo_keys: crate::keys::labelled_trigger_caps(qf),
             demo_gesture: crate::pages::notes::DemoGesture::TapTwice,
             // The snapshots draw the installed Iris's shortcuts.
@@ -211,6 +219,7 @@ impl Default for Values {
             tones: tone_rows(&s), style_rules: vec![], glossary: vec![],
             excluded: s.excluded_apps.iter().map(|a| (a.bundle_id.clone(), a.name.clone())).collect(), per_app: vec![],
             model: None, idle_minutes: 30, load_at_launch: true, light_mode: false, fields: None, update_check: None,
+            update_progress: None, update_staged: false,
             auto_check_updates: true, install_phase: None, last_install_error: None, has_pending_update: false,
         }
     }
@@ -701,7 +710,7 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let mut mac = column().gap(z(12.0)).w(z(w))
         .child(setting_row("Open at login", Some(crate::words::w("Start Iris in the menu bar when you log in.")), login, 50.0, w));
     if let Some(p) = &v.login_problem {
-        mac = mac.child(t(p.clone(), caption(), hue::WARN_TEXT));
+        mac = mac.child(para_out(p, caption(), hue::WARN_TEXT, w));
     }
     if crate::keys::is_mac() {
         let hide_icon = c::toggle(v.hide_menu_bar_icon, "Hide menu bar icon", s, act(|_, cx| {
@@ -724,6 +733,14 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
                 50.0,
                 w,
             ));
+        if v.hide_menu_bar_icon && v.flower_forced_visible {
+            mac = mac.child(para_out(
+                "Shown temporarily until the urgent update is installed.",
+                caption(),
+                hue::WARN_TEXT,
+                w,
+            ));
+        }
     }
     let mac = mac
         .child(hairline(584, w))

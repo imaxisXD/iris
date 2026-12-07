@@ -12,6 +12,27 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.7 · Clear at a glance
+date: 2026-12-07
+
+## Updates show real progress everywhere
+Clicking Update & reopen in Settings now shows Iris's resting flower and a live progress bar alongside the menu bar, recovers cleanly if an install stops, and lets you install a ready update right away so you always know how far along it is.
+
+## The menu bar and Settings now agree
+When another app claims your shortcut, a chosen model hasn't been downloaded yet, or an update fails, both the menu bar and Settings now tell you the same clear story with a direct action right where you are, and hovering the menu bar flower shows Iris's live status.
+
+## Smarter Quick Fix and cleaner shortcuts
+Quick Fix now opens the panel with a clear retry message so you keep your tone when a check needs another try, the shortcut practice box respects standard copy, undo, and window keys, and granting Accessibility during first-time setup activates your shortcuts right away.
+
+## Much quicker fixes on Best quality
+On Best quality, Fix now checks what you wrote and only rewrites the sentences that actually have mistakes, so clean messages and quick tweaks come back much faster while keeping the rest of your wording untouched.
+
+- Switching to the updated Best quality model on Windows clears out the older model file automatically.
+- Clicking Download, Delete, or Use on a model card runs only that button, and switching models stays locked while a download is running.
+- Narrow Settings windows scale the reminder preview cleanly inside its frame, and menu lists keep their scrollbar in step when scrolling with the wheel.
+- Adding a word or tone name that is already on your list explains why right away, and Apps shows when no apps are turned off or when an app uses a hidden tone.
+- Keeping the menu bar icon hidden explains when an urgent update brings the flower back temporarily, and menu bar reminders stay inside the screen near edges.
+
 # 0.9.6 · Updates in one click
 date: 2026-12-07
 

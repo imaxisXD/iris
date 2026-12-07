@@ -77,11 +77,20 @@ impl InstallPhase {
         }
     }
 
+    pub fn is_cancellable(&self) -> bool {
+        match self {
+            Self::Downloading { staged_only, .. } | Self::Verifying { staged_only, .. } => !staged_only,
+            Self::WaitingSafeToQuit { .. } => true,
+            _ => false,
+        }
+    }
+
     pub fn progress_fraction(&self) -> Option<f64> {
         match self {
             Self::Downloading { downloaded, total: Some(t), .. } if *t > 0 => {
                 Some((*downloaded as f64 / *t as f64).clamp(0.02, 0.96))
             }
+            Self::Downloading { downloaded: 0, .. } => Some(0.02),
             Self::Downloading { .. } => Some(0.08),
             Self::Verifying { .. } => Some(0.97),
             Self::WaitingSafeToQuit { .. } | Self::Launching { .. } => Some(0.99),
@@ -210,7 +219,7 @@ pub enum QuitBlocker {
 impl QuitBlocker {
     pub fn reason(self) -> &'static str {
         match self {
-            Self::ModelDownloading => "Waiting for the model download to pause…",
+            Self::ModelDownloading => "Finish or stop the model download first.",
             Self::ActiveInteraction => "Finishing your current check before reopening…",
         }
     }
@@ -367,9 +376,13 @@ fn clean_stale_cache_dirs(current_version: &str) {
 // MARK: - Public actions: install, stage_quietly, cancel
 
 /// Cancels any active download/verification/wait and returns to `Idle`.
+/// Once `Launching` has begun, cancellation is ignored because the external installer swap is already running.
 pub fn cancel(cx: &mut App) {
     let st = state(cx);
     st.update(cx, |s, cx| {
+        if matches!(s.phase, InstallPhase::Launching { .. }) {
+            return;
+        }
         if let Some(job) = s.job.take() {
             job.cancelled.store(true, Ordering::SeqCst);
             let pid = job.child_pid.load(Ordering::SeqCst);
@@ -380,6 +393,52 @@ pub fn cancel(cx: &mut App) {
         s.phase = InstallPhase::Idle;
         cx.notify();
     });
+}
+
+/// Clears a prior `InstallPhase::Failed` error (e.g. when starting a fresh manual update check).
+pub fn clear_failed(cx: &mut App) {
+    let st = state(cx);
+    st.update(cx, |s, cx| {
+        if matches!(s.phase, InstallPhase::Failed { .. }) {
+            s.phase = InstallPhase::Idle;
+            cx.notify();
+        }
+    });
+}
+
+/// Control-socket test helper (`install-phase <kind>`). Never active outside `under_test()`.
+pub fn set_test_phase(kind: &str, cx: &mut App) -> bool {
+    if !under_test() {
+        return false;
+    }
+    let next = match kind {
+        "idle" => InstallPhase::Idle,
+        "downloading" => InstallPhase::Downloading {
+            target: "0.9.9".into(),
+            downloaded: 26_400_000,
+            total: Some(48_200_000),
+            staged_only: false,
+        },
+        "verifying" => InstallPhase::Verifying { target: "0.9.9".into(), staged_only: false },
+        "waiting" => InstallPhase::WaitingSafeToQuit {
+            target: "0.9.9".into(),
+            reason: QuitBlocker::ModelDownloading.reason().into(),
+        },
+        "launching" => InstallPhase::Launching { target: "0.9.9".into() },
+        "failed" => InstallPhase::Failed {
+            target: "0.9.9".into(),
+            message: "Couldn't reach GitHub. Check your connection and try again.".into(),
+            manual_url: crate::updater::RELEASES.into(),
+        },
+        _ => return false,
+    };
+    let st = state(cx);
+    st.update(cx, |s, cx| {
+        s.job = None;
+        s.phase = next;
+        cx.notify();
+    });
+    true
 }
 
 fn kill_pid(pid: u32) {
@@ -430,6 +489,21 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
                 cx.notify();
             }
             return Some(None);
+        }
+        // If an invisible background staging job for an *older* version is running and the user
+        // explicitly clicked Update & reopen for a newer version, preempt the stale background job
+        // instead of silently dropping the user's click.
+        if !staged_only
+            && s.job.as_ref().is_some_and(|j| !j.install_when_ready.load(Ordering::SeqCst))
+        {
+            if let Some(old_job) = s.job.take() {
+                old_job.cancelled.store(true, Ordering::SeqCst);
+                let pid = old_job.child_pid.load(Ordering::SeqCst);
+                if pid != 0 {
+                    kill_pid(pid);
+                }
+            }
+            s.phase = InstallPhase::Idle;
         }
         if let InstallPhase::Staged { target: ref t, ref artifact } = s.phase
             && t == &target_s
@@ -613,8 +687,19 @@ fn proceed_to_launch(target: String, artifact: PathBuf, manual_url: String, cx: 
                     if !matches!(phase(cx), InstallPhase::WaitingSafeToQuit { target: ref t, .. } if t == &target) {
                         return Some(false);
                     }
-                    if safe_to_quit(cx).is_ok() {
-                        return Some(true);
+                    match safe_to_quit(cx) {
+                        Ok(()) => return Some(true),
+                        Err(blocker) => {
+                            let next_reason = blocker.reason();
+                            st.update(cx, |s, cx| {
+                                if let InstallPhase::WaitingSafeToQuit { reason, .. } = &mut s.phase
+                                    && reason != next_reason
+                                {
+                                    *reason = next_reason.into();
+                                    cx.notify();
+                                }
+                            });
+                        }
                     }
                     if Instant::now() >= deadline {
                         st.update(cx, |s, cx| {
@@ -705,11 +790,45 @@ pub(crate) fn curl_cmd() -> Command {
     cmd
 }
 
-pub(crate) fn curl_content_length(url: &str) -> Option<u64> {
-    let out = curl_cmd()
+pub(crate) fn curl_content_length(url: &str, ctrl: Option<&DownloadControl>) -> Option<u64> {
+    if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
+        return None;
+    }
+    let mut child = curl_cmd()
         .args(["--head", "--location", "--silent", "--max-time", "10", url])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
+    if let Some(c) = ctrl {
+        c.child_pid.store(child.id(), Ordering::SeqCst);
+    }
+    let out = loop {
+        if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(c) = ctrl {
+                c.child_pid.store(0, Ordering::SeqCst);
+            }
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                if let Some(c) = ctrl {
+                    c.child_pid.store(0, Ordering::SeqCst);
+                }
+                break child.wait_with_output().ok()?;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(_) => {
+                if let Some(c) = ctrl {
+                    c.child_pid.store(0, Ordering::SeqCst);
+                }
+                return None;
+            }
+        }
+    };
     if !out.status.success() {
         return None;
     }
@@ -736,7 +855,10 @@ pub(crate) fn curl_download_tracked(
     if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
         return Err(CANCELLED.into());
     }
-    let expected_total = curl_content_length(url);
+    let expected_total = curl_content_length(url, ctrl);
+    if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
+        return Err(CANCELLED.into());
+    }
     if let (Some(c), Some(t)) = (ctrl, expected_total) {
         c.total.store(t, Ordering::SeqCst);
     }
@@ -908,15 +1030,73 @@ fn fetch_and_verify_platform(
 
     let ctrl = DownloadControl { downloaded, total, child_pid, cancelled };
     curl_download_tracked(url, &zip, mac_free_disk_bytes(&ver_dir), Some(&ctrl), NO_SPACE)?;
+    if ctrl.cancelled.load(Ordering::SeqCst) {
+        return Err("Update cancelled.".into());
+    }
 
     verifying.store(true, Ordering::SeqCst);
-    run_cmd("/usr/bin/ditto", &["-x", "-k", zip.to_str().unwrap_or_default(), unpacked.to_str().unwrap_or_default()])
-        .map_err(|_| BROKEN.to_string())?;
+    run_cmd_cancellable("/usr/bin/ditto", &["-x", "-k", zip.to_str().unwrap_or_default(), unpacked.to_str().unwrap_or_default()], Some(&ctrl))
+        .map_err(|e| if e == "Update cancelled." { e } else { BROKEN.to_string() })?;
+    if ctrl.cancelled.load(Ordering::SeqCst) {
+        let _ = std::fs::remove_dir_all(&unpacked);
+        return Err("Update cancelled.".into());
+    }
     let new_app = find_verified_mac_app(&unpacked, target, &current)?;
+    if ctrl.cancelled.load(Ordering::SeqCst) {
+        let _ = std::fs::remove_dir_all(&unpacked);
+        return Err("Update cancelled.".into());
+    }
     let _ = run_cmd("/usr/bin/xattr", &["-dr", "com.apple.quarantine", new_app.to_str().unwrap_or_default()]);
     let _ = std::fs::write(&verified_marker, format!("{target}\n"));
     let _ = std::fs::remove_file(&zip);
     Ok(new_app)
+}
+
+#[cfg(not(windows))]
+fn run_cmd_cancellable(bin: &str, args: &[&str], ctrl: Option<&DownloadControl>) -> Result<String, String> {
+    if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
+        return Err("Update cancelled.".into());
+    }
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "spawn".to_string())?;
+    if let Some(c) = ctrl {
+        c.child_pid.store(child.id(), Ordering::SeqCst);
+    }
+    let out = loop {
+        if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(c) = ctrl {
+                c.child_pid.store(0, Ordering::SeqCst);
+            }
+            return Err("Update cancelled.".into());
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                if let Some(c) = ctrl {
+                    c.child_pid.store(0, Ordering::SeqCst);
+                }
+                break child.wait_with_output().map_err(|_| "wait".to_string())?;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(_) => {
+                if let Some(c) = ctrl {
+                    c.child_pid.store(0, Ordering::SeqCst);
+                }
+                return Err("wait".into());
+            }
+        }
+    };
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!("exit {:?}", out.status.code()))
+    }
 }
 
 #[cfg(not(windows))]
@@ -1108,7 +1288,19 @@ mod tests {
 
         let fg = InstallPhase::Downloading { target: "0.9.0".into(), downloaded: 20_000_000, total: Some(40_000_000), staged_only: false };
         assert!(fg.is_user_visible_progress());
+        assert!(fg.is_cancellable());
         assert_eq!(fg.progress_caption().as_deref(), Some("20.0 of 40.0 MB"));
+
+        // Monotonic progress start: 0 bytes before Content-Length doesn't jump backwards (0.02 -> 0.02).
+        let start_unknown = InstallPhase::Downloading { target: "0.9.0".into(), downloaded: 0, total: None, staged_only: false };
+        let start_known = InstallPhase::Downloading { target: "0.9.0".into(), downloaded: 0, total: Some(40_000_000), staged_only: false };
+        assert!(start_unknown.progress_fraction().unwrap() <= start_known.progress_fraction().unwrap());
+
+        // WaitingSafeToQuit is cancellable; Launching is NOT cancellable.
+        let waiting = InstallPhase::WaitingSafeToQuit { target: "0.9.0".into(), reason: "Wait".into() };
+        assert!(waiting.is_cancellable());
+        let launching = InstallPhase::Launching { target: "0.9.0".into() };
+        assert!(!launching.is_cancellable());
     }
 
     #[cfg(not(windows))]

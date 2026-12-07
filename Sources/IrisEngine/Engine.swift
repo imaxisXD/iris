@@ -22,12 +22,13 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     /// The current models offered to every Mac; earlier ones stay listed only while on disk.
     public var isOffered: Bool { self == .best || self == .fast || self == .tiny }
 
-    /// Fix wire protocol: `.hybridEdit` for v0.8.0 Qwen 3.5 `Fast` and `Tiny`; `.plain` for Gemma.
+    /// Fix wire protocol: `.hybridEdit` for v0.8.0 `Best`, `Fast`, and `Tiny`; `.plain` for earlier `Lighter`.
     public var fixProtocol: FixProtocol {
         switch self {
+        case .best: .hybridEdit(.gemma4Best)
         case .fast: .hybridEdit(.qwen35Fast)
         case .tiny: .hybridEdit(.qwen35Tiny)
-        case .best, .lighter: .plain
+        case .lighter: .plain
         }
     }
 
@@ -42,7 +43,7 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     public var configuration: ModelConfiguration {
         switch self {
         case .best: ModelConfiguration(id: "ImAXISOG/iris-gemma-4-e4b-it-mlx",
-                                       revision: "d7b746bea65153a385e18cd9a0f5549a2cf7e0bf", extraEOSTokens: ["<turn|>"])
+                                       revision: "1eb41a1f836963e8720f3891ae6ccbf579d4b19b", extraEOSTokens: ["<turn|>"])
         case .fast: ModelConfiguration(id: "ImAXISOG/iris-qwen-3.5-2b-mlx",
                                        revision: "ccfad542ea1a3596d8170198240f807c9e835610", extraEOSTokens: ["<|im_end|>"])
         case .tiny: ModelConfiguration(id: "ImAXISOG/iris-qwen-3.5-0.8b-mlx",
@@ -68,7 +69,7 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     /// background once the model is ready).
     public var modelBytes: Int64 {
         switch self {
-        case .best: 4_580_000_000
+        case .best: 4_570_000_000
         case .fast: 1_080_000_000
         case .tiny: 444_000_000
         case .lighter: 3_770_000_000
@@ -1219,13 +1220,14 @@ public actor Engine: TextGenerator {
             var decoder = ScalarStreamDecoder(tokenizer: context.tokenizer)
             let pldMax = isFixMode ? Self.promptLookupMaxDraft : 0
             let (tokens, workerTask): (AsyncStream<TokenBatchGeneration>, Task<Void, Never>)
-            if let drafter, parameters.tokenLogitBiases.isEmpty {
+            if let drafter {
                 stats.usedDrafter = true
                 (tokens, workerTask) = try generateTokenBatchesTask(
                     input: input, cache: cache, parameters: parameters, context: context,
                     mtpDrafter: drafter, blockSize: blockSize,
                     promptLookupTokens: pldMax > 0 ? draftTokens : nil,
-                    promptLookupMaxDraft: pldMax)
+                    promptLookupMaxDraft: pldMax,
+                    promptLookupSkipFirstTokenId: sectionTokenId)
             } else if pldMax > 0, parameters.temperature == 0,
                 let draftTokens, draftTokens.count >= 2,
                 (context.model as? any SpeculativeCacheRewindModel)?.supportsSpeculativeReplayStash

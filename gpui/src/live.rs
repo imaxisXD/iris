@@ -223,6 +223,8 @@ pub struct OpeningView {
     pub cached_screen: Option<(Bounds<Pixels>, (f64, f64), [f64; 4])>,
     pub(crate) _watch_updates: Subscription,
     pub(crate) _watch_install: Subscription,
+    /// Watches the brain so `Phase::Preparing` transitions cleanly when the model finishes waking up.
+    pub _watch_brain: Option<Subscription>,
 }
 
 const MEMO_LIMIT: usize = 32;
@@ -403,6 +405,20 @@ impl OpeningView {
                 let st = crate::update_install::state(cx);
                 cx.observe(&st, |_, _, cx| cx.notify())
             },
+            _watch_brain: crate::brain::get(cx).map(|b| {
+                cx.observe(&b, |v, brain, cx| {
+                    if matches!(v.panel.phase, Phase::Preparing) {
+                        let b = brain.read(cx);
+                        let s = crate::app::settings();
+                        let model_id = b.chosen.as_deref().or(s.model.as_deref()).unwrap_or("");
+                        let ready = matches!(&b.engine, crate::brain::Engine::Ready(m) if model_id.is_empty() || m == model_id);
+                        if ready {
+                            v.panel.phase = Phase::Generating(String::new());
+                            cx.notify();
+                        }
+                    }
+                })
+            }),
         }
     }
 
@@ -454,13 +470,47 @@ impl OpeningView {
         v
     }
 
+    /// The panel for a Quick Fix check that failed in a retryable way: shows the failure note and
+    /// `Try again` right away in Fix mode instead of silently starting another check.
+    pub fn with_problem(captured: crate::textbridge::Captured, problem: crate::brain::Problem, cx: &mut Context<Self>) -> OpeningView {
+        let mut v = OpeningView::new_blank(cx);
+        let modes = current_modes(cx);
+        v.panel.tones = modes.iter().map(|m| m.label.clone()).collect();
+        v.modes = modes;
+        v.panel.original = captured.text.clone();
+        v.panel.app_name = captured.app_name.clone();
+        v.panel.app_bundle = captured.bundle_id.clone();
+        v.panel.can_replace = captured.can_replace;
+        v.panel.selected = 0;
+        v.panel.phase = Phase::Failed(model::Failure { note: problem.note.into(), can_retry: problem.can_retry });
+        v.captured = Some(captured);
+        v.full = next_arrival();
+        v.read_immediately();
+        v
+    }
+
     /// Asks the brain for tone `tone` on the draft; uses the per-panel or recent memory cache
     /// when enabled (bypassed on `retry` / ⌘R), otherwise waits while the answer streams in.
     fn ask(&mut self, tone: usize, retry: bool, cx: &mut Context<Self>) {
         // A new answer coming: "copied" was about the last one (`clearCopiedFlash`).
         self.panel.copied = false;
         self.panel.retry_note = None;
-        let Some(brain) = crate::brain::get(cx) else { return };
+        let prev_retry_text = if retry {
+            match &self.panel.phase {
+                Phase::Done(a) => Some(a.text.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(brain) = crate::brain::get(cx) else {
+            self.panel.phase = Phase::Failed(model::Failure {
+                note: "iris isn't running. reopen iris and try again.".into(),
+                can_retry: false,
+            });
+            self.read_immediately();
+            return;
+        };
         if let Some(old) = self.check.take() {
             crate::brain::cancel(old);
         }
@@ -518,6 +568,10 @@ impl OpeningView {
                         if policy == AnswerCache::Recent {
                             MEMO.with(|m| m.borrow_mut().put(key.clone(), a.clone()));
                         }
+                        v.panel.retry_note = prev_retry_text
+                            .as_deref()
+                            .filter(|prev| *prev == a.text.as_str())
+                            .map(|_| "Came out the same".into());
                         v.panel.phase = Phase::Done(a);
                         v.check = None;
                         // The answer is in: the flower opens (once: a later tone doesn't open
@@ -661,7 +715,7 @@ impl OpeningView {
     /// Copy when the text can't be replaced (a selection in a page): copied, the panel goes and
     /// says so by the text; Done when there's nothing to fix; Try again after a failure.
     fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.went.is_some() {
+        if self.went.is_some() || !self.open() {
             return;
         }
         match self.panel.footer().action {
@@ -686,7 +740,7 @@ impl OpeningView {
 
     /// ⌘C (`PanelModel.copy`): the answer on the clipboard, "copied" in the footer for a moment.
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if self.went.is_some() {
+        if self.went.is_some() || !self.open() {
             return;
         }
         let Phase::Done(answer) = &self.panel.phase else { return };
@@ -733,6 +787,9 @@ impl OpeningView {
             "cmd-c" => self.copy(cx),
             "escape" => self.go(false, window, cx),
             "cmd-r" => {
+                if !self.open() {
+                    return true;
+                }
                 let tone = self.panel.selected;
                 self.ask(tone, true, cx);
                 cx.notify();
@@ -834,7 +891,8 @@ impl Render for OpeningView {
         div().size_full().track_focus(&self.focus)
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
                 let k = &e.keystroke;
-                let name = match (k.key.as_str(), k.modifiers.shift, k.modifiers.platform) {
+                let cmd = if crate::keys::is_mac() { k.modifiers.platform } else { k.modifiers.control };
+                let name = match (k.key.as_str(), k.modifiers.shift, cmd) {
                     ("tab", true, _) => "shift-tab".to_string(),
                     ("r", _, true) => "cmd-r".to_string(),
                     ("c", _, true) => "cmd-c".to_string(),

@@ -84,12 +84,17 @@ import MLX
         }
     }
 
-    @Test func v08QwenModelsUseCalibratedHybridEditProtocol() {
+    @Test func v08ModelsUseCalibratedHybridEditProtocol() {
+        #expect(ModelChoice.best.fixProtocol == .hybridEdit(.gemma4Best))
         #expect(ModelChoice.fast.fixProtocol == .hybridEdit(.qwen35Fast))
         #expect(ModelChoice.tiny.fixProtocol == .hybridEdit(.qwen35Tiny))
-        for gemma in [ModelChoice.best, .lighter] {
-            #expect(gemma.fixProtocol == .plain)
-        }
+        #expect(ModelChoice.lighter.fixProtocol == .plain)
+        #expect(EditFixConfig.gemma4Best.checkTokenId == 240721)
+        #expect(EditFixConfig.gemma4Best.sectionTokenId == 237630)
+        #expect(EditFixConfig.gemma4Best.checkAliasTokenIds == [71201, 92646, 113452, 132479, 240273, 240732])
+        #expect(EditFixConfig.gemma4Best.sectionAliasTokenIds == [7215, 41095, 67760, 103868])
+        #expect(EditFixConfig.gemma4Best.deltaSingle == 5.0)
+        #expect(EditFixConfig.gemma4Best.deltaMulti == 4.0)
         #expect(EditFixConfig.qwen35Fast.deltaSingle == 5.0)
         #expect(EditFixConfig.qwen35Fast.deltaMulti == 4.0)
         #expect(EditFixConfig.qwen35Tiny.deltaSingle == 4.0)

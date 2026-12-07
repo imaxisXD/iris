@@ -84,6 +84,18 @@ public struct EditFixConfig: Equatable, Sendable {
         deltaSingle: 4.0,
         deltaMulti: 2.5
     )
+
+    /// Calibrated v0.8.0 Gemma 4 E4B (`Best`) Edit-only Fix configuration (Q4_K_M GGUF & 4-bit MLX).
+    /// Held-out calibration (identical across `f16` & `q8_0` KV): `0/93` (0.0%) multi-chunk false-clean,
+    /// `100.0%` multi-chunk dirty detect, `0/25` (0.0%) single-chunk gratuitous edits; 6 check + 4 section aliases banned.
+    public static let gemma4Best = EditFixConfig(
+        checkTokenId: 240721,
+        sectionTokenId: 237630,
+        checkAliasTokenIds: [71201, 92646, 113452, 132479, 240273, 240732],
+        sectionAliasTokenIds: [7215, 41095, 67760, 103868],
+        deltaSingle: 5.0,
+        deltaMulti: 4.0
+    )
 }
 
 /// Which Fix wire protocol a model understands. v0.7.0 models and Gemma (`Best`/`Lighter`) use

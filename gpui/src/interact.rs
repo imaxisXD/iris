@@ -429,6 +429,7 @@ impl Live {
             a.pulse_since = Some(self.now);
         }
         a.pulse_frame = frame;
+        a.moving = true;
         let since = a.pulse_since.unwrap_or(self.now);
         self.now.duration_since(since).as_secs_f32() / crate::parts::slow().max(1e-3)
     }

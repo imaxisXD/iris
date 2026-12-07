@@ -379,6 +379,8 @@ fn token(critter: Critter, words: &str, seed: i64, s: f32) -> Div {
 fn tick_tokens(live: &crate::interact::Live) {
     let now = std::time::Instant::now();
     let slow = crate::parts::slow() as f64;
+    let light = crate::app::with_settings(|s| s.light_mode_active());
+    let still = live.reduce_motion || light;
     TOKENS.with(|ts| {
         let mut ts = ts.borrow_mut();
         let count = PIECES.iter().filter(|p| matches!(p, Piece::Token(..))).count();
@@ -392,14 +394,14 @@ fn tick_tokens(live: &crate::interact::Live) {
                 st.hovered = hovered;
                 st.wait_from = now;
             }
-            if !paused() && !hovered && !live.reduce_motion {
+            if !paused() && !hovered && !still {
                 let wait = if st.changed.is_none() { FIRST_TURN + order as f64 * TURN_GAP } else { CYCLE };
                 if now.duration_since(st.wait_from).as_secs_f64() >= wait {
                     step(st, now);
                 }
             }
             let since = st.changed.unwrap_or(st.shown_at);
-            lively |= !live.reduce_motion && now.duration_since(since).as_secs_f64() < LIVELY.max(SETTLED) * slow;
+            lively |= !still && now.duration_since(since).as_secs_f64() < LIVELY.max(SETTLED) * slow;
         }
         // Playing, the meadow already asks for every frame; paused, a critter still blinks
         // for a while after it arrived, and a click still plays its swap.

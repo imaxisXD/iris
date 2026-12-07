@@ -426,7 +426,20 @@ fn try_bench(v: &Values, w: f32, scale: f32) -> Div {
         foot = foot.child(perm);
     }
 
-    column().w(z(w)).gap(z(12.0)).child(deck).child(foot)
+    let mut page = column().w(z(w)).gap(z(12.0));
+    // If another app holds Open Iris (matches the menu bar slip's "Change shortcut…" warning),
+    // put the explanation right above Try Bench so it is visible immediately without scrolling.
+    if v.shortcut_taken {
+        let keys = crate::keys::trigger_inline(v.open_shortcut);
+        let msg = format!("Another app uses {keys}, so it does nothing in Iris. Click open iris below to pick another.");
+        page = page.child(
+            para_out(&msg, caption(), hue::RED_TEXT, w)
+                .id("settings-shortcut-taken")
+                .role(Role::Label)
+                .aria_label(msg.clone()),
+        );
+    }
+    page.child(deck).child(foot)
 }
 
 /// The sky desktop stage: printed sky plate, pale icons/Dock (or Windows taskbar), pen-drawn
@@ -713,9 +726,15 @@ fn bench_window(v: &Values, w: f32, h: f32, bubble_opacity: f32, mark0_p: f32, m
             if !has_shortcut_mod {
                 return;
             }
-            let standard_edit = ((crate::keys::is_mac() && m.platform && !m.control && !m.alt)
-                || (!crate::keys::is_mac() && m.control && !m.alt && !m.platform))
-                && matches!(k.key.as_str(), "a" | "c" | "v" | "x" | "z" | "left" | "right" | "backspace");
+            let cmd_only = (crate::keys::is_mac() && m.platform && !m.control && !m.alt)
+                || (!crate::keys::is_mac() && m.control && !m.alt && !m.platform);
+            let standard_edit = (cmd_only
+                && matches!(k.key.as_str(), "a" | "c" | "v" | "x" | "z" | "w" | "q" | "left" | "right" | "backspace"))
+                || (crate::keys::is_mac()
+                    && m.alt
+                    && !m.platform
+                    && !m.control
+                    && matches!(k.key.as_str(), "left" | "right" | "backspace" | "delete"));
             if standard_edit {
                 return;
             }
@@ -857,13 +876,14 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
                 let p_trig = MOMENT.with(|m| m.borrow().recording.as_ref().and_then(|r| r.pending));
                 if let Some(t) = p_trig {
                     MOMENT.with(|m| m.borrow_mut().recording = None);
-                    save_trigger(action, Some(t));
-                    MOMENT.with(|m| {
-                        let b = &mut m.borrow_mut().bench;
-                        b.note_text = "now try it".into();
-                        b.note_red = false;
-                        b.fumble_nudge = false;
-                    });
+                    if save_trigger(action, Some(t)) {
+                        MOMENT.with(|m| {
+                            let b = &mut m.borrow_mut().bench;
+                            b.note_text = "now try it".into();
+                            b.note_red = false;
+                            b.fumble_nudge = false;
+                        });
+                    }
                 }
                 window.refresh();
             });
@@ -876,11 +896,15 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
             .child(para_out(&detail, caption(), hue::I11, inner_w));
         let esc = crate::keys::key("esc");
         if blocking {
-            // Error card stays listening for another attempt, so give it the same [esc] way out.
-            let esc_row = row().gap(z(4.0)).items_center()
-                .child(keycap(&esc, scale))
-                .child(t("keeps old", caption(), hue::I10));
-            col_ = col_.child(div().mt(z(2.0)).child(esc_row));
+            // While still listening, [esc] keeps old; if blurred/rejected outside listening, tell the user to click.
+            if is_listening {
+                let esc_row = row().gap(z(4.0)).items_center()
+                    .child(keycap(&esc, scale))
+                    .child(t("keeps old", caption(), hue::I10));
+                col_ = col_.child(div().mt(z(2.0)).child(esc_row));
+            } else {
+                col_ = col_.child(div().mt(z(2.0)).child(t("Click to try another", caption(), hue::I10)));
+            }
         } else {
             // Warning card shows real keycaps for the saved shortcut next to [esc] keeps when
             // they fit inside `inner_w`, falling back cleanly to `[esc] keeps old` for very wide combos.
@@ -944,14 +968,31 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
         let side_word = crate::keys::single_key_side_word(easy);
         let btn_label = format!("Use {side_word} twice");
         let switch = act(move |window, _| {
-            save_trigger(ACTION_OPEN, Some(Trigger::TapTwice(easy)));
-            MOMENT.with(|m| {
-                let b = &mut m.borrow_mut().bench;
-                b.fumble_nudge = false;
-                b.fumble_count = 0;
-                b.note_red = false;
-                b.note_text = "now try it".into();
-            });
+            let candidate = Trigger::TapTwice(easy);
+            let other = crate::app::with_settings(|s| s.quick_fix_shortcut);
+            if let Some(problem) = Problem::check_trigger(candidate, other, false) {
+                let blocking = problem.is_blocking();
+                MOMENT.with(|m| {
+                    let mut mm = m.borrow_mut();
+                    mm.bench.fumble_nudge = false;
+                    mm.recording = Some(Recording {
+                        action: ACTION_OPEN,
+                        listening: false,
+                        held_mods: 0,
+                        attempted: Some(candidate),
+                        problem: Some(problem),
+                        pending: (!blocking).then_some(candidate),
+                    });
+                });
+            } else if save_trigger(ACTION_OPEN, Some(candidate)) {
+                MOMENT.with(|m| {
+                    let b = &mut m.borrow_mut().bench;
+                    b.fumble_nudge = false;
+                    b.fumble_count = 0;
+                    b.note_red = false;
+                    b.note_text = "now try it".into();
+                });
+            }
             window.refresh();
         });
         let (btn, _) = c::button(&Button::secondary(btn_label).compact().id("bench-nudge-switch"), scale, switch);
@@ -1045,10 +1086,10 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
     if let Some(fh) = focus_handle {
         card = card.track_focus(&fh)
             .on_key_down(move |e, window, cx| {
-                let has_pending_warn = MOMENT.with(|m| {
-                    m.borrow().recording.as_ref().is_some_and(|r| r.action == action && !r.listening && r.pending.is_some())
+                let has_problem = MOMENT.with(|m| {
+                    m.borrow().recording.as_ref().is_some_and(|r| r.action == action && !r.listening && r.problem.is_some())
                 });
-                if has_pending_warn && e.keystroke.key == "escape" {
+                if has_problem && e.keystroke.key == "escape" {
                     cx.stop_propagation();
                     MOMENT.with(|m| m.borrow_mut().recording = None);
                     window.refresh();
@@ -1319,20 +1360,31 @@ pub fn stop(action: Option<i64>) {
     let was = MOMENT.with(|m| {
         let mut m = m.borrow_mut();
         let Some(r) = m.recording.as_mut() else { return false };
-        if action.is_some_and(|a| a != r.action) || !r.listening {
+        if action.is_some_and(|a| a != r.action) {
             return false;
         }
+        let was_listening = r.listening;
         r.listening = false;
         r.held_mods = 0;
-        if r.problem.is_none() {
+        // On page turn / window close (`action.is_none()`), always clear stale errors and warnings.
+        // On blur / second click (`action.is_some()`), keep only a non-blocking warning waiting on
+        // "Use anyway"; clear idle listening and blocking errors so nothing strands with a dead Esc.
+        if action.is_none() || r.pending.is_none() {
             m.recording = None;
         }
-        true
+        was_listening
     });
     if was {
         crate::hotkey::stop_local_recorder();
         crate::hotkey::set_paused(false);
     }
+}
+
+/// Dismisses Try Bench's open mini panel without losing the draft (used by `SettingsView` on Esc).
+pub fn dismiss_bench() {
+    MOMENT.with(|m| {
+        m.borrow_mut().bench.panel_open = false;
+    });
 }
 
 /// A `KeyDownEvent` while listening on a scrap (Keys together, esc, or ⌫ for Quick Fix off).
@@ -1377,6 +1429,19 @@ fn commit_trigger(action: i64, trigger: Trigger) {
         if !blocking {
             stop(Some(action));
         }
+        return;
+    }
+    let current = if action == ACTION_OPEN { Some(s.open_shortcut) } else { s.quick_fix_shortcut };
+    if Some(trigger) != current && !crate::hotkey::is_available(trigger) {
+        // Stay listening on blocking TakenByAnotherApp so the user can press another combo or Esc.
+        MOMENT.with(|m| {
+            if let Some(r) = m.borrow_mut().recording.as_mut() {
+                r.attempted = Some(trigger);
+                r.problem = Some(Problem::TakenByAnotherApp);
+                r.pending = None;
+                r.held_mods = 0;
+            }
+        });
         return;
     }
     stop(Some(action));

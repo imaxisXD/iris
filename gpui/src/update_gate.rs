@@ -56,6 +56,8 @@ pub struct GateModel {
     pub staged: bool,
     pub install_phase: InstallPhase,
     pub last_install_error: Option<String>,
+    pub checking: bool,
+    pub check_note: Option<String>,
 }
 
 impl GateModel {
@@ -80,6 +82,8 @@ impl GateModel {
             staged,
             install_phase: update_install::phase(cx),
             last_install_error: crate::update_watch::last_install_error(cx),
+            checking: crate::update_watch::state_checking(cx),
+            check_note: None,
         })
     }
 
@@ -100,6 +104,8 @@ impl GateModel {
             staged: true,
             install_phase: InstallPhase::Staged { target: "0.9.0".into(), artifact: std::path::PathBuf::new() },
             last_install_error: None,
+            checking: false,
+            check_note: None,
         };
         Some(match kind {
             "required" => base,
@@ -167,6 +173,9 @@ impl GateModel {
         }
         if self.bypass_reason == Some(BypassReason::Offline) {
             return Some("You're offline right now. Connect to update, or keep using this copy for now.".into());
+        }
+        if let Some(note) = &self.check_note {
+            return Some(note.clone());
         }
         None
     }
@@ -273,34 +282,39 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
         left_actions = left_actions.child(bypass_btn);
     }
 
-    let right_btn = if m.install_phase.is_user_visible_progress() {
-        let cancel_act = acts.map_or_else(noop, |a| a.cancel.clone());
-        let (b, _) = c::button(&Button::secondary("Cancel").compact().id("gate-cancel"), scale, cancel_act);
-        b
+    let right_btn: Option<AnyElement> = if m.install_phase.is_user_visible_progress() {
+        m.install_phase.is_cancellable().then(|| {
+            let cancel_act = acts.map_or_else(noop, |a| a.cancel.clone());
+            c::button(&Button::secondary("Cancel").compact().id("gate-cancel"), scale, cancel_act).0
+        })
     } else if m.target.is_some() && m.can_replace && !m.app_translocated {
         let label = if m.staged { "Install & reopen" } else { "Update & reopen" };
         let act = acts.map_or_else(noop, |a| a.primary.clone());
-        let (b, _) = c::button(&Button::primary(label).compact().key_chip(crate::keys::key("↩")).id("gate-update"), scale, act);
-        b
+        Some(c::button(&Button::primary(label).compact().key_chip(crate::keys::key("↩")).id("gate-update"), scale, act).0)
     } else if m.target.is_some() {
         let act = acts.map_or_else(noop, |a| a.manual_download.clone());
-        let (b, _) = c::button(&Button::primary("Download").compact().id("gate-download"), scale, act);
-        b
+        Some(c::button(&Button::primary("Download").compact().id("gate-download"), scale, act).0)
     } else {
         let act = acts.map_or_else(noop, |a| a.check_again.clone());
-        let (b, _) = c::button(&Button::secondary("Check again").compact().id("gate-check-again"), scale, act);
-        b
+        let btn = if m.checking {
+            Button::secondary("Checking…").loading(true).enabled(false).reserve("Check again").compact().id("gate-check-again")
+        } else {
+            Button::secondary("Check again").compact().id("gate-check-again")
+        };
+        Some(c::button(&btn, scale, act).0)
     };
 
-    let actions = row()
+    let mut actions = row()
         .w(z(WIDTH))
         .px(z(16.0))
         .py(z(12.0))
         .gap(z(10.0))
         .items_center()
         .child(left_actions)
-        .child(grow())
-        .child(right_btn);
+        .child(grow());
+    if let Some(rb) = right_btn {
+        actions = actions.child(rb);
+    }
 
     let sheet = column()
         .w(z(WIDTH))
@@ -361,6 +375,7 @@ pub struct GateView {
     anim: Rc<RefCell<Anim>>,
     born: Instant,
     on_bypass: Option<Rc<dyn Fn(&mut App)>>,
+    check_note: Option<String>,
     _watch_policy: Subscription,
     _watch_install: Subscription,
 }
@@ -396,7 +411,7 @@ impl GateView {
 impl Render for GateView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::riso::let_go_of_last_frame(window);
-        let Some(model) = GateModel::from_live(cx) else {
+        let Some(mut model) = GateModel::from_live(cx) else {
             // Verdict cleared (e.g. retracted flip or user toggled auto-check off): close cleanly.
             cx.spawn_in(window, async move |_, cx| {
                 let _ = cx.update(|window, _| window.remove_window());
@@ -404,6 +419,7 @@ impl Render for GateView {
             .detach();
             return div().size_0().into_any_element();
         };
+        model.check_note = self.check_note.clone();
 
         let reduce = crate::live_slip::reduce_motion();
         let slow = crate::parts::slow();
@@ -425,12 +441,35 @@ impl Render for GateView {
             cancel: interact::act(|_, cx| update_install::cancel(cx)),
             bypass: interact::act(move |window, cx| {
                 window.remove_window();
-                if let Some(f) = &on_bypass {
-                    f(cx);
+                if let Some(f) = on_bypass.clone() {
+                    // Let OS focus settle back onto the user's app before reading its text box.
+                    let delay = if cfg!(windows) { 150 } else { 120 };
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(delay)).await;
+                        let _ = cx.update(|cx| f(cx));
+                    })
+                    .detach();
                 }
             }),
             manual_download: interact::act(move |_, _| c::open_url(&manual_url)),
-            check_again: interact::act(|_, cx| crate::update_watch::check_background(5, true, false, cx)),
+            check_again: interact::act({
+                let e = entity.clone();
+                move |_, cx| {
+                    let e = e.clone();
+                    crate::update_watch::check_background_then(5, true, false, cx, move |outcome, cx| {
+                        let _ = e.update(cx, |v, cx| {
+                            v.check_note = if !outcome.online_reachable {
+                                Some("Couldn't reach GitHub. Check your connection and try again.".into())
+                            } else if matches!(outcome.verdict, Verdict::Recalled { .. }) {
+                                Some("No fix is out yet. Check again later.".into())
+                            } else {
+                                None
+                            };
+                            cx.notify();
+                        });
+                    });
+                }
+            }),
             quit: interact::act(|_, cx| cx.quit()),
         };
 
@@ -540,6 +579,7 @@ pub fn show(on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) {
                 anim: Rc::default(),
                 born: Instant::now(),
                 on_bypass,
+                check_note: None,
                 _watch_policy: cx.observe(&watch_st, |_, _, cx| cx.notify()),
                 _watch_install: cx.observe(&install_st, |_, _, cx| cx.notify()),
             }
@@ -828,9 +868,11 @@ pub fn update_card_view(m: &CardModel, acts: Option<&CardActs>, scale: f32) -> D
 
     let mut right_actions = row().gap(z(6.0)).items_center();
     if m.install_phase.is_user_visible_progress() {
-        let cancel_act = acts.map_or_else(noop, |a| a.cancel.clone());
-        let (b, _) = c::button(&Button::secondary("Cancel").compact().id("card-cancel"), scale, cancel_act);
-        right_actions = right_actions.child(b);
+        if m.install_phase.is_cancellable() {
+            let cancel_act = acts.map_or_else(noop, |a| a.cancel.clone());
+            let (b, _) = c::button(&Button::secondary("Cancel").compact().id("card-cancel"), scale, cancel_act);
+            right_actions = right_actions.child(b);
+        }
     } else if is_failed {
         let dl_act = acts.map_or_else(noop, |a| a.manual_download.clone());
         if m.target.is_some() && m.can_replace && !m.app_translocated {
@@ -998,8 +1040,13 @@ impl Render for UpdateCardView {
             }),
             bypass: interact::act(move |window, cx| {
                 window.remove_window();
-                if let Some(f) = &on_bypass {
-                    f(cx);
+                if let Some(f) = on_bypass.clone() {
+                    let delay = if cfg!(windows) { 150 } else { 120 };
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(delay)).await;
+                        let _ = cx.update(|cx| f(cx));
+                    })
+                    .detach();
                 }
             }),
             manual_download: interact::act(move |_, _| c::open_url(&manual_url)),

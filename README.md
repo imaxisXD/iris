@@ -4,8 +4,6 @@
 
 <a href="https://github.com/imaxisXD/iris/releases/latest/download/Iris.zip"><img src="docs/images/download.png" width="400" alt="Download Iris: free, for Mac, macOS 15 or later on Apple Silicon."></a>
 
-**[Website](https://iris.imabhishek.fyi/)** · **[Windows beta (.exe)](https://github.com/imaxisXD/iris/releases/latest/download/Iris-Setup-x64.exe)** · **[Guides & comparisons](https://iris.imabhishek.fyi/guides/)** · **[Grammar privacy checker](https://iris.imabhishek.fyi/tools/grammar-privacy-checker/)** · **[Iris vs Grammarly](https://iris.imabhishek.fyi/iris-vs-grammarly/)**
-
 <p align="center"><img src="docs/images/demo.gif" width="880" alt="A flower grows beside a chat box, a panel unrolls with the fix marked in pink, Replace is pressed and the message in the box is corrected."></p>
 
 ## Why Iris
@@ -51,7 +49,7 @@ Add product names, people's names, SKUs and jargon once, and Iris keeps them exa
 - **A starting tone per app**, for example Professional in Mail.
 - **Turned off in apps** where Iris should never read text. Password managers are on the list from the start, and Iris never reads password fields.
 - **Your own shortcuts** for both keys.
-- **Writing in Hinglish or another language?** Fix translates it to natural English and shows your original beside it ([Hinglish to English guide](https://iris.imabhishek.fyi/hinglish-to-english/)).
+- **Writing in Hinglish or another language?** Fix translates it to English and shows your original beside it.
 
 ### Lives in your menu bar
 
@@ -70,7 +68,7 @@ Allow Iris to read the text box you're typing in, download the model once, and t
 - A Mac with **Apple Silicon** (M1 or later) and **macOS 15** or later.
 - **8 GB of memory** runs the Lighter model; with **16 GB or more**, Best quality. Iris recommends the one that suits your Mac, and you can switch in Settings › Model & memory.
 - About **4 to 5 GB of disk space** for the model, downloaded once from Hugging Face.
-- **Windows 10 or 11 (64-bit, beta)** is available now: [Download Iris-Setup-x64.exe](https://github.com/imaxisXD/iris/releases/latest/download/Iris-Setup-x64.exe) ([Windows requirements & setup guide](https://iris.imabhishek.fyi/grammar-checker-for-windows/)).
+- **Windows** is coming, as a beta.
 
 ## Install
 

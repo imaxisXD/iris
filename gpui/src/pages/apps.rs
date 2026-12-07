@@ -22,16 +22,21 @@ use crate::settings::{Ctx, Values};
 /// The page's sections, `w` points wide.
 pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let s = cx.scale;
-    // `LazyVGrid`: four flexible columns 12 apart, rows 22 apart.
-    let cell_w = (w - 3.0 * 12.0) / 4.0;
-    let mut grid = column().w(z(w)).gap(z(22.0)).pt(z(6.0));
-    for (r, chunk) in v.excluded.chunks(4).enumerate() {
-        let mut line = row().w(z(w)).gap(z(12.0)).items_start();
-        for (k, (bundle, name)) in chunk.iter().enumerate() {
-            line = line.child(turned_off(r * 4 + k, bundle, name, cell_w, s));
+    let grid = if v.excluded.is_empty() {
+        empty_state(&["Iris runs in every app.", "Turn it off in an app if you want Iris to ignore it."], w)
+    } else {
+        // `LazyVGrid`: four flexible columns 12 apart, rows 22 apart.
+        let cell_w = (w - 3.0 * 12.0) / 4.0;
+        let mut grid = column().w(z(w)).gap(z(22.0)).pt(z(6.0));
+        for (r, chunk) in v.excluded.chunks(4).enumerate() {
+            let mut line = row().w(z(w)).gap(z(12.0)).items_start();
+            for (k, (bundle, name)) in chunk.iter().enumerate() {
+                line = line.child(turned_off(r * 4 + k, bundle, name, cell_w, s));
+            }
+            grid = grid.child(line);
         }
-        grid = grid.child(line);
-    }
+        grid
+    };
     let tone = if v.per_app.is_empty() {
         empty_state(&["Every app opens in the same tone.", "Pick an app to give it its own."], w)
     } else {
@@ -42,8 +47,8 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         }
         table
     };
-    let (off, off_w) = c::menu_button(&Button::secondary("Turn off in an app").icon("plus"), s, app_items, |i, cx| {
-        pick_app(i, cx, |bundle, name| {
+    let (off, off_w) = c::menu_button(&Button::secondary("Turn off in an app").icon("plus"), s, app_items_unexcluded, |i, cx| {
+        pick_app_filtered(i, excluded_bundles(), cx, |bundle, name| {
             crate::app::change(|s| {
                 if !s.excluded_apps.iter().any(|a| a.bundle_id == bundle) {
                     s.excluded_apps.push(AppRef { bundle_id: bundle.clone(), name: name.clone() });
@@ -51,8 +56,8 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
             });
         });
     });
-    let (pick, pick_w) = c::menu_button(&Button::secondary("Pick an app").icon("plus"), s, app_items, |i, cx| {
-        pick_app(i, cx, |bundle, _| {
+    let (pick, pick_w) = c::menu_button(&Button::secondary("Pick an app").icon("plus"), s, app_items_unassigned, |i, cx| {
+        pick_app_filtered(i, per_app_bundles(), cx, |bundle, _| {
             crate::tones::change(|l| {
                 if !l.per_app.iter().any(|(b, _)| *b == bundle) {
                     l.per_app.push((bundle.clone(), "fix".into()));
@@ -69,10 +74,32 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     ]
 }
 
-/// The menu both buttons pop: every app in the Applications folders with its own icon, then
-/// Choose another app… (`AppsPage.appItems`).
-fn app_items() -> Vec<Item> {
-    let mut items: Vec<Item> = installed_apps().iter().map(|(_, name, path)| Item { title: name.clone(), picture: Picture::App(path.clone()) }).collect();
+fn excluded_bundles() -> Vec<String> {
+    crate::app::with_settings(|s| s.excluded_apps.iter().map(|a| a.bundle_id.clone()).collect())
+}
+
+fn per_app_bundles() -> Vec<String> {
+    crate::app::with_settings(|s| {
+        crate::tones::ToneList::from_settings(s).per_app.into_iter().map(|(b, _)| b).collect()
+    })
+}
+
+fn filtered_apps(skip: &[String]) -> Vec<(String, String, String)> {
+    installed_apps().iter().filter(|(id, _, _)| !skip.iter().any(|s| s == id)).cloned().collect()
+}
+
+/// The menu for "Turn off in an app", excluding apps already on the list.
+fn app_items_unexcluded() -> Vec<Item> {
+    let skip = excluded_bundles();
+    let mut items: Vec<Item> = filtered_apps(&skip).into_iter().map(|(_, name, path)| Item { title: name, picture: Picture::App(path) }).collect();
+    items.push(Item { title: "Choose another app…".into(), picture: Picture::AppsIcon });
+    items
+}
+
+/// The menu for "Pick an app", excluding apps that already have a per-app tone.
+fn app_items_unassigned() -> Vec<Item> {
+    let skip = per_app_bundles();
+    let mut items: Vec<Item> = filtered_apps(&skip).into_iter().map(|(_, name, path)| Item { title: name, picture: Picture::App(path) }).collect();
     items.push(Item { title: "Choose another app…".into(), picture: Picture::AppsIcon });
     items
 }
@@ -91,10 +118,10 @@ fn installed_apps() -> std::rc::Rc<Vec<(String, String, String)>> {
     })
 }
 
-/// Applies the `i`th item in the app menu; the last row opens the OS file dialog outside any
-/// GPUI event handler borrow so modal panels never re-enter `App`.
-fn pick_app(i: usize, cx: &mut gpui::App, apply: impl Fn(String, String) + 'static) {
-    let apps = installed_apps();
+/// Applies the `i`th item in the filtered app menu; the last row opens the OS file dialog outside
+/// any GPUI event handler borrow so modal panels never re-enter `App`.
+fn pick_app_filtered(i: usize, skip: Vec<String>, cx: &mut gpui::App, apply: impl Fn(String, String) + 'static) {
+    let apps = filtered_apps(&skip);
     if let Some((id, name, _)) = apps.get(i) {
         apply(id.clone(), name.clone());
         return;
@@ -110,8 +137,14 @@ fn pick_app(i: usize, cx: &mut gpui::App, apply: impl Fn(String, String) + 'stat
 
 /// A row of Start in a tone: the app's icon and name, the tone it opens in, Remove.
 fn per_app_row(v: &Values, i: usize, n: usize, bundle: &str, tone: &str, w: f32, s: f32) -> gpui::AnyElement {
-    let labels: Vec<String> = v.modes.iter().map(|m| m.1.clone()).collect();
-    let ids: Vec<String> = v.modes.iter().map(|m| m.0.clone()).collect();
+    let mut labels: Vec<String> = v.modes.iter().map(|m| m.1.clone()).collect();
+    let mut ids: Vec<String> = v.modes.iter().map(|m| m.0.clone()).collect();
+    let hidden_assigned = !ids.iter().any(|x| x == tone);
+    if hidden_assigned {
+        let label = v.tones.iter().find(|t| t.id == tone).map(|t| t.label.as_str()).unwrap_or("Saved tone");
+        labels.push(format!("{label} (hidden)"));
+        ids.push(tone.to_string());
+    }
     let selected = ids.iter().position(|x| x == tone).unwrap_or(0);
     let b = bundle.to_string();
     let menu = c::menu_id(&format!("app-tone-{bundle}"), labels, selected, None, 150.0, move |k, _| {
@@ -133,7 +166,14 @@ fn per_app_row(v: &Values, i: usize, n: usize, bundle: &str, tone: &str, w: f32,
         .child(grow())
         .child(menu)
         .child(remove);
-    c::table_row(&format!("app-tone-{bundle}"), r, i == n - 1, i as i64, w, 1.0)
+    let content = if hidden_assigned {
+        column().w(z(w)).gap(z(4.0))
+            .child(r)
+            .child(para_out("This tone is hidden in Tones, so this app opens in Fix until you turn it back on.", caption(), hue::WARN_TEXT, w))
+    } else {
+        r
+    };
+    c::table_row(&format!("app-tone-{bundle}"), content, i == n - 1, i as i64, w, 1.0)
 }
 
 /// `AppIconView` at 18 points: the app's own icon, or Iris's apps icon faded when it isn't on

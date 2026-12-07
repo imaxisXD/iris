@@ -475,9 +475,15 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
             // The file name says which family it is.
             let isGemma = model.fileName.contains("gemma")
             #expect((model.family == .gemma4) == isGemma)
-            // And Fix's protocol agrees: Hybrid Edit is Qwen's.
-            #expect((model.fixProtocol == .plain) == isGemma)
         }
+        // v0.8.0 offered models use calibrated Hybrid Edit; earlier Lighter stays plain.
+        #expect(LlamaModel.best.fixProtocol == .hybridEdit(.gemma4Best))
+        #expect(LlamaModel.fast.fixProtocol == .hybridEdit(.qwen35Fast))
+        #expect(LlamaModel.tiny.fixProtocol == .hybridEdit(.qwen35Tiny))
+        #expect(LlamaModel.lighter.fixProtocol == .plain)
+        #expect(LlamaModel.best.fileName == "iris-gemma-4-e4b-it-v0.8-Q4_K_M.gguf")
+        #expect(LlamaModel.best.revision.count == 40)
+        #expect(LlamaModel.best.legacyFileNames == ["iris-gemma-4-e4b-it-Q4_K_M.gguf"])
     }
 
     @Test func engineErrorsMapToFailuresTheReaderCanActOn() {
@@ -534,8 +540,10 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
     }
 
     @Test func fixPromptsNeverCrossBetweenProtocols() {
-        #expect(throws: CancellationError.self) { try LlamaGenerator.checkProtocol("fix-v2:1", model: .best) }
+        #expect(throws: CancellationError.self) { try LlamaGenerator.checkProtocol("fix-v2:1", model: .lighter) }
+        #expect(throws: CancellationError.self) { try LlamaGenerator.checkProtocol("fix:1", model: .best) }
         #expect(throws: CancellationError.self) { try LlamaGenerator.checkProtocol("fix:1", model: .fast) }
+        #expect(throws: Never.self) { try LlamaGenerator.checkProtocol("fix-v2:1", model: .best) }
         #expect(throws: Never.self) { try LlamaGenerator.checkProtocol("fix-v2:1", model: .tiny) }
         #expect(throws: Never.self) { try LlamaGenerator.checkProtocol("fix:1", model: .lighter) }
         #expect(throws: Never.self) { try LlamaGenerator.checkProtocol("friendly:1", model: .fast) }
@@ -623,7 +631,7 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         let gemma = PrefixSnapshotStore(
             modelsDirectory: dir, model: "best", modelSHA256: LlamaModel.best.sha256, kvType: .f16,
             rollback: .attention, llamaCommit: LlamaPin.commit)
-        #expect(gemma.directory.lastPathComponent == "v1-best-467320c9-f16-attn-cd959bae")
+        #expect(gemma.directory.lastPathComponent == "v1-best-961bf313-f16-attn-cd959bae")
     }
 
     @Test func fileNamesAreSafeBoundedAndDistinct() {

@@ -153,6 +153,18 @@ mod mac {
         })
     }
 
+    /// Sets the tooltip on the macOS menu bar flower (`NSStatusBarButton.toolTip`).
+    pub fn set_tooltip(tip: &str) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        ITEM.with(|i| {
+            if let Some((item, _)) = i.borrow().as_ref()
+                && let Some(button) = item.button(mtm)
+            {
+                button.setToolTip(Some(&NSString::from_str(tip)));
+            }
+        });
+    }
+
     /// Shows or hides the flower in the menu bar without losing its user-dragged position.
     pub fn set_visible(visible: bool) {
         ITEM.with(|i| {
@@ -213,7 +225,76 @@ mod mac {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{install, is_visible, set_visible};
+pub use mac::{install, is_visible, set_tooltip, set_visible};
+
+/// Shared human-readable tooltip text for both the macOS menu bar flower and the Windows tray icon.
+pub fn status_tooltip(cx: &gpui::App) -> String {
+    let install = crate::update_install::phase(cx);
+    if install.is_user_visible_progress()
+        || matches!(crate::updater::phase(cx), crate::updater::Phase::Updating(_))
+    {
+        return "Iris: updating".into();
+    }
+    if matches!(install, crate::update_install::InstallPhase::Failed { .. }) {
+        return "Iris: update failed".into();
+    }
+    let verdict = crate::update_watch::verdict(cx);
+    if verdict.is_hard() {
+        return "Iris: update needed".into();
+    }
+    if !crate::live_setup::progress(cx).is_complete() {
+        return "Iris: finish setup".into();
+    }
+    let chosen = crate::live_setup::chosen_id(cx);
+    let chosen_on_disk = crate::live_setup::chosen_on_disk(cx);
+    let state = match crate::brain::get(cx) {
+        Some(b) => {
+            let b = b.read(cx);
+            if !b.alive {
+                "stopped"
+            } else if !b.engine.applies_to(chosen.as_deref()) {
+                if chosen_on_disk { "resting" } else { "model not downloaded" }
+            } else {
+                match &b.engine {
+                    crate::brain::Engine::Ready(_) => "ready",
+                    crate::brain::Engine::Loading(_) => "waking up",
+                    crate::brain::Engine::Downloading { .. } => "getting the model",
+                    crate::brain::Engine::Failed { failure, .. } if failure.kind == "stopped" => "stopped",
+                    crate::brain::Engine::Failed { .. } => "the model needs a look",
+                    crate::brain::Engine::Idle if !chosen_on_disk => "model not downloaded",
+                    crate::brain::Engine::Idle => "resting",
+                }
+            }
+        }
+        None => "resting",
+    };
+    if matches!(
+        verdict,
+        crate::update_policy::Verdict::Available { .. } | crate::update_policy::Verdict::Recommended { .. }
+    ) {
+        let ready = verdict.target().is_some_and(|t| crate::update_install::is_staged_for(t, cx));
+        return format!("Iris: {state} · {}", if ready { "update ready" } else { "a new version is out" });
+    }
+    format!("Iris: {state}")
+}
+
+/// Observes model, update, install, and settings state to keep the macOS menu bar flower tooltip fresh.
+#[cfg(target_os = "macos")]
+pub fn watch_tooltip(cx: &mut gpui::App) {
+    let refresh = |cx: &gpui::App| set_tooltip(&status_tooltip(cx));
+    refresh(cx);
+    if let Some(brain) = crate::brain::get(cx) {
+        cx.observe(&brain, move |_, cx| refresh(cx)).detach();
+    }
+    let watch = crate::update_watch::state(cx);
+    cx.observe(&watch, move |_, cx| refresh(cx)).detach();
+    let inst = crate::update_install::state(cx);
+    cx.observe(&inst, move |_, cx| refresh(cx)).detach();
+    let up = crate::updater::state(cx);
+    cx.observe(&up, move |_, cx| refresh(cx)).detach();
+    let sig = crate::app::settings_signal(cx);
+    cx.observe(&sig, move |_, cx| refresh(cx)).detach();
+}
 
 /// The frame to hang the slip from when it's opened without a click on the flower: the test
 /// display's (`IRIS_SLIP_ANCHOR=x,y,w,h`), or the flower's own.

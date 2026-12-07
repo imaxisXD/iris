@@ -127,20 +127,28 @@ fn download_small(url: &str, to: &Path) -> Result<(), String> {
     let out = update_install::curl_cmd()
         .args([
             "--location",
-            "--fail",
             "--silent",
             "--show-error",
             "--retry",
             "2",
             "--max-time",
             "30",
+            "--write-out",
+            "%{http_code}",
             "--output",
         ])
         .arg(to)
         .arg(url)
         .output()
         .map_err(|_| OFFLINE.to_string())?;
-    if out.status.success() { Ok(()) } else { Err(OFFLINE.into()) }
+    let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() && code == "200" {
+        Ok(())
+    } else if code == "404" || code == "410" {
+        Err(UNSIGNED.into())
+    } else {
+        Err(OFFLINE.into())
+    }
 }
 
 /// Where updates are downloaded to: `%LOCALAPPDATA%\Iris\update`.
@@ -175,9 +183,9 @@ pub fn fetch(
     let (m_tmp, s_tmp) = (probe_dir.join(MANIFEST), probe_dir.join(SIGNATURE));
     let manifest_res = download_small(&format!("{base}{MANIFEST}"), &m_tmp)
         .and_then(|()| download_small(&format!("{base}{SIGNATURE}"), &s_tmp));
-    if manifest_res.is_err() {
+    if let Err(err) = manifest_res {
         let _ = std::fs::remove_dir_all(&probe_dir);
-        return Err(UNSIGNED.into());
+        return Err(err);
     }
     let (m, s) = (std::fs::read(&m_tmp).unwrap_or_default(), std::fs::read(&s_tmp).unwrap_or_default());
     let _ = std::fs::remove_dir_all(&probe_dir);

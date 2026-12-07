@@ -472,7 +472,10 @@ pub fn layer<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> AnyElement
         .opacity(k)
         .id("menu-panel-card")
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, window, cx| {
+            window.refresh();
+            cx.stop_propagation();
+        })
         .child(list);
 
     div()
@@ -529,13 +532,15 @@ fn menu_list_interactive(
         }
 
         if is_chosen {
-            let tw = brush_w(&item.title, 20.0);
+            let avail_w = (row_w - 20.0 - NUMBER_W - 9.0 - if has_icons { 18.0 + 9.0 } else { 0.0 }).max(40.0);
+            let tw = brush_w(&item.title, 20.0).min(avail_w);
             let lh = line_box(20.0, BRUSH_LINE);
             let (mk, pad) = marker_swipe(tw + 3.0, 6.0, item.title.chars().count() as i64 * 5 + 11, -1.8, scale);
             let word = sized(tw.max(1.0), lh)
+                .overflow_hidden()
                 .child(at(mk, -1.0, lh - 8.0 - pad))
-                .child(at(t(item.title.clone(), brush(20.0), hue::I12), 0.0, 0.0));
-            inner = inner.child(word);
+                .child(at(styled(brush(20.0), hue::I12).max_w(z(avail_w)).overflow_hidden().text_ellipsis().child(item.title.clone()), 0.0, 0.0));
+            inner = inner.child(div().flex_1().min_w_0().overflow_hidden().child(word));
         } else {
             inner = inner.child(
                 div()

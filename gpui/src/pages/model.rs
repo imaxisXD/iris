@@ -432,15 +432,20 @@ fn model(look: &Look, offered: &OfferedModel, i: usize, big: bool, w: f32, scale
     let downloading = matches!(look.engine, Engine::Downloading(_));
     let loading = matches!(look.engine, Engine::Loading);
     let mut buttons = row().gap(z(14.0)).items_center().min_h(z(26.0));
+    // Every button inside the card stops click propagation so clicking Delete / Download / Use
+    // never bubbles to the card's `choose` handler (which otherwise switches models even on Cancel).
+    let isolate = |id: String, child: gpui::AnyElement| {
+        div().flex_none().id(gpui::SharedString::from(id)).on_click(|_, _, cx| cx.stop_propagation()).child(child)
+    };
     if !chosen && on_disk {
         let forced = look.previewing.as_deref() == Some(c.id);
         let btn = use_model_button(&use_id, &format!("Use {}", c.name.to_lowercase()), forced, scale, choose.clone());
-        buttons = buttons.child(btn);
+        buttons = buttons.child(isolate(format!("wrap-use-{}", c.id), btn.into_any_element()));
     } else if !on_disk && !downloading && !loading {
         if chosen {
             let b = Button::primary(format!("Download ({model_size})")).icon("arrow.down").compact().id(dl_id.clone())
                 .label(format!("Download {} ({model_size})", c.name.to_lowercase()));
-            buttons = buttons.child(ctl::button(&b, scale, live::act(|_, _| crate::brain::load(true))).0);
+            buttons = buttons.child(isolate(format!("wrap-dl-{}", c.id), ctl::button(&b, scale, live::act(|_, _| crate::brain::load(true))).0));
         } else {
             let forced = look.previewing.as_deref() == Some(c.id);
             let btn = download_model_button(
@@ -451,10 +456,10 @@ fn model(look: &Look, offered: &OfferedModel, i: usize, big: bool, w: f32, scale
                 scale,
                 download_this,
             );
-            buttons = buttons.child(btn);
+            buttons = buttons.child(isolate(format!("wrap-dl-{}", c.id), btn.into_any_element()));
         }
     }
-    if on_disk && !(chosen && downloading) {
+    if on_disk && !(chosen && (downloading || loading)) {
         let id = c.id.to_string();
         let hover = {
             let id = id.clone();
@@ -470,12 +475,23 @@ fn model(look: &Look, offered: &OfferedModel, i: usize, big: bool, w: f32, scale
             let id = id.clone();
             crate::confirm::ask(window, &format!("Delete the {name_l} model from disk?"),
                 &format!("This frees {size_} of disk space, not memory (Iris frees memory by itself when you're not using it). To use it again, download it from this page."),
-                "Delete from disk", move |_, _| crate::brain::delete(&id));
+                "Delete from disk", move |_, _| {
+                    crate::live_settings::MOMENT.with(|m| {
+                        let mut m = m.borrow_mut();
+                        if m.crossing.as_deref() == Some(id.as_str()) {
+                            m.crossing = None;
+                        }
+                    });
+                    crate::brain::delete(&id);
+                });
         });
         let x = ctl::cross_out("Delete", &format!("delete-{}", c.id), scale, hover, ask);
         // Alone, its X lines up with the words above.
-        buttons = buttons.child(div().flex_none().ml(z(if chosen { -6.0 } else { 0.0 })).child(x)
-            .id(gpui::SharedString::from(format!("settings-delete-{}", c.id))).aria_label(format!("Delete {} from disk", c.name.to_lowercase())));
+        buttons = buttons.child(div().flex_none().ml(z(if chosen { -6.0 } else { 0.0 }))
+            .id(gpui::SharedString::from(format!("settings-delete-{}", c.id)))
+            .aria_label(format!("Delete {} from disk", c.name.to_lowercase()))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(x));
     }
 
     let mut middle = column().w(z(mid_w)).gap(z(5.0)).child(details);
@@ -496,7 +512,7 @@ fn model(look: &Look, offered: &OfferedModel, i: usize, big: bool, w: f32, scale
     }
     let mut option = card.relative().id(gpui::SharedString::from(format!("settings-model-{}", c.id))).role(Role::RadioButton)
         .aria_label(format!("{}, {}. {}", c.name, model_size, c.line)).aria_selected(chosen);
-    if l.view.is_some() {
+    if l.view.is_some() && !downloading {
         option = option.cursor_pointer().on_click(move |_, window, cx| choose(window, cx));
         if !chosen {
             option = option.child(live::bounds_marker(&l, &card_id)).on_hover(l.hover_handler(&card_id, None));

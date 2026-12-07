@@ -98,8 +98,17 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         _ => act(|_, _| {}),
     };
     let (add, add_w) = c::button(&Button::primary("Add tone").icon("plus").enabled(ready), s, add);
-    let new_tone = column().w(z(w)).gap(z(12.0))
-        .child(well(name.as_ref(), "Name", w, act(|_, _| {})))
+    let mut new_tone = column().w(z(w)).gap(z(12.0))
+        .child(well(name.as_ref(), "Name", w, act(|_, _| {})));
+    if duplicate {
+        let msg = if cleaned_name.eq_ignore_ascii_case("fix") {
+            "Fix is already built in. Pick another name."
+        } else {
+            "A tone with that name already exists."
+        };
+        new_tone = new_tone.child(t(msg, caption(), hue::WARN_TEXT));
+    }
+    let new_tone = new_tone
         .child(well(how.as_ref(), "How should it sound?", w, act(|_, _| {})))
         .child(row().w(z(w)).child(grow()).child(cell(add_w).child(add)));
 
@@ -111,12 +120,15 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         }
         let gone = rule.clone();
         let remove = act(move |_, _| crate::app::change(|s| s.style_rules.retain(|r| *r != gone)));
-        let (remove, _) = c::button(&Button::ghost("Remove").compact().label(format!("Remove {rule}")).id(format!("remove-rule-{rule}")), s, remove);
+        let (remove, rem_w) = c::button(&Button::ghost("Remove").compact().label(format!("Remove {rule}")).id(format!("remove-rule-{rule}")), s, remove);
+        let rule_w = (w - 13.0 - 10.0 - rem_w - 16.0).max(80.0);
         style = style.child(row().w(z(w)).gap(z(10.0)).items_center()
             .child(drawn(13.0, 10.0, pen::hand_tick(13.0, 10.0), Some(1.9), col(ink::PINK_TEXT)))
-            .child(t(rule.clone(), body(), hue::I12)).child(grow()).child(remove));
+            .child(para_out(rule, body(), hue::I12, rule_w)).child(grow()).child(remove));
     }
     let rule_field = fields.map(|f| f.rule.clone());
+    let rule_typed = rule_field.as_ref().map(|f| f.trimmed()).unwrap_or_default();
+    let dup_rule = !rule_typed.is_empty() && v.style_rules.iter().any(|r| *r == rule_typed);
     let add_rule = match &rule_field {
         Some(f) => {
             let e = f.entity.clone();
@@ -131,11 +143,13 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         }
         None => act(|_, _| {}),
     };
-    let typed = rule_field.as_ref().is_some_and(|f| !f.trimmed().is_empty());
-    let (add_btn, add_rule_w) = c::button(&Button::secondary("Add").enabled(typed).id("add-rule"), s, add_rule.clone());
+    let (add_btn, add_rule_w) = c::button(&Button::secondary("Add").enabled(!rule_typed.is_empty() && !dup_rule).id("add-rule"), s, add_rule.clone());
     style = style.child(row().w(z(w)).gap(z(8.0)).items_center().mt(z(if v.style_rules.is_empty() { 0.0 } else { 4.0 }))
         .child(well(rule_field.as_ref(), "e.g. keep my lowercase, never \"kindly\"", w - 8.0 - add_rule_w, add_rule))
         .child(add_btn));
+    if dup_rule {
+        style = style.child(t("Already on your list.", caption(), hue::WARN_TEXT));
+    }
 
     vec![
         section(Some(1), "Tones", Some(&format!("The panel has room for Fix and {} tones: the first ones checked here, in this order. Their number keys pick them.", ToneList::PANEL_ROOM - 1)), None, Some(table), w, s),

@@ -96,6 +96,7 @@ fn failure_of(f: &brain::ModelFailure) -> Failure {
         "noRoom" => Failure::NoRoom { needed: Cow::Owned(f.needed.clone()), free: Cow::Owned(f.free.clone()) },
         "offline" => Failure::Offline,
         "notDownloaded" => Failure::NotDownloaded,
+        "stopped" => Failure::Stopped,
         _ => Failure::Other,
     }
 }
@@ -105,17 +106,52 @@ pub fn facts_now(tried: bool, back_from_settings_untrusted: bool, cx: &App) -> F
     facts_with_trusted(trusted(), tried, back_from_settings_untrusted, cx)
 }
 
+/// True when the currently chosen model is on disk (or before `iris-brain` finishes its initial
+/// `hello` on an already-onboarded copy, so boot doesn't falsely report the model missing).
+pub fn chosen_on_disk(cx: &App) -> bool {
+    if under_test() && PRETEND_NO_MODEL.get() {
+        return false;
+    }
+    let chosen = chosen_id(cx);
+    let onboarded = crate::app::with_settings(|s| s.onboarded);
+    match brain::get(cx) {
+        Some(b) => {
+            let b = b.read(cx);
+            if b.models.is_empty() {
+                return onboarded && b.alive;
+            }
+            let chosen_ref = chosen.as_deref();
+            let downloading_chosen = chosen_ref.is_some_and(|c| b.engine.is_downloading_model(c));
+            let missing_chosen = chosen_ref.is_some_and(|c| b.engine.is_missing_model(c));
+            !downloading_chosen
+                && !missing_chosen
+                && b.models.iter().any(|m| Some(&m.id) == chosen.as_ref() && m.downloaded)
+        }
+        None => false,
+    }
+}
+
 fn facts_with_trusted(trusted: bool, tried: bool, back_from_settings_untrusted: bool, cx: &App) -> Facts {
     let chosen = chosen_id(cx);
+    let finished_before = crate::app::with_settings(|s| s.onboarded);
     let (on_disk, activity) = match brain::get(cx) {
         Some(b) => {
             let b = b.read(cx);
             let chosen_ref = chosen.as_deref();
             let downloading_chosen = chosen_ref.is_some_and(|c| b.engine.is_downloading_model(c));
             let missing_chosen = chosen_ref.is_some_and(|c| b.engine.is_missing_model(c));
-            let on_disk = !downloading_chosen
+            let chosen_present = !downloading_chosen
                 && !missing_chosen
                 && b.models.iter().any(|m| Some(&m.id) == chosen.as_ref() && m.downloaded);
+            let any_present = b.models.iter().any(|m| {
+                m.downloaded
+                    && !b.engine.is_downloading_model(&m.id)
+                    && !b.engine.is_missing_model(&m.id)
+            });
+            // After setup has already completed, switching in Settings › Model & memory to a model
+            // that isn't downloaded yet while another model stays on disk should NOT reset the menu
+            // bar slip into "Setting up / The model isn't on this Mac any more."
+            let on_disk = chosen_present || (finished_before && any_present) || (finished_before && b.alive && b.models.is_empty());
             let activity = match &b.engine {
                 brain::Engine::Failed { failure, .. } if b.engine.applies_to(chosen_ref) => Activity::Failed(failure_of(failure)),
                 brain::Engine::Downloading { fraction, .. } if b.engine.applies_to(chosen_ref) => Activity::Downloading(*fraction),
@@ -137,7 +173,7 @@ fn facts_with_trusted(trusted: bool, tried: bool, back_from_settings_untrusted: 
         model_on_disk: on_disk,
         activity,
         tried,
-        finished_before: crate::app::with_settings(|s| s.onboarded),
+        finished_before,
         back_from_settings_untrusted,
     }
 }
@@ -147,10 +183,16 @@ pub fn progress(cx: &App) -> Progress {
     Progress(facts_now(false, false, cx))
 }
 
-/// The shortcut and Quick Fix may check (`canCheck`): allowed, and the model on disk.
+/// The shortcut and Quick Fix may check (`canCheck`): allowed, setup complete (or already onboarded
+/// while `iris-brain` is starting), and the chosen model ready to run.
 pub fn can_check(cx: &App) -> bool {
-    if brain::get(cx).is_none_or(|b| !b.read(cx).alive) {
-        return trusted();
+    let onboarded = crate::app::with_settings(|s| s.onboarded);
+    let Some(b) = brain::get(cx) else {
+        return onboarded && trusted();
+    };
+    let br = b.read(cx);
+    if !br.alive || br.models.is_empty() {
+        return onboarded && trusted();
     }
     let f = facts_now(false, false, cx);
     f.trusted && f.model_on_disk
@@ -511,6 +553,11 @@ impl SetupLive {
             let was = self.trusted;
             self.trusted = now;
             news(if now { "setup: allowed" } else { "setup: not allowed" });
+            if now && !was {
+                // Accessibility was just granted: re-register global hotkeys & CGEventTap so
+                // Quick Fix (TapTwice / Hold) works immediately on Step 3 and the whole first session.
+                crate::hotkey::refresh();
+            }
             if now && !was && !under_test() && !crate::driven::on() && !self.reduce_motion && crate::keys::is_mac() {
                 self.allow_granted_at = Some(Instant::now());
                 cx.spawn(async move |this, cx| {
@@ -775,13 +822,20 @@ impl SetupLive {
 
 fn relaunch(cx: &mut App) {
     let bundle = std::env::current_exe().ok().and_then(|exe| exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(|p| p.to_path_buf()));
-    let Some(bundle) = bundle else { return news("setup: not in an app bundle, can't reopen") };
+    let Some(bundle) = bundle else {
+        news("setup: not in an app bundle, can't reopen");
+        crate::live_hint::show(vec![], Some("reopen iris".into()), Some("Quit Iris and open it again from Applications.".into()), cx);
+        return;
+    };
     if under_test() {
         return news(&format!("would reopen {}", bundle.display()));
     }
     match std::process::Command::new("open").arg("-n").arg(&bundle).status() {
         Ok(s) if s.success() => cx.quit(),
-        _ => news("setup: couldn't reopen"),
+        _ => {
+            news("setup: couldn't reopen");
+            crate::live_hint::show(vec![], Some("couldn't reopen".into()), Some("Quit Iris and open it again from Applications.".into()), cx);
+        }
     }
 }
 

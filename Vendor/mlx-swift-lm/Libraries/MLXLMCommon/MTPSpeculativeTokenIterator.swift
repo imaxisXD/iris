@@ -69,6 +69,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     private var lastVerifyAccepted = 0
 
     var processor: LogitProcessor?
+    let tokenLogitBias: TokenLogitBias?
     let sampler: LogitSampler
 
     /// Sampler handed to ``MTPDrafterModel/draftBlock``: the base sampler,
@@ -91,6 +92,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     /// falling back to the MTP drafter whenever the model diverges from the draft.
     private let promptLookupTokens: [Int]
     private let promptLookupMaxDraft: Int
+    private let skipFirstTokenId: Int?
     private let maximumWindowBlockSize: Int
     private var emittedHistory = [Int]()
     private var emittedHistoryCount = 0
@@ -173,7 +175,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         blockSize: Int,
         components: GenerationComponents = .init(),
         promptLookupTokens: [Int]? = nil,
-        promptLookupMaxDraft: Int = 16
+        promptLookupMaxDraft: Int = 16,
+        promptLookupSkipFirstTokenId: Int? = nil
     ) throws {
         try drafter.validateCompatibility(with: mainModel)
 
@@ -188,7 +191,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             blockSize: blockSize,
             components: components,
             promptLookupTokens: promptLookupTokens,
-            promptLookupMaxDraft: promptLookupMaxDraft)
+            promptLookupMaxDraft: promptLookupMaxDraft,
+            promptLookupSkipFirstTokenId: promptLookupSkipFirstTokenId)
     }
 
     package init(
@@ -202,7 +206,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         blockSize: Int,
         components: GenerationComponents = .init(),
         promptLookupTokens: [Int]? = nil,
-        promptLookupMaxDraft: Int = 16
+        promptLookupMaxDraft: Int = 16,
+        promptLookupSkipFirstTokenId: Int? = nil
     ) throws {
         try drafter.validateCompatibility(with: mainModel)
 
@@ -230,6 +235,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         self.sampler = parameters.sampler()
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
+        self.tokenLogitBias = TokenLogitBias(entries: parameters.tokenLogitBiases)
         // Draft proposals bypass the iterator's processor chain, so suppressed
         // ids have to be masked at the drafter's own sampler: a proposal the
         // verifier will always reject is a wasted speculation slot.
@@ -244,6 +250,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         self.maximumWindowBlockSize = windowMaxBlock
         self.promptLookupTokens = promptLookupTokens ?? []
         self.promptLookupMaxDraft = Swift.max(0, Swift.min(promptLookupMaxDraft, windowMaxBlock - 1))
+        self.skipFirstTokenId = promptLookupSkipFirstTokenId
         // A round presents `blockSize` positions at once, and a sliding layer can only show a
         // query the `maxSize` entries before it. Past that the extra drafts still decode
         // correctly -- masks are position-relative and the staged view is clamped -- but the
@@ -329,10 +336,14 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let persistentState = persistentTargetState(from: mainState)
         var prefillState = persistentState ?? LMOutput.State()
         prefillState[mtpEmitFlagKey] = true
-        let isGreedyStateless =
+        // Iris: finite additive `tokenLogitBias` does NOT commute with Gemma 4's nonlinear
+        // `softcap * tanh(logits / softcap)` (unlike pure argmax or `-inf` suppression), so keep
+        // softcap enabled whenever `tokenLogitBias != nil` while still running batched greedy verify.
+        let canSkipSoftcap =
             (sampler is ArgMaxSampler)
             && (processor == nil || processor is SuppressTokensProcessor)
-        prefillState[mtpSkipLogitSoftcapKey] = isGreedyStateless
+            && (tokenLogitBias == nil)
+        prefillState[mtpSkipLogitSoftcapKey] = canSkipSoftcap
         // Iris: always pass `prefillState` so targets like Gemma 4 emit drafter state directly
         // from prefill, eliminating a redundant 42-layer prime forward pass on every request.
         let incomingPrefillState: LMOutput.State? = prefillState
@@ -352,6 +363,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
             var logits = result.logits[0..., -1, 0...]
             logits = processor?.process(logits: logits) ?? logits
+            if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -387,6 +399,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // override threads it.
             var logits = prefillResult.logits[0..., -1, 0...]
             logits = processor?.process(logits: logits) ?? logits
+            if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -411,6 +424,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             if placeable, missingRequiredDrafterState {
                 var primeState = mainState ?? prefillState
                 primeState[mtpEmitFlagKey] = true
+                primeState[mtpSkipLogitSoftcapKey] = canSkipSoftcap
                 let primed = mainModel(y[text: .newAxis], cache: mainCache, state: primeState)
                 mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
                 mainState = primed.state
@@ -426,6 +440,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 // we must re-pick the bonus from the new step's logits).
                 var newLogits = primed.logits[0..., -1, 0...]
                 newLogits = processor?.process(logits: newLogits) ?? newLogits
+                if let tokenLogitBias { newLogits = tokenLogitBias.apply(to: newLogits) }
                 let newToken = sampler.sample(logits: newLogits)
                 processor?.didSample(token: newToken)
                 y = .init(tokens: newToken)
@@ -677,7 +692,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         var verifyState = state
         verifyState[mtpEmitFlagKey] = true
         let isStatelessProcessor = (processor == nil) || (processor is SuppressTokensProcessor)
-        verifyState[mtpSkipLogitSoftcapKey] = (sampler is ArgMaxSampler) && isStatelessProcessor
+        let canSkipSoftcap =
+            (sampler is ArgMaxSampler) && isStatelessProcessor && (tokenLogitBias == nil)
+        verifyState[mtpSkipLogitSoftcapKey] = canSkipSoftcap
         let verifyTokens = concatenated([bonusToken, flatDraftTokens])
         let verifyInput = LMInput.Text(tokens: verifyTokens)
         let verifyStart = verifyInput.tokens.dim(0) - (numDraft + 1)
@@ -699,6 +716,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             ].reshaped([numDraft + 1, -1])
             if let suppressor = processor as? SuppressTokensProcessor {
                 verifyLogits = suppressor.process(logits: verifyLogits)
+            }
+            if let tokenLogitBias {
+                verifyLogits = tokenLogitBias.apply(to: verifyLogits)
             }
             let sampledAll = argMax(verifyLogits, axis: -1)  // [numDraft + 1]
             let draftTokensList: [Int]
@@ -737,6 +757,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             for i in 0 ..< numDraft {
                 var logits = mainLogits[0..., verifyStart + i, 0...]
                 logits = processor?.process(logits: logits) ?? logits
+                if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
                 let targetToken = sampler.sample(logits: logits)
                 eval(targetToken)
                 let targetTokenValue = targetToken.item(Int.self)
@@ -755,6 +776,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             if finalToken == nil {
                 var logits = mainLogits[0..., verifyStart + accepted, 0...]
                 logits = processor?.process(logits: logits) ?? logits
+                if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
                 let bonus = sampler.sample(logits: logits)
                 eval(bonus)
                 processor?.didSample(token: bonus)
@@ -884,9 +906,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         guard srcCount >= 2, emittedHistoryCount >= 1, histCount >= 1, maxCount >= 1 else { return nil }
 
         // First round right after prefill: if token 0 matches at the start of the draft,
-        // propose the following span directly without running the drafter.
+        // propose the following span directly without running the drafter — unless token 0
+        // is a chunk prefix (`§`), in which case the MTP drafter predicts the chunk index first.
         if emittedHistoryCount == 1 {
             let t0 = emittedHistory[0]
+            if let skipFirstTokenId, t0 == skipFirstTokenId {
+                return nil
+            }
             let searchEnd = srcCount < 25 ? 1 : Swift.min(6, srcCount - 1)
             for i in 0 ..< searchEnd where src[i] == t0 {
                 let start = i + 1
@@ -1000,11 +1026,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             stepState = stepState ?? LMOutput.State()
             stepState?[mtpEmitFlagKey] = true
         }
+        if tokenLogitBias != nil {
+            stepState?[mtpSkipLogitSoftcapKey] = false
+        }
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
         mainState = result.state
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
         var logits = result.logits[0..., -1, 0...]
         logits = processor?.process(logits: logits) ?? logits
+        if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
         let token = sampler.sample(logits: logits)
         processor?.didSample(token: token)
         eval(token)

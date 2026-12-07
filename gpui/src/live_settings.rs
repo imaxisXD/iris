@@ -94,39 +94,51 @@ impl SettingsView {
         // About starts playing again, its phrases at their first catch.
         crate::pages::about::reset();
         let reduce_motion = crate::live_slip::reduce_motion();
-        // Animate Settings › Model & memory's garden (and ticker) smoothly at a steady cadence;
-        // in light mode, stay quiet at rest but still animate active downloads and wake-ups.
-        if !reduce_motion && !crate::driven::on() {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    let active = this.read_with(cx, |v, cx| {
-                        if v.page != Page::Model {
-                            return None;
-                        }
-                        let light = crate::app::with_settings(|s| s.light_mode_active());
-                        let working = crate::brain::get(cx).is_some_and(|b| b.read(cx).engine.is_working());
-                        if working || !light {
-                            Some(crate::garden::frame_interval(light))
-                        } else {
-                            None
-                        }
-                    });
-                    match active {
-                        Ok(Some(interval)) => {
-                            cx.background_executor().timer(interval).await;
-                            if this.update(cx, |_, cx| cx.notify()).is_err() {
-                                return;
+        // Animate Settings › Model & memory's garden (and ticker), Settings › Updates's progress
+        // bar while an update is building/installing, and Try Bench's wilted flower expiry even
+        // under Reduce Motion or light mode so progress and timed UI states never stall. Under
+        // `--on-display` (`driven::on()`), idle gardens stay still for deterministic snapshot
+        // diffs, while active update progress still advances live.
+        let driven = crate::driven::on();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let active = this.read_with(cx, |v, cx| {
+                    let light = crate::app::with_settings(|s| s.light_mode_active());
+                    match v.page {
+                        Page::Model if !driven => {
+                            let working = crate::brain::get(cx).is_some_and(|b| b.read(cx).engine.is_working());
+                            if working || (!v.reduce_motion && !light) {
+                                Some(crate::garden::frame_interval(light))
+                            } else {
+                                None
                             }
                         }
-                        Ok(None) => {
-                            cx.background_executor().timer(Duration::from_millis(200)).await;
+                        Page::Updates => {
+                            let updating = matches!(crate::updater::phase(cx), crate::updater::Phase::Updating(_))
+                                || crate::update_install::phase(cx).is_user_visible_progress();
+                            updating.then(|| crate::garden::frame_interval(light))
                         }
-                        Err(_) => return,
+                        Page::Shortcuts if !driven && (v.reduce_motion || light) && v.values.bench.flower_active() => {
+                            Some(Duration::from_millis(200))
+                        }
+                        _ => None,
                     }
+                });
+                match active {
+                    Ok(Some(interval)) => {
+                        cx.background_executor().timer(interval).await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        cx.background_executor().timer(Duration::from_millis(200)).await;
+                    }
+                    Err(_) => return,
                 }
-            })
-            .detach();
-        }
+            }
+        })
+        .detach();
         OPEN_PAGE.with(|p| p.set(Some(page)));
         SettingsView {
             page,
@@ -185,12 +197,16 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
             crate::store::Trigger::TapTwice(_) => notes::DemoGesture::TapTwice,
             crate::store::Trigger::Hold(_) => notes::DemoGesture::Hold,
         };
-        let tone_rows = if page == Page::Tones { settings::tone_rows_from(&tones) } else { vec![] };
-        let (recording, bench, update_check, model) = MOMENT.with(|m| {
+        let tone_rows = if matches!(page, Page::Tones | Page::Apps) { settings::tone_rows_from(&tones) } else { vec![] };
+        let (recording, bench, update_check, update_progress, model) = MOMENT.with(|m| {
             let m = m.borrow();
+            let phase = crate::updater::phase(cx);
+            let update_progress = match &phase {
+                crate::updater::Phase::Updating(since) => Some(crate::updater::progress(since.elapsed().as_secs_f64())),
+                _ => None,
+            };
             // Check for Updates, as the app's one check has it (or a known background verdict when idle).
             let update_check = m.update_check.or_else(|| {
-                let phase = crate::updater::phase(cx);
                 if matches!(phase, crate::updater::Phase::Idle)
                     && let Some(st) = crate::updater::Status::from_verdict(&crate::update_watch::verdict(cx))
                     && !matches!(st, crate::updater::Status::UpToDate)
@@ -209,8 +225,13 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
                 crossing: m.crossing.clone(),
                 garden_t,
             });
-            (m.recording.clone(), m.bench.clone(), update_check, model)
+            (m.recording.clone(), m.bench.clone(), update_check, update_progress, model)
         });
+        let update_staged = crate::update_watch::verdict(cx)
+            .target()
+            .is_some_and(|t| crate::update_install::is_staged_for(t, cx));
+        let flower_forced_visible = crate::update_watch::posture(cx).restore_hidden_flower;
+        let open_at_login = page == Page::General && crate::login_item::enabled();
         Values {
             placement,
             modes,
@@ -221,9 +242,11 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
             notes,
             // Asking macOS whether Iris opens at login takes about 20 ms: only General shows it, and
             // About and Updates draw every frame while they move.
-            open_at_login: page == Page::General && crate::login_item::enabled(),
+            open_at_login,
             login_problem: crate::login_item::problem(),
             hide_menu_bar_icon: s.hide_menu_bar_icon,
+            flower_forced_visible,
+            shortcut_taken: crate::app::shortcut_taken(),
             demo: Some((NOTES[i], t)),
             demo_keys: crate::keys::labelled_trigger_caps(demo_trig),
             demo_gesture,
@@ -242,6 +265,8 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
             light_mode,
             fields: None,
             update_check,
+            update_progress,
+            update_staged,
             auto_check_updates: s.auto_check_updates,
             install_phase: Some(crate::update_install::phase(cx)),
             last_install_error: crate::update_watch::last_install_error(cx),
@@ -344,8 +369,34 @@ impl Render for SettingsView {
                 }
                 let typing = v.fields.iter().any(|f| f.read(cx).focus_handle().is_focused(window))
                     || v.keys.iter().any(|k| k.is_focused(window));
-                if typing || crate::menu_panel::is_up(window) || k.modifiers.platform || k.modifiers.control || k.modifiers.alt {
+                if typing
+                    || crate::menu_panel::is_up(window)
+                    || crate::confirm::is_up(window)
+                    || k.modifiers.platform
+                    || k.modifiers.control
+                    || k.modifiers.alt
+                {
                     return;
+                }
+                // Try Bench's mini panel shows `Replace ↵` even when opened via "Try" or global
+                // hotkey without focusing `bench_input`: honor Return and Escape here too.
+                if v.page == Page::Shortcuts && v.values.bench.panel_open {
+                    let bench_field = v.fields[4].clone();
+                    match k.key.as_str() {
+                        "enter" | "return" => {
+                            crate::pages::shortcuts::replace_bench(Some(&bench_field), cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "escape" => {
+                            crate::pages::shortcuts::dismiss_bench();
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
                 if crate::parts::scroll_key(k.key.as_str(), &v.scroll, scroll_step) {
                     cx.notify();
@@ -401,17 +452,22 @@ pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) -> Option<W
     let h = cx.open_window(options, |window, cx| {
         crate::color_managed(window);
         cx.new(|cx| {
-            // Back to Settings: Open at login may have changed in System Settings meanwhile.
-            // Leaving Settings closes any open dropdown slip.
+            // Back to Settings: Open at login or Accessibility permission may have changed in
+            // System Settings meanwhile. Leaving Settings closes any open dropdown slip.
             cx.observe_window_activation(window, |_, window, cx| {
                 if window.is_window_active() {
                     crate::login_item::forget();
+                    if !crate::hotkey::tap_listener_ready() {
+                        crate::hotkey::refresh();
+                    }
                     cx.notify();
                 } else {
                     crate::menu_panel::close_now(window, cx);
                 }
             }).detach();
-            // The model's state, as the brain tells it, redraws the page; so does the update check.
+            // The model's state, settings changes from other windows, and update checks all redraw Settings.
+            let sig = crate::app::settings_signal(cx);
+            cx.observe(&sig, |_, _, cx| cx.notify()).detach();
             if let Some(b) = crate::brain::get(cx) {
                 cx.observe(&b, |_, _, cx| cx.notify()).detach();
             }

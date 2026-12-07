@@ -269,7 +269,7 @@ pub fn demo(d: &Demo, w: f32, scale: f32) -> El {
         // At 82%, pinned at its top right (laid out smaller: GPUI can't scale a box). Swift also
         // leans it 1°, which GPUI can't do to text.
         let k = 0.82;
-        let slip = with_zoom(k, || {
+        let slip = with_zoom(zoom() * k, || {
             let mut slip = sized(sw, sh).child(at(toast::toast(&m, scale), 0.0, 0.0));
             if matches!(d.note, Note::UndoKeys) && d.shows_undo_keys {
                 // The pink pen rings what that switch adds.
@@ -675,7 +675,7 @@ fn key_card(d: &Demo, desk: (f32, f32), card_at: (f32, f32), scale: f32) -> El {
         .child(at(keys.h(z(KEY_H)), CARD_PAD.0, CARD_PAD.1));
     if k > 0.0 {
         let lean = -7.0 - 6.0 * (1.0 - k);
-        let tape = with_zoom(grow, || tape_label(&under, lean, scale)).opacity(k);
+        let tape = with_zoom(zoom() * grow, || tape_label(&under, lean, scale)).opacity(k);
         card = card.child(at(tape, tape_at.0, tape_at.1));
     }
     card.children(flicks)
@@ -814,6 +814,6 @@ fn key_flicks(w: f32, flick: f32) -> (El, f32, f32) {
     }
     // Grown from 60% about their middle, laid out at that size.
     let k = 0.6 + 0.3 * flick;
-    let flicks = with_zoom(k, || sized(36.0, 16.0).child(drawn(36.0, 16.0, p, Some(1.7), col(ink::PINK_TEXT)))).opacity(flick);
+    let flicks = with_zoom(zoom() * k, || sized(36.0, 16.0).child(drawn(36.0, 16.0, p, Some(1.7), col(ink::PINK_TEXT)))).opacity(flick);
     (flicks, (w - 36.0) / 2.0 + 36.0 * (1.0 - k) / 2.0, (KEY_H - 16.0) / 2.0 - KEY_H / 2.0 - 9.0 - 3.0 * flick + 16.0 * (1.0 - k) / 2.0)
 }

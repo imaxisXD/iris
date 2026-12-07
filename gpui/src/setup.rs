@@ -64,6 +64,8 @@ pub enum Failure {
     NoRoom { needed: Cow<'static, str>, free: Cow<'static, str> },
     Offline,
     NotDownloaded,
+    /// `iris-brain` tripped its crash-loop limit (`can_retry == false`): user must reopen Iris.
+    Stopped,
     Other,
 }
 
@@ -80,6 +82,7 @@ impl Failure {
             Failure::NotDownloaded => {
                 crate::words::w("Open the menu bar flower and finish setup to download it.").into()
             }
+            Failure::Stopped => "Iris keeps stopping. Quit and reopen Iris.".into(),
             Failure::Other => {
                 "Something got in the way. Try again in a moment; it picks up where it stopped.".into()
             }
@@ -92,6 +95,7 @@ impl Failure {
             Failure::NotDownloaded => "i need my model first",
             Failure::NoRoom { .. } => "no room for my model",
             Failure::Offline => "no internet",
+            Failure::Stopped => "iris stopped",
             Failure::Other => "couldn't get the model",
         }
     }
@@ -2021,10 +2025,10 @@ fn act_model(
                 failure.next_step()
             };
             let (msg, msg_h) = body_para(&next, hue::I11, col_w, true);
-            let (btn, bw) = if let Failure::NoRoom { .. } = failure {
-                primary("Open Storage Settings", None, Act::OpenStorage, scale)
-            } else {
-                primary("Try again", None, Act::TryAgain, scale)
+            let (btn, bw) = match failure {
+                Failure::NoRoom { .. } => primary("Open Storage Settings", None, Act::OpenStorage, scale),
+                Failure::Stopped => primary("Quit and reopen Iris", None, Act::Relaunch, scale),
+                _ => primary("Try again", None, Act::TryAgain, scale),
             };
             let (later, _) = crate::controls::button(
                 &crate::controls::Button::ghost("Set up later").compact().id("setup-later"),

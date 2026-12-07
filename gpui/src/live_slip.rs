@@ -112,19 +112,19 @@ pub fn place_under_menubar(anchor: [f64; 4], visible: [f64; 4], slip_w: f32) -> 
 pub fn current_slip_width(cx: &App) -> f32 {
     let setup_complete = crate::live_setup::progress(cx).is_complete();
     let chosen = crate::live_setup::chosen_id(cx);
-    let ready = crate::brain::get(cx).is_some_and(|b| {
-        let e = &b.read(cx).engine;
-        matches!(e, crate::brain::Engine::Ready(_)) && e.applies_to(chosen.as_deref())
+    let chosen_on_disk = crate::live_setup::chosen_on_disk(cx);
+    let engine = crate::brain::get(cx).map_or(Engine::Idle, |b| {
+        project_brain_engine(&b.read(cx).engine, chosen.as_deref(), chosen_on_disk).0
     });
     let posture = crate::update_watch::posture(cx);
-    let groups = slip::rows_with_update(
+    let groups = slip::rows_for_engine(
         crate::app::shortcut_taken(),
         setup_complete,
-        ready,
+        engine,
         posture.slip_command.as_deref(),
     );
     let probe = Slip {
-        engine: Engine::Idle,
+        engine,
         groups,
         highlighted: None,
         busy: vec![],
@@ -203,9 +203,12 @@ pub struct SlipView {
     pub update_posture: crate::update_policy::Posture,
     /// Hardened single-flight installer progress (real bytes + Cancel).
     pub install_phase: crate::update_install::InstallPhase,
+    /// True when the available release is already verified and staged on disk (`Install & reopen`).
+    pub update_staged: bool,
     /// The page's buttons' hover and press, as they move.
     pub anim: std::rc::Rc<std::cell::RefCell<crate::interact::Anim>>,
     _watch: Option<Subscription>,
+    _watch_settings: Subscription,
     _watch_update: Subscription,
     _watch_policy: Subscription,
     _watch_install: Subscription,
@@ -239,16 +242,31 @@ impl Drop for SlipView {
 
 /// Projects the brain's model-scoped engine state onto the menu bar slip for `chosen`,
 /// ignoring failures, downloads, loads, or ready states that belonged to a different model.
-fn project_brain_engine(engine: &crate::brain::Engine, chosen: Option<&str>) -> (Engine, Option<String>) {
+fn project_brain_engine(engine: &crate::brain::Engine, chosen: Option<&str>, chosen_on_disk: bool) -> (Engine, Option<String>) {
     if !engine.applies_to(chosen) {
-        return (Engine::Idle, None);
+        return if chosen_on_disk {
+            (Engine::Idle, None)
+        } else {
+            let name = chosen.map(|id| crate::model_compare::spec(id).name).unwrap_or("This model");
+            (Engine::NotDownloaded, Some(crate::words::ws(format!("{name} isn't on this Mac yet. Download it below or in Settings."))))
+        };
     }
     match engine {
+        crate::brain::Engine::Idle if !chosen_on_disk => {
+            let name = chosen.map(|id| crate::model_compare::spec(id).name).unwrap_or("This model");
+            (Engine::NotDownloaded, Some(crate::words::ws(format!("{name} isn't on this Mac yet. Download it below or in Settings."))))
+        }
         crate::brain::Engine::Idle => (Engine::Idle, None),
         crate::brain::Engine::Downloading { fraction, .. } => (Engine::Downloading(*fraction), None),
         crate::brain::Engine::Loading(_) => (Engine::Loading, None),
         crate::brain::Engine::Ready(_) => (Engine::Ready, None),
-        crate::brain::Engine::Failed { failure, .. } => (Engine::Idle, Some(failure.sentence.clone())),
+        crate::brain::Engine::Failed { failure, .. } => {
+            if !chosen_on_disk && failure.kind == "notDownloaded" {
+                (Engine::NotDownloaded, Some(failure.sentence.clone()))
+            } else {
+                (Engine::Idle, Some(failure.sentence.clone()))
+            }
+        }
     }
 }
 
@@ -287,7 +305,17 @@ impl SlipView {
             watch_verdict: crate::update_watch::verdict(cx),
             update_posture: crate::update_watch::posture(cx),
             install_phase: crate::update_install::phase(cx),
+            update_staged: crate::update_watch::verdict(cx)
+                .target()
+                .is_some_and(|t| crate::update_install::is_staged_for(t, cx)),
             anim: Default::default(),
+            _watch_settings: {
+                let sig = crate::app::settings_signal(cx);
+                cx.observe(&sig, |v, _, cx| {
+                    v.sync(cx);
+                    cx.notify();
+                })
+            },
             _watch_update: {
                 let st = crate::updater::state(cx);
                 cx.observe(&st, |v, st, cx| {
@@ -316,6 +344,10 @@ impl SlipView {
                     let s = st.read(cx);
                     v.watch_verdict = s.verdict.clone();
                     v.update_posture = s.posture.clone();
+                    v.update_staged = v
+                        .watch_verdict
+                        .target()
+                        .is_some_and(|t| crate::update_install::is_staged_for(t, cx));
                     cx.notify();
                 })
             },
@@ -323,6 +355,10 @@ impl SlipView {
                 let st = crate::update_install::state(cx);
                 cx.observe(&st, |v, st, cx| {
                     v.install_phase = st.read(cx).phase.clone();
+                    v.update_staged = v
+                        .watch_verdict
+                        .target()
+                        .is_some_and(|t| crate::update_install::is_staged_for(t, cx));
                     cx.notify();
                 })
             },
@@ -335,27 +371,29 @@ impl SlipView {
         };
         v.sync(cx);
         // Pace the slip's garden gently instead of spinning at 60–120 Hz; while downloading,
-        // loading or updating, keep it alive at 15 fps even in light mode so progress reads clearly.
-        if !v.reduce_motion && !crate::driven::on() {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    let light = crate::app::with_settings(|s| s.light_mode_active());
-                    cx.background_executor().timer(crate::garden::frame_interval(light)).await;
-                    let ok = this.update(cx, |v, cx| {
-                        let active = matches!(v.engine, Engine::Downloading(_) | Engine::Loading)
-                            || matches!(v.update, crate::updater::Phase::Updating(_))
-                            || v.install_phase.is_user_visible_progress();
-                        if !light || active {
-                            cx.notify();
-                        }
-                    });
-                    if ok.is_err() {
-                        return;
+        // loading or updating, keep it alive at 15 fps even in light mode or Reduce Motion so
+        // progress bars stay live. Under `--on-display`, idle gardens stay static for snapshot
+        // diffs while active update progress still advances live.
+        let driven = crate::driven::on();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let light = crate::app::with_settings(|s| s.light_mode_active());
+                let interval = if driven { Duration::from_millis(200) } else { crate::garden::frame_interval(light) };
+                cx.background_executor().timer(interval).await;
+                let ok = this.update(cx, |v, cx| {
+                    let updating = matches!(v.update, crate::updater::Phase::Updating(_))
+                        || v.install_phase.is_user_visible_progress();
+                    let active = updating || (!driven && matches!(v.engine, Engine::Downloading(_) | Engine::Loading));
+                    if active || (!driven && !v.reduce_motion && !light) {
+                        cx.notify();
                     }
+                });
+                if ok.is_err() {
+                    return;
                 }
-            })
-            .detach();
-        }
+            }
+        })
+        .detach();
         v
     }
 
@@ -367,11 +405,13 @@ impl SlipView {
         self.setup_line = crate::live_setup::slip_line_for(&p, cx);
         self.setup_garden = (!self.setup_complete).then(|| crate::setup::garden_stage(p.garden()));
         let chosen = crate::live_setup::chosen_id(cx);
+        let chosen_on_disk = crate::live_setup::chosen_on_disk(cx);
         let b = brain.read(cx);
-        let (engine, problem) = project_brain_engine(&b.engine, chosen.as_deref());
+        let (engine, problem) = project_brain_engine(&b.engine, chosen.as_deref(), chosen_on_disk);
         self.engine = engine;
         self.problem = problem;
-        self.busy = if matches!(self.engine, Engine::Loading | Engine::Downloading(_)) { vec!["model"] } else { vec![] };
+        // Loading dims its row; Downloading exposes "Stop download" as a live command (parity with Settings › Model).
+        self.busy = if matches!(self.engine, Engine::Loading) { vec!["model"] } else { vec![] };
     }
 
     fn known_watch_status(&self) -> Option<crate::updater::Status> {
@@ -391,8 +431,7 @@ impl SlipView {
     }
 
     fn shown(&self) -> Slip {
-        let ready = self.engine == Engine::Ready;
-        let page = self.page.then(|| update_page(&self.update, &self.watch_verdict, &self.install_phase));
+        let page = self.page.then(|| update_page(&self.update, &self.watch_verdict, &self.install_phase, self.update_staged));
         let updating = if self.install_phase.is_user_visible_progress() {
             self.install_phase.progress_fraction()
         } else if let crate::updater::Phase::Updating(since) = self.update {
@@ -400,12 +439,21 @@ impl SlipView {
         } else {
             None
         };
+        let install_error = match &self.install_phase {
+            crate::update_install::InstallPhase::Failed { message, .. } => Some(message.clone()),
+            _ => None,
+        };
+        let problem_line = self
+            .problem
+            .clone()
+            .or(install_error)
+            .or_else(|| (self.setup_complete && crate::app::shortcut_taken()).then(slip::shortcut_taken_line));
         Slip {
             engine: self.engine,
-            groups: slip::rows_with_update(
+            groups: slip::rows_for_engine(
                 crate::app::shortcut_taken(),
                 self.setup_complete,
-                ready,
+                self.engine,
                 self.update_posture.slip_command.as_deref(),
             ),
             highlighted: self.highlighted,
@@ -413,7 +461,7 @@ impl SlipView {
             setup_line: self.setup_line.clone(),
             setup_garden: self.setup_garden,
             update_line: self.update_posture.slip_header_line.clone(),
-            problem_line: self.problem.clone(),
+            problem_line,
             updating,
             page,
         }
@@ -427,18 +475,22 @@ impl SlipView {
                 self.page = false;
                 self.scroll.set_offset(point(px(0.0), px(0.0)));
             }
-            // Check for Updates turns the page; when an update is already known from the signed
-            // feed (or already downloading), show it right away instead of making you wait again.
+            // Check for Updates turns the page; when an update is already running, failed, or
+            // known from the signed feed, show that state right away instead of clobbering it.
             "update" => {
                 self.page = true;
                 self.scroll.set_offset(point(px(0.0), px(0.0)));
-                if !self.install_phase.is_user_visible_progress() && self.known_watch_status().is_none() {
+                let keep_state = self.install_phase.is_user_visible_progress()
+                    || matches!(self.install_phase, crate::update_install::InstallPhase::Failed { .. })
+                    || matches!(self.update, crate::updater::Phase::Updating(_))
+                    || self.known_watch_status().is_some();
+                if !keep_state {
                     crate::updater::start(cx);
                 }
             }
-            // The answer's own button: Update & reopen, Download, Try again, Cancel.
+            // The answer's own button: Update & reopen, Install & reopen, Download, Try again, Cancel.
             "page-action" => {
-                if self.install_phase.is_user_visible_progress() {
+                if self.install_phase.is_cancellable() {
                     crate::update_install::cancel(cx);
                 } else if let crate::update_install::InstallPhase::Failed { target, manual_url, .. } = &self.install_phase {
                     if let Some(ver) = crate::update_policy::SemVer::parse(target)
@@ -464,7 +516,8 @@ impl SlipView {
                         crate::updater::Status::NewRelease(_, page, None)
                         | crate::updater::Status::RequiredRelease(_, page, None, _) => crate::controls::open_url(&page),
                         crate::updater::Status::Failed(_)
-                        | crate::updater::Status::Recalled(_) => crate::updater::start(cx),
+                        | crate::updater::Status::Recalled(_)
+                        | crate::updater::Status::UpToDate => crate::updater::start(cx),
                         crate::updater::Status::Behind(..) => {
                             window.remove_window();
                             crate::updater::install(cx);
@@ -473,11 +526,14 @@ impl SlipView {
                     }
                 }
             }
-            // With the brain: Load model now loads Gemma; Free model memory lets it go. The slip
-            // stays open and follows the model's state.
-            "model" if crate::brain::get(cx).is_some() => {
-                if self.engine == Engine::Ready { crate::brain::unload() } else { crate::brain::load(false) }
-            }
+            // With the brain: Free / Stop download unloads; Download model downloads; Load model now loads.
+            // The slip stays open and follows the model's state.
+            "model" if crate::brain::get(cx).is_some() => match self.engine {
+                Engine::Ready | Engine::Downloading(_) => crate::brain::unload(),
+                Engine::NotDownloaded => crate::brain::load(true),
+                Engine::Idle => crate::brain::load(false),
+                Engine::Loading => {}
+            },
             // Load model now keeps the slip open: the row dims, the header wakes up, then it's ready.
             "model" if self.engine == Engine::Ready => self.engine = Engine::Idle,
             "model" => {
@@ -590,10 +646,10 @@ impl SlipView {
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let cmd = if crate::keys::is_mac() { k.modifiers.platform } else { k.modifiers.control };
-        let ids: Vec<&'static str> = slip::rows_with_update(
+        let ids: Vec<&'static str> = slip::rows_for_engine(
             crate::app::shortcut_taken(),
             self.setup_complete,
-            self.engine == Engine::Ready,
+            self.engine,
             self.update_posture.slip_command.as_deref(),
         )
         .into_iter()
@@ -627,7 +683,7 @@ impl SlipView {
                 }
             }
             "enter" | "space" if self.page => {
-                let page = update_page(&self.update, &self.watch_verdict, &self.install_phase);
+                let page = update_page(&self.update, &self.watch_verdict, &self.install_phase, self.update_staged);
                 if crate::page::has_action_button(&page) {
                     self.press("page-action", window, cx);
                 } else {
@@ -1115,24 +1171,22 @@ pub fn open_placed(
 }
 
 /// The Updates page for where the check stands (`UpdateCheck.Words`, the slip's page).
-fn update_page(
+pub(crate) fn update_page(
     phase: &crate::updater::Phase,
     watch_verdict: &crate::update_policy::Verdict,
     install_phase: &crate::update_install::InstallPhase,
+    staged: bool,
 ) -> Page {
     use crate::updater::{Phase, Status};
     if install_phase.is_user_visible_progress() {
         return Page {
             title: "Updating".into(),
             lead: install_phase.progress_caption().unwrap_or_else(|| "Downloading Iris…".into()),
-            outcome: Outcome::Looking,
+            outcome: Outcome::Updating,
             changes: vec![],
-            button: matches!(
-                install_phase,
-                crate::update_install::InstallPhase::Downloading { .. } | crate::update_install::InstallPhase::Verifying { .. }
-            )
-            .then_some("Cancel"),
+            button: install_phase.is_cancellable().then_some("Cancel"),
             warning: false,
+            progress: install_phase.progress_fraction(),
         };
     }
     if let crate::update_install::InstallPhase::Failed { message, .. } = install_phase {
@@ -1147,6 +1201,7 @@ fn update_page(
                 "Download"
             }),
             warning: true,
+            progress: None,
         };
     }
     let page_for_status = |status: &Status| {
@@ -1159,13 +1214,15 @@ fn update_page(
         };
         let changes = if let Status::Behind(_, s) = status { s.clone() } else { vec![] };
         let button = match status {
-            Status::NewRelease(_, _, Some(_)) | Status::RequiredRelease(_, _, Some(_), _) => Some("Update & reopen"),
+            Status::NewRelease(_, _, Some(_)) | Status::RequiredRelease(_, _, Some(_), _) => {
+                Some(if staged { "Install & reopen" } else { "Update & reopen" })
+            }
             Status::NewRelease(_, _, None) | Status::RequiredRelease(_, _, None, _) => Some("Download"),
             Status::Failed(_) => Some("Try again"),
             Status::Recalled(_) => Some("Check again"),
             _ => None,
         };
-        Page { title, lead, outcome, changes, button, warning }
+        Page { title, lead, outcome, changes, button, warning, progress: None }
     };
     match phase {
         Phase::Idle => {
@@ -1174,15 +1231,25 @@ fn update_page(
             {
                 return page_for_status(&status);
             }
-            Page { title: "Updates".into(), lead: "Looking for a new Iris…".into(), outcome: Outcome::Looking, changes: vec![], button: None, warning: false }
+            Page { title: "Updates".into(), lead: "Looking for a new Iris…".into(), outcome: Outcome::Looking, changes: vec![], button: None, warning: false, progress: None }
         }
-        Phase::Looking(_) | Phase::Updating(_) => Page {
+        Phase::Looking(_) => Page {
             title: "Updates".into(),
             lead: "Looking for a new Iris…".into(),
             outcome: Outcome::Looking,
             changes: vec![],
             button: None,
             warning: false,
+            progress: None,
+        },
+        Phase::Updating(since) => Page {
+            title: "Updating".into(),
+            lead: "Iris quits and reopens when the new version is ready. About a minute.".into(),
+            outcome: Outcome::Updating,
+            changes: vec![],
+            button: None,
+            warning: false,
+            progress: Some(crate::updater::progress(since.elapsed().as_secs_f64())),
         },
         Phase::Answered(status, _) => page_for_status(status),
     }
@@ -1297,19 +1364,74 @@ mod tests {
             },
         };
         // A failure on Fast must not bleed into the menu bar slip once Best is chosen.
-        assert_eq!(project_brain_engine(&fail_fast, Some("best")), (Engine::Idle, None));
+        assert_eq!(project_brain_engine(&fail_fast, Some("best"), true), (Engine::Idle, None));
         assert_eq!(
-            project_brain_engine(&fail_fast, Some("fast")),
+            project_brain_engine(&fail_fast, Some("fast"), true),
             (Engine::Idle, Some("Couldn't get the model ready. Try again in a moment.".into()))
         );
 
         // Downloads, loads, and ready states are scoped the same way.
         let dl_fast = BrainEngine::Downloading { model: "fast".into(), fraction: 0.4 };
-        assert_eq!(project_brain_engine(&dl_fast, Some("best")), (Engine::Idle, None));
-        assert_eq!(project_brain_engine(&dl_fast, Some("fast")), (Engine::Downloading(0.4), None));
+        assert_eq!(project_brain_engine(&dl_fast, Some("best"), true), (Engine::Idle, None));
+        assert_eq!(project_brain_engine(&dl_fast, Some("fast"), false), (Engine::Downloading(0.4), None));
 
         let ready_best = BrainEngine::Ready("best".into());
-        assert_eq!(project_brain_engine(&ready_best, Some("fast")), (Engine::Idle, None));
-        assert_eq!(project_brain_engine(&ready_best, Some("best")), (Engine::Ready, None));
+        assert_eq!(project_brain_engine(&ready_best, Some("fast"), true), (Engine::Idle, None));
+        assert_eq!(project_brain_engine(&ready_best, Some("best"), true), (Engine::Ready, None));
+
+        // Undownloaded chosen model surfaces NotDownloaded with plain guidance, matching Settings › Model.
+        let (eng, msg) = project_brain_engine(&ready_best, Some("fast"), false);
+        assert_eq!(eng, Engine::NotDownloaded);
+        assert!(msg.as_deref().is_some_and(|s| s.contains("Fast") && s.contains("isn't on this")));
+    }
+
+    #[test]
+    fn update_page_handles_updating_failed_and_staged_states_matching_settings() {
+        use super::update_page;
+        use crate::page::Outcome;
+        use crate::update_install::InstallPhase;
+        use crate::update_policy::Verdict;
+        use crate::updater::{Phase, Status};
+        use std::time::Instant;
+
+        // Checkout update (`Phase::Updating`) must show Updating + progress bar, never Looking.
+        let p = update_page(&Phase::Updating(Instant::now()), &Verdict::Unknown, &InstallPhase::Idle, false);
+        assert_eq!(p.title, "Updating");
+        assert_eq!(p.outcome, Outcome::Updating);
+        assert!(p.progress.is_some());
+        assert_eq!(p.button, None);
+
+        // Release install failure must surface in the slip rather than falling back silently.
+        let failed = InstallPhase::Failed {
+            target: "0.9.9".into(),
+            message: "Couldn't reach GitHub.".into(),
+            manual_url: "https://github.com/imaxisXD/iris/releases/latest".into(),
+        };
+        let pf = update_page(&Phase::Idle, &Verdict::Unknown, &failed, false);
+        assert_eq!(pf.title, "Couldn't update");
+        assert_eq!(pf.outcome, Outcome::Failed);
+        assert!(pf.warning);
+        assert!(matches!(pf.button, Some("Try again" | "Download")));
+
+        // WaitingSafeToQuit allows Cancel; Launching hides Cancel.
+        let waiting = InstallPhase::WaitingSafeToQuit { target: "0.9.9".into(), reason: "Wait".into() };
+        let pw = update_page(&Phase::Idle, &Verdict::Unknown, &waiting, false);
+        assert_eq!(pw.button, Some("Cancel"));
+        assert!(pw.progress.is_some());
+
+        let launching = InstallPhase::Launching { target: "0.9.9".into() };
+        let pl = update_page(&Phase::Idle, &Verdict::Unknown, &launching, false);
+        assert_eq!(pl.button, None);
+        assert!(pl.progress.is_some());
+
+        // Staged release uses "Install & reopen" matching the Update Gate.
+        let rel = Phase::Answered(
+            Status::NewRelease("v0.9.9".into(), "https://github.com/imaxisXD/iris/releases/latest".into(), Some("https://example.com/Iris.zip".into())),
+            Instant::now(),
+        );
+        let ps = update_page(&rel, &Verdict::Unknown, &InstallPhase::Idle, true);
+        assert_eq!(ps.button, Some("Install & reopen"));
+        let pu = update_page(&rel, &Verdict::Unknown, &InstallPhase::Idle, false);
+        assert_eq!(pu.button, Some("Update & reopen"));
     }
 }

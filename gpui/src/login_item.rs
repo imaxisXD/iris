@@ -154,9 +154,12 @@ pub fn enabled() -> bool {
     on
 }
 
-/// Asks macOS again next time (`enabled`).
+/// Asks macOS again next time (`enabled`), clearing any stale approval warning once enabled.
 pub fn forget() {
     KNOWN.set(None);
+    if status() == Status::Enabled {
+        PROBLEM.with(|p| *p.borrow_mut() = None);
+    }
 }
 
 thread_local! {

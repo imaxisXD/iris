@@ -21,9 +21,66 @@ use gpui::*;
 
 use crate::store::{self, Settings};
 
+/// Reactive signal bumped whenever `app::change` or `set_shortcut_taken` mutates shared app state,
+/// so Settings, the menu bar slip, and the tray tooltip stay live-synced across windows.
+pub struct SettingsSignal(pub u64);
+struct SettingsSignalHandle(Entity<SettingsSignal>);
+impl Global for SettingsSignalHandle {}
+
 thread_local! {
     /// The settings as they stand (saved on every change).
     static SETTINGS: RefCell<Settings> = RefCell::new(Settings::default());
+    /// Main-thread notifier bridge so `app::change` / `set_shortcut_taken` can wake GPUI observers
+    /// without requiring `&mut App` at every call site or re-entering an active `cx` borrow.
+    static SETTINGS_NOTIFY: RefCell<Option<(AsyncApp, Entity<SettingsSignal>)>> = const { RefCell::new(None) };
+}
+
+pub fn settings_signal(cx: &mut App) -> Entity<SettingsSignal> {
+    if let Some(h) = cx.try_global::<SettingsSignalHandle>() {
+        return h.0.clone();
+    }
+    let e = cx.new(|_| SettingsSignal(0));
+    cx.set_global(SettingsSignalHandle(e.clone()));
+    let acx = cx.to_async();
+    let e2 = e.clone();
+    SETTINGS_NOTIFY.with(|n| *n.borrow_mut() = Some((acx, e2)));
+    e
+}
+
+fn bump_settings_signal() {
+    SETTINGS_NOTIFY.with(|n| {
+        if let Some((acx, entity)) = n.borrow().as_ref() {
+            let acx = acx.clone();
+            let entity = entity.clone();
+            acx.clone()
+                .foreground_executor()
+                .spawn(async move {
+                    let _ = acx.update(|cx| {
+                        entity.update(cx, |s, cx| {
+                            s.0 = s.0.wrapping_add(1);
+                            cx.notify();
+                        });
+                    });
+                })
+                .detach();
+        }
+    });
+}
+
+/// Opens the right window when the user reopens Iris (macOS Spotlight/Dock reopen, Windows tray
+/// "Open Iris", or second-instance launch): unfinished Setup first, pending Updates next, else
+/// Settings › General.
+pub fn reopen_default_window(cx: &mut App) {
+    if !crate::live_setup::progress(cx).is_complete() {
+        crate::live_setup::show(cx);
+    } else if crate::update_watch::has_pending_update(cx)
+        || matches!(crate::updater::phase(cx), crate::updater::Phase::Updating(_))
+        || crate::update_install::phase(cx).is_user_visible_progress()
+    {
+        crate::open_settings(crate::settings::Page::Updates, cx);
+    } else {
+        crate::open_settings(crate::settings::Page::General, cx);
+    }
 }
 
 thread_local! {
@@ -32,7 +89,10 @@ thread_local! {
 }
 
 pub fn set_shortcut_taken(t: bool) {
-    TAKEN.with(|x| x.set(t));
+    let changed = TAKEN.with(|x| x.replace(t) != t);
+    if changed {
+        bump_settings_signal();
+    }
 }
 
 pub fn shortcut_taken() -> bool {
@@ -59,6 +119,7 @@ pub fn change(f: impl FnOnce(&mut Settings)) {
         }
     });
     tell_keys();
+    bump_settings_signal();
 }
 
 /// Tells the slip which keys the shortcuts are, as the settings have them: on every load and
@@ -88,15 +149,10 @@ pub fn run() {
         if crate::textbridge::under_test() {
             return;
         }
-        if !crate::live_setup::progress(cx).is_complete() {
-            crate::live_setup::show(cx);
-        } else if crate::update_watch::has_pending_update(cx) {
-            crate::open_settings(crate::settings::Page::Updates, cx);
-        } else {
-            crate::open_settings(crate::settings::Page::General, cx);
-        }
+        reopen_default_window(cx);
     });
     app.run(move |cx: &mut App| {
+        let _ = settings_signal(cx);
         SETTINGS.with(|s| *s.borrow_mut() = Settings::load());
         tell_keys();
         // The first start writes the defaults down, so the brain reads the same settings.
@@ -214,7 +270,10 @@ pub fn run() {
             }).detach();
         }));
         #[cfg(target_os = "macos")]
-        crate::update_watch::sync_flower_visibility(cx);
+        {
+            crate::update_watch::sync_flower_visibility(cx);
+            crate::menubar::watch_tooltip(cx);
+        }
         if std::env::var("IRIS_CONTROL").is_ok() {
             listen(cx);
         }
@@ -226,6 +285,7 @@ pub fn run() {
 /// here), and the control socket when `IRIS_CONTROL` is set.
 #[cfg(feature = "tooling")]
 pub fn serve_settings(cx: &mut App) {
+    let _ = settings_signal(cx);
     SETTINGS.with(|s| *s.borrow_mut() = Settings::load());
     tell_keys();
     crate::brain::start(cx);
@@ -411,12 +471,31 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
             }
             "ok".into()
         }
+        Some("update-phase") => {
+            let arg = words.next().unwrap_or("");
+            if crate::updater::set_test_phase(arg, cx) {
+                cx.refresh_windows();
+                "ok".into()
+            } else {
+                "error: update-phase idle|looking|updating|behind|release|required|recalled|failed|up-to-date".into()
+            }
+        }
+        Some("install-phase") => {
+            let arg = words.next().unwrap_or("");
+            if crate::update_install::set_test_phase(arg, cx) {
+                cx.refresh_windows();
+                "ok".into()
+            } else {
+                "error: install-phase idle|downloading|verifying|waiting|launching|failed".into()
+            }
+        }
         Some("update-state") => {
             let v = crate::update_watch::verdict(cx);
             let p = crate::update_watch::posture(cx);
             let ip = crate::update_install::phase(cx);
+            let up = crate::updater::phase(cx);
             format!(
-                "verdict={v:?} gate={:?} ambient={:?} slip={:?} header={:?} panel={:?} install={ip:?} gate_open={} card_open={}",
+                "verdict={v:?} gate={:?} ambient={:?} slip={:?} header={:?} panel={:?} updater={up:?} install={ip:?} gate_open={} card_open={}",
                 p.gate, p.ambient, p.slip_command, p.slip_header_line, p.panel_strip, crate::update_gate::is_open(), crate::update_gate::is_card_open()
             )
         }

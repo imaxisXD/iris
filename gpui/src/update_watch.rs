@@ -107,6 +107,17 @@ pub fn last_install_error(cx: &App) -> Option<String> {
         .and_then(|h| h.0.read(cx).last_install_error.clone())
 }
 
+/// Clears any stale in-memory post-relaunch install error (e.g. when starting a fresh manual check
+/// or once the feed confirms Iris is up to date).
+pub fn clear_install_error(cx: &mut App) {
+    let st = state(cx);
+    st.update(cx, |v, cx| {
+        if v.last_install_error.take().is_some() {
+            cx.notify();
+        }
+    });
+}
+
 pub fn has_pending_update(cx: &App) -> bool {
     let v = verdict(cx);
     v.target().is_some() || v.is_hard()
@@ -114,6 +125,10 @@ pub fn has_pending_update(cx: &App) -> bool {
 
 pub fn is_crash_loop(cx: &App) -> bool {
     cx.try_global::<Handle>().is_some_and(|h| h.0.read(cx).crash_loop)
+}
+
+pub fn state_checking(cx: &App) -> bool {
+    cx.try_global::<Handle>().is_some_and(|h| h.0.read(cx).checking)
 }
 
 impl WatchState {
@@ -315,17 +330,35 @@ fn maybe_check_if_due(allow_immediate_boot: bool, cx: &mut App) {
 /// Runs a silent background feed check off the main thread, updating `WatchState`, pre-staging a
 /// Hard fix when appropriate, and showing at most one passive daily hard hint.
 pub fn check_background(timeout_secs: u64, force_fresh: bool, allow_ambient_hint: bool, cx: &mut App) {
+    check_background_then(timeout_secs, force_fresh, allow_ambient_hint, cx, |_, _| {});
+}
+
+/// Like `check_background`, notifying observers while in flight and invoking `then` with the
+/// outcome so callers like the Hard Update gate can show checking/offline/still-recalled feedback.
+pub fn check_background_then(
+    timeout_secs: u64,
+    force_fresh: bool,
+    allow_ambient_hint: bool,
+    cx: &mut App,
+    then: impl FnOnce(&CheckOutcome, &mut App) + 'static,
+) {
     let st = state(cx);
     if st.read(cx).checking {
         return;
     }
-    st.update(cx, |v, _| v.checking = true);
+    st.update(cx, |v, cx| {
+        v.checking = true;
+        cx.notify();
+    });
     cx.spawn(async move |cx| {
         let outcome = cx
             .background_executor()
             .spawn(async move { update_feed::check_feed(timeout_secs, force_fresh) })
             .await;
-        let _ = cx.update(|cx| apply_outcome(outcome, allow_ambient_hint, cx));
+        let _ = cx.update(|cx| {
+            apply_outcome(outcome.clone(), allow_ambient_hint, cx);
+            then(&outcome, cx);
+        });
     })
     .detach();
 }
@@ -369,10 +402,16 @@ pub fn apply_outcome(outcome: CheckOutcome, allow_ambient_hint: bool, cx: &mut A
             }
             v.online_reachable = outcome.online_reachable;
             v.feed_cached_at_epoch = local.cached_at_epoch;
+            if matches!(v.verdict, Verdict::UpToDate) {
+                v.last_install_error = None;
+            }
         }
         v.recompute(cx);
         cx.notify();
     });
+    if matches!(verdict(cx), Verdict::UpToDate) {
+        update_install::clear_failed(cx);
+    }
 
     sync_flower_visibility(cx);
     maybe_start_staging(cx);
@@ -457,16 +496,22 @@ pub fn on_replace_finished(cx: &mut App) {
 }
 
 /// Setup's Download click hook (`DESIGN.md:135`): before downloading a 4.5 GB model, checks the
-/// policy feed once (2 s budget) so someone on a recalled build can update first.
+/// policy feed once (3 s budget) so someone on a recalled build can update first. Single-flight
+/// guarded so rapid clicks never stack duplicate feed checks or duplicate downloads.
 pub fn check_before_setup_download(cx: &mut App, proceed: impl FnOnce(&mut App) + 'static) {
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
     if !update_feed::is_release_build() || !crate::app::settings().auto_check_updates || under_test() && update_feed::local_feed_url().is_none() {
         return proceed(cx);
+    }
+    if IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
     }
     cx.spawn(async move |cx| {
         let outcome = cx
             .background_executor()
             .spawn(async move { update_feed::check_feed(3, false) })
             .await;
+        IN_FLIGHT.store(false, Ordering::SeqCst);
         let _ = cx.update(|cx| {
             let hard = outcome.verdict.is_hard();
             apply_outcome(outcome, false, cx);

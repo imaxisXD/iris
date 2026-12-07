@@ -1269,7 +1269,9 @@ fn note_words(n: &Note) -> String {
         Note::Keys { next_tone, try_again } => {
             let mut v = Vec::new();
             if *next_tone { v.push("Tab for the next tone"); }
-            if *try_again { v.push("Command R to try again"); }
+            if *try_again {
+                v.push(if crate::keys::is_mac() { "Command R to try again" } else { "Control R to try again" });
+            }
             v.join(", ")
         }
         _ => String::new(),

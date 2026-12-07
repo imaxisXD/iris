@@ -2651,7 +2651,8 @@ public func generateTokensTask(
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     promptLookupTokens: [Int]? = nil,
-    promptLookupMaxDraft: Int = 16
+    promptLookupMaxDraft: Int = 16,
+    promptLookupSkipFirstTokenId: Int? = nil
 ) throws -> (AsyncStream<TokenGeneration>, Task<Void, Never>) {
     let iterator = try MTPSpeculativeTokenIterator(
         input: input,
@@ -2662,7 +2663,8 @@ public func generateTokensTask(
         blockSize: blockSize,
         components: components,
         promptLookupTokens: promptLookupTokens,
-        promptLookupMaxDraft: promptLookupMaxDraft
+        promptLookupMaxDraft: promptLookupMaxDraft,
+        promptLookupSkipFirstTokenId: promptLookupSkipFirstTokenId
     )
     return generateLoopTask(
         promptTokenCount: input.text.tokens.size,
@@ -2685,7 +2687,8 @@ public func generateTokenBatchesTask(
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     promptLookupTokens: [Int]? = nil,
-    promptLookupMaxDraft: Int = 16
+    promptLookupMaxDraft: Int = 16,
+    promptLookupSkipFirstTokenId: Int? = nil
 ) throws -> (AsyncStream<TokenBatchGeneration>, Task<Void, Never>) {
     let iterator = try MTPSpeculativeTokenIterator(
         input: input,
@@ -2696,7 +2699,8 @@ public func generateTokenBatchesTask(
         blockSize: blockSize,
         components: components,
         promptLookupTokens: promptLookupTokens,
-        promptLookupMaxDraft: promptLookupMaxDraft
+        promptLookupMaxDraft: promptLookupMaxDraft,
+        promptLookupSkipFirstTokenId: promptLookupSkipFirstTokenId
     )
     return generateLoopTask(
         promptTokenCount: input.text.tokens.size,

@@ -446,24 +446,7 @@ fn refresh_icon_theme() {
 
 /// The tooltip: Iris, how the model stands, and any available or urgent update.
 fn tooltip(cx: &App) -> String {
-    let verdict = crate::update_watch::verdict(cx);
-    if verdict.is_hard() {
-        return "Iris: update needed".into();
-    }
-    let chosen = crate::live_setup::chosen_id(cx);
-    let state = match crate::brain::get(cx).map(|b| b.read(cx).engine.clone()) {
-        Some(ref e) if !e.applies_to(chosen.as_deref()) => "resting",
-        Some(crate::brain::Engine::Ready(_)) => "ready",
-        Some(crate::brain::Engine::Loading(_)) => "waking up",
-        Some(crate::brain::Engine::Downloading { .. }) => "getting the model",
-        Some(crate::brain::Engine::Failed { .. }) => "the model needs a look",
-        _ => "resting",
-    };
-    if matches!(verdict, crate::update_policy::Verdict::Available { .. } | crate::update_policy::Verdict::Recommended { .. }) {
-        let ready = verdict.target().is_some_and(|t| crate::update_install::is_staged_for(t, cx));
-        return format!("Iris: {state} · {}", if ready { "update ready" } else { "a new version is out" });
-    }
-    format!("Iris: {state}")
+    crate::menubar::status_tooltip(cx)
 }
 
 // MARK: - Slip placement
@@ -734,12 +717,7 @@ pub fn install(cx: &mut App) {
                 }
                 Ask::OpenSettings => {
                     crate::close_slip(cx);
-                    let page = if crate::update_watch::has_pending_update(cx) {
-                        crate::settings::Page::Updates
-                    } else {
-                        crate::settings::Page::General
-                    };
-                    crate::open_settings(page, cx);
+                    crate::app::reopen_default_window(cx);
                 }
                 Ask::Quit => cx.quit(),
             });
@@ -747,7 +725,7 @@ pub fn install(cx: &mut App) {
     })
     .detach();
 
-    // The tooltip follows both the model and the background update watcher.
+    // The tooltip follows the model, background/manual updates, installer progress, and settings.
     let refresh_tip = |cx: &App| {
         let text = tooltip(cx);
         TRAY.with(|t| {
@@ -756,11 +734,18 @@ pub fn install(cx: &mut App) {
             }
         });
     };
+    refresh_tip(cx);
     if let Some(brain) = crate::brain::get(cx) {
         cx.observe(&brain, move |_, cx| refresh_tip(cx)).detach();
     }
     let watch = crate::update_watch::state(cx);
     cx.observe(&watch, move |_, cx| refresh_tip(cx)).detach();
+    let inst = crate::update_install::state(cx);
+    cx.observe(&inst, move |_, cx| refresh_tip(cx)).detach();
+    let up = crate::updater::state(cx);
+    cx.observe(&up, move |_, cx| refresh_tip(cx)).detach();
+    let sig = crate::app::settings_signal(cx);
+    cx.observe(&sig, move |_, cx| refresh_tip(cx)).detach();
 }
 
 #[cfg(test)]

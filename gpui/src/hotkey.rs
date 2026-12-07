@@ -673,15 +673,7 @@ mod win {
 
     unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == SHOW_SETTINGS {
-            run(|cx| {
-                if !crate::live_setup::progress(cx).is_complete() {
-                    crate::live_setup::show(cx);
-                } else if crate::update_watch::has_pending_update(cx) {
-                    crate::open_settings(crate::settings::Page::Updates, cx);
-                } else {
-                    crate::open_settings(crate::settings::Page::General, cx);
-                }
-            });
+            run(|cx| crate::app::reopen_default_window(cx));
             return LRESULT(0);
         }
         if msg == WM_HOTKEY {
@@ -774,6 +766,12 @@ mod win {
         unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }
     }
 
+    static HOOK_OK: AtomicBool = AtomicBool::new(true);
+
+    pub fn hook_ready() -> bool {
+        HOOK_OK.load(Ordering::SeqCst)
+    }
+
     pub fn sync_gestures(open: Trigger, quick: Option<Trigger>, active: bool) {
         let _ = window();
         {
@@ -787,8 +785,11 @@ mod win {
             std::thread::spawn(|| unsafe {
                 let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_hook), None, 0) else {
                     eprintln!("hotkey: WH_KEYBOARD_LL failed");
+                    HOOK_OK.store(false, Ordering::SeqCst);
+                    HOOK_STARTED.store(false, Ordering::SeqCst);
                     return;
                 };
+                HOOK_OK.store(true, Ordering::SeqCst);
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let active_timer = HOOK_TIMER_ID.load(Ordering::SeqCst);
@@ -941,6 +942,9 @@ pub fn apply(open: Trigger, quick_fix: Option<Trigger>) -> bool {
         }
         let tap_ok = mac_tap::sync(needs_tap && !PAUSED.with(|p| p.get()));
         TAP_READY.with(|r| r.set(tap_ok));
+        if open.needs_tap_listener() && !tap_ok {
+            taken = true;
+        }
         taken
     }
     #[cfg(windows)]
@@ -968,7 +972,7 @@ pub fn apply(open: Trigger, quick_fix: Option<Trigger>) -> bool {
             }
         }
         win::sync_gestures(open, quick_fix, needs_tap && !PAUSED.with(|p| p.get()));
-        TAP_READY.with(|r| r.set(true));
+        TAP_READY.with(|r| r.set(win::hook_ready()));
         taken
     }
     #[cfg(not(any(target_os = "macos", windows)))]
