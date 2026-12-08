@@ -46,7 +46,7 @@
 extern "C" {
 #endif
 
-#define IRIS_LLAMA_ABI 1u
+#define IRIS_LLAMA_ABI 2u
 
 typedef int32_t iris_status;
 #define IRIS_OK              0
@@ -101,22 +101,42 @@ void         iris_set_log(iris_log_fn fn, void * user, int32_t min_level);
 
 /* ---- backend ------------------------------------------------------------------------------ */
 
-/* Initialises llama.cpp with exactly one CPU backend. Must succeed before any model call.
+/* Initialises llama.cpp with one CPU backend and, when present and usable on Windows, the
+ * Vulkan GPU backend (`ggml-vulkan.dll`). Must succeed before any model call.
  *
  * IRIS_GGML_DL builds: `dir` is the absolute UTF-8 directory holding the libraries (Windows:
- *   llama.dll, ggml.dll, ggml-base.dll, libomp.dll and ggml-cpu-<variant>.dll; elsewhere
- *   libggml-cpu-<variant>.so). Only files in `dir` are loaded, by absolute path: never the current
- *   directory, PATH, GGML_BACKEND_DIR or GGML_BACKEND_PATH. Windows preloads libomp, ggml-base,
- *   ggml and llama in dependency order first. Every ggml-cpu-<variant> is scored on this CPU;
- *   the best (or `force_variant`, e.g. "haswell", which must exist and run here) is registered,
- *   the others unloaded.
+ *   llama.dll, ggml.dll, ggml-base.dll, libomp.dll, ggml-cpu-<variant>.dll and optional
+ *   ggml-vulkan.dll; elsewhere libggml-cpu-<variant>.so). Only files in `dir` are loaded, by
+ *   absolute path: never the current directory, PATH, GGML_BACKEND_DIR or GGML_BACKEND_PATH.
+ *   Windows preloads libomp, ggml-base, ggml and llama in dependency order first. Every
+ *   ggml-cpu-<variant> is scored on this CPU; the best (or `force_variant`, e.g. "haswell",
+ *   which must exist and run here) is registered, the others unloaded. Then, unless
+ *   IRIS_LLAMA_GPU disables it, ggml-vulkan.dll is probed; a missing driver, broken ICD or
+ *   software-only adapter is ignored so CPU inference always succeeds.
  * Static builds (the Mac): `dir` is ignored; `force_variant` must be NULL or "".
  *
  * First success wins: later calls return IRIS_OK and the same `desc` without reloading (their
  * arguments are ignored). A failed call loads nothing and may be retried.
- * `desc` (may be NULL) receives "<variant>: <features>", e.g. "haswell: SSE3 SSSE3 AVX AVX2 F16C
- * FMA BMI2 ...", or "cpu: NEON ARM_FMA DOTPROD ..." for a static build; truncated to cap-1. */
+ * `desc` (may be NULL) receives "<variant>: <features>" (with " | <gpu>" appended when a
+ * hardware Vulkan GPU is registered), e.g. "haswell: SSE3 SSSE3 AVX AVX2 ..."; truncated to cap-1. */
 iris_status iris_backend_init(const char * dir, const char * force_variant, char * desc, size_t cap);
+
+#define IRIS_GPU_NONE       0
+#define IRIS_GPU_DISCRETE   1
+#define IRIS_GPU_INTEGRATED 2
+
+typedef struct {
+    bool     available;    /* true when a usable hardware GPU was registered */
+    int32_t  kind;         /* IRIS_GPU_NONE, IRIS_GPU_DISCRETE or IRIS_GPU_INTEGRATED */
+    uint64_t vram_free;    /* live free device memory in bytes (0 if unknown) */
+    uint64_t vram_total;   /* total device memory in bytes (0 if unknown) */
+    char     name[64];     /* ggml device name, e.g. "Vulkan0"; NUL-terminated */
+    char     desc[128];    /* hardware description, e.g. "NVIDIA GeForce RTX 4060"; NUL-terminated */
+} iris_gpu_info;
+
+/* Describes the hardware GPU registered by iris_backend_init (with fresh free-VRAM query when
+ * available), or zeroed with available=false when CPU-only or before iris_backend_init. */
+void iris_backend_gpu_info(iris_gpu_info * out);
 
 /* ---- cancel tokens: ANY THREAD ------------------------------------------------------------- */
 
@@ -132,10 +152,13 @@ void          iris_cancel_free(iris_cancel * c);
 /* ---- model --------------------------------------------------------------------------------- */
 
 typedef struct {
-    const char *  path;          /* UTF-8, absolute */
-    bool          repack;        /* weight repacking (llama's use_extra_bufts) = !LlamaBudget.noRepack */
-    bool          vocab_only;    /* tokenizer, metadata and template only: no weights, no sessions */
-    iris_cancel * cancel;        /* polled by the load progress callback; may be NULL */
+    const char *  path;                /* UTF-8, absolute */
+    bool          repack;              /* weight repacking (llama's use_extra_bufts) = !LlamaBudget.noRepack */
+    bool          vocab_only;          /* tokenizer, metadata and template only: no weights, no sessions */
+    int32_t       n_gpu_layers;        /* 0 = CPU only; < 0 = all layers on GPU; > 0 = N layers on GPU */
+    bool          host_per_layer_embd; /* keep Gemma 4 per_layer_token_embd in host RAM to fit all
+                                          transformer layers into 4-6 GB GPUs */
+    iris_cancel * cancel;              /* polled by the load progress callback; may be NULL */
 } iris_model_params;
 
 typedef struct {
@@ -147,12 +170,15 @@ typedef struct {
     bool    recurrent;           /* llama_model_is_recurrent */
     bool    hybrid;              /* llama_model_is_hybrid (Qwen 3.5: attention + gated delta net) */
     bool    add_bos;             /* the tokenizer adds BOS when add_special is true */
+    bool    using_gpu;           /* true when at least one layer was offloaded to the GPU device */
+    int32_t n_gpu_layers;        /* actual layers offloaded (0 on CPU; n_layer+1 for full offload) */
     char    arch[32];            /* general.architecture, e.g. "qwen35", "gemma4"; NUL-terminated */
     uint8_t template_sha256[32]; /* SHA-256 of tokenizer.chat_template's bytes; zeros if none */
 } iris_model_info;
 
-/* mmap, CPU only (no GPU/Metal device is ever used), no compute. IRIS_CANCELLED if `cancel`
- * fired during the load (nothing is left allocated). On success *out is a new model. */
+/* Loads the model (mmap). Uses the registered hardware GPU when `n_gpu_layers != 0` and a GPU is
+ * available, else CPU only. IRIS_CANCELLED if `cancel` fired during the load (nothing is left
+ * allocated). On success *out is a new model. */
 iris_status iris_model_load(const iris_model_params * params, iris_model ** out);
 void        iris_model_get_info(const iris_model * m, iris_model_info * out);
 /* After every session on it is freed. NULL is a no-op. */
@@ -187,6 +213,7 @@ typedef struct {
     uint32_t n_rs_seq;         /* recurrent-state rollback snapshots (hybrid models only; others
                                   clamp to 0). 0 = checkpoint + replay rollback. Needs
                                   n_ubatch >= n_rs_seq + 2. */
+    bool     offload_kqv;      /* offload KQV ops and KV cache to GPU when the model uses GPU */
     bool     keep_logits;      /* test hook: keep every biased logits row of the last
                                   prefill/step/verify for iris_session_last_logits (costs
                                   rows x n_vocab floats per decode); false in production */
@@ -204,6 +231,10 @@ int32_t     iris_session_n_past(const iris_session * s);
 bool        iris_session_is_dirty(const iris_session * s);
 /* Empties the sequence: n_past 0, clean. Keeps sampling settings. */
 iris_status iris_session_clear(iris_session * s);
+/* In-place KV trim to `n_keep` tokens (0 <= n_keep <= n_past) on a clean attention-only session
+ * (IRIS_ROLLBACK_ATTN). Avoids re-uploading a saved prefix snapshot over PCIe/RAM on consecutive
+ * requests sharing the same prefix. Returns IRIS_E_STATE when the session isn't trimmable. */
+iris_status iris_session_trim(iris_session * s, int32_t n_keep);
 
 /* ANY THREAD while `s` is alive (lock-free, one atomic store): every decode on `s`, in flight or
  * later, aborts within one graph node and returns IRIS_CANCELLED. Permanent; for unload. */

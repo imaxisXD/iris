@@ -101,7 +101,10 @@ jobs:
             $have = [Environment]::GetEnvironmentVariable($k)
             if (-not $want[$k] -or $have -ne $want[$k]) { throw "$k is '$have' here and '$($want[$k])' in scripts/llama/PIN" }
           }
-          "llama.cpp $($pin.LLAMA_TAG): this workflow and scripts/llama/PIN agree"
+          foreach ($k in 'WIN_VULKAN_X64_ZIP', 'WIN_VULKAN_X64_SHA256') {
+            if (-not $pin[$k]) { throw "scripts/llama/PIN has no $k" }
+          }
+          "llama.cpp $($pin.LLAMA_TAG): this workflow and scripts/llama/PIN agree (CPU + Vulkan)"
       # The brain for Windows: the rules and llama.cpp inside it (its DLLs loaded only when a
       # model is first needed), no MLX. Proved here in two steps:
       #  1. with none of llama.cpp's DLLs anywhere near it, it still starts and answers hello with
@@ -123,7 +126,8 @@ jobs:
           # 1. No llama.cpp beside the brain, and none of the three DLLs it links (llama, ggml,
           # ggml-base) anywhere Windows would find them, and it answers hello all the same.
           $llamaDlls = @(Get-ChildItem "$sdk\bin\*.dll" | Select-Object -ExpandProperty Name)
-          if ($llamaDlls.Count -ne 18) { throw "$sdk\bin has $($llamaDlls.Count) DLLs, expected 18" }
+          if ($llamaDlls.Count -ne 19) { throw "$sdk\bin has $($llamaDlls.Count) DLLs, expected 19" }
+          if ($llamaDlls -notcontains 'ggml-vulkan.dll') { throw "$sdk\bin lacks ggml-vulkan.dll" }
           $near = @($llamaDlls | Where-Object { Test-Path -LiteralPath (Join-Path $bin $_) })
           if ($near.Count -gt 0) { throw "llama.cpp DLLs are already beside the brain, so this proves nothing: $($near -join ', ')" }
           $onPath = @('llama.dll', 'ggml.dll', 'ggml-base.dll' | Where-Object { Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue })
@@ -156,11 +160,19 @@ jobs:
           }
 
           # 2. llama.cpp inside the brain: its self-test (the answer's backend is "<variant>:
-          # <CPU features>"), on the CPU variant this runner picks, then forced to the plainest
-          # one and to AVX2, each a brain of its own.
-          foreach ($variant in '', 'x64', 'haswell') {
+          # <CPU features> [| <gpu>]"), on the default auto-probe (proving graceful CPU fallback
+          # with ggml-vulkan.dll present on a headless runner), forced CPU (IRIS_LLAMA_GPU=off),
+          # then forced to the plainest CPU variant (x64) and AVX2 (haswell).
+          foreach ($case in @(
+            @{ variant = '';        gpuEnv = $null },
+            @{ variant = '';        gpuEnv = 'off' },
+            @{ variant = 'x64';     gpuEnv = 'off' },
+            @{ variant = 'haswell'; gpuEnv = 'off' }
+          )) {
+            $variant = $case.variant
             $ask = if ($variant) { '{"op":"selftest","forceVariant":"' + $variant + '"}' } else { '{"op":"selftest"}' }
-            "> $ask"
+            if ($case.gpuEnv) { $env:IRIS_LLAMA_GPU = $case.gpuEnv } else { Remove-Item Env:IRIS_LLAMA_GPU -ErrorAction SilentlyContinue }
+            "> $ask (IRIS_LLAMA_GPU=$($case.gpuEnv ?? 'auto'))"
             $said = $ask | & "$brain\iris-brain.exe" 2>&1 | Out-String
             $said
             $answer = $said -split "`r?`n" | Where-Object { $_ -match '^\s*\{.*"event"\s*:\s*"selftest"' } | Select-Object -Last 1
@@ -169,8 +181,10 @@ jobs:
             if ($r.ok -ne $true) { throw "the brain's self-test failed for $ask`: $($r.error)" }
             if ($r.hasLlama -ne $true -or -not $r.backend) { throw "the self-test passed without llama.cpp ($ask): $answer" }
             if ($variant -and $r.backend -notmatch "^(ggml-cpu-)?$variant(\.dll)?\s*:") { throw "asked for the $variant variant, got '$($r.backend)'" }
+            if ($case.gpuEnv -eq 'off' -and $r.PSObject.Properties['gpu'] -and $r.gpu) { throw "IRIS_LLAMA_GPU=off still reported gpu '$($r.gpu)'" }
             "  backend: $($r.backend)"
           }
+          Remove-Item Env:IRIS_LLAMA_GPU -ErrorAction SilentlyContinue
 
           # 3. IrisLlamaTests against the real Windows llama.cpp DLLs (C ABI, worker, cancel,
           # snapshot store, and real backend init / variant loader).
@@ -303,7 +317,7 @@ jobs:
         run: |
           cargo build --release --no-default-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      # llama.cpp at scripts/llama/PIN: the 18 DLLs the brain loads, and what it links against.
+      # llama.cpp at scripts/llama/PIN: the 19 DLLs (4 core + 14 CPU + ggml-vulkan.dll).
       - name: llama.cpp
         shell: pwsh
         run: |
@@ -325,7 +339,7 @@ jobs:
           if (Test-Path -LiteralPath "$bundle\llama") { throw "$bundle\llama exists: the bundle must be one flat folder" }
           $servers = @(Get-ChildItem -LiteralPath $bundle -Recurse -File -Filter llama-server.exe)
           if ($servers.Count -gt 0) { throw "llama-server.exe is in the bundle: $($servers.FullName -join ', ')" }
-          foreach ($need in 'iris.exe', 'iris-brain.exe', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'libomp.dll', 'LICENSE-llama.cpp.txt') {
+          foreach ($need in 'iris.exe', 'iris-brain.exe', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-vulkan.dll', 'libomp.dll', 'LICENSE-llama.cpp.txt') {
             if (-not (Test-Path -LiteralPath "$bundle\$need" -PathType Leaf)) { throw "the bundle has no $need" }
           }
           "the bundle is flat: no llama\ folder, no llama-server.exe"

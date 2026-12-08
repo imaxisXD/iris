@@ -19,6 +19,8 @@ public protocol LlamaTokenSession: AnyObject {
     var isCancelled: Bool { get }
     /// Whether `verify` can undo rejected draft tokens on this model and setup.
     var supportsVerify: Bool { get }
+    /// Whether this session supports zero-copy in-place prefix trimming (`trim(to:)`).
+    var supportsPrefixTrim: Bool { get }
 
     func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32]
     /// The token's raw bytes: often part of a character, so they go through `UTF8StreamAssembler`.
@@ -29,6 +31,9 @@ public protocol LlamaTokenSession: AnyObject {
 
     /// Empties the sequence and makes the session clean.
     func clear() throws
+    /// Trims the sequence in place to `nKeep` tokens without uploading a serialized snapshot.
+    /// Returns `true` when the session is now clean at `nPast == nKeep`, else `false`.
+    func trim(to nKeep: Int) throws -> Bool
     /// Replaces the sequence with a saved state of `nPast` tokens and makes the session clean.
     func restore(snapshot: Data, nPast: Int) throws
     /// The whole sequence's state as bytes.
@@ -49,6 +54,11 @@ public protocol LlamaTokenSession: AnyObject {
     func verify(y: Int32, drafts: [Int32]) throws -> (targets: [Int32], accepted: Int)
 }
 
+public extension LlamaTokenSession {
+    var supportsPrefixTrim: Bool { false }
+    func trim(to nKeep: Int) throws -> Bool { false }
+}
+
 public enum LlamaSessionError: Error, Equatable, Sendable {
     /// The request's cancel token fired. The session is dirty.
     case cancelled
@@ -66,8 +76,10 @@ public struct LlamaGenerationStats: Equatable, Sendable {
     public var promptTokens: Int
     /// Tokens of the prompt that were the fixed prefix (0 when no prefix was used).
     public var prefixTokens: Int
-    /// The prefix came from a saved state.
+    /// Whether the prefix came from a saved state (or zero-copy in-session trim).
     public var snapshotHit: Bool
+    /// Whether the prefix was reused in place via `trim(to:)` with zero snapshot copy.
+    public var prefixTrimmed: Bool
     /// The prefix was read fresh and its state handed to `onCapturedSnapshot`.
     public var snapshotCaptured: Bool
     public var emittedTokens: Int
@@ -79,13 +91,14 @@ public struct LlamaGenerationStats: Equatable, Sendable {
     public var pldPassthroughReason: String?
 
     public init(
-        promptTokens: Int = 0, prefixTokens: Int = 0, snapshotHit: Bool = false, snapshotCaptured: Bool = false,
-        emittedTokens: Int = 0, pldRounds: Int = 0, pldDrafted: Int = 0, pldAccepted: Int = 0,
-        pldPassthroughReason: String? = nil
+        promptTokens: Int = 0, prefixTokens: Int = 0, snapshotHit: Bool = false, prefixTrimmed: Bool = false,
+        snapshotCaptured: Bool = false, emittedTokens: Int = 0, pldRounds: Int = 0, pldDrafted: Int = 0,
+        pldAccepted: Int = 0, pldPassthroughReason: String? = nil
     ) {
         self.promptTokens = promptTokens
         self.prefixTokens = prefixTokens
         self.snapshotHit = snapshotHit
+        self.prefixTrimmed = prefixTrimmed
         self.snapshotCaptured = snapshotCaptured
         self.emittedTokens = emittedTokens
         self.pldRounds = pldRounds
@@ -192,6 +205,7 @@ public enum LlamaGenerationDriver {
         request: LlamaGenerationRequest,
         prefixPlan: LlamaPrefixPlan?,
         existingSnapshot: Data?,
+        reuseInPlacePrefix: Bool = false,
         onCapturedSnapshot: ((Data) -> Void)?,
         onEvent: (TextStreamEvent) -> Void
     ) throws -> LlamaGenerationStats {
@@ -228,7 +242,16 @@ public enum LlamaGenerationDriver {
         {
             let prefix = plan.prefixTokens
             var restored = false
-            if let existingSnapshot {
+            // Zero-copy fast path: on attention-only models (Gemma 4), if the session already holds
+            // this exact prefix from the previous request or prewarm, trim the user draft tail in
+            // place instead of re-uploading a 30-60 MB serialized KV snapshot over PCIe/RAM.
+            if reuseInPlacePrefix && session.supportsPrefixTrim && !session.isDirty && session.nPast >= prefix.count {
+                if (try? session.trim(to: prefix.count)) == true, session.nPast == prefix.count, !session.isDirty {
+                    restored = true
+                    stats.prefixTrimmed = true
+                }
+            }
+            if !restored, let existingSnapshot {
                 do {
                     try session.restore(snapshot: existingSnapshot, nPast: prefix.count)
                     restored = session.nPast == prefix.count && !session.isDirty

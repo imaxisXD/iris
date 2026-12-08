@@ -35,8 +35,8 @@ final class PrefixSnapshotStore: @unchecked Sendable {
 
     init(
         modelsDirectory: URL, model: String, modelSHA256: String, kvType: LlamaKVType,
-        rollback: LlamaRollbackMode, llamaCommit: String, maxFiles: Int = PrefixSnapshotStore.maxFiles,
-        maxBytes: Int64 = PrefixSnapshotStore.maxBytes
+        rollback: LlamaRollbackMode, llamaCommit: String, gpuOffload: Bool = false,
+        maxFiles: Int = PrefixSnapshotStore.maxFiles, maxBytes: Int64 = PrefixSnapshotStore.maxBytes
     ) {
         self.modelsDirectory = modelsDirectory
         self.maxFiles = max(1, maxFiles)
@@ -44,7 +44,8 @@ final class PrefixSnapshotStore: @unchecked Sendable {
         root = modelsDirectory.appendingPathComponent("prefix")
         siblingPrefix = Self.siblingPrefix(model: model)
         let name = Self.directoryName(
-            model: model, modelSHA256: modelSHA256, kvType: kvType, rollback: rollback, llamaCommit: llamaCommit)
+            model: model, modelSHA256: modelSHA256, kvType: kvType, rollback: rollback,
+            llamaCommit: llamaCommit, gpuOffload: gpuOffload)
         directory = root.appendingPathComponent(name)
     }
 
@@ -53,7 +54,8 @@ final class PrefixSnapshotStore: @unchecked Sendable {
     static func siblingPrefix(model: String) -> String { "\(layoutVersion)-\(model)-" }
 
     static func directoryName(
-        model: String, modelSHA256: String, kvType: LlamaKVType, rollback: LlamaRollbackMode, llamaCommit: String
+        model: String, modelSHA256: String, kvType: LlamaKVType, rollback: LlamaRollbackMode,
+        llamaCommit: String, gpuOffload: Bool = false
     ) -> String {
         let kv = kvType == .q8_0 ? "q8" : "f16"
         let back = switch rollback {
@@ -62,7 +64,8 @@ final class PrefixSnapshotStore: @unchecked Sendable {
         case .recurrentSnapshot: "rs"
         case .none: "none"
         }
-        return "\(siblingPrefix(model: model))\(safe(String(modelSHA256.prefix(8))))-\(kv)-\(back)-\(safe(String(llamaCommit.prefix(8))))"
+        let suffix = gpuOffload ? "-vk" : ""
+        return "\(siblingPrefix(model: model))\(safe(String(modelSHA256.prefix(8))))-\(kv)-\(back)-\(safe(String(llamaCommit.prefix(8))))\(suffix)"
     }
 
     /// A cache key as a file name: letters and digits kept (at most 80), anything else `-`, then

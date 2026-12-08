@@ -1,0 +1,256 @@
+import Foundation
+
+/// Hardware class of a detected llama.cpp GPU device. Raw values match `IRIS_GPU_*` in `iris_llama.h`.
+public enum LlamaGpuKind: Int32, Equatable, Sendable {
+    case none = 0
+    case discrete = 1
+    case integrated = 2
+}
+
+/// A usable hardware GPU discovered by the llama.cpp backend (software rasterizers are rejected in C++).
+public struct LlamaGpuDevice: Equatable, Sendable {
+    public let kind: LlamaGpuKind
+    /// Live free device memory in bytes, or 0 when the driver couldn't report it.
+    public let vramFreeBytes: UInt64
+    /// Total device memory in bytes, or 0 when the driver couldn't report it.
+    public let vramTotalBytes: UInt64
+    /// Backend device name, e.g. `"Vulkan0"`.
+    public let name: String
+    /// Hardware name, e.g. `"NVIDIA GeForce RTX 4060"`.
+    public let description: String
+
+    public init(
+        kind: LlamaGpuKind, vramFreeBytes: UInt64, vramTotalBytes: UInt64,
+        name: String, description: String
+    ) {
+        self.kind = kind
+        self.vramFreeBytes = vramFreeBytes
+        self.vramTotalBytes = vramTotalBytes
+        self.name = name
+        self.description = description
+    }
+
+    /// Short human-readable summary for logs and `selftest`, e.g. `"Vulkan0: RTX 4060 (7.5/8.0 GB free, discrete)"`.
+    public var summary: String {
+        let label = description.isEmpty ? name : (name.isEmpty ? description : "\(name): \(description)")
+        let kindLabel = kind == .discrete ? "discrete" : (kind == .integrated ? "integrated" : "none")
+        guard vramTotalBytes > 0 else { return "\(label) (\(kindLabel))" }
+        let gib = Double(1024 * 1024 * 1024)
+        let freeGB = Double(vramFreeBytes) / gib
+        let totalGB = Double(vramTotalBytes) / gib
+        return String(format: "%@ (%.1f/%.1f GB free, %@)", label, freeGB, totalGB, kindLabel)
+    }
+}
+
+/// Environment-variable override for GPU offload (`IRIS_LLAMA_GPU` and `IRIS_LLAMA_GPU_LAYERS`).
+public enum LlamaGpuOverride: Equatable, Sendable {
+    case auto
+    case off
+    /// Force GPU offload (`layers == nil` means all layers / `-1`; `layers > 0` means exact layer count).
+    case force(layers: Int?)
+
+    /// Parses `IRIS_LLAMA_GPU` and `IRIS_LLAMA_GPU_LAYERS` from an environment dictionary.
+    public static func fromEnvironment(_ env: [String: String]) -> LlamaGpuOverride {
+        let rawMode = env["IRIS_LLAMA_GPU"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "off", "cpu", "none", "false"].contains(rawMode) {
+            return .off
+        }
+        let parsedLayers: Int? = {
+            guard let raw = env["IRIS_LLAMA_GPU_LAYERS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty, let n = Int(raw)
+            else { return nil }
+            return n
+        }()
+        if let n = parsedLayers {
+            if n == 0 { return .off }
+            return .force(layers: n < 0 ? nil : min(n, 1024))
+        }
+        if ["1", "on", "true", "vulkan"].contains(rawMode)
+            || rawMode.hasPrefix("vulkan:")
+            || rawMode.hasPrefix("dev")
+        {
+            return .force(layers: nil)
+        }
+        return .auto
+    }
+}
+
+/// GPU offload decision for loading one model on a Windows machine.
+///
+/// Kept pure in `IrisCore` so both macOS and Windows CI test every VRAM, RAM, iGPU, light-mode,
+/// and crash-safe tier without needing a physical GPU.
+public struct LlamaGpuPlan: Equatable, Sendable {
+    /// Passed to `iris_model_params.n_gpu_layers`: `0` = CPU only, `-1` = all layers, `> 0` = partial.
+    public let nGpuLayers: Int
+    /// Passed to `iris_session_params.offload_kqv`. Always `false` when `nGpuLayers == 0`.
+    public let offloadKQV: Bool
+    /// Passed to `iris_model_params.host_per_layer_embd`: keeps Gemma 4's `per_layer_token_embd`
+    /// lookup table (~1.6 GB on Best) in host RAM so all 42 transformer layers fit into 4-6 GB GPUs.
+    public let hostPerLayerEmbd: Bool
+    /// Plain-English explanation for stderr logs (never user text or paths).
+    public let reason: String
+
+    public var usesGPU: Bool { nGpuLayers != 0 }
+
+    public static let cpuOnly = LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, hostPerLayerEmbd: false, reason: "CPU only")
+
+    public init(nGpuLayers: Int, offloadKQV: Bool, hostPerLayerEmbd: Bool = false, reason: String) {
+        self.nGpuLayers = nGpuLayers
+        self.offloadKQV = nGpuLayers != 0 && offloadKQV
+        self.hostPerLayerEmbd = nGpuLayers != 0 && hostPerLayerEmbd
+        self.reason = reason
+    }
+
+    // MARK: Constants
+
+    /// Vulkan scratch/compute graph buffers and shader staging overhead.
+    public static let computeOverheadBytes: UInt64 = 256 * 1024 * 1024
+    /// Minimum desktop/DWM headroom kept free on a discrete GPU.
+    public static let discreteMinHeadroomBytes: UInt64 = 512 * 1024 * 1024
+    /// Maximum desktop/DWM headroom reserved on a large discrete GPU.
+    public static let discreteMaxHeadroomBytes: UInt64 = 1024 * 1024 * 1024
+    /// Minimum headroom reserved on an integrated GPU sharing system RAM.
+    public static let integratedMinHeadroomBytes: UInt64 = 768 * 1024 * 1024
+    /// System RAM kept free for Windows and foreground apps when offloading to an iGPU.
+    public static let integratedSystemReserveGB: Int = 4
+
+    /// Decides how many layers of a model to offload to `device`, safely reserving VRAM for the
+    /// Windows desktop and falling back to CPU when offloading wouldn't pay off or would starve RAM.
+    ///
+    /// Monotonicity guarantee: for a fixed device total VRAM, model, and system configuration,
+    /// increasing `device.vramFreeBytes` never reduces the offloaded layer count.
+    public static func make(
+        device: LlamaGpuDevice?,
+        modelDownloadBytes: Int64,
+        layerCount: Int,
+        kvEstimateBytes: Int64,
+        perLayerEmbdBytes: Int64 = 0,
+        systemMemoryGB: Int,
+        lightMode: Bool,
+        safeModeDisabled: Bool = false,
+        override: LlamaGpuOverride = .auto
+    ) -> LlamaGpuPlan {
+        if case .off = override {
+            return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "disabled by IRIS_LLAMA_GPU")
+        }
+        guard let device, device.kind != .none else {
+            return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "no hardware Vulkan GPU")
+        }
+        if case .force(let forcedLayers) = override {
+            let n = forcedLayers ?? -1
+            guard n != 0 else {
+                return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "forced 0 layers")
+            }
+            let clamped = n < 0 ? -1 : min(n, max(1, layerCount))
+            return LlamaGpuPlan(
+                nGpuLayers: clamped, offloadKQV: true,
+                reason: clamped < 0 ? "forced full offload" : "forced \(clamped) layers")
+        }
+        if safeModeDisabled {
+            return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "disabled after previous GPU load failure")
+        }
+
+        // Integrated GPU guardrails: UMA shares system RAM, so never starve small PCs or override
+        // "Go easy on this PC" on <= 8 GB laptops. Discrete GPUs have dedicated VRAM and reduce
+        // system RAM pressure, so they remain eligible even in light mode.
+        if device.kind == .integrated {
+            if systemMemoryGB <= 4 {
+                return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "iGPU skipped on <=4 GB PC")
+            }
+            if systemMemoryGB <= LlamaBudget.lightModeMemoryGB && lightMode {
+                return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "iGPU skipped in light mode on <=8 GB PC")
+            }
+        }
+
+        let modelBytes = UInt64(max(0, modelDownloadBytes))
+        let kvBytes = UInt64(max(0, kvEstimateBytes))
+        let layers = max(1, layerCount)
+
+        // Compute usable VRAM budget safely (no unsigned underflow).
+        // `ggml-vulkan` sets `memory_free = memory_total` when VK_EXT_memory_budget is absent,
+        // so `vramFreeBytes == 0` means VRAM is exhausted (or unreported) -> stay on CPU.
+        guard device.vramFreeBytes > 0, device.vramTotalBytes > 0 else {
+            return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "no free VRAM reported")
+        }
+        let rawFree = device.vramFreeBytes
+
+        let headroom: UInt64
+        var usable: UInt64
+        if device.kind == .discrete {
+            let pct = (device.vramTotalBytes / 100) * 12
+            headroom = min(discreteMaxHeadroomBytes, max(discreteMinHeadroomBytes, pct))
+            usable = rawFree > headroom ? rawFree - headroom : 0
+        } else {
+            let pct = (device.vramTotalBytes / 100) * 20
+            headroom = max(integratedMinHeadroomBytes, pct)
+            let vramBudget = rawFree > headroom ? rawFree - headroom : 0
+            let spareGB = max(0, systemMemoryGB - integratedSystemReserveGB)
+            let ramCap = UInt64(spareGB) * 1024 * 1024 * 1024
+            usable = min(vramBudget, ramCap)
+        }
+
+        let fixedOverhead = saturatingAdd(computeOverheadBytes, kvBytes)
+        let fullRequired = saturatingAdd(modelBytes, fixedOverhead)
+        let kindName = device.kind == .discrete ? "discrete" : "integrated"
+
+        if usable >= fullRequired && modelBytes > 0 {
+            return LlamaGpuPlan(
+                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: false,
+                reason: "full offload (\(kindName), \(formatGB(usable)) usable)")
+        }
+
+        // For Gemma 4 (Best / Lighter), keeping `per_layer_token_embd` (pure row-lookup table,
+        // ~1.1-1.6 GB) in host RAM drops VRAM demand enough for all 42 transformer layers + KV
+        // cache to fit cleanly into 4-6 GB discrete GPUs and 16 GB laptop iGPUs with zero PCIe
+        // layer bouncing.
+        let pleBytes = min(modelBytes / 2, UInt64(max(0, perLayerEmbdBytes)))
+        let useHostPLE = pleBytes > 0
+        let transformerBytes = useHostPLE ? (modelBytes - pleBytes) : modelBytes
+        let fullNoPLERequired = saturatingAdd(transformerBytes, fixedOverhead)
+        if useHostPLE && usable >= fullNoPLERequired && transformerBytes > 0 {
+            return LlamaGpuPlan(
+                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: true,
+                reason: "full offload + host PLE (\(kindName), \(formatGB(usable)) usable)")
+        }
+
+        // Partial offload: keep KV + compute on GPU to avoid per-token PCIe attention thrashing,
+        // and require at least 25% of layers (min 4) so GPU compute outweighs host/device sync.
+        guard usable > fixedOverhead, transformerBytes > 0 else {
+            return LlamaGpuPlan(
+                nGpuLayers: 0, offloadKQV: false, hostPerLayerEmbd: false,
+                reason: "insufficient free VRAM (\(formatGB(usable)) usable)")
+        }
+        let layerBudget = usable - fixedOverhead
+        let perLayer = max(1, transformerBytes / UInt64(layers))
+        // Add 15% safety margin for embeddings/output head and Vulkan buffer alignment.
+        let margin = (perLayer / 100) * 15 + ((perLayer % 100) * 15) / 100
+        let perLayerSafe = saturatingAdd(perLayer, max(1, margin))
+        let fitLayers = Int(min(UInt64(layers), layerBudget / perLayerSafe))
+        let minUseful = min(layers, max(4, (layers + 3) / 4))
+
+        if fitLayers >= layers {
+            return LlamaGpuPlan(
+                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: useHostPLE,
+                reason: useHostPLE
+                    ? "full offload + host PLE (\(kindName), \(formatGB(usable)) usable)"
+                    : "full offload (\(kindName), \(formatGB(usable)) usable)")
+        }
+        if fitLayers >= minUseful {
+            return LlamaGpuPlan(
+                nGpuLayers: fitLayers, offloadKQV: true, hostPerLayerEmbd: useHostPLE,
+                reason: "partial offload \(fitLayers)/\(layers) layers\(useHostPLE ? " + host PLE" : "") (\(kindName), \(formatGB(usable)) usable)")
+        }
+        return LlamaGpuPlan(
+            nGpuLayers: 0, offloadKQV: false, hostPerLayerEmbd: false,
+            reason: "only \(fitLayers)/\(layers) layers fit in VRAM (\(formatGB(usable)) usable)")
+    }
+
+    private static func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        return overflow ? UInt64.max : sum
+    }
+
+    private static func formatGB(_ bytes: UInt64) -> String {
+        String(format: "%.1f GB", Double(bytes) / Double(1024 * 1024 * 1024))
+    }
+}

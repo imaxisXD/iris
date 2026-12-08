@@ -73,6 +73,36 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         }
     }
 
+    /// Transformer layer count for VRAM offload planning (`LlamaGpuPlan`).
+    public var layerCount: Int {
+        switch self {
+        case .best: 42
+        case .fast: 24
+        case .tiny: 24
+        case .lighter: 35
+        }
+    }
+
+    /// Approximate KV + recurrent cache size at `n_ctx = 6144` for VRAM offload planning.
+    public func kvEstimateBytes(for kvType: LlamaKVType) -> Int64 {
+        switch self {
+        case .best: 380_000_000
+        case .fast: kvType == .q8_0 ? 180_000_000 : 300_000_000
+        case .tiny: kvType == .q8_0 ? 120_000_000 : 200_000_000
+        case .lighter: 300_000_000
+        }
+    }
+
+    /// Approximate size of Gemma 4's `per_layer_token_embd` lookup table (kept in host RAM on
+    /// 4-6 GB GPUs so all transformer layers fit in VRAM). Zero for Qwen 3.5 models.
+    public var perLayerEmbdBytes: Int64 {
+        switch self {
+        case .best: 1_600_000_000
+        case .lighter: 1_100_000_000
+        case .fast, .tiny: 0
+        }
+    }
+
     /// Tiny's x86 weight repack costs only ~250 MB extra private RAM (with Q5_K token_embd kept
     /// mmap-backed) for +65-74% faster prefill; larger models stay `--no-repack` below 12 GB.
     var allowLightRepack: Bool { self == .tiny }
@@ -331,7 +361,8 @@ public actor LlamaEngine {
             try Task.checkCancellation()
             set(.loading, for: model)
             // Cancelling this task (`unload`) fires the load's own cancel token.
-            let started = try await LlamaRuntime.start(model: model, budget: budget(for: model))
+            let started = try await LlamaRuntime.start(
+                model: model, budget: budget(for: model), memoryGB: LlamaModel.memoryGB, lightMode: lightMode)
             if Task.isCancelled {
                 await started.shutdown()
                 throw CancellationError()

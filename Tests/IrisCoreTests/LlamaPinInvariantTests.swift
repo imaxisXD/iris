@@ -72,27 +72,31 @@ import Testing
         #expect(files == ["llama.h", "ggml.h", "ggml-alloc.h", "ggml-backend.h", "ggml-cpu.h", "ggml-opt.h", "gguf.h", "LICENSE"])
     }
 
-    @Test func windowsRuntimeAllowlistIsExactlyTheEighteenDLLs() throws {
+    @Test func windowsRuntimeAllowlistIsExactlyTheNineteenDLLs() throws {
         let pin = try Self.pin()
         let list = try #require(pin["WIN_RUNTIME_ALLOWLIST"]).split(separator: " ").map(String.init)
-        #expect(list.count == 18)
+        #expect(list.count == 19)
         #expect(Set(list).count == list.count, "a DLL is listed twice")
-        let core: Set = ["llama.dll", "ggml.dll", "ggml-base.dll", "libomp.dll"]
+        let coreAndGpu: Set = ["llama.dll", "ggml.dll", "ggml-base.dll", "libomp.dll", "ggml-vulkan.dll"]
         let variants: Set = [
             "x64", "sse42", "sandybridge", "ivybridge", "piledriver", "haswell", "skylakex", "cannonlake",
             "cascadelake", "icelake", "cooperlake", "zen4", "alderlake", "sapphirerapids",
         ]
-        #expect(Set(list) == core.union(variants.map { "ggml-cpu-\($0).dll" }))
+        #expect(Set(list) == coreAndGpu.union(variants.map { "ggml-cpu-\($0).dll" }))
         // Never a tool or server binary.
         #expect(!list.contains { $0.hasSuffix(".exe") })
     }
 
-    @Test func windowsZipIsPinnedByTagAndHash() throws {
+    @Test func windowsZipsArePinnedByTagAndHash() throws {
         let pin = try Self.pin()
         let tag = try #require(pin["LLAMA_TAG"])
         #expect(pin["WIN_CPU_X64_ZIP"] == "llama-\(tag)-bin-win-cpu-x64.zip")
-        let sha = try #require(pin["WIN_CPU_X64_SHA256"])
-        #expect(sha.count == 64)
-        #expect(sha.allSatisfy { $0.isHexDigit && !$0.isUppercase })
+        let cpuSha = try #require(pin["WIN_CPU_X64_SHA256"])
+        #expect(cpuSha.count == 64)
+        #expect(cpuSha.allSatisfy { $0.isHexDigit && !$0.isUppercase })
+        #expect(pin["WIN_VULKAN_X64_ZIP"] == "llama-\(tag)-bin-win-vulkan-x64.zip")
+        let vkSha = try #require(pin["WIN_VULKAN_X64_SHA256"])
+        #expect(vkSha.count == 64)
+        #expect(vkSha.allSatisfy { $0.isHexDigit && !$0.isUppercase })
     }
 }

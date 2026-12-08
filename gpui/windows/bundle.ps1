@@ -3,10 +3,11 @@
 #   pwsh gpui/windows/bundle.ps1 -Iris <iris.exe> -BrainBin <swift build bin dir> -Out <folder> [-LlamaDir <dir>]
 #     -LlamaDir  llama.cpp as fetch-llama.ps1 or build-llama.ps1 lays it out, the one the brain was
 #                built against. Default $env:IRIS_LLAMA_DIR, else $env:RUNNER_TEMP\llama-sdk (CI),
-#                else Vendor\llama.cpp\<tag>-win-cpu-x64. When it has no bin\llama.dll,
+#                else Vendor\llama.cpp\<tag>-win-vulkan-x64. When it has no bin\llama.dll,
 #                fetch-llama.ps1 fills it first.
-# The helper is iris-brain.exe with Swift's runtime, the 18 llama.cpp DLLs of scripts/llama/PIN's
-# WIN_RUNTIME_ALLOWLIST (the brain loads them from its own folder) with their licences, and
+# The helper is iris-brain.exe with Swift's runtime, the 19 llama.cpp DLLs of scripts/llama/PIN's
+# WIN_RUNTIME_ALLOWLIST (4 core + 14 CPU variants + ggml-vulkan.dll; the brain loads them from its
+# own folder) with their licences, and
 # Microsoft's C++ runtime, which a fresh PC has none of (measured in a Windows 11 VM). Not
 # Microsoft's OpenMP (vcomp140): upstream's llama.cpp is built with clang and brings LLVM's
 # libomp.dll, which is on the list.
@@ -26,12 +27,12 @@ foreach ($line in Get-Content -LiteralPath (Join-Path $root "scripts/llama/PIN")
 }
 foreach ($key in 'LLAMA_TAG', 'WIN_RUNTIME_ALLOWLIST') { if (-not $pin[$key]) { throw "scripts/llama/PIN has no $key" } }
 $allow = @($pin['WIN_RUNTIME_ALLOWLIST'] -split '\s+' | Where-Object { $_ } | Sort-Object -Unique)
-if ($allow.Count -ne 18) { throw "PIN: WIN_RUNTIME_ALLOWLIST names $($allow.Count) DLLs, expected 18" }
+if ($allow.Count -ne 19) { throw "PIN: WIN_RUNTIME_ALLOWLIST names $($allow.Count) DLLs, expected 19" }
 
 # Where llama.cpp is.
 if (-not $LlamaDir) { $LlamaDir = $env:IRIS_LLAMA_DIR }
 if (-not $LlamaDir -and $env:RUNNER_TEMP) { $LlamaDir = Join-Path $env:RUNNER_TEMP "llama-sdk" }
-if (-not $LlamaDir) { $LlamaDir = Join-Path $root "Vendor\llama.cpp\$($pin['LLAMA_TAG'])-win-cpu-x64" }
+if (-not $LlamaDir) { $LlamaDir = Join-Path $root "Vendor\llama.cpp\$($pin['LLAMA_TAG'])-win-vulkan-x64" }
 $LlamaDir = [System.IO.Path]::GetFullPath($LlamaDir, (Get-Location).Path)
 $llamaBin = Join-Path $LlamaDir "bin"
 if (-not (Test-Path -LiteralPath (Join-Path $llamaBin "llama.dll") -PathType Leaf)) {
@@ -39,10 +40,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $llamaBin "llama.dll") -PathType Lea
   & pwsh -NoProfile -File (Join-Path $PSScriptRoot "fetch-llama.ps1") -Out $LlamaDir
   if ($LASTEXITCODE -ne 0) { throw "fetch-llama.ps1 failed ($LASTEXITCODE)" }
 }
-# Every one of the 18, before anything is copied: a bundle missing one CPU variant would start
+# Every one of the 19, before anything is copied: a bundle missing one CPU variant would start
 # and then fail on the PCs that need it.
 $missing = @($allow | Where-Object { -not (Test-Path -LiteralPath (Join-Path $llamaBin $_) -PathType Leaf) })
-if ($missing.Count -gt 0) { throw "$llamaBin lacks $($missing.Count) of the 18 llama.cpp DLLs: $($missing -join ', ')" }
+if ($missing.Count -gt 0) { throw "$llamaBin lacks $($missing.Count) of the 19 llama.cpp DLLs: $($missing -join ', ')" }
 if (-not (Test-Path -LiteralPath (Join-Path $llamaBin "LICENSE") -PathType Leaf)) { throw "$llamaBin has no LICENSE (llama.cpp's licence goes with its DLLs)" }
 
 New-Item -ItemType Directory -Force $Out | Out-Null

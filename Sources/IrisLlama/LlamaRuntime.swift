@@ -42,6 +42,22 @@ enum LlamaBackend {
         return String(cString: desc)
     }
 
+    /// The usable hardware Vulkan GPU registered by `initialize()` (with live free VRAM), or nil.
+    static func gpuDevice() -> LlamaGpuDevice? {
+        var info = iris_gpu_info()
+        iris_backend_gpu_info(&info)
+        guard info.available, let kind = LlamaGpuKind(rawValue: info.kind), kind != .none else { return nil }
+        let name = withUnsafeBytes(of: info.name) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        let desc = withUnsafeBytes(of: info.desc) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return LlamaGpuDevice(
+            kind: kind, vramFreeBytes: info.vram_free, vramTotalBytes: info.vram_total,
+            name: name, description: desc)
+    }
+
     /// llama.cpp's warnings and errors go to stderr (the brain's log), never stdout (the JSON
     /// pipe). They carry no prompt text at WARN and above, but llama.cpp's own load errors name
     /// the model file's full path (on Windows, inside the person's user folder): paths are
@@ -202,6 +218,7 @@ final class CLLamaTokenSession: LlamaTokenSession {
     let nCtx: Int
     let nVocab: Int
     let supportsVerify: Bool
+    let supportsPrefixTrim: Bool
 
     init(model: OpaquePointer, session: OpaquePointer, nCtx: Int) {
         self.model = model
@@ -210,7 +227,9 @@ final class CLLamaTokenSession: LlamaTokenSession {
         var info = iris_model_info()
         iris_model_get_info(model, &info)
         nVocab = Int(info.n_vocab)
-        supportsVerify = iris_session_rollback_kind(session) != IRIS_ROLLBACK_UNSUPPORTED
+        let rollback = iris_session_rollback_kind(session)
+        supportsVerify = rollback != IRIS_ROLLBACK_UNSUPPORTED
+        supportsPrefixTrim = rollback == IRIS_ROLLBACK_ATTN
     }
 
     var nPast: Int { Int(iris_session_n_past(session)) }
@@ -261,6 +280,11 @@ final class CLLamaTokenSession: LlamaTokenSession {
     func isControl(_ token: Int32) -> Bool { iris_token_is_control(model, token) }
 
     func clear() throws { try LlamaStatus.check(iris_session_clear(session)) }
+
+    func trim(to nKeep: Int) throws -> Bool {
+        guard let keep = Int32(exactly: nKeep), keep >= 0 else { return false }
+        return iris_session_trim(session, keep) == IRIS_OK
+    }
 
     func restore(snapshot: Data, nPast: Int) throws {
         guard !snapshot.isEmpty, let past = Int32(exactly: nPast) else {
@@ -370,13 +394,16 @@ final class SessionHandle: @unchecked Sendable {
 
 // MARK: - Safe mode
 
-/// A file written just before a model is loaded and removed right after: one found at startup
-/// for the same model means the last load with weight repacking crashed the brain, so this load
-/// skips repacking (`repack = false`), and the brain doesn't crash on every launch.
+/// A file written just before a model is loaded and removed right after (including a 1-token
+/// Vulkan smoke check when GPU offload is active): one found at startup for the same model means
+/// the last load crashed the brain, so this load skips repacking or disables Vulkan for the
+/// current llama.cpp pin, and the brain doesn't crash-loop on every launch.
 struct LoadingBreadcrumb {
+    let modelsDirectory: URL
     let url: URL
 
     init(modelsDirectory: URL) {
+        self.modelsDirectory = modelsDirectory
         url = modelsDirectory.appendingPathComponent("loading.breadcrumb")
     }
 
@@ -387,9 +414,36 @@ struct LoadingBreadcrumb {
         return lines.contains("model=\(model)") && lines.contains("repack=1")
     }
 
-    func write(model: String, repack: Bool) {
+    /// Whether the last load/smoke of `model` started with Vulkan GPU offload and never finished.
+    func crashedWithGPU(model: String, commit: String = LlamaPin.commit) -> Bool {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        let lines = Set(text.split(whereSeparator: \.isNewline).map(String.init))
+        guard lines.contains("model=\(model)"), lines.contains("gpu=1") else { return false }
+        // If a commit line is present, only blame the current llama.cpp pin.
+        if let commitLine = lines.first(where: { $0.hasPrefix("commit=") }) {
+            return commitLine == "commit=\(commit)"
+        }
+        return true
+    }
+
+    func gpuDisableFlagURL(commit: String = LlamaPin.commit) -> URL {
+        let prefix = String(commit.prefix(8))
+        return modelsDirectory.appendingPathComponent("gpu-disabled-\(prefix).flag")
+    }
+
+    func isGPUDisabled(commit: String = LlamaPin.commit) -> Bool {
+        FileManager.default.fileExists(atPath: gpuDisableFlagURL(commit: commit).path)
+    }
+
+    func markGPUDisabled(commit: String = LlamaPin.commit) {
+        try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        try? Data("commit=\(commit)\n".utf8).write(to: gpuDisableFlagURL(commit: commit), options: .atomic)
+    }
+
+    func write(model: String, repack: Bool, gpu: Bool = false, commit: String = LlamaPin.commit) {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? Data("model=\(model)\nrepack=\(repack ? 1 : 0)\n".utf8).write(to: url, options: .atomic)
+        let payload = "model=\(model)\nrepack=\(repack ? 1 : 0)\ngpu=\(gpu ? 1 : 0)\ncommit=\(commit)\n"
+        try? Data(payload.utf8).write(to: url, options: .atomic)
     }
 
     func clear() { try? FileManager.default.removeItem(at: url) }
@@ -405,6 +459,10 @@ struct LlamaWorkerState {
     var plans: [String: LlamaPrefixPlan?] = [:]
     /// Saved prefix states in memory, by `cacheKey#prefixSHA`.
     var ram = SnapshotLRUCache<String>(maxBytes: 0)
+    /// Prefix currently resident in the live KV cache (positions `0 ..< activePrefixCount`), for
+    /// zero-copy in-place trim on consecutive attention-only requests (`iris_session_trim`).
+    var activePrefixKey: String?
+    var activePrefixCount = 0
     /// Most draft tokens to verify at once, set by the warm-up's measured speeds.
     var maxDraft = LlamaContextPlan.defaultMaxDraftCap
     /// GGUF `general.sampling.top_k` read from the model, falling back to `family.defaultTopK`.
@@ -419,12 +477,30 @@ final class LlamaRuntime: @unchecked Sendable {
     let family: LlamaModelFamily
     let budget: LlamaBudget
     let plan: LlamaContextPlan
-    /// "<variant>: <features>" of the CPU backend in use (set once, before `start` returns).
+    /// "<variant>: <features>" (with " | <gpu>" when Vulkan is registered). Set before `start` returns.
     private(set) var backend = ""
-    let store: PrefixSnapshotStore
+    /// Whether this runtime actually loaded layers onto the Vulkan GPU.
+    private(set) var usingGPU = false
+    /// Actual layers offloaded to GPU (0 on CPU).
+    private(set) var gpuLayersOffloaded = 0
+    private(set) var store: PrefixSnapshotStore
     private let worker: InferenceWorker<LlamaWorkerState>
     private let handle: SessionHandle
     private let modelSHA256: String
+    private let healthLock = NSLock()
+    private var healthy = true
+
+    private var isHealthy: Bool {
+        healthLock.lock()
+        defer { healthLock.unlock() }
+        return healthy
+    }
+
+    private func markUnhealthy() {
+        healthLock.lock()
+        healthy = false
+        healthLock.unlock()
+    }
 
     /// Most prefix plans remembered; more distinct prompts than this start the memo afresh.
     private static let maxPlans = 64
@@ -451,6 +527,8 @@ final class LlamaRuntime: @unchecked Sendable {
             teardown: { state in
                 state.ram.clear()
                 state.plans.removeAll()
+                state.activePrefixKey = nil
+                state.activePrefixCount = 0
                 let session = handle.take()
                 state.session = nil
                 if let session { iris_session_free(session) }
@@ -460,51 +538,155 @@ final class LlamaRuntime: @unchecked Sendable {
     }
 
     /// Loads `model` from `file` with a session sized by `budget`, then warms it up in the
-    /// background. Cancelling the calling task stops the load. Throws `CancellationError`,
-    /// `LlamaError.unavailable` (no llama.cpp, or its libraries didn't load) or
-    /// `LlamaError.loadFailed`.
+    /// background. Automatically offloads to Vulkan on Windows when VRAM and RAM allow, falling
+    /// back cleanly to CPU on driver/VRAM failure or previous GPU crash. Cancelling the calling
+    /// task stops the load.
     static func start(
-        model: LlamaModel, budget: LlamaBudget, file: URL? = nil, modelsDirectory: URL = LlamaEngine.modelsDirectory
+        model: LlamaModel, budget: LlamaBudget, file: URL? = nil,
+        modelsDirectory: URL = LlamaEngine.modelsDirectory,
+        memoryGB: Int = LlamaModel.memoryGB, lightMode: Bool = false
     ) async throws -> LlamaRuntime {
         let plan = LlamaContextPlan.make(budget: budget, family: model.family)
         let breadcrumb = LoadingBreadcrumb(modelsDirectory: modelsDirectory)
-        let safeMode = breadcrumb.crashedWithRepack(model: model.rawValue)
-        let repack = plan.repack && !safeMode
-        if safeMode { stderrLog("llama: the last load of \(model.rawValue) didn't finish; loading without repacking") }
+        let safeModeRepack = breadcrumb.crashedWithRepack(model: model.rawValue)
+        let repack = plan.repack && !safeModeRepack
+        if safeModeRepack { stderrLog("llama: the last load of \(model.rawValue) didn't finish; loading without repacking") }
+        if breadcrumb.crashedWithGPU(model: model.rawValue, commit: LlamaPin.commit) {
+            breadcrumb.markGPUDisabled(commit: LlamaPin.commit)
+            stderrLog("llama: the last GPU load of \(model.rawValue) didn't finish; disabling Vulkan for this build")
+        }
+        let gpuSafeMode = breadcrumb.isGPUDisabled(commit: LlamaPin.commit)
 
         let runtime = LlamaRuntime(model: model, budget: budget, plan: plan, modelsDirectory: modelsDirectory)
-        runtime.store.prepare()
         let path = (file ?? model.file).path
         let handle = runtime.handle
+        let env = ProcessInfo.processInfo.environment
+        let gpuOverride = LlamaGpuOverride.fromEnvironment(env)
+
+        struct StartOutcome: Sendable {
+            let backend: String
+            let usingGPU: Bool
+            let gpuLayers: Int
+            let effectiveRepack: Bool
+            let gpuReason: String
+        }
+
+        let outcome: StartOutcome
         do {
-            // On the worker, not this task's thread: on Windows the backend loads its DLLs and
-            // scores every CPU variant. Urgent: nothing may preempt the load (only warm-ups and
-            // prewarms give way).
-            runtime.backend = try await runtime.worker.run(priority: .urgent) { state, token in
+            // On the worker, not this task's thread: on Windows the backend loads its DLLs,
+            // scores every CPU variant, and probes Vulkan. Urgent: nothing may preempt the load.
+            outcome = try await runtime.worker.run(priority: .urgent) { state, token in
                 let backend = try LlamaBackend.initialize()
-                breadcrumb.write(model: model.rawValue, repack: repack)
-                defer { breadcrumb.clear() }
-                try Self.load(path: path, repack: repack, plan: plan, token: token, into: &state, handle: handle)
-                return backend
+                let gpuDevice = LlamaBackend.gpuDevice()
+                let gpuPlan = LlamaGpuPlan.make(
+                    device: gpuDevice, modelDownloadBytes: model.downloadBytes,
+                    layerCount: model.layerCount, kvEstimateBytes: model.kvEstimateBytes(for: plan.kvType),
+                    perLayerEmbdBytes: model.perLayerEmbdBytes,
+                    systemMemoryGB: memoryGB, lightMode: lightMode,
+                    safeModeDisabled: gpuSafeMode, override: gpuOverride)
+
+                if gpuPlan.usesGPU {
+                    // Full GPU offload keeps weights in VRAM; skip CPU weight repacking to save host RAM.
+                    let gpuRepack = gpuPlan.nGpuLayers < 0 ? false : repack
+                    breadcrumb.write(model: model.rawValue, repack: gpuRepack, gpu: true, commit: LlamaPin.commit)
+                    defer { breadcrumb.clear() }
+                    do {
+                        let loadedLayers = try Self.load(
+                            path: path, repack: gpuRepack, nGpuLayers: gpuPlan.nGpuLayers,
+                            offloadKQV: gpuPlan.offloadKQV, hostPerLayerEmbd: gpuPlan.hostPerLayerEmbd,
+                            plan: plan, token: token, into: &state, handle: handle)
+                        try Self.gpuSmokeTest(state: &state, token: token)
+                        return StartOutcome(
+                            backend: backend, usingGPU: loadedLayers > 0, gpuLayers: loadedLayers,
+                            effectiveRepack: gpuRepack, gpuReason: gpuPlan.reason)
+                    } catch is CancellationError {
+                        Self.teardownWorker(state: &state, handle: handle)
+                        throw CancellationError()
+                    } catch {
+                        Self.teardownWorker(state: &state, handle: handle)
+                        stderrLog("llama: Vulkan load failed (\(error)); falling back to CPU")
+                        breadcrumb.write(model: model.rawValue, repack: repack, gpu: false, commit: LlamaPin.commit)
+                        _ = try Self.load(
+                            path: path, repack: repack, nGpuLayers: 0, offloadKQV: false,
+                            hostPerLayerEmbd: false, plan: plan, token: token, into: &state, handle: handle)
+                        return StartOutcome(
+                            backend: backend, usingGPU: false, gpuLayers: 0,
+                            effectiveRepack: repack, gpuReason: "CPU fallback after Vulkan error")
+                    }
+                } else {
+                    breadcrumb.write(model: model.rawValue, repack: repack, gpu: false, commit: LlamaPin.commit)
+                    defer { breadcrumb.clear() }
+                    _ = try Self.load(
+                        path: path, repack: repack, nGpuLayers: 0, offloadKQV: false,
+                        hostPerLayerEmbd: false, plan: plan, token: token, into: &state, handle: handle)
+                    return StartOutcome(
+                        backend: backend, usingGPU: false, gpuLayers: 0,
+                        effectiveRepack: repack, gpuReason: gpuPlan.reason)
+                }
             }
         } catch {
             await runtime.shutdown()
             throw error
         }
-        stderrLog("llama: \(model.rawValue) ready on \(runtime.backend) (n_ctx \(plan.nCtx), n_ubatch \(plan.nUBatch), "
-            + "kv \(plan.kvType), repack \(repack))")
+
+        runtime.backend = outcome.backend
+        runtime.usingGPU = outcome.usingGPU
+        runtime.gpuLayersOffloaded = outcome.gpuLayers
+        if outcome.usingGPU {
+            runtime.store = PrefixSnapshotStore(
+                modelsDirectory: modelsDirectory, model: model.rawValue, modelSHA256: model.sha256,
+                kvType: plan.kvType, rollback: plan.rollback, llamaCommit: LlamaPin.commit, gpuOffload: true)
+        }
+        runtime.store.prepare()
+
+        let execSummary = outcome.usingGPU
+            ? "gpu \(outcome.gpuLayers) layers (\(outcome.gpuReason))"
+            : "cpu (\(outcome.gpuReason))"
+        stderrLog("llama: \(model.rawValue) ready on \(runtime.backend) [\(execSummary)] "
+            + "(n_ctx \(plan.nCtx), n_ubatch \(plan.nUBatch), kv \(plan.kvType), repack \(outcome.effectiveRepack))")
         runtime.warmUp()
         return runtime
     }
 
+    private static func teardownWorker(state: inout LlamaWorkerState, handle: SessionHandle) {
+        let session = handle.take()
+        state.session = nil
+        if let session { iris_session_free(session) }
+        if let model = state.model { iris_model_free(model) }
+        state.model = nil
+    }
+
+    /// Worker thread: 1-token forward pass right after a GPU load to validate Vulkan shader
+    /// compilation and queue submission while the crash breadcrumb is still on disk.
+    private static func gpuSmokeTest(state: inout LlamaWorkerState, token: CancelToken) throws {
+        guard let session = state.session else { throw LlamaError.loadFailed("no session for GPU smoke check") }
+        let tokens = try CLLamaTokenSession.tokenize(
+            model: session.model, "hi", addSpecial: true, parseSpecial: false)
+        guard let first = tokens.first else { return }
+        var tok = first
+        let status = iris_session_prefill(session.session, &tok, 1, token.raw, nil)
+        if status == IRIS_CANCELLED { throw CancellationError() }
+        guard status == IRIS_OK else {
+            throw LlamaError.loadFailed(LlamaStatus.lastError(or: "Vulkan smoke test failed"))
+        }
+        let clearStatus = iris_session_clear(session.session)
+        guard clearStatus == IRIS_OK else {
+            throw LlamaError.loadFailed(LlamaStatus.lastError(or: "couldn't clear session after Vulkan smoke test"))
+        }
+    }
+
     /// Worker thread: the model, its session, and the session's publication for shutdown.
+    /// Returns the actual number of layers offloaded to GPU (0 on CPU).
     private static func load(
-        path: String, repack: Bool, plan: LlamaContextPlan, token: CancelToken, into state: inout LlamaWorkerState,
-        handle: SessionHandle
-    ) throws {
+        path: String, repack: Bool, nGpuLayers: Int, offloadKQV: Bool, hostPerLayerEmbd: Bool,
+        plan: LlamaContextPlan, token: CancelToken, into state: inout LlamaWorkerState, handle: SessionHandle
+    ) throws -> Int {
         var loaded: OpaquePointer?
         let status = path.withCString { cPath in
-            var params = iris_model_params(path: cPath, repack: repack, vocab_only: false, cancel: token.raw)
+            var params = iris_model_params(
+                path: cPath, repack: repack, vocab_only: false,
+                n_gpu_layers: Int32(clamping: nGpuLayers), host_per_layer_embd: hostPerLayerEmbd,
+                cancel: token.raw)
             return iris_model_load(&params, &loaded)
         }
         guard status == IRIS_OK, let model = loaded else {
@@ -524,10 +706,14 @@ final class LlamaRuntime: @unchecked Sendable {
         stderrLog("llama: model \(arch), \(info.n_layer) layers, vocab \(info.n_vocab), template sha256 "
             + IrisSHA256.hex(template).prefix(16))
 
+        // On Vulkan GPU, use a 512-token microbatch so prompt prefill saturates GPU cores with
+        // fewer command-buffer submissions; CPU keeps the smaller plan.nUBatch (64/256) for cancel.
+        let effectiveUBatch = info.using_gpu ? min(plan.nCtx, max(plan.nUBatch, 512)) : plan.nUBatch
         var params = iris_session_params(
-            n_ctx: UInt32(clamping: plan.nCtx), n_ubatch: UInt32(clamping: plan.nUBatch),
+            n_ctx: UInt32(clamping: plan.nCtx), n_ubatch: UInt32(clamping: effectiveUBatch),
             n_outputs_max: UInt32(clamping: plan.nOutputsMax), n_threads: 0, n_threads_batch: 0,
-            kv_type: plan.kvType.rawValue, n_rs_seq: UInt32(clamping: plan.nRsSeq), keep_logits: false)
+            kv_type: plan.kvType.rawValue, n_rs_seq: UInt32(clamping: plan.nRsSeq),
+            offload_kqv: offloadKQV, keep_logits: false)
         var created: OpaquePointer?
         let sessionStatus = iris_session_new(model, &params, &created)
         guard sessionStatus == IRIS_OK, let session = created else {
@@ -540,6 +726,7 @@ final class LlamaRuntime: @unchecked Sendable {
         state.session = CLLamaTokenSession(model: model, session: session, nCtx: plan.nCtx)
         if info.default_top_k > 0 { state.defaultTopK = Int(info.default_top_k) }
         handle.publish(session)
+        return info.using_gpu ? Int(info.n_gpu_layers) : 0
     }
 
     // MARK: Warm-up
@@ -554,6 +741,8 @@ final class LlamaRuntime: @unchecked Sendable {
             do {
                 let preempted = try await worker.run(priority: .background) { state, token -> Bool in
                     guard let session = state.session else { return false }
+                    state.activePrefixKey = nil
+                    state.activePrefixCount = 0
                     var rates = iris_rates()
                     let status = iris_session_warmup(session.session, token.raw, &rates)
                     guard status == IRIS_OK else {
@@ -636,8 +825,12 @@ final class LlamaRuntime: @unchecked Sendable {
                     return
                 }
                 if savedState(cacheKey: cacheKey, prefix: prefix, state: &state) != nil { return }
+                state.activePrefixKey = nil
+                state.activePrefixCount = 0
                 let blob = try LlamaGenerationDriver.prewarmPrefix(
                     session: session, turns: turns, family: family, plan: prefix)
+                state.activePrefixKey = Self.ramKey(cacheKey, prefix)
+                state.activePrefixCount = prefix.prefixTokens.count
                 keep(blob, cacheKey: cacheKey, prefix: prefix, state: &state)
             }
         } catch {
@@ -675,11 +868,20 @@ final class LlamaRuntime: @unchecked Sendable {
 
         // A plan that can't be made only costs the saved state: the prompt is read whole.
         var prefix: LlamaPrefixPlan?
+        var prefixKey: String?
         var existing: Data?
         if let cacheKey {
             prefix = try? prefixPlan(turns, cacheKey: cacheKey, session: session, state: &state)
-            if let prefix { existing = savedState(cacheKey: cacheKey, prefix: prefix, state: &state) }
+            if let prefix {
+                prefixKey = Self.ramKey(cacheKey, prefix)
+                existing = savedState(cacheKey: cacheKey, prefix: prefix, state: &state)
+            }
         }
+        let canReuseInPlace = prefixKey != nil
+            && state.activePrefixKey == prefixKey
+            && state.activePrefixCount == prefix?.prefixTokens.count
+        state.activePrefixKey = nil
+        state.activePrefixCount = 0
         var captured: Data?
         defer {
             // Taken at the exact end of the fixed prefix, before any of the draft was read: kept
@@ -698,14 +900,31 @@ final class LlamaRuntime: @unchecked Sendable {
             logitBiases: logitBiases, sectionTokenId: sectionTokenId, defaultTopK: state.defaultTopK,
             pldEnabled: plan.pldEnabled, maxDraft: state.maxDraft)
         let started = ProcessInfo.processInfo.systemUptime
-        let stats = try LlamaGenerationDriver.generate(
-            session: session, request: request, prefixPlan: prefix, existingSnapshot: existing,
-            onCapturedSnapshot: prefix == nil ? nil : { captured = $0 }, onEvent: yield)
+        let stats: LlamaGenerationStats
+        do {
+            stats = try LlamaGenerationDriver.generate(
+                session: session, request: request, prefixPlan: prefix, existingSnapshot: existing,
+                reuseInPlacePrefix: canReuseInPlace,
+                onCapturedSnapshot: prefix == nil ? nil : { captured = $0 }, onEvent: yield)
+        } catch let err as LlamaSessionError where usingGPU {
+            if case .decodeFailed = err {
+                // e.g. Vulkan VK_ERROR_DEVICE_LOST after display sleep/wake or TDR: force clean reload.
+                markUnhealthy()
+                stderrLog("llama: GPU decode failed (\(err)); will reload cleanly on next check")
+            }
+            throw err
+        }
+        if let prefixKey, stats.prefixTokens > 0, !session.isDirty, session.nPast >= stats.prefixTokens {
+            state.activePrefixKey = prefixKey
+            state.activePrefixCount = stats.prefixTokens
+        }
         state.lastStats = stats
         let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
         // Counts only: never a word of the prompt or the answer.
-        stderrLog("llama: \(ms) ms, prompt \(stats.promptTokens) (prefix \(stats.prefixTokens), "
-            + "\(stats.snapshotHit ? "restored" : stats.snapshotCaptured ? "saved" : "read")), "
+        let prefixMode = stats.prefixTrimmed ? "trimmed"
+            : stats.snapshotHit ? "restored"
+            : stats.snapshotCaptured ? "saved" : "read"
+        stderrLog("llama: \(ms) ms, prompt \(stats.promptTokens) (prefix \(stats.prefixTokens), \(prefixMode)), "
             + "wrote \(stats.emittedTokens), lookup \(stats.pldAccepted)/\(stats.pldDrafted) in \(stats.pldRounds)"
             + (stats.pldPassthroughReason.map { " (\($0))" } ?? ""))
     }
@@ -720,8 +939,8 @@ final class LlamaRuntime: @unchecked Sendable {
     /// No check queued or running, and none ended in the last two seconds.
     func isQuiet() -> Bool { worker.isQuiet(idleFor: 2) }
 
-    /// Loaded and not shutting down.
-    var isAlive: Bool { !worker.isClosing }
+    /// Loaded, healthy, and not shutting down.
+    var isAlive: Bool { !worker.isClosing && isHealthy }
 
     /// Aborts any decode in flight, frees the session and the model on the worker thread, and
     /// waits for pending disk writes: after it returns, the model file and the prefix folder
@@ -745,20 +964,24 @@ final class LlamaRuntime: @unchecked Sendable {
         }
         let worker = InferenceWorker<Void>(name: "iris.llama.selftest", state: ())
         var backend = ""
+        var gpu: String?
         let result: LlamaSelftest
         do {
-            backend = try await worker.run { _, _ in try LlamaBackend.initialize(forceVariant: forceVariant) }
+            (backend, gpu) = try await worker.run { _, _ in
+                let desc = try LlamaBackend.initialize(forceVariant: forceVariant)
+                return (desc, LlamaBackend.gpuDevice()?.summary)
+            }
             if let modelPath {
                 try await worker.run { _, token in try Self.tokenizerSmokeTest(path: modelPath, token: token) }
             }
-            result = LlamaSelftest(ok: true, abi: abi, hasLlama: hasLlama, backend: backend, error: nil)
+            result = LlamaSelftest(ok: true, abi: abi, hasLlama: hasLlama, backend: backend, gpu: gpu, error: nil)
         } catch {
             let message: String = switch error {
             case LlamaError.unavailable(let m), LlamaError.loadFailed(let m): m
             case LlamaSessionError.invalidArgument(let m): m
             default: String(describing: error)
             }
-            result = LlamaSelftest(ok: false, abi: abi, hasLlama: hasLlama, backend: backend, error: message)
+            result = LlamaSelftest(ok: false, abi: abi, hasLlama: hasLlama, backend: backend, gpu: gpu, error: message)
         }
         await worker.shutdown()
         return result
@@ -768,7 +991,9 @@ final class LlamaRuntime: @unchecked Sendable {
     private static func tokenizerSmokeTest(path: String, token: CancelToken) throws {
         var loaded: OpaquePointer?
         let status = path.withCString { cPath in
-            var params = iris_model_params(path: cPath, repack: false, vocab_only: true, cancel: token.raw)
+            var params = iris_model_params(
+                path: cPath, repack: false, vocab_only: true, n_gpu_layers: 0,
+                host_per_layer_embd: false, cancel: token.raw)
             return iris_model_load(&params, &loaded)
         }
         guard status == IRIS_OK, let model = loaded else {
@@ -789,16 +1014,19 @@ public struct LlamaSelftest: Equatable, Sendable {
     public let abi: Int
     /// The shim was built with llama.cpp.
     public let hasLlama: Bool
-    /// "<variant>: <features>" of the CPU backend, or "" when it didn't load.
+    /// "<variant>: <features>" of the CPU backend (with " | <gpu>" when Vulkan is active), or "".
     public let backend: String
+    /// Hardware Vulkan GPU summary, or nil when running CPU-only.
+    public let gpu: String?
     /// What went wrong, in the shim's words (never a path or prompt text), or nil.
     public let error: String?
 
-    public init(ok: Bool, abi: Int, hasLlama: Bool, backend: String, error: String?) {
+    public init(ok: Bool, abi: Int, hasLlama: Bool, backend: String, gpu: String? = nil, error: String?) {
         self.ok = ok
         self.abi = abi
         self.hasLlama = hasLlama
         self.backend = backend
+        self.gpu = gpu
         self.error = error
     }
 }

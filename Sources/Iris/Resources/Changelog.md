@@ -12,6 +12,17 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.9 · Fresh print
+date: 2026-12-09
+
+## A new Iris app icon for Mac and Windows
+Iris now wears a layered sky-and-paper app icon across Mac, Windows, and first-time setup, so the flower stands out cleanly on light and dark desktops alike.
+
+## Windows now uses your graphics card automatically
+When your Windows PC has a Vulkan-capable graphics card, Iris now runs its writing model on the GPU automatically for much faster fixes and tone rewrites, while keeping safe memory headroom for the rest of your PC and falling back quietly to the CPU whenever needed.
+
+- Best quality now fits its transformer layers cleanly on 4–6 GB graphics cards, and repeated checks reuse the prompt in place for quicker back-to-back answers.
+
 # 0.9.8 · True to the app
 date: 2026-12-07
 

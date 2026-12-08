@@ -632,6 +632,10 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
             modelsDirectory: dir, model: "best", modelSHA256: LlamaModel.best.sha256, kvType: .f16,
             rollback: .attention, llamaCommit: LlamaPin.commit)
         #expect(gemma.directory.lastPathComponent == "v1-best-961bf313-f16-attn-cd959bae")
+        let gemmaVk = PrefixSnapshotStore(
+            modelsDirectory: dir, model: "best", modelSHA256: LlamaModel.best.sha256, kvType: .f16,
+            rollback: .attention, llamaCommit: LlamaPin.commit, gpuOffload: true)
+        #expect(gemmaVk.directory.lastPathComponent == "v1-best-961bf313-f16-attn-cd959bae-vk")
     }
 
     @Test func fileNamesAreSafeBoundedAndDistinct() {
@@ -810,7 +814,46 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
 @Suite struct CIrisLlamaShimTests {
     @Test func abiVersionIsTheHeadersOne() {
         #expect(iris_abi_version() == IRIS_LLAMA_ABI)
-        #expect(IRIS_LLAMA_ABI == 1)
+        #expect(IRIS_LLAMA_ABI == 2)
+    }
+
+    @Test func gpuInfoIsNullSafeAndBreadcrumbTracksGPUCrashPerPin() {
+        iris_backend_gpu_info(nil)
+        var info = iris_gpu_info()
+        info.available = true
+        info.kind = IRIS_GPU_DISCRETE
+        if iris_has_llama() == 0 {
+            iris_backend_gpu_info(&info)
+            #expect(!info.available)
+            #expect(info.kind == IRIS_GPU_NONE)
+        }
+
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let crumb = LoadingBreadcrumb(modelsDirectory: dir)
+        #expect(!crumb.crashedWithGPU(model: "fast", commit: "aaaa1111bbbb"))
+        #expect(!crumb.isGPUDisabled(commit: "aaaa1111bbbb"))
+
+        crumb.write(model: "fast", repack: false, gpu: true, commit: "aaaa1111bbbb")
+        #expect(crumb.crashedWithGPU(model: "fast", commit: "aaaa1111bbbb"))
+        #expect(!crumb.crashedWithGPU(model: "best", commit: "aaaa1111bbbb"))
+        #expect(!crumb.crashedWithGPU(model: "fast", commit: "cccc2222dddd"))
+
+        crumb.markGPUDisabled(commit: "aaaa1111bbbb")
+        #expect(crumb.isGPUDisabled(commit: "aaaa1111bbbb"))
+        // Updating the llama.cpp pin automatically re-enables Vulkan probing.
+        #expect(!crumb.isGPUDisabled(commit: "cccc2222dddd"))
+
+        crumb.clear()
+        #expect(!crumb.crashedWithGPU(model: "fast", commit: "aaaa1111bbbb"))
+
+        // Every shipped model carries positive layer count and KV estimate for VRAM planning.
+        for m in LlamaModel.allCases {
+            #expect(m.layerCount > 0)
+            #expect(m.kvEstimateBytes(for: .f16) > 0)
+            #expect(m.kvEstimateBytes(for: .q8_0) > 0)
+            #expect(m.kvEstimateBytes(for: .q8_0) <= m.kvEstimateBytes(for: .f16))
+        }
     }
 
     @Test func sha256MatchesIrisCoresForEveryLength() {
@@ -857,6 +900,7 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         #expect(iris_model_load(nil, &loaded) == IRIS_E_INVALID || iris_has_llama() == 0)
         #expect(loaded == nil)
         #expect(iris_session_clear(nil) != IRIS_OK)
+        #expect(iris_session_trim(nil, 0) != IRIS_OK)
     }
 
     @Test(.enabled(if: iris_has_llama() == 0)) func theStubSaysUnavailableEverywhere() async {

@@ -7,12 +7,15 @@
 LLAMA_TAG=b12110
 LLAMA_COMMIT=cd959bae99ff4bed22bef2604f45241c09bbb8c8
 
-# Upstream's prebuilt Windows CPU build (clang, /MD, LLVM OpenMP, all 14 x64 CPU variants).
+# Upstream's prebuilt Windows CPU build (kept for llama-cpu benchmarks) and Vulkan build
+# (clang, /MD, LLVM OpenMP, all 14 x64 CPU variants + ggml-vulkan.dll; what Iris ships).
 WIN_CPU_X64_ZIP=llama-b12110-bin-win-cpu-x64.zip
 WIN_CPU_X64_SHA256=98901e327c252875accaf2d1bf364e10e868843b0b63468baad1aa945cdc5da2
+WIN_VULKAN_X64_ZIP=llama-b12110-bin-win-vulkan-x64.zip
+WIN_VULKAN_X64_SHA256=9732a5e48887ca54d0bfe4af4324dc85fd56cd8cda19b52df3542fa6ebe6874f
 
-# The only DLLs Iris ships from it (18), space-separated.
-WIN_RUNTIME_ALLOWLIST=llama.dll ggml.dll ggml-base.dll libomp.dll ggml-cpu-x64.dll ggml-cpu-sse42.dll ggml-cpu-sandybridge.dll ggml-cpu-ivybridge.dll ggml-cpu-piledriver.dll ggml-cpu-haswell.dll ggml-cpu-skylakex.dll ggml-cpu-cannonlake.dll ggml-cpu-cascadelake.dll ggml-cpu-icelake.dll ggml-cpu-cooperlake.dll ggml-cpu-zen4.dll ggml-cpu-alderlake.dll ggml-cpu-sapphirerapids.dll
+# The only DLLs Iris ships from it (19: 4 core + 14 CPU variants + Vulkan GPU), space-separated.
+WIN_RUNTIME_ALLOWLIST=llama.dll ggml.dll ggml-base.dll libomp.dll ggml-vulkan.dll ggml-cpu-x64.dll ggml-cpu-sse42.dll ggml-cpu-sandybridge.dll ggml-cpu-ivybridge.dll ggml-cpu-piledriver.dll ggml-cpu-haswell.dll ggml-cpu-skylakex.dll ggml-cpu-cannonlake.dll ggml-cpu-cascadelake.dll ggml-cpu-icelake.dll ggml-cpu-cooperlake.dll ggml-cpu-zen4.dll ggml-cpu-alderlake.dll ggml-cpu-sapphirerapids.dll
 
 # SHA-256 of every file in Sources/CIrisLlama/llama-include, exactly as in LLAMA_COMMIT
 # (include/llama.h, ggml/include/*.h, LICENSE). Key: HEADER_SHA256_ + the file name with every

@@ -1,16 +1,18 @@
 #Requires -Version 7.0
-# Fetches upstream's prebuilt llama.cpp for Windows x64 (CPU, all 14 ISA variants; clang, /MD,
-# LLVM OpenMP) at the pin in scripts/llama/PIN, checks it, and lays out only what the brain loads:
-#   <Out>\bin  the 18 DLLs of WIN_RUNTIME_ALLOWLIST, LICENSE (llama.cpp's MIT licence: the zip has
-#              none, so it comes from Sources/CIrisLlama/llama-include, hash-checked against PIN)
-#              and LICENSE-LLVM-OpenMP (from the zip)
+# Fetches upstream's prebuilt llama.cpp for Windows x64 (Vulkan GPU + all 14 CPU ISA variants;
+# clang, /MD, LLVM OpenMP) at the pin in scripts/llama/PIN, checks it, and lays out only what
+# the brain loads:
+#   <Out>\bin  the 19 DLLs of WIN_RUNTIME_ALLOWLIST (4 core + 14 CPU variants + ggml-vulkan.dll),
+#              LICENSE (llama.cpp's MIT licence: the zip has none, so it comes from
+#              Sources/CIrisLlama/llama-include, hash-checked against PIN) and
+#              LICENSE-LLVM-OpenMP (from the zip)
 #   <Out>\lib  llama.lib ggml.lib ggml-base.lib: import libraries generated from the DLLs' exports
 #              (dumpbin /exports + lib /def; or llvm-readobj + llvm-lib / llvm-dlltool)
 #   <Out>\FETCH-INFO  tag, commit, zip and file hashes
 # gpui/windows/build-llama.ps1 builds the same layout from source.
 #
 #   pwsh gpui/windows/fetch-llama.ps1 [-Out <dir>] [-Zip <a local copy of the zip>] [-Cache <dir>] [-LlvmBin <dir>]
-#     -Out    default $env:RUNNER_TEMP\llama on CI, else Vendor/llama.cpp/<tag>-win-cpu-x64
+#     -Out    default $env:RUNNER_TEMP\llama on CI, else Vendor/llama.cpp/<tag>-win-vulkan-x64
 #     -Zip    use this file instead of downloading (still hash-checked)
 #     -Cache  where a downloaded zip is kept and reused (default $env:RUNNER_TEMP, else Vendor/llama.cpp)
 #     -LlvmBin  folder with llvm-readobj / llvm-lib / llvm-dlltool, when not on PATH
@@ -32,7 +34,7 @@ function Read-Pin([string]$path) {
     if ($line -notmatch '^([A-Za-z0-9_]+)=(.*)$') { throw "PIN: unreadable line: $line" }
     $pin[$Matches[1]] = $Matches[2].Trim()
   }
-  foreach ($k in 'LLAMA_TAG', 'LLAMA_COMMIT', 'WIN_CPU_X64_ZIP', 'WIN_CPU_X64_SHA256', 'WIN_RUNTIME_ALLOWLIST') {
+  foreach ($k in 'LLAMA_TAG', 'LLAMA_COMMIT', 'WIN_VULKAN_X64_ZIP', 'WIN_VULKAN_X64_SHA256', 'WIN_RUNTIME_ALLOWLIST') {
     if (-not $pin.ContainsKey($k) -or -not $pin[$k]) { throw "PIN has no $k" }
   }
   $pin
@@ -42,14 +44,15 @@ function Get-HeaderKey([string]$name) { 'HEADER_SHA256_' + ($name -replace '[^A-
 
 $pin = Read-Pin (Join-Path $root "scripts/llama/PIN")
 $tag = $pin.LLAMA_TAG
-$zipName = $pin.WIN_CPU_X64_ZIP
-$zipSha = $pin.WIN_CPU_X64_SHA256.ToLowerInvariant()
+$zipName = $pin.WIN_VULKAN_X64_ZIP
+$zipSha = $pin.WIN_VULKAN_X64_SHA256.ToLowerInvariant()
 $allow = @($pin.WIN_RUNTIME_ALLOWLIST -split '\s+' | Where-Object { $_ })
-if ($allow.Count -ne 18) { throw "PIN: WIN_RUNTIME_ALLOWLIST has $($allow.Count) DLLs, expected 18" }
+if ($allow.Count -ne 19) { throw "PIN: WIN_RUNTIME_ALLOWLIST has $($allow.Count) DLLs, expected 19" }
 if (@($allow | Where-Object { $_ -like 'ggml-cpu-*.dll' }).Count -ne 14) { throw "PIN: WIN_RUNTIME_ALLOWLIST must name 14 ggml-cpu-*.dll variants" }
+if ($allow -notcontains 'ggml-vulkan.dll') { throw "PIN: WIN_RUNTIME_ALLOWLIST must include ggml-vulkan.dll" }
 
 if (-not $Out) {
-  $Out = if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP "llama" } else { Join-Path $root "Vendor/llama.cpp/$tag-win-cpu-x64" }
+  $Out = if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP "llama" } else { Join-Path $root "Vendor/llama.cpp/$tag-win-vulkan-x64" }
 }
 if (-not $Cache) {
   $Cache = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { Join-Path $root "Vendor/llama.cpp" }

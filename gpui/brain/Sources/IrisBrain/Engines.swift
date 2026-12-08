@@ -82,6 +82,7 @@ func engineSelftest(forceVariant: String?, modelPath: String?) async -> [String:
     let result = await LlamaEngine.selftest(forceVariant: forceVariant, modelPath: modelPath)
     var out: [String: Any] = ["event": "selftest", "ok": result.ok, "abi": result.abi,
                               "hasLlama": result.hasLlama, "backend": result.backend]
+    if let gpu = result.gpu { out["gpu"] = gpu }
     if let error = result.error { out["error"] = error }
     return out
     #else

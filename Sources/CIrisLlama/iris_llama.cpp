@@ -260,10 +260,11 @@ void iris_cancel_free(iris_cancel * c) { delete c; }
 static_assert(sizeof(iris_token) == sizeof(llama_token), "iris_token must match llama_token");
 
 struct iris_model {
-    llama_model *       model   = nullptr;
-    const llama_vocab * vocab   = nullptr;
-    int32_t             n_vocab = 0;
+    llama_model *       model      = nullptr;
+    const llama_vocab * vocab      = nullptr;
+    int32_t             n_vocab    = 0;
     bool                vocab_only = false;
+    bool                using_gpu  = false;
     iris_model_info     info{};
 };
 
@@ -312,6 +313,8 @@ namespace {
 std::mutex          g_backend_mu;
 std::atomic<bool>   g_backend_ready{false};
 std::string         g_backend_desc;
+ggml_backend_dev_t  g_gpu_dev = nullptr;
+iris_gpu_info       g_gpu_info{};
 
 using threadpool_new_fn  = ggml_threadpool_t (*)(struct ggml_threadpool_params *);
 using threadpool_free_fn = void (*)(ggml_threadpool_t);
@@ -366,6 +369,31 @@ bool valid_variant_name(const char * v) {
 
 [[maybe_unused]] bool iends_with(const std::string & s, const std::string & p) {
     return s.size() >= p.size() && iequals(s.substr(s.size() - p.size()), p);
+}
+
+[[maybe_unused]] bool icontains(const std::string & hay, const char * needle) {
+    if (!needle || !*needle) { return true; }
+    const size_t nlen = std::strlen(needle);
+    if (hay.size() < nlen) { return false; }
+    for (size_t i = 0; i + nlen <= hay.size(); i++) {
+        bool match = true;
+        for (size_t j = 0; j < nlen; j++) {
+            if (std::tolower((unsigned char) hay[i + j]) != std::tolower((unsigned char) needle[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) { return true; }
+    }
+    return false;
+}
+
+[[maybe_unused]] bool is_software_gpu_desc(const char * desc) {
+    if (!desc || !*desc) { return false; }
+    const std::string s(desc);
+    return icontains(s, "llvmpipe") || icontains(s, "swiftshader") ||
+           icontains(s, "microsoft basic render") || icontains(s, "lavapipe") ||
+           icontains(s, "warp") || icontains(s, "software");
 }
 
 void copy_out(const std::string & s, char * dst, size_t cap) {
@@ -457,6 +485,30 @@ int env_threads() {
     return (int) n;
 }
 
+[[maybe_unused]] bool env_gpu_disabled() {
+    const std::string s = env_string("IRIS_LLAMA_GPU");
+    if (s.empty()) { return false; }
+    return iequals(s, "0") || iequals(s, "off") || iequals(s, "cpu") ||
+           iequals(s, "none") || iequals(s, "false");
+}
+
+// Non-negative device index when IRIS_LLAMA_GPU="vulkan:<n>" or "dev<n>" pins a specific GPU.
+// Plain "1", "on", "true", "vulkan" mean "enable best hardware GPU" (not device index 1).
+[[maybe_unused]] int env_gpu_forced_index() {
+    std::string s = env_string("IRIS_LLAMA_GPU");
+    if (s.empty()) { return -1; }
+    if (istarts_with(s, "vulkan:")) { s = s.substr(7); }
+    else if (istarts_with(s, "dev")) { s = s.substr(3); }
+    else { return -1; }
+    if (s.empty()) { return -1; }
+    const char * v = s.c_str();
+    char * end = nullptr;
+    errno = 0;
+    const long n = std::strtol(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0' || n < 0 || n > 63) { return -1; }
+    return (int) n;
+}
+
 // ---- loading the CPU variant (GGML_BACKEND_DL builds) ----
 
 #if defined(IRIS_GGML_DL)
@@ -464,6 +516,7 @@ int env_threads() {
 #if defined(_WIN32)
 const char * const kVariantPrefix = "ggml-cpu";
 const char * const kVariantSuffix = ".dll";
+const char * const kVulkanLib     = "ggml-vulkan.dll";
 
 std::wstring widen(const std::string & s, bool * ok) {
     *ok = true;
@@ -553,6 +606,19 @@ HRESULT preflight_imports(const char * dll) {
 }
 #endif
 
+// Calls a backend library's ggml_backend_init() under Windows SEH so a broken third-party GPU
+// driver ICD (access violation inside vkCreateInstance / vkEnumeratePhysicalDevices) falls back
+// to CPU instead of crashing the brain process. No C++ objects: SEH only.
+ggml_backend_reg_t safe_backend_init(ggml_backend_reg_t (*init_fn)(void)) {
+    ggml_backend_reg_t reg = nullptr;
+    __try {
+        reg = init_fn();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        reg = nullptr;
+    }
+    return reg;
+}
+
 // The core libraries in dependency order (import tables of upstream's zip): libomp is imported by
 // ggml-base and every variant; llama imports ggml and ggml-base. Loaded by absolute path so every
 // later by-name request (the delay-load helper, the variants' own imports) finds them loaded.
@@ -589,6 +655,7 @@ bool preload_core(const LibDir & dir) {
 
 const char * const kVariantPrefix = "libggml-cpu";
 const char * const kVariantSuffix = ".so";   // ggml names its backends .so on macOS too
+const char * const kVulkanLib     = "libggml-vulkan.so";
 
 struct LibDir {
     std::string dir;
@@ -607,6 +674,15 @@ void * lib_open(const LibDir & dir, const std::string & file, unsigned long * er
     void * h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (err) { *err = h ? 0 : 1; }
     return h;
+}
+
+bool lib_exists(const LibDir & dir, const std::string & file) {
+    const std::string path = dir.dir + "/" + file;
+    return access(path.c_str(), R_OK) == 0;
+}
+
+ggml_backend_reg_t safe_backend_init(ggml_backend_reg_t (*init_fn)(void)) {
+    try { return init_fn(); } catch (...) { return nullptr; }
 }
 
 void * lib_sym(void * h, const char * name) { return dlsym(h, name); }
@@ -699,6 +775,96 @@ bool register_cpu_variant(const LibDir & dir, const char * force, std::string * 
     ggml_backend_register(reg);   // the library stays loaded for the life of the process
     *chosen = best_variant.empty() ? "cpu" : best_variant;
     return true;
+}
+
+// Best-effort Vulkan probe: loads `ggml-vulkan.dll` from `dir` by absolute path (system32 only
+// for `vulkan-1.dll`), selects the best hardware GPU (discrete > integrated, rejecting software
+// rasterizers), and registers the backend. Any failure (missing driver, broken ICD, no hardware
+// GPU, or IRIS_LLAMA_GPU=off) is non-fatal and leaves Iris cleanly on CPU.
+void try_register_vulkan(const LibDir & dir) {
+    using init_fn = ggml_backend_reg_t (*)(void);
+    if (env_gpu_disabled()) {
+        emit_log(IRIS_LOG_INFO, "iris_llama: Vulkan disabled by IRIS_LLAMA_GPU; using CPU\n");
+        return;
+    }
+    if (!lib_exists(dir, kVulkanLib)) { return; }
+
+    unsigned long err = 0;
+    void * h = lib_open(dir, kVulkanLib, &err);
+    if (!h) {
+        emit_logf(IRIS_LOG_INFO, "iris_llama: %s not loaded (error %lu; no Vulkan driver?); using CPU\n",
+                  kVulkanLib, err);
+        return;
+    }
+    auto init = (init_fn) lib_sym(h, "ggml_backend_init");
+    if (!init) {
+        lib_close(h);
+        emit_logf(IRIS_LOG_WARN, "iris_llama: %s has no ggml_backend_init; using CPU\n", kVulkanLib);
+        return;
+    }
+    ggml_backend_reg_t reg = safe_backend_init(init);
+    if (!reg) {
+        emit_logf(IRIS_LOG_WARN, "iris_llama: %s failed to initialise (driver error?); using CPU\n", kVulkanLib);
+        return;
+    }
+    if (*(const int *) reg != kGgmlBackendApiVersion) {
+        emit_logf(IRIS_LOG_WARN, "iris_llama: %s ABI mismatch; using CPU\n", kVulkanLib);
+        return;
+    }
+
+    const size_t count = ggml_backend_reg_dev_count(reg);
+    const int forced_idx = env_gpu_forced_index();
+    ggml_backend_dev_t best_dev = nullptr;
+    iris_gpu_info      best_info{};
+    int                best_rank = 0;
+    uint64_t           best_mem  = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, i);
+        if (!dev) { continue; }
+        struct ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(dev, &props);
+        if (props.type != GGML_BACKEND_DEVICE_TYPE_GPU && props.type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        if (is_software_gpu_desc(props.description)) {
+            emit_logf(IRIS_LOG_INFO, "iris_llama: skipping software Vulkan adapter \"%s\"\n",
+                      props.description ? props.description : "");
+            continue;
+        }
+        if (forced_idx >= 0 && (int) i != forced_idx) { continue; }
+
+        const int rank = (props.type == GGML_BACKEND_DEVICE_TYPE_GPU) ? 2 : 1;
+        const uint64_t mem = props.memory_free > 0 ? (uint64_t) props.memory_free : (uint64_t) props.memory_total;
+        if (!best_dev || rank > best_rank || (rank == best_rank && mem > best_mem)) {
+            best_dev  = dev;
+            best_rank = rank;
+            best_mem  = mem;
+            std::memset(&best_info, 0, sizeof(best_info));
+            best_info.available  = true;
+            best_info.kind       = (props.type == GGML_BACKEND_DEVICE_TYPE_GPU) ? IRIS_GPU_DISCRETE : IRIS_GPU_INTEGRATED;
+            best_info.vram_free  = (uint64_t) props.memory_free;
+            best_info.vram_total = (uint64_t) props.memory_total;
+            copy_out(props.name ? props.name : "", best_info.name, sizeof(best_info.name));
+            copy_out(props.description ? props.description : "", best_info.desc, sizeof(best_info.desc));
+        }
+    }
+
+    if (!best_dev) {
+        // Leave the library loaded without registering `reg`: FreeLibrary after vkCreateInstance
+        // can deadlock inside buggy Vulkan ICD DllMain teardown.
+        emit_log(IRIS_LOG_INFO, "iris_llama: no usable hardware Vulkan GPU found; using CPU\n");
+        return;
+    }
+
+    ggml_backend_register(reg);
+    g_gpu_dev  = best_dev;
+    g_gpu_info = best_info;
+    emit_logf(IRIS_LOG_INFO, "iris_llama: Vulkan GPU %s (%s, %.1f/%.1f GB free, %s)\n",
+              g_gpu_info.name, g_gpu_info.desc,
+              (double) g_gpu_info.vram_free / (1024.0 * 1024.0 * 1024.0),
+              (double) g_gpu_info.vram_total / (1024.0 * 1024.0 * 1024.0),
+              g_gpu_info.kind == IRIS_GPU_DISCRETE ? "discrete" : "integrated");
 }
 
 #endif  // IRIS_GGML_DL
@@ -920,6 +1086,7 @@ iris_status iris_backend_init(const char * dir, const char * force_variant, char
             !register_cpu_variant(libdir, force, &variant)) {
             return IRIS_E_UNAVAILABLE;
         }
+        try_register_vulkan(libdir);
 #else
         (void) dir;
         if (force) {
@@ -948,7 +1115,16 @@ iris_status iris_backend_init(const char * dir, const char * force_variant, char
 
         const std::string features = features_of(reg);
         g_backend_desc = variant + ": " + features;
-        emit_logf(IRIS_LOG_INFO, "iris_llama: CPU backend %s\n", g_backend_desc.c_str());
+        if (g_gpu_info.available) {
+            g_backend_desc += " | ";
+            g_backend_desc += g_gpu_info.name;
+            if (g_gpu_info.desc[0] != '\0') {
+                g_backend_desc += " (";
+                g_backend_desc += g_gpu_info.desc;
+                g_backend_desc += ")";
+            }
+        }
+        emit_logf(IRIS_LOG_INFO, "iris_llama: backend %s\n", g_backend_desc.c_str());
         copy_out(g_backend_desc, desc, cap);
         g_backend_ready.store(true, std::memory_order_release);
         return IRIS_OK;
@@ -956,6 +1132,26 @@ iris_status iris_backend_init(const char * dir, const char * force_variant, char
         return nomem("iris_backend_init");
     } catch (...) {
         return internal("iris_backend_init");
+    }
+}
+
+void iris_backend_gpu_info(iris_gpu_info * out) {
+    if (!out) { return; }
+    std::memset(out, 0, sizeof(*out));
+    if (!g_backend_ready.load(std::memory_order_acquire)) { return; }
+    std::lock_guard<std::mutex> lock(g_backend_mu);
+    *out = g_gpu_info;
+    if (g_gpu_dev) {
+        try {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(g_gpu_dev, &free_b, &total_b);
+            if (total_b > 0) {
+                out->vram_free  = (uint64_t) free_b;
+                out->vram_total = (uint64_t) total_b;
+            }
+        } catch (...) {
+            // Keep cached values from iris_backend_init if a driver query throws.
+        }
     }
 }
 
@@ -977,12 +1173,24 @@ iris_status iris_model_load(const iris_model_params * params, iris_model ** out)
             return IRIS_CANCELLED;
         }
         llama_model_params mp = llama_model_default_params();
+        const bool use_gpu = !params->vocab_only && params->n_gpu_layers != 0 && g_gpu_dev != nullptr;
         // CPU only: an empty device list (what `-dev none` does). Listing the CPU device here
         // would make the context create a second CPU backend beside its own.
-        ggml_backend_dev_t devices[1] = {nullptr};
+        // GPU offload: pass only the selected hardware Vulkan device with SPLIT_MODE_NONE.
+        ggml_backend_dev_t devices[2] = {use_gpu ? g_gpu_dev : nullptr, nullptr};
+        llama_model_tensor_buft_override buft_overrides[2] = {{nullptr, nullptr}, {nullptr, nullptr}};
         mp.devices         = devices;
-        mp.n_gpu_layers    = 0;
+        mp.n_gpu_layers    = use_gpu ? params->n_gpu_layers : 0;
+        if (use_gpu && params->host_per_layer_embd) {
+            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            ggml_backend_buffer_type_t cpu_buft = cpu_dev ? ggml_backend_dev_buffer_type(cpu_dev) : nullptr;
+            if (cpu_buft) {
+                buft_overrides[0] = {"per_layer_token_embd\\.weight", cpu_buft};
+                mp.tensor_buft_overrides = buft_overrides;
+            }
+        }
         mp.split_mode      = LLAMA_SPLIT_MODE_NONE;
+        mp.main_gpu        = 0;
         mp.load_mode       = LLAMA_LOAD_MODE_MMAP;
         mp.lazy_mode       = LLAMA_LAZY_MODE_AUTO;
         mp.use_extra_bufts = params->repack;
@@ -1012,6 +1220,7 @@ iris_status iris_model_load(const iris_model_params * params, iris_model ** out)
         m->vocab      = llama_model_get_vocab(model);
         m->n_vocab    = llama_vocab_n_tokens(m->vocab);
         m->vocab_only = params->vocab_only;
+        m->using_gpu  = use_gpu;
 
         iris_model_info & info = m->info;
         info.n_vocab     = m->n_vocab;
@@ -1021,6 +1230,15 @@ iris_status iris_model_load(const iris_model_params * params, iris_model ** out)
         info.recurrent   = llama_model_is_recurrent(model);
         info.hybrid      = llama_model_is_hybrid(model);
         info.add_bos     = llama_vocab_get_add_bos(m->vocab);
+        info.using_gpu   = use_gpu;
+        if (use_gpu) {
+            const int32_t max_layers = info.n_layer + 1;
+            info.n_gpu_layers = params->n_gpu_layers < 0
+                ? max_layers
+                : std::min(params->n_gpu_layers, max_layers);
+        } else {
+            info.n_gpu_layers = 0;
+        }
         if (llama_model_meta_val_str(model, "general.architecture", info.arch, sizeof(info.arch)) < 0) {
             info.arch[0] = '\0';
         }
@@ -1140,7 +1358,14 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
 
         int n_threads       = p->n_threads > 0 ? p->n_threads : physical_cores();
         int n_threads_batch = p->n_threads_batch > 0 ? p->n_threads_batch : n_threads;
-        if (const int forced = env_threads()) { n_threads = n_threads_batch = forced; }
+        const int forced_threads = env_threads();
+        if (forced_threads) {
+            n_threads = n_threads_batch = forced_threads;
+        } else if (m->using_gpu && m->info.n_gpu_layers >= m->info.n_layer && p->n_threads <= 0) {
+            // Full GPU offload: avoid waking 8-16 OpenMP threads for tiny host-side ops.
+            n_threads = std::min(n_threads, 4);
+            if (p->n_threads_batch <= 0) { n_threads_batch = std::min(n_threads_batch, 4); }
+        }
 
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx                 = p->n_ctx;
@@ -1158,6 +1383,8 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         cp.abort_callback        = abort_callback;
         cp.abort_callback_data   = s;
         cp.embeddings            = false;
+        cp.offload_kqv           = m->using_gpu && p->offload_kqv;
+        cp.op_offload            = m->using_gpu;
         cp.no_perf               = true;
         cp.swa_full              = false;   // the C default is true; llama-server sets false
         cp.kv_unified            = false;
@@ -1241,6 +1468,32 @@ iris_status iris_session_clear(iris_session * s) {
         s->n_past = 0;
         s->dirty = false;
         s->kept_rows = 0;
+        return IRIS_OK;
+    });
+}
+
+iris_status iris_session_trim(iris_session * s, int32_t n_keep) {
+    static const char * fn = "iris_session_trim";
+    if (!s || n_keep < 0) { set_error("%s: invalid arguments", fn); return IRIS_E_INVALID; }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        if (s->dirty || s->rollback != IRIS_ROLLBACK_ATTN || n_keep > s->n_past) {
+            set_error("%s: session cannot be trimmed in place", fn);
+            return IRIS_E_STATE;
+        }
+        s->kept_rows = 0;
+        if (n_keep == s->n_past) { return IRIS_OK; }
+        if (n_keep == 0) {
+            llama_memory_clear(s->mem, false);
+            s->n_past = 0;
+            return IRIS_OK;
+        }
+        if (!llama_memory_seq_rm(s->mem, 0, n_keep, -1) || llama_memory_seq_pos_max(s->mem, 0) != n_keep - 1) {
+            s->dirty = true;
+            set_error("%s: llama.cpp refused to trim the sequence", fn);
+            return IRIS_E_STATE;
+        }
+        s->n_past = n_keep;
         return IRIS_OK;
     });
 }
@@ -1626,6 +1879,10 @@ iris_status iris_backend_init(const char *, const char *, char * desc, size_t ca
     return unavailable("iris_backend_init");
 }
 
+void iris_backend_gpu_info(iris_gpu_info * out) {
+    if (out) { std::memset(out, 0, sizeof(*out)); }
+}
+
 iris_status iris_model_load(const iris_model_params *, iris_model ** out) {
     if (out) { *out = nullptr; }
     return unavailable("iris_model_load");
@@ -1659,6 +1916,7 @@ void        iris_session_free(iris_session *) {}
 int32_t     iris_session_n_past(const iris_session *) { return -1; }
 bool        iris_session_is_dirty(const iris_session *) { return true; }
 iris_status iris_session_clear(iris_session *) { return unavailable("iris_session_clear"); }
+iris_status iris_session_trim(iris_session *, int32_t) { return unavailable("iris_session_trim"); }
 void        iris_session_request_shutdown(iris_session *) {}
 int32_t     iris_session_rollback_kind(const iris_session *) { return IRIS_ROLLBACK_UNSUPPORTED; }
 

@@ -1,9 +1,10 @@
 #Requires -Version 7.0
-# Builds llama.cpp for Windows x64 from source at the pin in scripts/llama/PIN (CPU only, all 14 ISA
-# variants as loadable ggml-cpu-*.dll, clang, /MD, LLVM OpenMP) and lays out exactly what
+# Builds llama.cpp for Windows x64 from source at the pin in scripts/llama/PIN (Vulkan GPU +
+# all 14 CPU ISA variants as loadable DLLs, clang, /MD, LLVM OpenMP) and lays out exactly what
 # gpui/windows/fetch-llama.ps1 lays out from upstream's prebuilt zip:
-#   <Out>\bin  the 18 DLLs of WIN_RUNTIME_ALLOWLIST, LICENSE (llama.cpp's MIT licence, the pinned copy
-#              in Sources/CIrisLlama/llama-include, hash-checked against PIN) and LICENSE-LLVM-OpenMP
+#   <Out>\bin  the 19 DLLs of WIN_RUNTIME_ALLOWLIST (or 18 CPU-only with -CpuOnly), LICENSE
+#              (llama.cpp's MIT licence, the pinned copy in Sources/CIrisLlama/llama-include,
+#              hash-checked against PIN) and LICENSE-LLVM-OpenMP
 #   <Out>\lib  llama.lib ggml.lib ggml-base.lib: the import libraries the build itself made
 #   <Out>\pdb  with -Pdb: the DLLs' PDBs (-Config RelWithDebInfo makes them)
 #   <Out>\BUILD-INFO  tag, commit, toolchain, cmake flags, file hashes
@@ -28,6 +29,7 @@ param(
   [switch]$Pdb,
   [int]$Jobs = 0,
   [string]$LlvmBin = "",
+  [switch]$CpuOnly,
   [switch]$KeepWork
 )
 $ErrorActionPreference = "Stop"
@@ -64,11 +66,14 @@ $tag = $pin.LLAMA_TAG
 $commit = $pin.LLAMA_COMMIT.ToLowerInvariant()
 if ($commit -notmatch '^[0-9a-f]{40}$') { throw "PIN: LLAMA_COMMIT isn't a full commit hash" }
 $allow = @($pin.WIN_RUNTIME_ALLOWLIST -split '\s+' | Where-Object { $_ })
-if ($allow.Count -ne 18) { throw "PIN: WIN_RUNTIME_ALLOWLIST has $($allow.Count) DLLs, expected 18" }
+if ($allow.Count -ne 19) { throw "PIN: WIN_RUNTIME_ALLOWLIST has $($allow.Count) DLLs, expected 19" }
 if (@($allow | Where-Object { $_ -like 'ggml-cpu-*.dll' }).Count -ne 14) { throw "PIN: WIN_RUNTIME_ALLOWLIST must name 14 ggml-cpu-*.dll variants" }
+if ($allow -notcontains 'ggml-vulkan.dll') { throw "PIN: WIN_RUNTIME_ALLOWLIST must include ggml-vulkan.dll" }
+if ($CpuOnly) { $allow = @($allow | Where-Object { $_ -ne 'ggml-vulkan.dll' }) }
 
 if (-not $Out) {
-  $Out = if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP "llama" } else { Join-Path $root "Vendor/llama.cpp/$tag-win-cpu-x64" }
+  $suffix = if ($CpuOnly) { "win-cpu-x64" } else { "win-vulkan-x64" }
+  $Out = if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP "llama" } else { Join-Path $root "Vendor/llama.cpp/$tag-$suffix" }
 }
 $Out = [System.IO.Path]::GetFullPath($Out)
 if ($Jobs -le 0) { $Jobs = [Environment]::ProcessorCount }
@@ -249,6 +254,7 @@ try {
     '-DGGML_NATIVE=OFF',
     '-DGGML_OPENMP=ON',
     '-DGGML_OPENMP_FETCH=ON',
+    ("-DGGML_VULKAN=" + $(if ($CpuOnly) { "OFF" } else { "ON" })),
     '-DGGML_RPC=OFF',
     '-DGGML_BLAS=OFF',
     '-DLLAMA_BUILD_COMMON=OFF',
