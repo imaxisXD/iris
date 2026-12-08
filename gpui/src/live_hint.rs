@@ -54,18 +54,20 @@ pub fn find_me(cx: &mut App) {
     let t = crate::app::with_settings(|s| s.open_shortcut);
     match t {
         crate::store::Trigger::Keys(_) => show(crate::keys::trigger_caps(t), None, None, cx),
-        crate::store::Trigger::TapTwice(k) => show(
-            vec![crate::keys::single_key_cap(k).to_string()],
-            None,
-            Some(format!("In any text box, tap {} twice", crate::keys::single_key_side(k))),
-            cx,
-        ),
-        crate::store::Trigger::Hold(k) => show(
-            vec![crate::keys::single_key_cap(k).to_string()],
-            None,
-            Some(format!("In any text box, hold {}", crate::keys::single_key_side(k))),
-            cx,
-        ),
+        crate::store::Trigger::TapTwice(k) => {
+            let detail = match k.side() {
+                Some(side) => format!("In any text box, double-tap {side}"),
+                None => "In any text box, double-tap".into(),
+            };
+            show(vec![crate::keys::single_key_cap(k).to_string()], None, Some(detail), cx)
+        }
+        crate::store::Trigger::Hold(k) => {
+            let detail = match k.side() {
+                Some(side) => format!("In any text box, hold {side}"),
+                None => "In any text box, hold".into(),
+            };
+            show(vec![crate::keys::single_key_cap(k).to_string()], None, Some(detail), cx)
+        }
     }
 }
 

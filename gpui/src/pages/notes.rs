@@ -34,10 +34,9 @@ pub const NOTES: [Note; 5] = [Note::Replaced, Note::UndoKeys, Note::Checking, No
 /// One key as the keyboard prints it (`KeyCombo.Cap`): its symbol, if it has one, and its word.
 pub type Cap = (Option<&'static str>, &'static str);
 
-/// Quick Fix's keys out of the box (`KeyCombo.quickFixDefault.keycaps`).
-/// Quick Fix's default keys, as the demo shows them (⌃⌥⇧G on the Mac, Ctrl+Alt+Shift+G on Windows).
+/// Quick Fix's current default keys (`left control ×2` on Mac, `left Ctrl ×2` on Windows).
 pub fn quick_fix_caps() -> Vec<Cap> {
-    crate::keys::labelled_caps(crate::keys::quick_fix_default())
+    crate::keys::labelled_trigger_caps(crate::keys::quick_fix_default_trigger())
 }
 
 /// Shortcuts to check the keys with: the default, someone's own, a wide key, the longest.
@@ -184,15 +183,16 @@ fn generic_app_icon() -> Option<Img> {
     toast::app_icon("/System/Library/CoreServices/Iris Demo.app")
 }
 
-/// Every clip with its message landed, and the replace clip without the undo keys, as the
-/// Swift snapshot `after-note-demos` lays them out (660 wide on paper).
+/// Every clip with its message landed, and the replace clip without the undo keys, using Quick
+/// Fix's real default trigger (`left control ×2`).
 #[allow(dead_code)]
 pub fn demos_sheet(scale: f32) -> El {
+    let keys = quick_fix_caps();
     let mut c = div().flex().flex_col().gap(z(18.0));
     for note in NOTES {
-        c = c.child(demo(&Demo { note, t: landed(note), keys: &quick_fix_caps(), gesture: DemoGesture::Keys, shows_note: true, shows_undo_keys: true }, SHEET_W, scale));
+        c = c.child(demo(&Demo { note, t: landed(note), keys: &keys, gesture: DemoGesture::TapTwice, shows_note: true, shows_undo_keys: true }, SHEET_W, scale));
     }
-    let d = Demo { note: Note::Replaced, t: landed(Note::Replaced), keys: &quick_fix_caps(), gesture: DemoGesture::Keys, shows_note: true, shows_undo_keys: false };
+    let d = Demo { note: Note::Replaced, t: landed(Note::Replaced), keys: &keys, gesture: DemoGesture::TapTwice, shows_note: true, shows_undo_keys: false };
     sheet(c.child(demo(&d, SHEET_W, scale)))
 }
 
@@ -236,7 +236,7 @@ fn card_size_for(keys: &[Cap], gesture: DemoGesture) -> (f32, f32) {
         DemoGesture::Hold => {
             let kw = keys.first().map_or(46.0, |k| crate::keycap::demo_size(*k).0);
             let hw = brush_w("hold", 16.0);
-            (2.0 * CARD_PAD.0 + kw + 14.0 + hw, CARD_PAD.1 + KEY_H + CARD_PAD.2)
+            (2.0 * CARD_PAD.0 + kw + 8.0 + 18.0 + 5.0 + hw, CARD_PAD.1 + KEY_H + CARD_PAD.2)
         }
     }
 }
@@ -648,16 +648,14 @@ fn key_card(d: &Demo, desk: (f32, f32), card_at: (f32, f32), scale: f32) -> El {
             if let Some(&key) = d.keys.first() {
                 let down = (((d.t - 0.76) / 0.07).clamp(0.0, 1.0) * (1.0 - ((d.t - 1.30) / 0.10).clamp(0.0, 1.0))) as f32;
                 let ring_p = ((d.t - 0.78) / 0.45).clamp(0.0, 1.0) as f32;
-                let (kw, kh) = crate::keycap::demo_size(key);
-                let mut cap = sized(kw + 8.0, kh + 6.0).child(at(crate::keycap::demo(key, down, 70, scale), 4.0, 3.0));
-                if ring_p > 0.05 {
-                    cap = cap.child(at(toast::brush_ring(ink::PINK_TEXT, 31, kw + 8.0, kh + 6.0, ring_p, scale), 0.0, 0.0));
-                }
+                let mark_col = if ring_p > 0.9 { ink::PINK_TEXT } else { TAN };
                 let hw = brush_w("hold", 16.0);
                 let hh = line_box(16.0, BRUSH_LINE);
-                keys = keys.gap(z(6.0))
-                    .child(cap)
-                    .child(sized(hw, hh).child(at(t("hold", toast::brush_line(16.0, hh), if ring_p > 0.9 { ink::PINK_TEXT } else { TAN }), 0.0, 0.0)));
+                keys = keys.gap(z(8.0))
+                    .child(crate::keycap::demo(key, down, 70, scale))
+                    .child(row().gap(z(5.0)).items_center()
+                        .child(crate::keycap::hold_arc_progress(18.0, ring_p.max(0.25), mark_col))
+                        .child(sized(hw, hh).child(at(t("hold", toast::brush_line(16.0, hh), mark_col), 0.0, 0.0))));
             }
         }
     }

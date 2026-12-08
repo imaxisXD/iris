@@ -23,24 +23,31 @@ pub fn toggle(on: bool, title: &str, scale: f32, act: Act) -> AnyElement {
     toggle_if(on, title, scale, true, act)
 }
 
+/// Single canonical visual for Iris's `TactileSwitch` (`50 × 26` pt) at any knob position `k`
+/// (`0.0` off … `1.0` on, may slightly overshoot on springs). Reused by both live `toggle_if`
+/// switches and Setup's Accessibility spotlight so every switch across Iris prints identically.
+pub fn toggle_visual(k: f32, scale: f32) -> Div {
+    let (w, h) = (50.0, 26.0);
+    let fade = k.clamp(0.0, 1.0);
+    let knob = sized(20.0, 16.0)
+        .child(at(hand_fill(65, 0.3, 20.0, 16.0, drop(0.22)), 0.0, 1.0))
+        .child(at(faded(hand_printed(66, 0.35, 20.0, 16.0, ink::CREMA, 66, scale), 1.0 - fade), 0.0, 0.0))
+        .child(at(faded(hand_printed(66, 0.35, 20.0, 16.0, ink::INK, 66, scale), fade), 0.0, 0.0))
+        .child(at(hand_outline(67, 0.35, 1.5, 20.0, 16.0, col(hue::I12), 1.2), 0.0, 0.0));
+    sized(w, h)
+        .child(at(faded(hand_fill(61, 0.4, w, h, col(hue::I3)), 1.0 - fade), -0.8, -0.5))
+        .child(at(faded(hand_printed(61, 0.4, w, h, ink::PINK, 61, scale), fade), -0.8, -0.5))
+        .child(at(hand_outline(63, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0))
+        .child(at(knob, 4.0 + (w - 28.0) * k, 5.0))
+}
+
 pub fn toggle_if(on: bool, title: &str, scale: f32, enabled: bool, act: Act) -> AnyElement {
     let l = live::get().unwrap_or_else(Live::still);
     let id = format!("switch-{title}");
     let k = l.track(&format!("{id}-knob"), on as u8 as f32, Curve::KNOB);
     let (w, h) = (50.0, 26.0);
     let el = pressable(&l, &id, w, h, 0.96, enabled.then_some(act), move |_| {
-        let fade = k.clamp(0.0, 1.0);
-        let knob = sized(20.0, 16.0)
-            .child(at(hand_fill(65, 0.3, 20.0, 16.0, drop(0.22)), 0.0, 1.0))
-            .child(at(faded(hand_printed(66, 0.35, 20.0, 16.0, ink::CREMA, 66, scale), 1.0 - fade), 0.0, 0.0))
-            .child(at(faded(hand_printed(66, 0.35, 20.0, 16.0, ink::INK, 66, scale), fade), 0.0, 0.0))
-            .child(at(hand_outline(67, 0.35, 1.5, 20.0, 16.0, col(hue::I12), 1.2), 0.0, 0.0));
-        sized(w, h)
-            .child(at(faded(hand_fill(61, 0.4, w, h, col(hue::I3)), 1.0 - fade), -0.8, -0.5))
-            .child(at(faded(hand_printed(61, 0.4, w, h, ink::PINK, 61, scale), fade), -0.8, -0.5))
-            .child(at(hand_outline(63, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0))
-            .child(at(knob, 4.0 + (w - 28.0) * k, 5.0))
-            .into_any_element()
+        toggle_visual(k, scale).into_any_element()
     });
     let el = name(el, Role::Switch, title).aria_toggled(if on { Toggled::True } else { Toggled::False });
     faded(el, if enabled { 1.0 } else { 0.6 }).into_any_element()
@@ -711,4 +718,94 @@ pub fn pen_link(title: &str, url: &'static str, s: f32) -> AnyElement {
         row().gap(z(4.0)).items_center().child(words).child(arrow).into_any_element()
     });
     name(el, Role::Link, title).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                collect(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    fn strip_comments(src: &str) -> String {
+        src.lines()
+            .map(|line| match line.find("//") {
+                Some(i) => &line[..i],
+                None => line,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Rust replacement for the retired Swift `DesignRuleTests`: locks down single-source-of-truth
+    /// controls (`controls::toggle_visual`, `appicon::iris_icon_img`, `parts::ink_scrollbar`),
+    /// real Iris tone vocabulary (no invented `"Formal"` tone), and `DESIGN.md` "No rounded cards,
+    /// no flat machine lines" across Setup and Settings pages.
+    #[test]
+    fn single_toggle_and_design_rules() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect(&src_dir, &mut files);
+        for path in &files {
+            let rel = path.strip_prefix(&src_dir).unwrap().to_string_lossy().replace('\\', "/");
+            if rel == "controls.rs" {
+                continue;
+            }
+            let raw = std::fs::read_to_string(path).unwrap();
+            let code = strip_comments(&raw);
+            for (idx, line) in code.lines().enumerate() {
+                for banned in ["spring_spotlight_toggle", "fn draw_toggle(", "fn mini_toggle(", "iris_app_tile", "fn setup_scrollbar("] {
+                    assert!(
+                        !line.contains(banned),
+                        "{rel}:{} defines or calls bespoke control `{banned}` — reuse shared controls/appicon/parts instead",
+                        idx + 1
+                    );
+                }
+                if !rel.ends_with("_tests.rs") {
+                    assert!(
+                        !line.contains("\"Formal\""),
+                        "{rel}:{} references non-existent tone \"Formal\" — Iris's built-in tone is \"Professional\"",
+                        idx + 1
+                    );
+                }
+            }
+            if rel == "setup.rs" || rel.starts_with("pages/") {
+                for (idx, line) in code.lines().enumerate() {
+                    assert!(
+                        !line.contains(".rounded("),
+                        "{rel}:{} uses `.rounded(...)` — DESIGN.md forbids rounded boxes/pills; use hand_fill/penWash",
+                        idx + 1
+                    );
+                }
+            }
+        }
+
+        // `setup.rs` must never draw flat 1px/2px `.bg(...)` dividers or progress bars (only paper
+        // surfaces, dark bar fill, and the tiny battery-terminal nub are allowed).
+        let setup_raw = std::fs::read_to_string(src_dir.join("setup.rs")).unwrap();
+        let setup_code = strip_comments(&setup_raw);
+        for (idx, line) in setup_code.lines().enumerate() {
+            if line.contains("sized(") && line.contains(".bg(") {
+                let allowed = line.contains("ink::PAPER") || line.contains("1.6, 3.5");
+                assert!(
+                    allowed,
+                    "setup.rs:{} draws a flat `sized(...).bg(...)` rect (`{}`): use pen_rule, marker_swipe, or hand_fill",
+                    idx + 1,
+                    line.trim()
+                );
+            }
+        }
+        assert!(setup_code.contains("controls::toggle_visual"), "setup.rs must use controls::toggle_visual");
+        assert!(setup_code.contains("appicon::iris_icon_img"), "setup.rs must use Iris's real white appicon::iris_icon_img");
+        assert!(setup_code.contains("panel::printed_marker"), "setup.rs must use panel::printed_marker for rewrite diffs");
+        assert!(setup_code.contains("parts::ink_scrollbar"), "setup.rs must use parts::ink_scrollbar");
+    }
 }

@@ -1153,39 +1153,19 @@ fn held_mods_row(mods: u32, max_w: f32, scale: f32) -> Div {
     })
 }
 
-/// Measures a `Trigger`'s rendered cap strip width in points (for sizing dry-brush crosses cleanly).
-fn trigger_row_width(trigger: Trigger) -> f32 {
-    match trigger {
-        Trigger::Keys(combo) => {
-            let caps = crate::keys::labelled_caps(combo);
-            caps.iter().map(|(s, w)| labeled_w(w, *s)).sum::<f32>() + 5.0 * caps.len().saturating_sub(1) as f32
-        }
-        Trigger::TapTwice(key) => {
-            let (sym, _) = crate::keys::labelled_single_key_cap(key);
-            let label = crate::keys::single_key_side_word(key);
-            labeled_w(&label, sym) + 8.0 + brush_w("×2", 19.0)
-        }
-        Trigger::Hold(key) => {
-            let (sym, _) = crate::keys::labelled_single_key_cap(key);
-            let label = crate::keys::single_key_side_word(key);
-            labeled_w(&label, sym) + 8.0 + 18.0 + 5.0 + brush_w("hold", 18.0)
-        }
-    }
-}
-
 /// Renders an attempted blocked trigger on bare paper with a crisp, steeper dry-brush cross so
 /// every key name (`command`, `Ctrl`, `C`, etc.) stays clearly readable through the mark.
 fn crossed_trigger_row(trigger: Trigger, action: i64, max_w: f32, rgb: crate::riso::Rgb8, scale: f32) -> Div {
-    let raw_w = trigger_row_width(trigger);
+    let raw_w = crate::keycap::trigger_row_width(trigger);
     let k = if raw_w > max_w - 16.0 { ((max_w - 16.0) / raw_w).clamp(0.72, 1.0) } else { 1.0 };
     let drawn_w = raw_w * k;
-    let keys_el = with_zoom(zoom() * k, || trigger_visual_raw(trigger, action, KeyFace::Bare, scale));
+    let keys_el = with_zoom(zoom() * k, || crate::keycap::trigger_row_down(trigger, action, KeyFace::Bare, &[], scale));
     let x_w = drawn_w + 14.0;
     let x_h = 44.0;
     let stroke_w = (3.3 / x_w.hypot(x_h)).clamp(0.015, 0.042);
     let cross = div().opacity(0.76).child(toast::dry_brush_x(rgb, 91 + action, stroke_w, 0.56, x_w, x_h, scale));
     sized(drawn_w + 14.0, 38.0)
-        .child(at(keys_el, 7.0, 0.0))
+        .child(at(keys_el, 7.0, 3.0))
         .child(at(cross, 0.0, -3.0))
 }
 
@@ -1196,16 +1176,16 @@ fn off_trigger_row(max_w: f32, scale: f32) -> Div {
     let off_h = line_box(20.0, BRUSH_LINE);
     let off_w = brush_w("off", 20.0);
     let avail = (max_w - off_w - 16.0).max(140.0);
-    let raw_w = trigger_row_width(trig);
+    let raw_w = crate::keycap::trigger_row_width(trig);
     let k = (avail / raw_w).min(0.86);
     let drawn_w = raw_w * k;
-    let caps_el = with_zoom(zoom() * k, || trigger_visual_raw(trig, ACTION_QUICK_FIX, KeyFace::Bare, scale));
+    let caps_el = with_zoom(zoom() * k, || crate::keycap::trigger_row_down(trig, ACTION_QUICK_FIX, KeyFace::Bare, &[], scale));
     let x_w = drawn_w + 14.0;
     let x_h = 44.0;
     let stroke_w = (2.9 / x_w.hypot(x_h)).clamp(0.012, 0.025);
     let cross = div().opacity(0.68).child(toast::dry_brush_x(ink::INK, 91, stroke_w, 0.58, x_w, x_h, scale));
     let crossed = sized(drawn_w + 14.0, 38.0)
-        .child(at(caps_el, 7.0, 0.0))
+        .child(at(caps_el, 7.0, 3.0))
         .child(at(cross, 0.0, -3.0));
     row().gap(z(8.0)).items_center().h(z(38.0))
         .child(crossed)
@@ -1214,61 +1194,8 @@ fn off_trigger_row(max_w: f32, scale: f32) -> Div {
 
 /// Renders a saved or pending `Trigger` inside a scrap, scaling cleanly so it never wraps.
 fn trigger_visual(trigger: Trigger, action: i64, max_w: f32, face: KeyFace, scale: f32) -> Div {
-    let total_w = trigger_row_width(trigger);
-    let k = if total_w > max_w { (max_w / total_w).clamp(0.72, 1.0) } else { 1.0 };
-    with_zoom(zoom() * k, || trigger_visual_raw(trigger, action, face, scale))
-}
-
-/// Inner trigger renderer:
-/// - `Keys`: one cap per key.
-/// - `TapTwice`: ONE cap labelled with its side (`"right option"` / `"right Ctrl"`) + `"×2"` in pink brush (said once!).
-/// - `Hold`: ONE cap labelled with its side + a pen hold-arc (distinct from `BrushRing` "chosen") + `"hold"` in ink brush.
-fn trigger_visual_raw(trigger: Trigger, action: i64, face: KeyFace, scale: f32) -> Div {
-    match trigger {
-        Trigger::Keys(combo) => {
-            let caps = crate::keys::labelled_caps(combo);
-            caps.iter().enumerate().fold(row().gap(z(5.0)).items_center().h(z(38.0)), |r, (i, (sym, word))| {
-                r.child(labeled_keycap_face(word, *sym, 11 + i as i64 * 13 + action * 5, face, scale))
-            })
-        }
-        Trigger::TapTwice(key) => {
-            let (sym, _) = crate::keys::labelled_single_key_cap(key);
-            let label = crate::keys::single_key_side_word(key);
-            let x2_h = line_box(19.0, BRUSH_LINE);
-            row().gap(z(8.0)).items_center().h(z(38.0))
-                .child(labeled_keycap_face(&label, sym, 21 + action * 5, face, scale))
-                .child(t("×2", toast::brush_line(19.0, x2_h), if matches!(face, KeyFace::Chosen) { ink::PINK_TEXT } else { hue::I11 }))
-        }
-        Trigger::Hold(key) => {
-            let (sym, _) = crate::keys::labelled_single_key_cap(key);
-            let label = crate::keys::single_key_side_word(key);
-            let hold_h = line_box(18.0, BRUSH_LINE);
-            row().gap(z(8.0)).items_center().h(z(38.0))
-                .child(labeled_keycap_face(&label, sym, 41 + action * 5, face, scale))
-                .child(row().gap(z(5.0)).items_center()
-                    .child(hold_arc(18.0, hue::I12))
-                    .child(t("hold", toast::brush_line(18.0, hold_h), hue::I12)))
-        }
-    }
-}
-
-/// Hand-drawn open 270° pen arc with an endpoint dot — a hold mark of its own, never reusing
-/// `BrushRing` (which DESIGN reserves for "chosen").
-fn hold_arc(size: f32, rgb: crate::riso::Rgb8) -> Div {
-    let mut pts = Vec::new();
-    let r = size * 0.36;
-    let cx = size / 2.0;
-    let cy = size / 2.0;
-    for i in 0..=20 {
-        let t = i as f32 / 20.0;
-        let a = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI * 1.55;
-        pts.push([cx + r * a.cos(), cy + r * a.sin()]);
-    }
-    let arc = Pen::catmull_rom(&pts, false);
-    let dot = pen::hand_ellipse(77, 0.2, 4.0, 4.0);
-    sized(size, size)
-        .child(at(drawn(size, size, arc, Some(1.6), col(rgb)), 0.0, 0.0))
-        .child(at(drawn(4.0, 4.0, dot, None, col(rgb)), cx - 2.0, cy - 2.0))
+    let (el, _) = crate::keycap::trigger_row_fit(trigger, action, max_w, face, &[], scale);
+    row().h(z(38.0)).items_center().child(el)
 }
 
 // MARK: - Listening & saving

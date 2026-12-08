@@ -191,3 +191,19 @@ pub fn choose_app() -> Option<(String, String)> {
     #[cfg(not(any(target_os = "macos", windows)))]
     None
 }
+
+const IRIS_ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+
+/// Iris's real warm-paper/white app icon (`assets/icon.png`), resized crisply for `side` points at
+/// `scale`. Used wherever Iris shows its own app icon (e.g. Setup's Accessibility row) — never a
+/// dark/black tile, since Iris is light-only.
+pub fn iris_icon_img(side: f32, scale: f32) -> crate::riso::Img {
+    let plate = crate::riso::Plate { w: side, h: side, scale };
+    let (pw, ph) = plate.px();
+    crate::riso::cached(format!("iris-app-icon-{pw}x{ph}"), &plate, || {
+        let src = image::load_from_memory(IRIS_ICON_PNG)
+            .expect("embedded assets/icon.png must decode")
+            .to_rgba8();
+        image::imageops::resize(&src, pw, ph, image::imageops::FilterType::Lanczos3).into_raw()
+    })
+}

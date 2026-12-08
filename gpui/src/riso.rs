@@ -45,8 +45,6 @@ pub mod hue {
     pub const RED_TEXT: Rgb8 = (0xA5, 0x2A, 0x18);
     pub const GREEN: Rgb8 = (0x1E, 0x8C, 0x55);
     pub const TAPE: Rgb8 = (0xE0, 0xD1, 0xBB);
-    /// Same-drum rose-pink reference tones derived from `ink::PINK` (`#F086B0`) over paper.
-    pub const BLUSH: Rgb8 = (0xFB, 0xDC, 0xE7);
     /// Light same-drum pink paper reference tone for the open `MenuList` slip.
     pub const BLUSH_MENU: Rgb8 = (0xFC, 0xEB, 0xF1);
 }

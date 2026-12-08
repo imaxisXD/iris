@@ -640,7 +640,7 @@ impl SetupLive {
                 }
             }
             Act::PickDemoTone(i) => {
-                self.demo_tone = i.min(2);
+                self.demo_tone = i.min(crate::setup::WELCOME_TONES.len() - 1);
                 self.demo_at = Instant::now();
                 self.demo_manual = true;
             }
@@ -948,7 +948,7 @@ impl Render for SetupLive {
         if !rest_pose && st == Station::Hello && !self.demo_manual && !self.demo_hovered
             && self.demo_at.elapsed() >= Duration::from_millis(3200)
         {
-            self.demo_tone = (self.demo_tone + 1) % 3;
+            self.demo_tone = (self.demo_tone + 1) % crate::setup::WELCOME_TONES.len();
             self.demo_at = Instant::now();
         }
 

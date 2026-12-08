@@ -12,6 +12,15 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.8 · True to the app
+date: 2026-12-07
+
+## First-time setup now shows the real Iris
+Every preview during first-time setup now matches what you actually see in Iris: the Welcome example looks like the real panel, Accessibility shows Iris's white app icon and live switch, the model picker shows English, Hindi, and Mac memory guidance, and the Settings tour while downloading shows real tones, words, apps, and keycaps.
+
+- Double-tap and hold shortcuts now show which side of the keyboard to press across the menu bar, Settings, and setup instead of repeating the same key symbol.
+- The setup practice step now shows real keycaps for Tab, Return, and Quick Fix.
+
 # 0.9.7 · Clear at a glance
 date: 2026-12-07
 

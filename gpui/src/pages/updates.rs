@@ -611,8 +611,10 @@ fn your_copy(v: &Values, check: &Check, w: f32, s: f32) -> Div {
             .child(crate::slip::progress_track(frac, w, s))
     } else {
         // Live, the answer waits for the letter (`UpdateCheckScene.Beat`): the title is written in
-        // 0.9 s after it, the line under it 1.15 s, the button 1.25 s.
-        let before = |beat: f64| moment.and_then(|m| m.a).is_some_and(|a| a < beat);
+        // 0.9 s after it, the line under it 1.15 s, the button 1.25 s. If an install attempt has
+        // already failed, skip the "Looking…" beat so the header never contradicts the error below.
+        let install_failed = matches!(v.install_phase, Some(crate::update_install::InstallPhase::Failed { .. }));
+        let before = |beat: f64| !install_failed && moment.and_then(|m| m.a).is_some_and(|a| a < beat);
         let (title, lead, warning) = check.words();
         let (looking_title, looking_lead, _) = Check::Looking.words();
         let (title, warning) = if before(0.9) { (looking_title, false) } else { (title, warning) };

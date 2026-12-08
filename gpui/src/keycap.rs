@@ -221,8 +221,13 @@ pub fn labeled_w(key: &str, symbol: Option<&str>) -> f32 {
 /// `Keycap(size: .labeled)`, 32 pt: the symbol small at the top left and the word along the
 /// bottom; a lone letter sits large in the middle.
 pub fn labeled(key: &str, sym: Option<&str>, seed: i64, face: Face, scale: f32) -> Div {
+    labeled_down(key, sym, seed, face, 0.0, scale)
+}
+
+/// `Keycap(size: .labeled)`, 32 pt, held `down` (0 … 1): sinks into its rim and prints pink.
+pub fn labeled_down(key: &str, sym: Option<&str>, seed: i64, face: Face, down: f32, scale: f32) -> Div {
     let label = if lone_letter(key, sym) { Label::Centre(key) } else { Label::Key(sym, key) };
-    keycap(label, labeled_w(key, sym), 32.0, face, 0.0, seed, scale)
+    keycap(label, labeled_w(key, sym), 32.0, face, down, seed, scale)
 }
 
 const DEMO_H: f32 = 37.0;
@@ -235,6 +240,9 @@ fn demo_lone(key: (Option<&str>, &str)) -> bool {
 pub fn demo_size(key: (Option<&str>, &str)) -> (f32, f32) {
     let (symbol, word) = key;
     if symbol.is_some() {
+        if word.chars().count() > 7 {
+            return ((16.0 + word.chars().count() as f32 * 6.8).max(46.0), DEMO_H);
+        }
         return (46.0, DEMO_H);
     }
     if demo_lone(key) {
@@ -260,6 +268,116 @@ pub fn demo(key: (Option<&str>, &str), down: f32, seed: i64, scale: f32) -> Div 
     keycap(label, w, h, Face::Rest, down, seed, scale)
 }
 
+/// Hand-drawn open 270° pen arc with an endpoint dot — Iris's single canonical hold mark
+/// (never reusing `BrushRing`, which DESIGN reserves for "chosen"). `frac` sweeps 0 … 1.
+pub fn hold_arc_progress(size: f32, frac: f32, rgb: Rgb8) -> Div {
+    let frac = frac.clamp(0.0, 1.0);
+    let steps = ((20.0 * frac).ceil() as usize).max(2);
+    let mut pts = Vec::with_capacity(steps + 1);
+    let r = size * 0.36;
+    let cx = size / 2.0;
+    let cy = size / 2.0;
+    for i in 0..=steps {
+        let t = (i as f32 / steps as f32) * frac;
+        let a = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI * 1.55;
+        pts.push([cx + r * a.cos(), cy + r * a.sin()]);
+    }
+    let dot = crate::pen::hand_ellipse(77, 0.2, 4.0, 4.0);
+    let mut d = sized(size, size);
+    if frac > 0.04 {
+        let arc = Pen::catmull_rom(&pts, false);
+        d = d.child(at(drawn(size, size, arc, Some(1.6), col(rgb)), 0.0, 0.0));
+    }
+    d.child(at(drawn(4.0, 4.0, dot, None, col(rgb)), cx - 2.0, cy - 2.0))
+}
+
+/// Complete open 270° pen hold arc with center dot.
+pub fn hold_arc(size: f32, rgb: Rgb8) -> Div {
+    hold_arc_progress(size, 1.0, rgb)
+}
+
+/// Measures a `Trigger`'s rendered 32 pt labeled cap strip width in points.
+pub fn trigger_row_width(trigger: crate::store::Trigger) -> f32 {
+    match trigger {
+        crate::store::Trigger::Keys(combo) => {
+            let caps = crate::keys::labelled_caps(combo);
+            caps.iter().map(|(s, w)| labeled_w(w, *s)).sum::<f32>() + 5.0 * caps.len().saturating_sub(1) as f32
+        }
+        crate::store::Trigger::TapTwice(key) => {
+            let (sym, _) = crate::keys::labelled_single_key_cap(key);
+            let label = crate::keys::single_key_side_word(key);
+            labeled_w(&label, sym) + 8.0 + brush_w("×2", 19.0)
+        }
+        crate::store::Trigger::Hold(key) => {
+            let (sym, _) = crate::keys::labelled_single_key_cap(key);
+            let label = crate::keys::single_key_side_word(key);
+            labeled_w(&label, sym) + 8.0 + 18.0 + 5.0 + brush_w("hold", 18.0)
+        }
+    }
+}
+
+/// Canonical 32 pt labeled `Trigger` visual used everywhere Iris shows shortcuts (Settings ›
+/// Shortcuts, Setup `04 · SHORTCUTS`, Setup `3-try`, Setup `done`):
+/// - `Keys`: one labeled cap per key.
+/// - `TapTwice`: ONE side-labeled cap (`"left control"`, `"right Ctrl"`) + `"×2"` in brush.
+/// - `Hold`: ONE side-labeled cap + `hold_arc` + `"hold"` in brush.
+/// `down` optionally presses individual caps (`0.0 … 1.0`) for animated demos.
+pub fn trigger_row_down(
+    trigger: crate::store::Trigger,
+    action_seed: i64,
+    face: Face,
+    down: &[f32],
+    scale: f32,
+) -> Div {
+    let at_down = |i: usize| down.get(i).copied().unwrap_or(0.0);
+    match trigger {
+        crate::store::Trigger::Keys(combo) => {
+            let caps = crate::keys::labelled_caps(combo);
+            caps.iter().enumerate().fold(row().gap(z(5.0)).items_center().h(z(32.0)), |r, (i, (sym, word))| {
+                r.child(labeled_down(word, *sym, 11 + i as i64 * 13 + action_seed * 5, face, at_down(i), scale))
+            })
+        }
+        crate::store::Trigger::TapTwice(key) => {
+            let (sym, _) = crate::keys::labelled_single_key_cap(key);
+            let label = crate::keys::single_key_side_word(key);
+            let x2_h = line_box(19.0, BRUSH_LINE);
+            let d0 = at_down(0);
+            let x2_col = if matches!(face, Face::Chosen) || d0 > 0.3 { ink::PINK_TEXT } else { hue::I11 };
+            row().gap(z(8.0)).items_center().h(z(32.0))
+                .child(labeled_down(&label, sym, 21 + action_seed * 5, face, d0, scale))
+                .child(t("×2", crate::toast::brush_line(19.0, x2_h), x2_col))
+        }
+        crate::store::Trigger::Hold(key) => {
+            let (sym, _) = crate::keys::labelled_single_key_cap(key);
+            let label = crate::keys::single_key_side_word(key);
+            let hold_h = line_box(18.0, BRUSH_LINE);
+            let d0 = at_down(0);
+            let mark_col = if d0 > 0.3 { ink::PINK_TEXT } else { hue::I12 };
+            row().gap(z(8.0)).items_center().h(z(32.0))
+                .child(labeled_down(&label, sym, 41 + action_seed * 5, face, d0, scale))
+                .child(row().gap(z(5.0)).items_center()
+                    .child(hold_arc(18.0, mark_col))
+                    .child(t("hold", crate::toast::brush_line(18.0, hold_h), mark_col)))
+        }
+    }
+}
+
+/// Scales `trigger_row_down` down cleanly to fit within `max_w` without wrapping or overflowing.
+/// Returns `(element, rendered_width)`.
+pub fn trigger_row_fit(
+    trigger: crate::store::Trigger,
+    action_seed: i64,
+    max_w: f32,
+    face: Face,
+    down: &[f32],
+    scale: f32,
+) -> (Div, f32) {
+    let raw_w = trigger_row_width(trigger);
+    let k = if raw_w > max_w && max_w > 0.0 { (max_w / raw_w).clamp(0.66, 1.0) } else { 1.0 };
+    let el = with_zoom(zoom() * k, || trigger_row_down(trigger, action_seed, face, down, scale));
+    (el, raw_w * k)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +397,67 @@ mod tests {
             let (_, t, _, b) = rim(h);
             assert!(travel(h) > 0.0 && travel(h) < b - t, "{h}");
         }
+    }
+
+    /// Guardrail matching `star::tests::single_star_source_of_truth`: every keycap and hold-arc
+    /// drawn anywhere in Iris must delegate to `gpui/src/keycap.rs`, preventing private outdated
+    /// keycap clones (like Setup's former `mini_key` or `NoteDemo`'s `brush_ring` Hold mark).
+    #[test]
+    fn single_keycap_source_of_truth() {
+        use std::path::{Path, PathBuf};
+        fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    collect(&p, out);
+                } else if p.extension().is_some_and(|e| e == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        fn strip_comments(src: &str) -> String {
+            src.lines()
+                .map(|line| match line.find("//") {
+                    Some(i) => &line[..i],
+                    None => line,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect(&src_dir, &mut files);
+        for path in &files {
+            let rel = path.strip_prefix(&src_dir).unwrap().to_string_lossy().replace('\\', "/");
+            if rel == "keycap.rs" {
+                continue;
+            }
+            let raw = std::fs::read_to_string(path).unwrap();
+            let code = strip_comments(&raw);
+            for (idx, line) in code.lines().enumerate() {
+                for banned in ["mini_key", "fn drawn_keycap(", "fn labeled_keycap(", "fn draw_keycap(", "fn hold_arc("] {
+                    assert!(
+                        !line.contains(banned),
+                        "{rel}:{} defines or calls bespoke keycap/hold helper `{banned}` — use crate::keycap instead",
+                        idx + 1
+                    );
+                }
+            }
+        }
+        for surface in ["setup.rs", "pages/shortcuts.rs", "pages/notes.rs", "parts.rs"] {
+            let text = std::fs::read_to_string(src_dir.join(surface)).unwrap();
+            assert!(
+                text.contains("crate::keycap::"),
+                "{surface} must render keys through crate::keycap::"
+            );
+        }
+        // `NoteDemo`'s Hold gesture must use `keycap::hold_arc_progress`, never `brush_ring`
+        // (DESIGN reserves `BrushRing` for "chosen").
+        let notes = std::fs::read_to_string(src_dir.join("pages/notes.rs")).unwrap();
+        let key_card_fn = notes.split("fn key_card(").nth(1).expect("fn key_card in notes.rs");
+        let hold_section = key_card_fn.split("DemoGesture::Hold => {").nth(1).expect("Hold branch in key_card");
+        let hold_body = hold_section.split("let k = d.tape_on()").next().unwrap_or(hold_section);
+        assert!(hold_body.contains("keycap::hold_arc_progress"), "notes.rs Hold must use keycap::hold_arc_progress");
+        assert!(!hold_body.contains("brush_ring"), "notes.rs Hold must not misuse BrushRing");
     }
 }

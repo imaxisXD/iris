@@ -300,6 +300,7 @@ fn prop_slip_width_rows_wrap_and_menubar_placement() {
                 title: titles[rng.usize(0..titles.len())].into(),
                 keys: if rng.bool() { vec!["Ctrl".into(), "Alt".into(), "Shift".into(), "G".into()] } else { vec![] },
                 key_prefix: rng.bool().then_some("hold"),
+                key_suffix: rng.bool().then_some("×2"),
                 icon: None,
             })
             .collect();

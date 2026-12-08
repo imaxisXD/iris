@@ -183,6 +183,7 @@ pub fn single_key_side_for(os: Os, key: SingleKey) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn single_key_side(key: SingleKey) -> String {
     single_key_side_for(os(), key)
 }
@@ -230,6 +231,7 @@ pub fn easy_tap_twice() -> SingleKey {
 
 /// The word printed under a modifier's cap where setup and Settings label them ("control"),
 /// none for a cap that already is a word (all of Windows', and every key).
+#[cfg(test)]
 pub fn word(cap: &str) -> Option<&'static str> {
     match cap {
         "⌃" => Some("control"),
@@ -242,6 +244,7 @@ pub fn word(cap: &str) -> Option<&'static str> {
 
 /// A cap as setup and Settings draw it: (glyph, word under it) for a Mac modifier, (none, the
 /// cap) for everything else.
+#[cfg(test)]
 pub fn labelled(cap: String) -> (Option<String>, String) {
     match word(&cap) {
         Some(w) => (Some(cap), w.to_string()),
@@ -282,6 +285,7 @@ pub fn open_default() -> KeyCombo {
 
 /// Quick Fix's legacy chord default (⌃⌥⇧G on Mac, Ctrl+Alt+Shift+G on Windows), kept for
 /// existing-user migrations and NoteDemo reference sheets.
+#[cfg(test)]
 pub fn quick_fix_default_for(os: Os) -> KeyCombo {
     match os {
         Os::Mac => KeyCombo::QUICK_FIX,
@@ -290,6 +294,7 @@ pub fn quick_fix_default_for(os: Os) -> KeyCombo {
 }
 
 /// Quick Fix's legacy chord default on this OS.
+#[cfg(test)]
 pub fn quick_fix_default() -> KeyCombo {
     quick_fix_default_for(os())
 }
@@ -336,15 +341,17 @@ pub fn labelled_caps(k: KeyCombo) -> Vec<Cap> {
     caps(k).into_iter().map(cap_from_label).collect()
 }
 
-/// Labelled keycaps for any `Trigger` (used by Try Bench, NoteDemo, and Setup).
+/// Labelled keycaps for any `Trigger` (used by `NoteDemo`). Side-specific single-key triggers
+/// (`TapTwice` / `Hold`) carry their full side label (`"left control"`, `"right option"`,
+/// `"left Ctrl"`), matching Settings › Shortcuts pixel-for-pixel.
 pub fn labelled_trigger_caps(t: Trigger) -> Vec<Cap> {
     match t {
         Trigger::Keys(k) => labelled_caps(k),
-        Trigger::TapTwice(k) => {
-            let c = cap_from_label(single_key_cap(k).to_string());
-            vec![c, c]
+        Trigger::TapTwice(k) | Trigger::Hold(k) => {
+            let (sym, _) = labelled_single_key_cap(k);
+            let label = keep(single_key_side_word(k));
+            vec![(sym, label)]
         }
-        Trigger::Hold(k) => vec![cap_from_label(single_key_cap(k).to_string())],
     }
 }
 

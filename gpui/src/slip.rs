@@ -149,6 +149,7 @@ pub struct Command {
     pub title: std::borrow::Cow<'static, str>,
     pub keys: Vec<String>,
     pub key_prefix: Option<&'static str>,
+    pub key_suffix: Option<&'static str>,
     pub icon: Option<Icon>,
 }
 
@@ -202,10 +203,24 @@ fn quick_trigger() -> Option<crate::store::Trigger> {
     TRIGGERS.with(|k| k.borrow().map(|t| t.1)).unwrap_or_else(|| Some(default_quick_trigger()))
 }
 
-fn trigger_prefix(t: crate::store::Trigger) -> Option<&'static str> {
+/// Formats any `Trigger` for a slip command row:
+/// - `Keys`: one chip per key (`[⌃][⌥][G]`)
+/// - `TapTwice`: side prefix + single chip + `×2` (`left [⌃] ×2`, matching Settings › Shortcuts)
+/// - `Hold`: `hold` (+ side) prefix + single chip (`hold left [⌥]`)
+fn trigger_row_parts(t: crate::store::Trigger) -> (Vec<String>, Option<&'static str>, Option<&'static str>) {
     match t {
-        crate::store::Trigger::Hold(_) => Some("hold"),
-        _ => None,
+        crate::store::Trigger::Keys(k) => (crate::keys::caps(k), None, None),
+        crate::store::Trigger::TapTwice(k) => {
+            (vec![crate::keys::single_key_cap(k).to_string()], k.side(), Some("×2"))
+        }
+        crate::store::Trigger::Hold(k) => {
+            let pre = match k.side() {
+                Some("left") => Some("hold left"),
+                Some("right") => Some("hold right"),
+                _ => Some("hold"),
+            };
+            (vec![crate::keys::single_key_cap(k).to_string()], pre, None)
+        }
     }
 }
 
@@ -227,14 +242,15 @@ pub fn rows_with_update(shortcut_taken: bool, setup_complete: bool, model_ready:
 /// (`Download model`, `Stop download`, `Free model memory`, or `Load model now`).
 pub fn rows_for_engine(shortcut_taken: bool, setup_complete: bool, engine: Engine, update_label: Option<&str>) -> Vec<Vec<Command>> {
     use std::borrow::Cow;
-    let c = |id, title: &'static str, keys: Vec<String>, key_prefix, icon| Command {
+    let c = |id, title: &'static str, keys: Vec<String>, key_prefix, key_suffix, icon| Command {
         id,
         title: Cow::Borrowed(title),
         keys,
         key_prefix,
+        key_suffix,
         icon,
     };
-    let settings = c("settings", "Settings…", crate::keys::command(","), None, Some(Icon::General));
+    let settings = c("settings", "Settings…", crate::keys::command(","), None, None, Some(Icon::General));
     let update = Command {
         id: "update",
         title: match update_label.map(str::trim).filter(|s| !s.is_empty()) {
@@ -243,28 +259,29 @@ pub fn rows_for_engine(shortcut_taken: bool, setup_complete: bool, engine: Engin
         },
         keys: vec![],
         key_prefix: None,
+        key_suffix: None,
         icon: Some(Icon::Updates),
     };
-    let quit = vec![c("quit", "Quit Iris", crate::keys::command("Q"), None, None)];
+    let quit = vec![c("quit", "Quit Iris", crate::keys::command("Q"), None, None, None)];
     if !setup_complete {
-        return vec![vec![c("setup", "Finish setup…", vec![], None, Some(Icon::Tray))], vec![settings, update], quit];
+        return vec![vec![c("setup", "Finish setup…", vec![], None, None, Some(Icon::Tray))], vec![settings, update], quit];
     }
-    let open = open_trigger();
-    let mut check = vec![c("check", "Check text", crate::keys::trigger_caps(open), trigger_prefix(open), Some(Icon::Tones))];
+    let (ok, op, os) = trigger_row_parts(open_trigger());
+    let mut check = vec![c("check", "Check text", ok, op, os, Some(Icon::Tones))];
     if shortcut_taken {
-        check.insert(0, c("shortcut", "Change shortcut…", vec![], None, Some(Icon::Shortcuts)));
+        check.insert(0, c("shortcut", "Change shortcut…", vec![], None, None, Some(Icon::Shortcuts)));
     }
-    let (qk, qp) = match quick_trigger() {
-        Some(q) => (crate::keys::trigger_caps(q), trigger_prefix(q)),
-        None => (vec![], None),
+    let (qk, qp, qs) = match quick_trigger() {
+        Some(q) => trigger_row_parts(q),
+        None => (vec![], None, None),
     };
-    check.push(c("quick", "Quick Fix", qk, qp, Some(Icon::Wand)));
-    let model = c("model", engine.model_command_title(), vec![], None, Some(Icon::Model));
+    check.push(c("quick", "Quick Fix", qk, qp, qs, Some(Icon::Wand)));
+    let model = c("model", engine.model_command_title(), vec![], None, None, Some(Icon::Model));
     vec![check, vec![model], vec![settings, update], quit]
 }
 
 pub fn shortcut_taken_line() -> String {
-    format!("Another app uses {}, so it does nothing in Iris. Change it here.", crate::keys::trigger_inline(open_trigger()))
+    format!("Another app uses {}, so it does nothing in Iris. Change it here.", crate::keys::spoken_trigger(open_trigger()))
 }
 
 fn non_blank(opt: &Option<String>) -> Option<&str> {
@@ -338,9 +355,13 @@ fn keys_block_w(c: &Command) -> f32 {
     let prefix_w = c.key_prefix
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .map_or(0.0, |p| measured_w(caption(), p) + 3.0);
+        .map_or(0.0, |p| measured_w(caption(), p) + 4.0);
+    let suffix_w = c.key_suffix
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(0.0, |s| measured_w(caption(), s) + 4.0);
     let caps_gaps = 3.0 * count.saturating_sub(1) as f32;
-    prefix_w + caps_w + caps_gaps
+    prefix_w + caps_w + caps_gaps + suffix_w
 }
 
 /// Width needed by `s` so rows with longer titles or Windows keycap chords (e.g. Ctrl+Alt+Shift+G)
@@ -715,10 +736,14 @@ fn slip_row(s: &Slip, c: &Command, slip_w: f32, icon_room: bool, scale: f32) -> 
     let (shown_title, title_cut) = cut_end(&clean_title, body(), title_budget);
     let tip = if title_cut || keys_clipped {
         if keys_clipped {
-            let chord = match c.key_prefix.map(str::trim).filter(|p| !p.is_empty()) {
+            let mut chord = match c.key_prefix.map(str::trim).filter(|p| !p.is_empty()) {
                 Some(p) => format!("{p} {}", visible_keys.join(" ")),
                 None => visible_keys.join(" "),
             };
+            if let Some(s) = c.key_suffix.map(str::trim).filter(|s| !s.is_empty()) {
+                chord.push(' ');
+                chord.push_str(s);
+            }
             Some(format!("{clean_title} ({chord})"))
         } else {
             Some(clean_title.into_owned())
@@ -749,6 +774,10 @@ fn slip_row(s: &Slip, c: &Command, slip_w: f32, icon_room: bool, scale: f32) -> 
         }
         for key in visible_keys {
             ks = ks.child(keycap(key, scale));
+        }
+        if let Some(suffix) = c.key_suffix.map(str::trim).filter(|s| !s.is_empty()) {
+            let col_s = if suffix == "×2" { ink::PINK_TEXT } else { hue::I10 };
+            ks = ks.child(t(suffix, caption(), col_s));
         }
         if keys_clipped {
             ks = ks.max_w(z(max_keys_w)).overflow_hidden();
@@ -1238,6 +1267,7 @@ mod tests {
             title: Cow::Borrowed(title),
             keys: keys.iter().map(|s| (*s).to_string()).collect(),
             key_prefix,
+            key_suffix: None,
             icon,
         }
     }

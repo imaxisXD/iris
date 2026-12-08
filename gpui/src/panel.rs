@@ -809,6 +809,12 @@ fn paragraph(runs: &[(String, Ink)], color: Rgb8, scale: f32) -> Div {
     with_markers.child(para)
 }
 
+/// Shared `PrintedMarker` tile (the 62% pink riso screen printed behind Iris's added/changed words)
+/// used by both the live panel and Setup's interactive rewrite previews.
+pub(crate) fn printed_marker(x: f32, y: f32, w: f32, h: f32, scale: f32) -> gpui::AnyElement {
+    printed(w, h, &marker_tile(x, y, w, h, scale))
+}
+
 /// The pink behind Iris's words: a 96-point tile of the pink screen, laid from the text's
 /// origin, at 62%.
 fn marker_tile(x: f32, y: f32, w: f32, h: f32, scale: f32) -> Img {
