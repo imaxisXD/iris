@@ -46,7 +46,7 @@
 extern "C" {
 #endif
 
-#define IRIS_LLAMA_ABI 2u
+#define IRIS_LLAMA_ABI 3u
 
 typedef int32_t iris_status;
 #define IRIS_OK              0
@@ -213,6 +213,9 @@ typedef struct {
     uint32_t n_rs_seq;         /* recurrent-state rollback snapshots (hybrid models only; others
                                   clamp to 0). 0 = checkpoint + replay rollback. Needs
                                   n_ubatch >= n_rs_seq + 2. */
+    uint32_t n_prefix_slots;   /* persistent prefix slots (1..n_prefix_slots) kept resident in KV
+                                  / recurrent memory alongside active sequence 0. 0 = single-seq
+                                  mode (no extra memory). Max 16. */
     bool     offload_kqv;      /* offload KQV ops and KV cache to GPU when the model uses GPU */
     bool     keep_logits;      /* test hook: keep every biased logits row of the last
                                   prefill/step/verify for iris_session_last_logits (costs
@@ -235,6 +238,17 @@ iris_status iris_session_clear(iris_session * s);
  * (IRIS_ROLLBACK_ATTN). Avoids re-uploading a saved prefix snapshot over PCIe/RAM on consecutive
  * requests sharing the same prefix. Returns IRIS_E_STATE when the session isn't trimmable. */
 iris_status iris_session_trim(iris_session * s, int32_t n_keep);
+/* Number of persistent prefix slots configured on `s` (0 for NULL or single-sequence sessions). */
+int32_t     iris_session_prefix_slots(const iris_session * s);
+/* Pins clean active sequence 0 (`n_past > 0`) into resident slot `slot` (1 .. n_prefix_slots),
+ * replacing any prior occupant of `slot`. Leaves sequence 0 unchanged. Returns IRIS_E_STATE if
+ * the session is dirty, empty, or the prefix cannot be pinned cleanly. */
+iris_status iris_session_slot_save(iris_session * s, int32_t slot);
+/* Clears active sequence 0 and copies resident slot `slot` into sequence 0 via zero-copy KV cell
+ * sharing / GPU-to-GPU recurrent COW, verifying it holds `n_past` tokens. Leaves slots untouched. */
+iris_status iris_session_slot_load(iris_session * s, int32_t slot, int32_t n_past);
+/* Evicts resident slot `slot` (1 .. n_prefix_slots), freeing its cells without touching seq 0. */
+iris_status iris_session_slot_clear(iris_session * s, int32_t slot);
 
 /* ANY THREAD while `s` is alive (lock-free, one atomic store): every decode on `s`, in flight or
  * later, aborts within one graph node and returns IRIS_CANCELLED. Permanent; for unload. */

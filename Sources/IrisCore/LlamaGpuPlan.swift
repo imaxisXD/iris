@@ -73,6 +73,14 @@ public enum LlamaGpuOverride: Equatable, Sendable {
         }
         return .auto
     }
+
+    /// Parses `IRIS_LLAMA_PREFIX_SLOTS` from an environment dictionary (`0` disables, `1...16` forces).
+    public static func prefixSlotsFromEnvironment(_ env: [String: String]) -> Int? {
+        guard let raw = env["IRIS_LLAMA_PREFIX_SLOTS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, let n = Int(raw)
+        else { return nil }
+        return max(0, min(n, 16))
+    }
 }
 
 /// GPU offload decision for loading one model on a Windows machine.
@@ -87,21 +95,38 @@ public struct LlamaGpuPlan: Equatable, Sendable {
     /// Passed to `iris_model_params.host_per_layer_embd`: keeps Gemma 4's `per_layer_token_embd`
     /// lookup table (~1.6 GB on Best) in host RAM so all 42 transformer layers fit into 4-6 GB GPUs.
     public let hostPerLayerEmbd: Bool
+    /// Passed to `iris_session_params.n_prefix_slots`: number of persistent prefix KV/recurrent
+    /// slots kept resident in VRAM alongside active sequence 0 (`0` on CPU or tight VRAM).
+    public let prefixSlots: Int
     /// Plain-English explanation for stderr logs (never user text or paths).
     public let reason: String
 
     public var usesGPU: Bool { nGpuLayers != 0 }
 
-    public static let cpuOnly = LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, hostPerLayerEmbd: false, reason: "CPU only")
+    public static let cpuOnly = LlamaGpuPlan(
+        nGpuLayers: 0, offloadKQV: false, hostPerLayerEmbd: false, prefixSlots: 0, reason: "CPU only")
 
-    public init(nGpuLayers: Int, offloadKQV: Bool, hostPerLayerEmbd: Bool = false, reason: String) {
+    public init(
+        nGpuLayers: Int, offloadKQV: Bool, hostPerLayerEmbd: Bool = false,
+        prefixSlots: Int = 0, reason: String
+    ) {
         self.nGpuLayers = nGpuLayers
         self.offloadKQV = nGpuLayers != 0 && offloadKQV
         self.hostPerLayerEmbd = nGpuLayers != 0 && hostPerLayerEmbd
+        self.prefixSlots = nGpuLayers != 0 ? max(0, min(prefixSlots, 16)) : 0
         self.reason = reason
     }
 
     // MARK: Constants
+
+    /// Maximum number of persistent tone prefix slots kept hot in VRAM simultaneously
+    /// (covers Fix + top 3 tones such as Professional, Friendly, Shorter).
+    public static let maxPrefixSlots: Int = 4
+    /// Conservative VRAM estimate per persistent prefix slot (covers Gemma 4 SWA expansion +
+    /// 256 unified base KV cells, or Qwen 3.5 recurrent state + 256 attention KV cells).
+    public static let defaultPerSlotBytes: UInt64 = 64 * 1024 * 1024
+    /// Extra spare VRAM kept free beyond model + base KV + compute before enabling prefix slots.
+    public static let prefixSlotReserveBytes: UInt64 = 512 * 1024 * 1024
 
     /// Vulkan scratch/compute graph buffers and shader staging overhead.
     public static let computeOverheadBytes: UInt64 = 256 * 1024 * 1024
@@ -125,10 +150,12 @@ public struct LlamaGpuPlan: Equatable, Sendable {
         layerCount: Int,
         kvEstimateBytes: Int64,
         perLayerEmbdBytes: Int64 = 0,
+        perSlotBytes: Int64 = Int64(LlamaGpuPlan.defaultPerSlotBytes),
         systemMemoryGB: Int,
         lightMode: Bool,
         safeModeDisabled: Bool = false,
-        override: LlamaGpuOverride = .auto
+        override: LlamaGpuOverride = .auto,
+        prefixSlotsOverride: Int? = nil
     ) -> LlamaGpuPlan {
         if case .off = override {
             return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "disabled by IRIS_LLAMA_GPU")
@@ -136,14 +163,28 @@ public struct LlamaGpuPlan: Equatable, Sendable {
         guard let device, device.kind != .none else {
             return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "no hardware Vulkan GPU")
         }
+        let modelBytes = UInt64(max(0, modelDownloadBytes))
+        let kvBytes = UInt64(max(0, kvEstimateBytes))
+        let fixedOverhead = saturatingAdd(computeOverheadBytes, kvBytes)
+        let fullRequired = saturatingAdd(modelBytes, fixedOverhead)
+
         if case .force(let forcedLayers) = override {
             let n = forcedLayers ?? -1
             guard n != 0 else {
                 return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "forced 0 layers")
             }
             let clamped = n < 0 ? -1 : min(n, max(1, layerCount))
+            let usableForced = usableVRAM(device: device, systemMemoryGB: systemMemoryGB)
+            let slots: Int
+            if let explicit = prefixSlotsOverride {
+                slots = max(0, min(explicit, 16))
+            } else if clamped < 0 {
+                slots = computePrefixSlots(usable: usableForced, required: fullRequired, perSlotBytes: perSlotBytes)
+            } else {
+                slots = 0
+            }
             return LlamaGpuPlan(
-                nGpuLayers: clamped, offloadKQV: true,
+                nGpuLayers: clamped, offloadKQV: true, prefixSlots: slots,
                 reason: clamped < 0 ? "forced full offload" : "forced \(clamped) layers")
         }
         if safeModeDisabled {
@@ -162,8 +203,6 @@ public struct LlamaGpuPlan: Equatable, Sendable {
             }
         }
 
-        let modelBytes = UInt64(max(0, modelDownloadBytes))
-        let kvBytes = UInt64(max(0, kvEstimateBytes))
         let layers = max(1, layerCount)
 
         // Compute usable VRAM budget safely (no unsigned underflow).
@@ -172,30 +211,14 @@ public struct LlamaGpuPlan: Equatable, Sendable {
         guard device.vramFreeBytes > 0, device.vramTotalBytes > 0 else {
             return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "no free VRAM reported")
         }
-        let rawFree = device.vramFreeBytes
-
-        let headroom: UInt64
-        var usable: UInt64
-        if device.kind == .discrete {
-            let pct = (device.vramTotalBytes / 100) * 12
-            headroom = min(discreteMaxHeadroomBytes, max(discreteMinHeadroomBytes, pct))
-            usable = rawFree > headroom ? rawFree - headroom : 0
-        } else {
-            let pct = (device.vramTotalBytes / 100) * 20
-            headroom = max(integratedMinHeadroomBytes, pct)
-            let vramBudget = rawFree > headroom ? rawFree - headroom : 0
-            let spareGB = max(0, systemMemoryGB - integratedSystemReserveGB)
-            let ramCap = UInt64(spareGB) * 1024 * 1024 * 1024
-            usable = min(vramBudget, ramCap)
-        }
-
-        let fixedOverhead = saturatingAdd(computeOverheadBytes, kvBytes)
-        let fullRequired = saturatingAdd(modelBytes, fixedOverhead)
+        let usable = usableVRAM(device: device, systemMemoryGB: systemMemoryGB)
         let kindName = device.kind == .discrete ? "discrete" : "integrated"
 
         if usable >= fullRequired && modelBytes > 0 {
+            let slots = prefixSlotsOverride.map { max(0, min($0, 16)) }
+                ?? computePrefixSlots(usable: usable, required: fullRequired, perSlotBytes: perSlotBytes)
             return LlamaGpuPlan(
-                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: false,
+                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: false, prefixSlots: slots,
                 reason: "full offload (\(kindName), \(formatGB(usable)) usable)")
         }
 
@@ -208,8 +231,10 @@ public struct LlamaGpuPlan: Equatable, Sendable {
         let transformerBytes = useHostPLE ? (modelBytes - pleBytes) : modelBytes
         let fullNoPLERequired = saturatingAdd(transformerBytes, fixedOverhead)
         if useHostPLE && usable >= fullNoPLERequired && transformerBytes > 0 {
+            let slots = prefixSlotsOverride.map { max(0, min($0, 16)) }
+                ?? computePrefixSlots(usable: usable, required: fullNoPLERequired, perSlotBytes: perSlotBytes)
             return LlamaGpuPlan(
-                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: true,
+                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: true, prefixSlots: slots,
                 reason: "full offload + host PLE (\(kindName), \(formatGB(usable)) usable)")
         }
 
@@ -229,20 +254,48 @@ public struct LlamaGpuPlan: Equatable, Sendable {
         let minUseful = min(layers, max(4, (layers + 3) / 4))
 
         if fitLayers >= layers {
+            let slots = prefixSlotsOverride.map { max(0, min($0, 16)) } ?? 0
             return LlamaGpuPlan(
-                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: useHostPLE,
+                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: useHostPLE, prefixSlots: slots,
                 reason: useHostPLE
                     ? "full offload + host PLE (\(kindName), \(formatGB(usable)) usable)"
                     : "full offload (\(kindName), \(formatGB(usable)) usable)")
         }
         if fitLayers >= minUseful {
+            let slots = prefixSlotsOverride.map { max(0, min($0, 16)) } ?? 0
             return LlamaGpuPlan(
-                nGpuLayers: fitLayers, offloadKQV: true, hostPerLayerEmbd: useHostPLE,
+                nGpuLayers: fitLayers, offloadKQV: true, hostPerLayerEmbd: useHostPLE, prefixSlots: slots,
                 reason: "partial offload \(fitLayers)/\(layers) layers\(useHostPLE ? " + host PLE" : "") (\(kindName), \(formatGB(usable)) usable)")
         }
         return LlamaGpuPlan(
             nGpuLayers: 0, offloadKQV: false, hostPerLayerEmbd: false,
             reason: "only \(fitLayers)/\(layers) layers fit in VRAM (\(formatGB(usable)) usable)")
+    }
+
+    private static func usableVRAM(device: LlamaGpuDevice, systemMemoryGB: Int) -> UInt64 {
+        guard device.vramFreeBytes > 0, device.vramTotalBytes > 0 else { return 0 }
+        let rawFree = device.vramFreeBytes
+        if device.kind == .discrete {
+            let pct = (device.vramTotalBytes / 100) * 12
+            let headroom = min(discreteMaxHeadroomBytes, max(discreteMinHeadroomBytes, pct))
+            return rawFree > headroom ? rawFree - headroom : 0
+        } else {
+            let pct = (device.vramTotalBytes / 100) * 20
+            let headroom = max(integratedMinHeadroomBytes, pct)
+            let vramBudget = rawFree > headroom ? rawFree - headroom : 0
+            let spareGB = max(0, systemMemoryGB - integratedSystemReserveGB)
+            let ramCap = UInt64(spareGB) * 1024 * 1024 * 1024
+            return min(vramBudget, ramCap)
+        }
+    }
+
+    private static func computePrefixSlots(usable: UInt64, required: UInt64, perSlotBytes: Int64) -> Int {
+        guard usable > required else { return 0 }
+        let spare = usable - required
+        guard spare > prefixSlotReserveBytes else { return 0 }
+        let slotBudget = spare - prefixSlotReserveBytes
+        let slotCost = max(UInt64(1), UInt64(max(0, perSlotBytes)))
+        return min(maxPrefixSlots, Int(slotBudget / slotCost))
     }
 
     private static func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {

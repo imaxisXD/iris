@@ -94,6 +94,7 @@ begin
   Iris := ExpandConstant('{localappdata}\Iris');
   Models := Iris + '\models';
   DelTree(Iris + '\update', True, True, True);
+  DelTree(Iris + '\vulkan-cache', True, True, True);
   DeleteFile(Iris + '\update.log');
   if DirExists(Models) then
   begin

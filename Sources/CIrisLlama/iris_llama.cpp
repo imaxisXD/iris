@@ -275,7 +275,7 @@ struct iris_session {
     const llama_vocab * vocab = nullptr;
     int32_t             n_vocab = 0;
 
-    uint32_t n_ctx = 0, n_ubatch = 0, n_outputs_max = 0, n_rs_seq = 0;
+    uint32_t n_ctx = 0, n_ubatch = 0, n_outputs_max = 0, n_rs_seq = 0, n_prefix_slots = 0;
     int32_t  rollback = IRIS_ROLLBACK_UNSUPPORTED;
 
     ggml_threadpool_t tp       = nullptr;
@@ -619,6 +619,76 @@ ggml_backend_reg_t safe_backend_init(ggml_backend_reg_t (*init_fn)(void)) {
     return reg;
 }
 
+void set_env_if_unset(const wchar_t * name, const wchar_t * value) {
+    if (!name || !value) { return; }
+    if (GetEnvironmentVariableW(name, nullptr, 0) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+        SetEnvironmentVariableW(name, value);
+        (void) _wputenv_s(name, value);
+    }
+}
+
+bool ensure_directory_w(const std::wstring & path) {
+    if (path.empty()) { return false; }
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) { return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0; }
+    if (CreateDirectoryW(path.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS) {
+        const DWORD after = GetFileAttributesW(path.c_str());
+        return after != INVALID_FILE_ATTRIBUTES && (after & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+    return false;
+}
+
+// Configures persistent vendor Vulkan shader/pipeline disk cache environment variables BEFORE
+// loading `ggml-vulkan.dll` / `vkCreateInstance`, so NVIDIA, AMD and Mesa ICDs store Iris's
+// compiled SPIR-V compute pipelines in `%LOCALAPPDATA%\Iris\vulkan-cache` instead of small shared
+// caches evicted by games. Respects user-set vendor env vars and `IRIS_VULKAN_CACHE_DIR`.
+void configure_vulkan_shader_cache() {
+    const std::string override_dir = env_string("IRIS_VULKAN_CACHE_DIR");
+    if (!override_dir.empty() &&
+        (iequals(override_dir, "0") || iequals(override_dir, "off") ||
+         iequals(override_dir, "none") || iequals(override_dir, "false"))) {
+        return;
+    }
+
+    std::wstring cache_dir;
+    if (!override_dir.empty()) {
+        bool ok = false;
+        cache_dir = widen(override_dir, &ok);
+        if (!ok || cache_dir.empty()) { return; }
+        std::replace(cache_dir.begin(), cache_dir.end(), L'/', L'\\');
+        if (!ensure_directory_w(cache_dir)) { return; }
+    } else {
+        const DWORD need = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+        if (need == 0 || need > 16384) { return; }
+        std::wstring local_app((size_t) need, L'\0');
+        const DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", &local_app[0], need);
+        if (got == 0 || got >= need) { return; }
+        local_app.resize((size_t) got);
+        while (!local_app.empty() && (local_app.back() == L'\\' || local_app.back() == L'/')) {
+            local_app.pop_back();
+        }
+        if (local_app.empty()) { return; }
+        const std::wstring iris_dir = local_app + L"\\Iris";
+        if (!ensure_directory_w(iris_dir)) { return; }
+        cache_dir = iris_dir + L"\\vulkan-cache";
+        if (!ensure_directory_w(cache_dir)) { return; }
+    }
+
+    // NVIDIA: dedicated directory + disable small-cache cleanup eviction.
+    set_env_if_unset(L"__GL_SHADER_DISK_CACHE", L"1");
+    set_env_if_unset(L"__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", L"1");
+    set_env_if_unset(L"__GL_SHADER_DISK_CACHE_PATH", cache_dir.c_str());
+    // AMD Vulkan ICD.
+    set_env_if_unset(L"AMD_VK_USE_PIPELINE_CACHE", L"1");
+    set_env_if_unset(L"AMD_VK_PIPELINE_CACHE_PATH", cache_dir.c_str());
+    // Mesa (RADV / ANV / Dozen).
+    set_env_if_unset(L"MESA_SHADER_CACHE_DISABLE", L"false");
+    set_env_if_unset(L"MESA_SHADER_CACHE_DIR", cache_dir.c_str());
+
+    // Never log the path itself (contains Windows username).
+    emit_log(IRIS_LOG_INFO, "iris_llama: Vulkan shader disk cache configured\n");
+}
+
 // The core libraries in dependency order (import tables of upstream's zip): libomp is imported by
 // ggml-base and every variant; llama imports ggml and ggml-base. Loaded by absolute path so every
 // later by-name request (the delay-load helper, the variants' own imports) finds them loaded.
@@ -788,6 +858,9 @@ void try_register_vulkan(const LibDir & dir) {
         return;
     }
     if (!lib_exists(dir, kVulkanLib)) { return; }
+#if defined(_WIN32)
+    configure_vulkan_shader_cache();
+#endif
 
     unsigned long err = 0;
     void * h = lib_open(dir, kVulkanLib, &err);
@@ -868,6 +941,21 @@ void try_register_vulkan(const LibDir & dir) {
 }
 
 #endif  // IRIS_GGML_DL
+
+constexpr uint32_t kMaxPrefixSlots         = 16u;
+constexpr uint32_t kSlotPrefixTokensBudget = 256u;
+
+// Clears ONLY active sequence 0, leaving persistent prefix slots (1..n_prefix_slots) intact.
+void clear_active_seq(iris_session * s) {
+    if (s->n_prefix_slots > 0) {
+        llama_memory_seq_rm(s->mem, 0, -1, -1);
+    } else {
+        llama_memory_clear(s->mem, false);
+    }
+    s->n_past    = 0;
+    s->dirty     = false;
+    s->kept_rows = 0;
+}
 
 // ---- sessions: decode plumbing ----
 
@@ -1339,22 +1427,24 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
     if (p->n_ctx < 16 || p->n_ctx > (1u << 20) || p->n_ubatch < 1 || p->n_ubatch > p->n_ctx ||
         p->n_outputs_max < 1 || p->n_outputs_max > p->n_ubatch ||
         (p->kv_type != IRIS_KV_F16 && p->kv_type != IRIS_KV_Q8_0) || p->n_rs_seq > 1024 ||
-        (p->n_rs_seq > 0 && p->n_ubatch < p->n_rs_seq + 2)) {
+        (p->n_rs_seq > 0 && p->n_ubatch < p->n_rs_seq + 2) ||
+        p->n_prefix_slots > kMaxPrefixSlots) {
         set_error("%s: invalid session parameters (need 16 <= n_ctx, 1 <= n_outputs_max <= n_ubatch <= n_ctx, "
-                  "a known kv_type, n_ubatch >= n_rs_seq + 2)", fn);
+                  "a known kv_type, n_ubatch >= n_rs_seq + 2, n_prefix_slots <= 16)", fn);
         return IRIS_E_INVALID;
     }
     iris_session * s = nullptr;
     const iris_status st = session_guard(nullptr, fn, [&]() -> iris_status {
         clear_error();
         s = new iris_session();
-        s->model         = m;
-        s->vocab         = m->vocab;
-        s->n_vocab       = m->n_vocab;
-        s->n_ctx         = p->n_ctx;
-        s->n_ubatch      = p->n_ubatch;
-        s->n_outputs_max = p->n_outputs_max;
-        s->keep_logits   = p->keep_logits;
+        s->model          = m;
+        s->vocab          = m->vocab;
+        s->n_vocab        = m->n_vocab;
+        s->n_ctx          = p->n_ctx;
+        s->n_ubatch       = p->n_ubatch;
+        s->n_outputs_max  = p->n_outputs_max;
+        s->n_prefix_slots = p->n_prefix_slots;
+        s->keep_logits    = p->keep_logits;
 
         int n_threads       = p->n_threads > 0 ? p->n_threads : physical_cores();
         int n_threads_batch = p->n_threads_batch > 0 ? p->n_threads_batch : n_threads;
@@ -1368,10 +1458,12 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         }
 
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx                 = p->n_ctx;
+        // When persistent prefix slots are enabled, use unified KV across sequences 0..n_prefix_slots
+        // and add per-slot KV headroom so resident prefixes never crowd out a full `n_ctx` request.
+        cp.n_ctx                 = p->n_ctx + p->n_prefix_slots * kSlotPrefixTokensBudget;
         cp.n_batch               = p->n_ubatch;
         cp.n_ubatch              = p->n_ubatch;
-        cp.n_seq_max             = 1;
+        cp.n_seq_max             = 1u + p->n_prefix_slots;
         cp.n_rs_seq              = p->n_rs_seq;
         cp.n_outputs_max         = p->n_outputs_max;
         cp.n_outputs_max_per_seq = p->n_outputs_max;
@@ -1387,7 +1479,7 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         cp.op_offload            = m->using_gpu;
         cp.no_perf               = true;
         cp.swa_full              = false;   // the C default is true; llama-server sets false
-        cp.kv_unified            = false;
+        cp.kv_unified            = p->n_prefix_slots > 0;
 
         s->ctx = llama_init_from_model(m->model, cp);
         if (!s->ctx) {
@@ -1464,10 +1556,7 @@ iris_status iris_session_clear(iris_session * s) {
     if (!s) { set_error("%s: no session", fn); return IRIS_E_INVALID; }
     return session_guard(s, fn, [&]() -> iris_status {
         clear_error();
-        llama_memory_clear(s->mem, false);
-        s->n_past = 0;
-        s->dirty = false;
-        s->kept_rows = 0;
+        clear_active_seq(s);
         return IRIS_OK;
     });
 }
@@ -1484,8 +1573,7 @@ iris_status iris_session_trim(iris_session * s, int32_t n_keep) {
         s->kept_rows = 0;
         if (n_keep == s->n_past) { return IRIS_OK; }
         if (n_keep == 0) {
-            llama_memory_clear(s->mem, false);
-            s->n_past = 0;
+            clear_active_seq(s);
             return IRIS_OK;
         }
         if (!llama_memory_seq_rm(s->mem, 0, n_keep, -1) || llama_memory_seq_pos_max(s->mem, 0) != n_keep - 1) {
@@ -1498,15 +1586,93 @@ iris_status iris_session_trim(iris_session * s, int32_t n_keep) {
     });
 }
 
+int32_t iris_session_prefix_slots(const iris_session * s) {
+    return s ? (int32_t) s->n_prefix_slots : 0;
+}
+
+iris_status iris_session_slot_save(iris_session * s, int32_t slot) {
+    static const char * fn = "iris_session_slot_save";
+    if (!s || slot < 1 || (uint32_t) slot > s->n_prefix_slots) {
+        set_error("%s: invalid session or slot", fn);
+        return IRIS_E_INVALID;
+    }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        if (s->dirty || s->n_past <= 0 || (uint32_t) s->n_past > kSlotPrefixTokensBudget || !s->mem) {
+            set_error("%s: active sequence cannot be pinned into a prefix slot", fn);
+            return IRIS_E_STATE;
+        }
+        if (llama_memory_seq_pos_max(s->mem, 0) != s->n_past - 1 ||
+            (s->rollback == IRIS_ROLLBACK_ATTN && llama_memory_seq_pos_min(s->mem, 0) != 0)) {
+            set_error("%s: active sequence is incomplete for prefix slot pinning", fn);
+            return IRIS_E_STATE;
+        }
+        const llama_seq_id dst = (llama_seq_id) slot;
+        llama_memory_seq_rm(s->mem, dst, -1, -1);
+        llama_memory_seq_cp(s->mem, 0, dst, -1, -1);
+        if (llama_memory_seq_pos_max(s->mem, dst) != s->n_past - 1 ||
+            (s->rollback == IRIS_ROLLBACK_ATTN && llama_memory_seq_pos_min(s->mem, dst) != 0)) {
+            llama_memory_seq_rm(s->mem, dst, -1, -1);
+            set_error("%s: llama.cpp couldn't copy the prefix into slot %d", fn, slot);
+            return IRIS_E_STATE;
+        }
+        return IRIS_OK;
+    });
+}
+
+iris_status iris_session_slot_load(iris_session * s, int32_t slot, int32_t n_past) {
+    static const char * fn = "iris_session_slot_load";
+    if (!s || slot < 1 || (uint32_t) slot > s->n_prefix_slots || n_past <= 0 || (uint32_t) n_past > s->n_ctx) {
+        set_error("%s: invalid session, slot or n_past", fn);
+        return IRIS_E_INVALID;
+    }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        clear_active_seq(s);
+        if (!s->mem) {
+            set_error("%s: session has no memory", fn);
+            return IRIS_E_STATE;
+        }
+        const llama_seq_id src = (llama_seq_id) slot;
+        if (llama_memory_seq_pos_max(s->mem, src) != n_past - 1 ||
+            (s->rollback == IRIS_ROLLBACK_ATTN && llama_memory_seq_pos_min(s->mem, src) != 0)) {
+            set_error("%s: slot %d doesn't hold %d tokens", fn, slot, n_past);
+            return IRIS_E_STATE;
+        }
+        llama_memory_seq_cp(s->mem, src, 0, -1, -1);
+        if (llama_memory_seq_pos_max(s->mem, 0) != n_past - 1 ||
+            (s->rollback == IRIS_ROLLBACK_ATTN && llama_memory_seq_pos_min(s->mem, 0) != 0)) {
+            clear_active_seq(s);
+            set_error("%s: llama.cpp couldn't restore slot %d", fn, slot);
+            return IRIS_E_STATE;
+        }
+        s->n_past = n_past;
+        s->dirty = false;
+        s->kept_rows = 0;
+        return IRIS_OK;
+    });
+}
+
+iris_status iris_session_slot_clear(iris_session * s, int32_t slot) {
+    static const char * fn = "iris_session_slot_clear";
+    if (!s || slot < 1 || (uint32_t) slot > s->n_prefix_slots) {
+        set_error("%s: invalid session or slot", fn);
+        return IRIS_E_INVALID;
+    }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        if (s->mem) { llama_memory_seq_rm(s->mem, (llama_seq_id) slot, -1, -1); }
+        return IRIS_OK;
+    });
+}
+
 iris_status iris_session_warmup(iris_session * s, iris_cancel * cancel, iris_rates * out) {
     static const char * fn = "iris_session_warmup";
     if (!s) { set_error("%s: no session", fn); return IRIS_E_INVALID; }
     return session_guard(s, fn, [&]() -> iris_status {
         clear_error();
         ActiveCancel active(s, cancel);
-        llama_memory_clear(s->mem, false);
-        s->n_past = 0;
-        s->dirty = false;
+        clear_active_seq(s);
         if (stop_requested(s, cancel)) { return cancelled_before(s, fn); }
 
         // Any real token works; BOS when the vocabulary has one.
@@ -1530,10 +1696,22 @@ iris_status iris_session_warmup(iris_session * s, iris_cancel * cancel, iris_rat
         }
         const auto t2 = clock::now();
 
-        llama_memory_clear(s->mem, false);
-        s->n_past = 0;
-        s->dirty = false;
-        s->kept_rows = 0;
+        // On GPU, also warm a multi-output verify-sized batch (logits_all) after measuring rates so
+        // Vulkan compiles and persists all three compute pipeline shapes (prefill, decode, PLD verify)
+        // to the vendor shader disk cache before the user's first Fix.
+        if (s->model->using_gpu && !stop_requested(s, cancel)) {
+            const int32_t avail = (int32_t) s->n_ctx - s->n_past;
+            const int32_t n_verify = std::min<int32_t>(
+                8, std::min<int32_t>((int32_t) s->n_outputs_max, std::min<int32_t>(avail, n_prompt)));
+            if (n_verify >= 2) {
+                fill_batch(s, n_verify, s->n_past, toks.data(), n_verify, nullptr, true, true);
+                st = decode(s, fn);
+                if (st != IRIS_OK) { return st; }
+                s->n_past += n_verify;
+            }
+        }
+
+        clear_active_seq(s);
         if (out) {
             const double tp = std::chrono::duration<double>(t1 - t0).count();
             const double td = std::chrono::duration<double>(t2 - t1).count();
@@ -1917,6 +2095,10 @@ int32_t     iris_session_n_past(const iris_session *) { return -1; }
 bool        iris_session_is_dirty(const iris_session *) { return true; }
 iris_status iris_session_clear(iris_session *) { return unavailable("iris_session_clear"); }
 iris_status iris_session_trim(iris_session *, int32_t) { return unavailable("iris_session_trim"); }
+int32_t     iris_session_prefix_slots(const iris_session *) { return 0; }
+iris_status iris_session_slot_save(iris_session *, int32_t) { return unavailable("iris_session_slot_save"); }
+iris_status iris_session_slot_load(iris_session *, int32_t, int32_t) { return unavailable("iris_session_slot_load"); }
+iris_status iris_session_slot_clear(iris_session *, int32_t) { return unavailable("iris_session_slot_clear"); }
 void        iris_session_request_shutdown(iris_session *) {}
 int32_t     iris_session_rollback_kind(const iris_session *) { return IRIS_ROLLBACK_UNSUPPORTED; }
 

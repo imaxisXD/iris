@@ -21,6 +21,8 @@ public protocol LlamaTokenSession: AnyObject {
     var supportsVerify: Bool { get }
     /// Whether this session supports zero-copy in-place prefix trimming (`trim(to:)`).
     var supportsPrefixTrim: Bool { get }
+    /// Number of persistent prefix slots (`1 ... prefixSlotCount`) kept resident alongside seq 0.
+    var prefixSlotCount: Int { get }
 
     func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32]
     /// The token's raw bytes: often part of a character, so they go through `UTF8StreamAssembler`.
@@ -34,6 +36,12 @@ public protocol LlamaTokenSession: AnyObject {
     /// Trims the sequence in place to `nKeep` tokens without uploading a serialized snapshot.
     /// Returns `true` when the session is now clean at `nPast == nKeep`, else `false`.
     func trim(to nKeep: Int) throws -> Bool
+    /// Pins the clean active sequence into resident prefix slot `slot` (`1 ... prefixSlotCount`).
+    func savePrefixSlot(_ slot: Int) -> Bool
+    /// Restores active sequence 0 from resident prefix slot `slot` (`1 ... prefixSlotCount`) at `nPast`.
+    func loadPrefixSlot(_ slot: Int, nPast: Int) -> Bool
+    /// Evicts resident prefix slot `slot` (`1 ... prefixSlotCount`), leaving seq 0 untouched.
+    func clearPrefixSlot(_ slot: Int)
     /// Replaces the sequence with a saved state of `nPast` tokens and makes the session clean.
     func restore(snapshot: Data, nPast: Int) throws
     /// The whole sequence's state as bytes.
@@ -56,7 +64,85 @@ public protocol LlamaTokenSession: AnyObject {
 
 public extension LlamaTokenSession {
     var supportsPrefixTrim: Bool { false }
+    var prefixSlotCount: Int { 0 }
     func trim(to nKeep: Int) throws -> Bool { false }
+    func savePrefixSlot(_ slot: Int) -> Bool { false }
+    func loadPrefixSlot(_ slot: Int, nPast: Int) -> Bool { false }
+    func clearPrefixSlot(_ slot: Int) {}
+}
+
+/// LRU directory mapping prefix keys (`cacheKey#prefixSHA`) to resident KV/recurrent slot indices
+/// `1 ... capacity` inside a single `llama_context`.
+public struct LlamaPrefixSlotTable: Equatable, Sendable {
+    public struct Entry: Equatable, Sendable {
+        public let key: String
+        public let nPast: Int
+        public var tick: UInt64
+    }
+
+    public let capacity: Int
+    private var slots: [Int: Entry] = [:]
+    private var clock: UInt64 = 0
+
+    public init(capacity: Int) {
+        self.capacity = max(0, capacity)
+    }
+
+    public var count: Int { slots.count }
+    public var hasFreeSlot: Bool { capacity > 0 && slots.count < capacity }
+
+    /// Looks up the resident slot for `(key, nPast)`, touching its LRU timestamp on hit.
+    public mutating func slot(for key: String, nPast: Int) -> Int? {
+        guard capacity > 0 else { return nil }
+        for (slot, entry) in slots where entry.key == key && entry.nPast == nPast {
+            clock &+= 1
+            slots[slot]?.tick = clock
+            return slot
+        }
+        return nil
+    }
+
+    /// Returns the slot to pin `key` into: its existing slot if already resident, else the first
+    /// unused slot in `1 ... capacity`, else the least-recently-used slot. Returns `nil` when `capacity == 0`.
+    public func allocateSlot(for key: String) -> Int? {
+        guard capacity > 0 else { return nil }
+        for (slot, entry) in slots where entry.key == key {
+            return slot
+        }
+        for slot in 1 ... capacity where slots[slot] == nil {
+            return slot
+        }
+        // Evict least-recently-used slot (break ties deterministically by slot index).
+        return slots.min { a, b in
+            if a.value.tick != b.value.tick { return a.value.tick < b.value.tick }
+            return a.key < b.key
+        }?.key
+    }
+
+    /// Binds `slot` (`1 ... capacity`) to `(key, nPast)`, removing any duplicate binding for `key`.
+    public mutating func record(key: String, slot: Int, nPast: Int) {
+        guard capacity > 0, slot >= 1, slot <= capacity else { return }
+        for (existingSlot, entry) in slots where entry.key == key && existingSlot != slot {
+            slots.removeValue(forKey: existingSlot)
+        }
+        clock &+= 1
+        slots[slot] = Entry(key: key, nPast: nPast, tick: clock)
+    }
+
+    public mutating func invalidate(slot: Int) {
+        slots.removeValue(forKey: slot)
+    }
+
+    public mutating func invalidate(key: String) {
+        for (slot, entry) in slots where entry.key == key {
+            slots.removeValue(forKey: slot)
+        }
+    }
+
+    public mutating func clear() {
+        slots.removeAll()
+        clock = 0
+    }
 }
 
 public enum LlamaSessionError: Error, Equatable, Sendable {
@@ -80,6 +166,8 @@ public struct LlamaGenerationStats: Equatable, Sendable {
     public var snapshotHit: Bool
     /// Whether the prefix was reused in place via `trim(to:)` with zero snapshot copy.
     public var prefixTrimmed: Bool
+    /// Whether the prefix was restored from a resident VRAM slot (`loadPrefixSlot`) with zero PCIe upload.
+    public var prefixSlotHit: Bool
     /// The prefix was read fresh and its state handed to `onCapturedSnapshot`.
     public var snapshotCaptured: Bool
     public var emittedTokens: Int
@@ -92,13 +180,14 @@ public struct LlamaGenerationStats: Equatable, Sendable {
 
     public init(
         promptTokens: Int = 0, prefixTokens: Int = 0, snapshotHit: Bool = false, prefixTrimmed: Bool = false,
-        snapshotCaptured: Bool = false, emittedTokens: Int = 0, pldRounds: Int = 0, pldDrafted: Int = 0,
-        pldAccepted: Int = 0, pldPassthroughReason: String? = nil
+        prefixSlotHit: Bool = false, snapshotCaptured: Bool = false, emittedTokens: Int = 0,
+        pldRounds: Int = 0, pldDrafted: Int = 0, pldAccepted: Int = 0, pldPassthroughReason: String? = nil
     ) {
         self.promptTokens = promptTokens
         self.prefixTokens = prefixTokens
         self.snapshotHit = snapshotHit
         self.prefixTrimmed = prefixTrimmed
+        self.prefixSlotHit = prefixSlotHit
         self.snapshotCaptured = snapshotCaptured
         self.emittedTokens = emittedTokens
         self.pldRounds = pldRounds
@@ -206,6 +295,8 @@ public enum LlamaGenerationDriver {
         prefixPlan: LlamaPrefixPlan?,
         existingSnapshot: Data?,
         reuseInPlacePrefix: Bool = false,
+        residentPrefixSlot: Int? = nil,
+        onPrefixReady: (() -> Void)? = nil,
         onCapturedSnapshot: ((Data) -> Void)?,
         onEvent: (TextStreamEvent) -> Void
     ) throws -> LlamaGenerationStats {
@@ -242,19 +333,29 @@ public enum LlamaGenerationDriver {
         {
             let prefix = plan.prefixTokens
             var restored = false
-            // Zero-copy fast path: on attention-only models (Gemma 4), if the session already holds
-            // this exact prefix from the previous request or prewarm, trim the user draft tail in
-            // place instead of re-uploading a 30-60 MB serialized KV snapshot over PCIe/RAM.
+            // Tier 1 (zero-copy in-place trim): on attention-only models (Gemma 4), if seq 0 already
+            // holds this exact prefix from the previous request or prewarm, trim the user tail in place.
             if reuseInPlacePrefix && session.supportsPrefixTrim && !session.isDirty && session.nPast >= prefix.count {
                 if (try? session.trim(to: prefix.count)) == true, session.nPast == prefix.count, !session.isDirty {
                     restored = true
                     stats.prefixTrimmed = true
                 }
             }
+            // Tier 2 (resident VRAM prefix slot): copy seq `slot` -> seq 0 inside VRAM (<0.1 ms,
+            // zero PCIe upload) for instant multi-tone switching on both Gemma 4 and Qwen 3.5.
+            if !restored, let slot = residentPrefixSlot, slot >= 1, slot <= session.prefixSlotCount {
+                if session.loadPrefixSlot(slot, nPast: prefix.count), session.nPast == prefix.count, !session.isDirty {
+                    restored = true
+                    stats.prefixSlotHit = true
+                }
+            }
+            // Tier 3 (RAM/disk snapshot restore): upload serialized KV/recurrent state into seq 0,
+            // then notify `onPrefixReady` so the runtime can pin it into a resident VRAM slot.
             if !restored, let existingSnapshot {
                 do {
                     try session.restore(snapshot: existingSnapshot, nPast: prefix.count)
                     restored = session.nPast == prefix.count && !session.isDirty
+                    if restored { onPrefixReady?() }
                 } catch LlamaSessionError.cancelled {
                     throw LlamaSessionError.cancelled
                 } catch {
@@ -266,15 +367,17 @@ public enum LlamaGenerationDriver {
             if restored {
                 stats.snapshotHit = true
             } else {
+                // Tier 4 (fresh prefill): read prefix tokens once, snapshot to RAM/disk, and pin to VRAM slot.
                 try session.clear()
                 _ = try session.prefill(prefix, sampleNext: false)
                 if session.isCancelled { throw LlamaSessionError.cancelled }
                 guard session.nPast == prefix.count, !session.isDirty else { throw LlamaSessionError.stateError }
-                // The session holds exactly the prefix: the only moment its state may be saved.
+                // The session holds exactly the prefix: the only moment its state may be saved or pinned.
                 if let onCapturedSnapshot, let captured = try captureIfPossible(session) {
                     onCapturedSnapshot(captured)
                     stats.snapshotCaptured = true
                 }
+                onPrefixReady?()
             }
             stats.prefixTokens = prefix.count
             usedPlan = plan

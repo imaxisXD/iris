@@ -12,6 +12,12 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.10 · Instant switch
+date: 2026-12-09
+
+## Faster startup and tone switching on Windows graphics cards
+On Windows PCs with a Vulkan graphics card, Iris now keeps its compiled GPU shaders in its own disk cache so cold starts stay quick across reboots, and keeps Fix alongside your recent tones hot in GPU memory so switching tones feels immediate.
+
 # 0.9.9 · Fresh print
 date: 2026-12-09
 

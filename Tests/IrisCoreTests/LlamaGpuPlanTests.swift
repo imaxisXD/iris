@@ -38,16 +38,17 @@ import Testing
     }
 
     @Test func discreteGPUsSizeFullPartialAndFallbackCleanly() {
-        // 8 GB discrete GPU (7.5 GB free): Best (4.61 GB), Fast (1.21 GB), Tiny (471 MB) all full offload.
+        // 8 GB discrete GPU (7.5 GB free): Best (4.61 GB), Fast (1.21 GB), Tiny (471 MB) all full offload + 4 slots.
         let rtx8 = Self.discrete(freeGB: 7.5, totalGB: 8.0)
         let best8 = LlamaGpuPlan.make(
             device: rtx8, modelDownloadBytes: 4_608_623_680, layerCount: 42,
             kvEstimateBytes: 380_000_000, systemMemoryGB: 16, lightMode: false)
         #expect(best8.nGpuLayers == -1)
         #expect(best8.offloadKQV)
+        #expect(best8.prefixSlots == LlamaGpuPlan.maxPrefixSlots)
 
-        // 6 GB discrete GPU (5.4 GB free): Fast full offload; Best without PLE does partial offload,
-        // and WITH Gemma 4 host PLE (1.6 GB kept in host RAM) fits ALL 42/42 layers in VRAM!
+        // 6 GB discrete GPU (5.4 GB free): Fast full offload + 4 slots; Best without PLE does partial offload (0 slots),
+        // and WITH Gemma 4 host PLE (1.6 GB kept in host RAM) fits ALL 42/42 layers + 4 slots in VRAM!
         let rtx6 = Self.discrete(freeGB: 5.4, totalGB: 6.0)
         let fast6 = LlamaGpuPlan.make(
             device: rtx6, modelDownloadBytes: 1_212_055_424, layerCount: 24,
@@ -55,12 +56,14 @@ import Testing
         #expect(fast6.nGpuLayers == -1)
         #expect(fast6.offloadKQV)
         #expect(!fast6.hostPerLayerEmbd)
+        #expect(fast6.prefixSlots == LlamaGpuPlan.maxPrefixSlots)
 
         let best6Partial = LlamaGpuPlan.make(
             device: rtx6, modelDownloadBytes: 4_608_623_680, layerCount: 42,
             kvEstimateBytes: 380_000_000, systemMemoryGB: 16, lightMode: false)
         #expect(best6Partial.nGpuLayers > 10 && best6Partial.nGpuLayers < 42)
         #expect(best6Partial.offloadKQV)
+        #expect(best6Partial.prefixSlots == 0)
 
         let best6HostPLE = LlamaGpuPlan.make(
             device: rtx6, modelDownloadBytes: 4_608_623_680, layerCount: 42,
@@ -69,35 +72,41 @@ import Testing
         #expect(best6HostPLE.nGpuLayers == -1)
         #expect(best6HostPLE.offloadKQV)
         #expect(best6HostPLE.hostPerLayerEmbd)
+        #expect(best6HostPLE.prefixSlots == LlamaGpuPlan.maxPrefixSlots)
 
-        // 8 GB discrete GPU (7.5 GB free): Best fits completely on GPU without host PLE!
+        // 8 GB discrete GPU (7.5 GB free): Best fits completely on GPU without host PLE + 4 slots!
         let best8PLE = LlamaGpuPlan.make(
             device: rtx8, modelDownloadBytes: 4_608_623_680, layerCount: 42,
             kvEstimateBytes: 380_000_000, perLayerEmbdBytes: 1_600_000_000,
             systemMemoryGB: 16, lightMode: false)
         #expect(best8PLE.nGpuLayers == -1)
         #expect(!best8PLE.hostPerLayerEmbd)
+        #expect(best8PLE.prefixSlots == LlamaGpuPlan.maxPrefixSlots)
 
         // 4 GB discrete GPU on an 8 GB PC with lightMode ON: discrete VRAM doesn't steal system RAM,
-        // so Fast still gets full offload!
+        // so Fast still gets full offload + 4 slots!
         let gtx4 = Self.discrete(freeGB: 3.6, totalGB: 4.0)
         let fast4Light = LlamaGpuPlan.make(
             device: gtx4, modelDownloadBytes: 1_212_055_424, layerCount: 24,
             kvEstimateBytes: 180_000_000, systemMemoryGB: 8, lightMode: true)
         #expect(fast4Light.nGpuLayers == -1)
         #expect(fast4Light.offloadKQV)
+        #expect(fast4Light.prefixSlots == LlamaGpuPlan.maxPrefixSlots)
 
-        // 2 GB discrete GPU (1.5 GB free): Tiny fits fully; Best fits too few layers (<25%) -> CPU.
+        // 2 GB discrete GPU (1.5 GB free): Tiny fits fully but spare VRAM < 512 MB reserve -> 0 slots;
+        // Best fits too few layers (<25%) -> CPU (0 slots).
         let mx2 = Self.discrete(freeGB: 1.5, totalGB: 2.0)
         let tiny2 = LlamaGpuPlan.make(
             device: mx2, modelDownloadBytes: 471_482_240, layerCount: 24,
             kvEstimateBytes: 120_000_000, systemMemoryGB: 8, lightMode: true)
         #expect(tiny2.nGpuLayers == -1)
+        #expect(tiny2.prefixSlots == 0)
         let best2 = LlamaGpuPlan.make(
             device: mx2, modelDownloadBytes: 4_608_623_680, layerCount: 42,
             kvEstimateBytes: 380_000_000, systemMemoryGB: 8, lightMode: false)
         #expect(best2.nGpuLayers == 0)
         #expect(!best2.offloadKQV)
+        #expect(best2.prefixSlots == 0)
     }
 
     @Test func integratedGPURespectsLowRAMAndLightMode() {
@@ -153,6 +162,7 @@ import Testing
         let total = 16 * Self.giB
         for pleBytes in [Int64(0), Int64(1_600_000_000)] {
             var previousEffective = 0
+            var previousSlots = 0
             for step in stride(from: 0, through: 160, by: 2) {
                 let free = UInt64(step) * (Self.giB / 10)
                 let dev = LlamaGpuDevice(kind: .discrete, vramFreeBytes: free, vramTotalBytes: total, name: "Vulkan0", description: "GPU")
@@ -163,7 +173,14 @@ import Testing
                 let effective = plan.nGpuLayers < 0 ? 43 : plan.nGpuLayers
                 #expect(effective >= previousEffective, "non-monotonic at ple=\(pleBytes) step=\(step): \(effective) < \(previousEffective)")
                 #expect(plan.offloadKQV == plan.usesGPU)
-                if !plan.usesGPU { #expect(!plan.hostPerLayerEmbd) }
+                if !plan.usesGPU {
+                    #expect(!plan.hostPerLayerEmbd)
+                    #expect(plan.prefixSlots == 0)
+                }
+                if pleBytes == 0 {
+                    #expect(plan.prefixSlots >= previousSlots, "non-monotonic slots at step=\(step): \(plan.prefixSlots) < \(previousSlots)")
+                    previousSlots = plan.prefixSlots
+                }
                 previousEffective = effective
             }
         }
@@ -197,6 +214,209 @@ import Testing
         #expect(LlamaGpuOverride.fromEnvironment(["IRIS_LLAMA_GPU_LAYERS": "0"]) == .off)
         // Explicit IRIS_LLAMA_GPU=off beats IRIS_LLAMA_GPU_LAYERS.
         #expect(LlamaGpuOverride.fromEnvironment(["IRIS_LLAMA_GPU": "off", "IRIS_LLAMA_GPU_LAYERS": "16"]) == .off)
+
+        // Prefix slot override parsing & planner integration.
+        #expect(LlamaGpuOverride.prefixSlotsFromEnvironment([:]) == nil)
+        #expect(LlamaGpuOverride.prefixSlotsFromEnvironment(["IRIS_LLAMA_PREFIX_SLOTS": "0"]) == 0)
+        #expect(LlamaGpuOverride.prefixSlotsFromEnvironment(["IRIS_LLAMA_PREFIX_SLOTS": "3"]) == 3)
+        #expect(LlamaGpuOverride.prefixSlotsFromEnvironment(["IRIS_LLAMA_PREFIX_SLOTS": "99"]) == 16)
+        #expect(LlamaGpuOverride.prefixSlotsFromEnvironment(["IRIS_LLAMA_PREFIX_SLOTS": "-4"]) == 0)
+        #expect(LlamaGpuOverride.prefixSlotsFromEnvironment(["IRIS_LLAMA_PREFIX_SLOTS": "abc"]) == nil)
+
+        let rtx8 = Self.discrete(freeGB: 7.5, totalGB: 8.0)
+        let disabledSlots = LlamaGpuPlan.make(
+            device: rtx8, modelDownloadBytes: 4_608_623_680, layerCount: 42,
+            kvEstimateBytes: 380_000_000, systemMemoryGB: 16, lightMode: false,
+            prefixSlotsOverride: 0)
+        #expect(disabledSlots.usesGPU)
+        #expect(disabledSlots.prefixSlots == 0)
+        let cappedSlots = LlamaGpuPlan.make(
+            device: rtx8, modelDownloadBytes: 4_608_623_680, layerCount: 42,
+            kvEstimateBytes: 380_000_000, systemMemoryGB: 16, lightMode: false,
+            prefixSlotsOverride: 2)
+        #expect(cappedSlots.prefixSlots == 2)
+    }
+
+    @Test func prefixSlotTableTracksLRUAndEvictionDeterministically() {
+        var empty = LlamaPrefixSlotTable(capacity: 0)
+        #expect(!empty.hasFreeSlot)
+        #expect(empty.allocateSlot(for: "fix") == nil)
+        #expect(empty.slot(for: "fix", nPast: 10) == nil)
+
+        var table = LlamaPrefixSlotTable(capacity: 3)
+        #expect(table.hasFreeSlot)
+
+        let s1 = table.allocateSlot(for: "fix")
+        #expect(s1 == 1)
+        table.record(key: "fix", slot: 1, nPast: 50)
+
+        let s2 = table.allocateSlot(for: "pro")
+        #expect(s2 == 2)
+        table.record(key: "pro", slot: 2, nPast: 60)
+
+        let s3 = table.allocateSlot(for: "friendly")
+        #expect(s3 == 3)
+        table.record(key: "friendly", slot: 3, nPast: 55)
+        #expect(!table.hasFreeSlot)
+
+        // Wrong nPast never matches; right nPast hits and touches LRU timestamp on "fix".
+        #expect(table.slot(for: "fix", nPast: 99) == nil)
+        #expect(table.slot(for: "fix", nPast: 50) == 1)
+
+        // "pro" (slot 2) is now the least recently used, so "shorter" evicts slot 2 (not slot 1).
+        #expect(table.allocateSlot(for: "shorter") == 2)
+        table.record(key: "shorter", slot: 2, nPast: 48)
+        #expect(table.slot(for: "pro", nPast: 60) == nil)
+        #expect(table.slot(for: "fix", nPast: 50) == 1)
+        #expect(table.slot(for: "shorter", nPast: 48) == 2)
+        #expect(table.slot(for: "friendly", nPast: 55) == 3)
+
+        table.invalidate(slot: 3)
+        #expect(table.hasFreeSlot)
+        #expect(table.allocateSlot(for: "warm") == 3)
+
+        table.clear()
+        #expect(table.count == 0)
+        #expect(table.allocateSlot(for: "fix") == 1)
+    }
+
+    @Test func persistentPrefixSlotsEnableZeroUploadToneSwitching() throws {
+        final class FakeSlotSession: LlamaTokenSession {
+            let nCtx = 512
+            let nVocab = 128
+            var nPast = 0
+            var isDirty = false
+            var isCancelled = false
+            let supportsVerify = false
+            let supportsPrefixTrim = false
+            let prefixSlotCount = 2
+            var slotSaveCalls = 0
+            var slotLoadCalls = 0
+            var restoreCalls = 0
+            var allowSlotLoad = true
+            var savedSlots: [Int: Int] = [:]
+            private let eog: Int32 = 99
+
+            func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32] {
+                text.utf8.map { Int32($0 % 90) + 1 }
+            }
+            func tokenBytes(_ token: Int32) -> [UInt8] { [UInt8(65)] }
+            func isEOG(_ token: Int32) -> Bool { token == eog }
+            func isControl(_ token: Int32) -> Bool { false }
+            func clear() throws { nPast = 0; isDirty = false }
+            func savePrefixSlot(_ slot: Int) -> Bool {
+                slotSaveCalls += 1
+                guard slot >= 1, slot <= prefixSlotCount, !isDirty, nPast > 0 else { return false }
+                savedSlots[slot] = nPast
+                return true
+            }
+            func loadPrefixSlot(_ slot: Int, nPast expected: Int) -> Bool {
+                slotLoadCalls += 1
+                guard allowSlotLoad, savedSlots[slot] == expected else { return false }
+                nPast = expected
+                isDirty = false
+                return true
+            }
+            func clearPrefixSlot(_ slot: Int) { savedSlots.removeValue(forKey: slot) }
+            func restore(snapshot: Data, nPast: Int) throws {
+                restoreCalls += 1
+                self.nPast = nPast
+                isDirty = false
+            }
+            func snapshot() throws -> Data { Data([1, 2, 3]) }
+            func setSampling(temperature: Float, topP: Float, minP: Float, topK: Int, seed: UInt32, logitBiases: [(Int32, Float)]) throws {}
+            func prefill(_ tokens: [Int32], sampleNext: Bool) throws -> Int32? {
+                nPast += tokens.count
+                return sampleNext ? 10 : nil
+            }
+            func step(_ token: Int32) throws -> Int32 {
+                nPast += 1
+                return eog
+            }
+            func verify(y: Int32, drafts: [Int32]) throws -> (targets: [Int32], accepted: Int) { ([eog], 0) }
+        }
+
+        let session = FakeSlotSession()
+        var table = LlamaPrefixSlotTable(capacity: session.prefixSlotCount)
+
+        let fixTurns = [PromptTurn(.system, "Fix grammar."), PromptTurn(.user, "hello wrld")]
+        let proTurns = [PromptTurn(.system, "Rewrite professionally."), PromptTurn(.user, "hello wrld")]
+        let fixPlan = try #require(try LlamaPrefixPlanner.plan(turns: fixTurns, family: .qwen35) {
+            try session.tokenize($0, addSpecial: true, parseSpecial: true)
+        })
+        let proPlan = try #require(try LlamaPrefixPlanner.plan(turns: proTurns, family: .qwen35) {
+            try session.tokenize($0, addSpecial: true, parseSpecial: true)
+        })
+
+        // 1. Fresh Fix prefill captures snapshot AND pins into VRAM slot 1.
+        var fixSnap: Data?
+        let s1 = try LlamaGenerationDriver.generate(
+            session: session,
+            request: LlamaGenerationRequest(turns: fixTurns, family: .qwen35, temperature: 0, maxTokens: 8, cacheKey: "fix:1", pldEnabled: false),
+            prefixPlan: fixPlan, existingSnapshot: nil,
+            residentPrefixSlot: table.slot(for: "fix", nPast: fixPlan.prefixTokens.count),
+            onPrefixReady: {
+                if let slot = table.allocateSlot(for: "fix"), session.savePrefixSlot(slot) {
+                    table.record(key: "fix", slot: slot, nPast: fixPlan.prefixTokens.count)
+                }
+            },
+            onCapturedSnapshot: { fixSnap = $0 }, onEvent: { _ in })
+        #expect(s1.snapshotCaptured)
+        #expect(!s1.prefixSlotHit)
+        #expect(session.slotSaveCalls == 1)
+        #expect(fixSnap != nil)
+
+        // 2. Switching to Professional (existing disk snapshot) restores AND pins into VRAM slot 2.
+        let s2 = try LlamaGenerationDriver.generate(
+            session: session,
+            request: LlamaGenerationRequest(turns: proTurns, family: .qwen35, temperature: 0, maxTokens: 8, cacheKey: "pro:1", pldEnabled: false),
+            prefixPlan: proPlan, existingSnapshot: Data([9, 9]),
+            residentPrefixSlot: table.slot(for: "pro", nPast: proPlan.prefixTokens.count),
+            onPrefixReady: {
+                if let slot = table.allocateSlot(for: "pro"), session.savePrefixSlot(slot) {
+                    table.record(key: "pro", slot: slot, nPast: proPlan.prefixTokens.count)
+                }
+            },
+            onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(s2.snapshotHit)
+        #expect(!s2.prefixSlotHit)
+        #expect(session.restoreCalls == 1)
+        #expect(session.slotSaveCalls == 2)
+
+        // 3. Switching back to Fix hits VRAM slot 1 directly with ZERO snapshot restore!
+        let s3 = try LlamaGenerationDriver.generate(
+            session: session,
+            request: LlamaGenerationRequest(turns: fixTurns, family: .qwen35, temperature: 0, maxTokens: 8, cacheKey: "fix:1", pldEnabled: false),
+            prefixPlan: fixPlan, existingSnapshot: fixSnap,
+            residentPrefixSlot: table.slot(for: "fix", nPast: fixPlan.prefixTokens.count),
+            onPrefixReady: nil, onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(s3.prefixSlotHit)
+        #expect(s3.snapshotHit)
+        #expect(session.slotLoadCalls == 1)
+        #expect(session.restoreCalls == 1)
+
+        // 4. Switching back to Professional hits VRAM slot 2 directly with ZERO snapshot restore!
+        let s4 = try LlamaGenerationDriver.generate(
+            session: session,
+            request: LlamaGenerationRequest(turns: proTurns, family: .qwen35, temperature: 0, maxTokens: 8, cacheKey: "pro:1", pldEnabled: false),
+            prefixPlan: proPlan, existingSnapshot: Data([9, 9]),
+            residentPrefixSlot: table.slot(for: "pro", nPast: proPlan.prefixTokens.count),
+            onPrefixReady: nil, onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(s4.prefixSlotHit)
+        #expect(session.slotLoadCalls == 2)
+        #expect(session.restoreCalls == 1)
+
+        // 5. If slot load declines, falls back cleanly to snapshot restore.
+        session.allowSlotLoad = false
+        let s5 = try LlamaGenerationDriver.generate(
+            session: session,
+            request: LlamaGenerationRequest(turns: fixTurns, family: .qwen35, temperature: 0, maxTokens: 8, cacheKey: "fix:1", pldEnabled: false),
+            prefixPlan: fixPlan, existingSnapshot: fixSnap,
+            residentPrefixSlot: table.slot(for: "fix", nPast: fixPlan.prefixTokens.count),
+            onPrefixReady: nil, onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(!s5.prefixSlotHit)
+        #expect(s5.snapshotHit)
+        #expect(session.restoreCalls == 2)
     }
 
     @Test func inPlacePrefixTrimSkipsSnapshotRestoreWhenClean() throws {

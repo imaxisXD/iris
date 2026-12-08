@@ -103,6 +103,15 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         }
     }
 
+    /// Conservative VRAM cost per persistent tone prefix slot for `LlamaGpuPlan`.
+    public var perSlotBytes: Int64 {
+        switch self {
+        case .best: 64_000_000
+        case .lighter, .fast: 48_000_000
+        case .tiny: 36_000_000
+        }
+    }
+
     /// Tiny's x86 weight repack costs only ~250 MB extra private RAM (with Q5_K token_embd kept
     /// mmap-backed) for +65-74% faster prefill; larger models stay `--no-repack` below 12 GB.
     var allowLightRepack: Bool { self == .tiny }

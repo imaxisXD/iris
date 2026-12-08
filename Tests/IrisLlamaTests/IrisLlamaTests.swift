@@ -814,7 +814,7 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
 @Suite struct CIrisLlamaShimTests {
     @Test func abiVersionIsTheHeadersOne() {
         #expect(iris_abi_version() == IRIS_LLAMA_ABI)
-        #expect(IRIS_LLAMA_ABI == 2)
+        #expect(IRIS_LLAMA_ABI == 3)
     }
 
     @Test func gpuInfoIsNullSafeAndBreadcrumbTracksGPUCrashPerPin() {
@@ -847,12 +847,13 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         crumb.clear()
         #expect(!crumb.crashedWithGPU(model: "fast", commit: "aaaa1111bbbb"))
 
-        // Every shipped model carries positive layer count and KV estimate for VRAM planning.
+        // Every shipped model carries positive layer count, KV and prefix-slot estimates for VRAM planning.
         for m in LlamaModel.allCases {
             #expect(m.layerCount > 0)
             #expect(m.kvEstimateBytes(for: .f16) > 0)
             #expect(m.kvEstimateBytes(for: .q8_0) > 0)
             #expect(m.kvEstimateBytes(for: .q8_0) <= m.kvEstimateBytes(for: .f16))
+            #expect(m.perSlotBytes > 0)
         }
     }
 
@@ -901,6 +902,10 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         #expect(loaded == nil)
         #expect(iris_session_clear(nil) != IRIS_OK)
         #expect(iris_session_trim(nil, 0) != IRIS_OK)
+        #expect(iris_session_prefix_slots(nil) == 0)
+        #expect(iris_session_slot_save(nil, 1) != IRIS_OK)
+        #expect(iris_session_slot_load(nil, 1, 1) != IRIS_OK)
+        #expect(iris_session_slot_clear(nil, 1) != IRIS_OK)
     }
 
     @Test(.enabled(if: iris_has_llama() == 0)) func theStubSaysUnavailableEverywhere() async {
@@ -1121,5 +1126,92 @@ struct EndToEndTests {
             #expect(lookup.pldRounds > 0)
             #expect(lookup.pldAccepted > 0)
         }
+    }
+
+    /// Persistent multi-tone KV/recurrent slots on a real model (`IRIS_LLAMA_ABI == 3`):
+    /// saves two distinct tone prefixes into slots 1 and 2, verifies slot_load produces bit-exact
+    /// greedy outputs when switching back and forth, and verifies warmup leaves slots intact.
+    @Test func persistentPrefixSlotsRoundTripExactGreedyOutputOnRealModel() throws {
+        let model = try #require(LlamaModel.allCases.first { $0.fileName == Self.file.lastPathComponent })
+        _ = try LlamaBackend.initialize()
+        var loaded: OpaquePointer?
+        let loadStatus = Self.file.path.withCString { cPath in
+            var mp = iris_model_params(
+                path: cPath, repack: false, vocab_only: false,
+                n_gpu_layers: 0, host_per_layer_embd: false, cancel: nil)
+            return iris_model_load(&mp, &loaded)
+        }
+        #expect(loadStatus == IRIS_OK)
+        let rawModel = try #require(loaded)
+        defer { iris_model_free(rawModel) }
+
+        var sp = iris_session_params(
+            n_ctx: 2048, n_ubatch: 256, n_outputs_max: 16, n_threads: 0, n_threads_batch: 0,
+            kv_type: LlamaKVType.f16.rawValue, n_rs_seq: 0, n_prefix_slots: 2,
+            offload_kqv: false, keep_logits: false)
+        var created: OpaquePointer?
+        #expect(iris_session_new(rawModel, &sp, &created) == IRIS_OK)
+        let rawSession = try #require(created)
+        defer { iris_session_free(rawSession) }
+        #expect(iris_session_prefix_slots(rawSession) == 2)
+
+        let session = CLLamaTokenSession(model: rawModel, session: rawSession, nCtx: 2048)
+        let fixTurns = Prompts.fixTurns(for: "i has a apple", editFix: model.fixProtocol != .plain)
+        let proTurns = Prompts.toneTurns(
+            for: "i has a apple",
+            mode: Mode(id: "formal", label: "Formal", instruction: "Polished and concise."))
+        let fixPlan = try #require(try LlamaPrefixPlanner.plan(turns: fixTurns, family: model.family) {
+            try session.tokenize($0, addSpecial: true, parseSpecial: true)
+        })
+        let proPlan = try #require(try LlamaPrefixPlanner.plan(turns: proTurns, family: model.family) {
+            try session.tokenize($0, addSpecial: true, parseSpecial: true)
+        })
+
+        // Populate slot 1 (Fix) and slot 2 (Formal) and capture baseline greedy outputs.
+        var fixBaseline = ""
+        let reqFix = LlamaGenerationRequest(
+            turns: fixTurns, family: model.family, temperature: 0, maxTokens: 12,
+            cacheKey: "fix:slot-e2e", pldEnabled: false)
+        let reqPro = LlamaGenerationRequest(
+            turns: proTurns, family: model.family, temperature: 0, maxTokens: 12,
+            cacheKey: "formal:slot-e2e", pldEnabled: false)
+
+        _ = try LlamaGenerationDriver.generate(
+            session: session, request: reqFix, prefixPlan: fixPlan, existingSnapshot: nil,
+            onPrefixReady: { #expect(session.savePrefixSlot(1)) },
+            onCapturedSnapshot: nil,
+            onEvent: { if case .text(let s) = $0 { fixBaseline += s } })
+
+        var proBaseline = ""
+        _ = try LlamaGenerationDriver.generate(
+            session: session, request: reqPro, prefixPlan: proPlan, existingSnapshot: nil,
+            onPrefixReady: { #expect(session.savePrefixSlot(2)) },
+            onCapturedSnapshot: nil,
+            onEvent: { if case .text(let s) = $0 { proBaseline += s } })
+
+        // Warmup must clear only seq 0 and leave resident slots 1 & 2 intact.
+        var rates = iris_rates()
+        #expect(iris_session_warmup(rawSession, nil, &rates) == IRIS_OK)
+
+        // Switching back to Fix (slot 1) and Formal (slot 2) must hit VRAM slots with bit-exact outputs.
+        var fixFromSlot = ""
+        let sFix = try LlamaGenerationDriver.generate(
+            session: session, request: reqFix, prefixPlan: fixPlan, existingSnapshot: nil,
+            residentPrefixSlot: 1, onPrefixReady: nil, onCapturedSnapshot: nil,
+            onEvent: { if case .text(let s) = $0 { fixFromSlot += s } })
+        #expect(sFix.prefixSlotHit)
+        #expect(fixFromSlot == fixBaseline)
+
+        var proFromSlot = ""
+        let sPro = try LlamaGenerationDriver.generate(
+            session: session, request: reqPro, prefixPlan: proPlan, existingSnapshot: nil,
+            residentPrefixSlot: 2, onPrefixReady: nil, onCapturedSnapshot: nil,
+            onEvent: { if case .text(let s) = $0 { proFromSlot += s } })
+        #expect(sPro.prefixSlotHit)
+        #expect(proFromSlot == proBaseline)
+
+        // Clearing slot 1 makes subsequent loadPrefixSlot(1) fail cleanly without crashing.
+        session.clearPrefixSlot(1)
+        #expect(!session.loadPrefixSlot(1, nPast: fixPlan.prefixTokens.count))
     }
 }
