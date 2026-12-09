@@ -247,9 +247,9 @@ fn replace_and_say_then(
 /// turned off in, where nothing will be checked.
 fn prewarm(target: Option<i32>, quick: bool, cx: &mut App) {
     let pid = target.or_else(|| if textbridge::under_test() { None } else { textbridge::focused_app() });
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let bundle = pid.and_then(|p| textbridge::app_info(p).1);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let bundle: Option<String> = { let _ = pid; None };
     if crate::app::with_settings(|s| s.is_excluded(bundle.as_deref())) {
         return;

@@ -187,9 +187,58 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         memoryGB <= 4 ? .tiny : .fast
     }
 
-    public static var recommended: LlamaModel { recommended(memoryGB: memoryGB) }
+    /// Hardware-aware recommendation for Windows PCs: also picks `Tiny` on weak CPU-only
+    /// configurations (pre-AVX2 CPUs or <=2-thread budget laptops with <=8 GB RAM) where `Fast`
+    /// would crawl at ~4-6 tok/s while `Tiny` runs ~2.5-3× faster.
+    public static func recommended(memoryGB: Int, logicalCores: Int, hasAVX2: Bool) -> LlamaModel {
+        if memoryGB <= 4 { return .tiny }
+        if !hasAVX2 { return .tiny }
+        if memoryGB <= LlamaBudget.lightModeMemoryGB && logicalCores <= 2 { return .tiny }
+        return .fast
+    }
+
+    public static var recommended: LlamaModel {
+        recommended(memoryGB: memoryGB, logicalCores: hostLogicalCores, hasAVX2: hostHasAVX2)
+    }
 
     public static var memoryGB: Int { Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824).rounded()) }
+
+    /// Live available physical RAM in bytes on Windows (via `GlobalMemoryStatusEx`), or `nil` on
+    /// non-Windows platforms. Used to safely upgrade compact x86 models (`Fast`) to repacked SIMD
+    /// weights on 8 GB PCs when plenty of physical RAM is free.
+    public static var availableMemoryBytes: UInt64? {
+        #if os(Windows)
+        var status = MEMORYSTATUSEX()
+        status.dwLength = DWORD(MemoryLayout<MEMORYSTATUSEX>.size)
+        guard let kernel32 = GetModuleHandleA("kernel32.dll"),
+              let sym = GetProcAddress(kernel32, "GlobalMemoryStatusEx")
+        else { return nil }
+        typealias Fn = @convention(c) (UnsafeMutablePointer<MEMORYSTATUSEX>) -> Int32
+        let fn = unsafeBitCast(sym, to: Fn.self)
+        guard fn(&status) != 0 else { return nil }
+        return UInt64(status.ullAvailPhys)
+        #else
+        return nil
+        #endif
+    }
+
+    static var hostLogicalCores: Int { max(1, ProcessInfo.processInfo.processorCount) }
+
+    /// Whether the host CPU exposes AVX2 instructions (`PF_AVX2_INSTRUCTIONS_AVAILABLE == 40` on
+    /// Windows). Returns `true` on non-Windows hosts so macOS tests keep the baseline tier.
+    static var hostHasAVX2: Bool {
+        #if os(Windows)
+        guard let kernel32 = GetModuleHandleA("kernel32.dll"),
+              let sym = GetProcAddress(kernel32, "IsProcessorFeaturePresent")
+        else { return true }
+        typealias Fn = @convention(c) (DWORD) -> Int32
+        let fn = unsafeBitCast(sym, to: Fn.self)
+        let pfAvx2InstructionsAvailable: DWORD = 40
+        return fn(pfAvx2InstructionsAvailable) != 0
+        #else
+        return true
+        #endif
+    }
 
     /// The model to start on: the recommended one if on disk, else one already on this PC
     /// (so existing installs keep their downloaded model), else the recommended one.
@@ -371,7 +420,9 @@ public actor LlamaEngine {
             set(.loading, for: model)
             // Cancelling this task (`unload`) fires the load's own cancel token.
             let started = try await LlamaRuntime.start(
-                model: model, budget: budget(for: model), memoryGB: LlamaModel.memoryGB, lightMode: lightMode)
+                model: model, budget: budget(for: model), memoryGB: LlamaModel.memoryGB,
+                availableMemoryBytes: LlamaModel.availableMemoryBytes,
+                lightMode: lightMode, isARM64: Self.isHostARM64)
             if Task.isCancelled {
                 await started.shutdown()
                 throw CancellationError()

@@ -466,6 +466,15 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
 // MARK: - Models and errors
 
 @Suite struct LlamaModelAndErrorTests {
+    @Test func hardwareAwareRecommendationSelectsTinyOnWeakPCs() {
+        #expect(LlamaModel.recommended(memoryGB: 4, logicalCores: 8, hasAVX2: true) == .tiny)
+        #expect(LlamaModel.recommended(memoryGB: 8, logicalCores: 8, hasAVX2: false) == .tiny)
+        #expect(LlamaModel.recommended(memoryGB: 16, logicalCores: 4, hasAVX2: false) == .tiny)
+        #expect(LlamaModel.recommended(memoryGB: 8, logicalCores: 2, hasAVX2: true) == .tiny)
+        #expect(LlamaModel.recommended(memoryGB: 8, logicalCores: 4, hasAVX2: true) == .fast)
+        #expect(LlamaModel.recommended(memoryGB: 16, logicalCores: 2, hasAVX2: true) == .fast)
+        #expect(LlamaModel.recommended(memoryGB: 16, logicalCores: 8, hasAVX2: true) == .fast)
+    }
     @Test func familyFollowsTheModelFile() {
         #expect(LlamaModel.fast.family == .qwen35)
         #expect(LlamaModel.tiny.family == .qwen35)

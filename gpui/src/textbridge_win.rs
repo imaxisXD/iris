@@ -233,19 +233,31 @@ pub fn capture(pid: i32) -> Result<Captured, CaptureError> {
     // Chromium (Edge, Chrome, Electron apps) builds its accessibility tree only once asked: the
     // first answers are a blank pane, then the whole page, before focus reaches the box (measured
     // in Edge, where the page's answer held a password box's dots). There, only a text box or a
-    // selection is taken, asked again for up to 2 s; never the page.
+    // selection is taken, polled with fast exponential backoff (15..250 ms, ~1.3 s max); never the
+    // page. Non-Chromium apps whose focused UIA element already has no text/value pattern fall
+    // straight through to Ctrl+C instead of burning 2 seconds polling an element that won't change.
     let chromium = class_of(window).starts_with("Chrome_WidgetWin");
     let settled = |r: &Read| r.secure || (r.text.is_some() && (!chromium || r.is_input || r.scope == Scope::Selection));
-    // One read per job, the waits between them here: the UIA thread is never held for the 2 s,
+    // One read per job, the waits between them here: the UIA thread is never held across sleeps,
     // so a check that `still_holds` or `current_text` asks for meanwhile isn't stuck behind it.
     let ask = || on_uia(move |ua| read_focused(ua, pid)).flatten();
     let mut read = ask();
-    for _ in 0..10 {
-        if read.as_ref().is_some_and(settled) {
-            break;
+    if !read.as_ref().is_some_and(settled) {
+        if chromium {
+            const CHROMIUM_POLL_MS: [u64; 10] = [15, 25, 40, 60, 100, 150, 200, 200, 250, 250];
+            for delay_ms in CHROMIUM_POLL_MS {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                read = ask();
+                if read.as_ref().is_some_and(settled) {
+                    break;
+                }
+            }
+        } else if read.is_none() {
+            // Brief single retry only when focus was transiently absent (never when an element was
+            // already read with no text pattern, which needs immediate Ctrl+C fallback).
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            read = ask();
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        read = ask();
     }
     let read = read.filter(|r| !chromium || settled(r));
     if let Some(r) = &read {
@@ -435,11 +447,11 @@ pub fn write_for_test(c: &Captured, text: &str) -> bool {
 pub struct Clipboard(Vec<(u32, Vec<u8>)>);
 
 fn open_clipboard() -> bool {
-    for _ in 0..10 {
+    for _ in 0..20 {
         if unsafe { OpenClipboard(None) }.is_ok() {
             return true;
         }
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     false
 }
@@ -596,12 +608,12 @@ pub fn has_keyboard(pid: i32) -> bool {
 /// Waits (up to a second) until Ctrl, Alt, Shift and Win are all up: keys sent while the
 /// shortcut is still held would combine with it.
 fn wait_for_keys_up() {
-    for _ in 0..50 {
+    for _ in 0..200 {
         let down = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0);
         if !down {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -619,12 +631,12 @@ fn ctrl(letter: u16) {
 }
 
 /// Ctrl+A (for the whole box) then Ctrl+V, to the window in front, checking it's still the
-/// app's before Ctrl+V so a switch during the 60 ms gap never pastes into another window.
+/// app's before Ctrl+V so a switch during the 35 ms gap never pastes into another window.
 pub fn select_all_and_paste(pid: i32, whole: bool) -> bool {
     wait_for_keys_up();
     if whole {
         ctrl(b'A' as u16);
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::thread::sleep(std::time::Duration::from_millis(35));
     }
     if !has_keyboard(pid) {
         return false;

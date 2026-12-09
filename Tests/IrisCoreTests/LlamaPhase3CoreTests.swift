@@ -444,6 +444,7 @@ private struct FixScenario {
 /// `runRound`. `PromptLookupMatcher` must propose exactly what this does.
 private struct MLXReferenceLookup {
     let promptLookupTokens: [Int]
+    let promptLookupMaxDraft: Int
     let skipFirstTokenId: Int?
 
     var emittedHistory = [Int]()
@@ -452,6 +453,12 @@ private struct MLXReferenceLookup {
     var lookupMissStreak = 0
     var lookupCooldown = 0
     var lookupLastAccepted = 0
+
+    init(promptLookupTokens: [Int], promptLookupMaxDraft: Int = 31, skipFirstTokenId: Int? = nil) {
+        self.promptLookupTokens = promptLookupTokens
+        self.promptLookupMaxDraft = promptLookupMaxDraft
+        self.skipFirstTokenId = skipFirstTokenId
+    }
 
     mutating func recordEmitted(_ token: Int) {
         emittedHistoryCount += 1
@@ -508,9 +515,10 @@ private struct MLXReferenceLookup {
             return nil
         }
 
-        let minN = (lookupMissStreak == 0 && lookupLastAccepted >= 6) ? 2 : 3
+        let strongHit = Swift.max(4, Swift.min(6, promptLookupMaxDraft))
+        let minN = (lookupMissStreak == 0 && lookupLastAccepted >= strongHit) ? 2 : 3
         let maxN = Swift.min(4, histCount)
-        let minAvail = 5
+        let minAvail = Swift.max(2, Swift.min(5, promptLookupMaxDraft))
         if maxN >= minN {
             for n in stride(from: maxN, through: minN, by: -1) {
                 let forwardLo = Swift.max(n, Swift.min(lookupCursor, srcCount))
@@ -529,7 +537,7 @@ private struct MLXReferenceLookup {
             }
         }
 
-        if lookupMissStreak == 0, lookupLastAccepted >= 6, lookupCursor >= 1,
+        if lookupMissStreak == 0, lookupLastAccepted >= strongHit, lookupCursor >= 1,
             lookupCursor < srcCount
         {
             let lastTok = emittedHistory[histCount - 1]
@@ -574,7 +582,8 @@ private struct MLXReferenceLookup {
     static func rounds(
         source: [Int], model: [Int], endToken: Int, maxDraft: Int, maxTokens: Int, skipFirstTokenId: Int?
     ) -> [[Int]] {
-        var lookup = MLXReferenceLookup(promptLookupTokens: source, skipFirstTokenId: skipFirstTokenId)
+        var lookup = MLXReferenceLookup(
+            promptLookupTokens: source, promptLookupMaxDraft: maxDraft, skipFirstTokenId: skipFirstTokenId)
         var rounds: [[Int]] = []
         /// Tokens the model has written so far.
         var produced = 0
@@ -1543,7 +1552,9 @@ private struct MLXReferenceLookup {
             source: [Int32], model: [Int32], maxDraft: Int, maxTokens: Int, skip: Int32?
         ) -> (proposals: Int, difference: String?) {
             var mine = PromptLookupMatcher(sourceTokens: source, maxDraft: maxDraft, skipFirstTokenId: skip)
-            var reference = MLXReferenceLookup(promptLookupTokens: source.map(Int.init), skipFirstTokenId: skip.map(Int.init))
+            var reference = MLXReferenceLookup(
+                promptLookupTokens: source.map(Int.init), promptLookupMaxDraft: maxDraft,
+                skipFirstTokenId: skip.map(Int.init))
             var proposals = 0
             var emitted = 0
 

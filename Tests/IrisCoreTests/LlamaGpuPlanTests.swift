@@ -117,12 +117,33 @@ import Testing
             kvEstimateBytes: 120_000_000, systemMemoryGB: 4, lightMode: true)
         #expect(!on4GB.usesGPU)
 
-        // 8 GB PC in light mode: respect "Go easy on this PC" and stay CPU.
+        // 8 GB PC in light mode: compact models (Tiny 471 MB, Fast 1.2 GB) fit comfortably inside
+        // iGPU UMA while usableVRAM still reserves 4 GB system RAM for Windows; larger models
+        // (Lighter / Best) stay on CPU in light mode to avoid UMA pressure.
         let igpu8 = Self.integrated(freeGB: 3.6, totalGB: 4.0)
-        let on8Light = LlamaGpuPlan.make(
+        let fast8Light = LlamaGpuPlan.make(
             device: igpu8, modelDownloadBytes: 1_212_055_424, layerCount: 24,
             kvEstimateBytes: 180_000_000, systemMemoryGB: 8, lightMode: true)
-        #expect(!on8Light.usesGPU)
+        #expect(fast8Light.nGpuLayers == -1)
+        #expect(fast8Light.offloadKQV)
+
+        let tiny8Light = LlamaGpuPlan.make(
+            device: igpu8, modelDownloadBytes: 471_482_240, layerCount: 24,
+            kvEstimateBytes: 120_000_000, systemMemoryGB: 8, lightMode: true)
+        #expect(tiny8Light.nGpuLayers == -1)
+        #expect(tiny8Light.offloadKQV)
+
+        let lighter8Light = LlamaGpuPlan.make(
+            device: igpu8, modelDownloadBytes: 2_810_565_568, layerCount: 35,
+            kvEstimateBytes: 300_000_000, systemMemoryGB: 8, lightMode: true)
+        #expect(!lighter8Light.usesGPU)
+
+        // 8 GB PC in light mode with tight free VRAM (1.2 GB usable < Fast 1.6 GB required): stays CPU.
+        let igpu8Tight = Self.integrated(freeGB: 2.0, totalGB: 4.0)
+        let fast8Tight = LlamaGpuPlan.make(
+            device: igpu8Tight, modelDownloadBytes: 1_212_055_424, layerCount: 24,
+            kvEstimateBytes: 180_000_000, systemMemoryGB: 8, lightMode: true)
+        #expect(!fast8Tight.usesGPU)
 
         // 8 GB PC with light mode explicitly OFF: Fast fits comfortably in iGPU UMA.
         let on8Full = LlamaGpuPlan.make(
@@ -498,5 +519,103 @@ import Testing
         #expect(s3.snapshotHit)
         #expect(session.trimCalls == 2)
         #expect(session.restoreCalls == 1)
+    }
+
+    @Test func cpuPrefixSlotsAreMonotonicAndFitLowRamPCs() {
+        let tinyBytes: Int64 = 900_000_000
+        let fastBytes: Int64 = 1_600_000_000
+        let bestBytes: Int64 = 5_500_000_000
+
+        // 4 GB PC: Tiny keeps Fix resident (1 slot = ~21 MB); Best stays at 0.
+        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 4, lightMode: true, modelBytes: tinyBytes, family: .qwen35) == 1)
+        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 4, lightMode: true, modelBytes: bestBytes, family: .gemma4) == 0)
+
+        // 8 GB PC: Fast & Tiny keep Fix + top tone(s) resident (2 in light mode, 3 otherwise).
+        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 8, lightMode: true, modelBytes: fastBytes, family: .qwen35) == 2)
+        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 8, lightMode: false, modelBytes: fastBytes, family: .qwen35) == 3)
+        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 8, lightMode: true, modelBytes: bestBytes, family: .gemma4) == 0)
+
+        // 16 GB PC: full 4 slots when light mode is off, 2 when light mode is on.
+        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 16, lightMode: false, modelBytes: fastBytes, family: .qwen35) == 4)
+        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 16, lightMode: true, modelBytes: fastBytes, family: .qwen35) == 2)
+
+        // Monotonicity in RAM and non-increasing in lightMode across all tiers.
+        for family in LlamaModelFamily.allCases {
+            for modelBytes in [tinyBytes, fastBytes, 2_900_000_000, bestBytes] {
+                for light in [false, true] {
+                    var prev = 0
+                    for mem in [2, 4, 6, 8, 12, 16, 32] {
+                        let slots = LlamaContextPlan.cpuPrefixSlots(
+                            memoryGB: mem, lightMode: light, modelBytes: modelBytes, family: family)
+                        #expect(slots >= prev && slots <= LlamaGpuPlan.maxPrefixSlots)
+                        let lightSlots = LlamaContextPlan.cpuPrefixSlots(
+                            memoryGB: mem, lightMode: true, modelBytes: modelBytes, family: family)
+                        let fullSlots = LlamaContextPlan.cpuPrefixSlots(
+                            memoryGB: mem, lightMode: false, modelBytes: modelBytes, family: family)
+                        #expect(lightSlots <= fullSlots)
+                        prev = slots
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func dynamicRepackUpgradesCompactX86WhenFreeRAMAllows() {
+        let fastDownload: Int64 = 1_212_055_424
+        let bestDownload: Int64 = 4_608_623_680
+
+        // 8 GB x86 PC with 4.2 GB free RAM: Fast upgrades to repacked SIMD weights.
+        #expect(LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 8, availableMemoryBytes: 4_200_000_000,
+            modelDownloadBytes: fastDownload, isARM64: false))
+
+        // 8 GB x86 PC under memory pressure (2.5 GB free): Fast stays --no-repack.
+        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 8, availableMemoryBytes: 2_500_000_000,
+            modelDownloadBytes: fastDownload, isARM64: false))
+
+        // Never enables on ARM64, <= 4 GB PCs, or multi-GB Gemma 4 models, or when avail is unknown.
+        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 8, availableMemoryBytes: 6_000_000_000,
+            modelDownloadBytes: fastDownload, isARM64: true))
+        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 4, availableMemoryBytes: 3_800_000_000,
+            modelDownloadBytes: 471_482_240, isARM64: false))
+        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 8, availableMemoryBytes: 6_000_000_000,
+            modelDownloadBytes: bestDownload, isARM64: false))
+        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 8, availableMemoryBytes: nil,
+            modelDownloadBytes: fastDownload, isARM64: false))
+
+        // Never downgrades an already-enabled baseRepack.
+        #expect(LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: true, memoryGB: 8, availableMemoryBytes: 1_000_000_000,
+            modelDownloadBytes: fastDownload, isARM64: false))
+    }
+
+    @Test func promptLookupProposesMidDraftWhenMaxDraftIsFourOnCPU() {
+        // Regression test: `adaptiveMaxDraft` returns `minDraft = 4` on most Windows CPUs.
+        // Previously `minAvail = 5` made mid-draft PLD mathematically impossible whenever `maxDraft == 4`.
+        let src: [Int32] = Array(100 ..< 130)
+        var matcher = PromptLookupMatcher(sourceTokens: src, maxDraft: 4)
+        // Token 0 didn't match draft start (e.g. capitalization fix "hey" -> "Hey"), then 3 verbatim tokens match.
+        matcher.recordEmitted(999)
+        matcher.recordSingleStep()
+        for tok in [Int32(101), 102, 103] {
+            matcher.recordEmitted(tok)
+            matcher.recordSingleStep()
+        }
+        let proposal = matcher.propose(maxCount: 4)
+        #expect(proposal?.drafts == [104, 105, 106, 107])
+        #expect(proposal?.matchEnd == 4)
+
+        // After a full 4/4 hit, 1-gram continuation resumes immediately after a single-token typo fix.
+        for tok in [Int32(104), 105, 106, 107, 888] { matcher.recordEmitted(tok) }
+        matcher.recordVerifyResult(accepted: 4, drafted: 4, matchEnd: 4)
+        matcher.recordEmitted(109) // next token after the single-token fix at index 8 (token 108)
+        matcher.recordSingleStep()
+        let resumed = matcher.propose(maxCount: 4)
+        #expect(resumed?.drafts == [110, 111, 112, 113])
     }
 }

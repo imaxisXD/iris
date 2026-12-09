@@ -291,7 +291,8 @@ struct iris_session {
     std::atomic<iris_cancel *> active{nullptr};
 
     // sampling
-    float                         temperature = 0.0f;
+    float                         temperature       = 0.0f;
+    bool                          has_positive_bias = false;
     std::vector<llama_logit_bias> biases;      // merged, sorted by token, in range, finite, != 0
     std::vector<llama_token>      suppress;    // GGUF tokenizer.ggml.suppress_tokens (-inf)
     llama_sampler *               chain = nullptr;   // temperature > 0 only
@@ -416,7 +417,16 @@ std::string features_of(ggml_backend_reg_t reg) {
     return out;
 }
 
-int physical_cores() {
+struct CpuTopology {
+    int  physical_total = 4;
+    int  perf_cores     = 4;
+    bool hybrid         = false;
+    bool has_pcore_mask = false;
+    bool pcore_cpumask[GGML_MAX_N_THREADS] = {};
+};
+
+CpuTopology detect_cpu_topology() {
+    CpuTopology topo{};
 #if defined(_WIN32)
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
@@ -424,22 +434,76 @@ int physical_cores() {
         std::vector<uint8_t> buf(len);
         if (GetLogicalProcessorInformationEx(RelationProcessorCore,
                 (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
-            int n = 0;
+            struct CoreRec {
+                uint8_t   eff;
+                uint16_t  group;
+                uintptr_t mask;
+                bool      has_group;
+            };
+            std::vector<CoreRec> cores;
+            uint8_t max_eff = 0;
+            uint8_t min_eff = 255;
             for (DWORD off = 0; off < len;) {
                 auto * info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (buf.data() + off);
-                if (info->Relationship == RelationProcessorCore) { n++; }
+                if (info->Relationship == RelationProcessorCore) {
+                    const uint8_t eff = info->Processor.EfficiencyClass;
+                    if (eff > max_eff) { max_eff = eff; }
+                    if (eff < min_eff) { min_eff = eff; }
+                    CoreRec rec{eff, 0, 0, false};
+                    if (info->Processor.GroupCount > 0) {
+                        rec.group = info->Processor.GroupMask[0].Group;
+                        rec.mask  = (uintptr_t) info->Processor.GroupMask[0].Mask;
+                        rec.has_group = true;
+                    }
+                    cores.push_back(rec);
+                }
                 if (info->Size == 0) { break; }
                 off += info->Size;
             }
-            if (n > 0) { return n; }
+            if (!cores.empty()) {
+                topo.physical_total = (int) cores.size();
+                int perf = 0;
+                int mask_bits = 0;
+                bool all_group0 = true;
+                for (const CoreRec & c : cores) {
+                    if (c.eff == max_eff) {
+                        perf++;
+                        if (!c.has_group || c.group != 0 || c.mask == 0) {
+                            all_group0 = false;
+                        } else {
+                            // First hardware thread (lowest set bit) of this P-core.
+                            int bit = 0;
+                            uintptr_t m = c.mask;
+                            while ((m & 1u) == 0u && bit < 64) { m >>= 1; bit++; }
+                            if (bit < GGML_MAX_N_THREADS) {
+                                topo.pcore_cpumask[bit] = true;
+                                mask_bits++;
+                            } else {
+                                all_group0 = false;
+                            }
+                        }
+                    }
+                }
+                topo.perf_cores     = perf > 0 ? perf : topo.physical_total;
+                topo.hybrid         = max_eff > min_eff && topo.perf_cores > 0 && topo.perf_cores < topo.physical_total;
+                topo.has_pcore_mask = topo.hybrid && all_group0 && mask_bits == topo.perf_cores;
+                return topo;
+            }
         }
     }
 #elif defined(__APPLE__)
-    int n = 0;
-    size_t len = sizeof(n);
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &len, nullptr, 0) == 0 && n > 0) { return n; }
-    len = sizeof(n);
-    if (sysctlbyname("hw.physicalcpu", &n, &len, nullptr, 0) == 0 && n > 0) { return n; }
+    int total = 0;
+    size_t len = sizeof(total);
+    const bool have_total = sysctlbyname("hw.physicalcpu", &total, &len, nullptr, 0) == 0 && total > 0;
+    int perf = 0;
+    len = sizeof(perf);
+    const bool have_perf = sysctlbyname("hw.perflevel0.physicalcpu", &perf, &len, nullptr, 0) == 0 && perf > 0;
+    if (have_total || have_perf) {
+        topo.physical_total = have_total ? total : perf;
+        topo.perf_cores     = have_perf ? std::min(perf, topo.physical_total) : topo.physical_total;
+        topo.hybrid         = topo.perf_cores > 0 && topo.perf_cores < topo.physical_total;
+        return topo;
+    }
 #else
     // Linux: distinct thread-sibling sets are physical cores.
     std::vector<std::string> seen;
@@ -453,10 +517,17 @@ int physical_cores() {
         std::fclose(f);
         if (ok && std::find(seen.begin(), seen.end(), std::string(line)) == seen.end()) { seen.emplace_back(line); }
     }
-    if (!seen.empty()) { return (int) seen.size(); }
+    if (!seen.empty()) {
+        topo.physical_total = (int) seen.size();
+        topo.perf_cores     = topo.physical_total;
+        return topo;
+    }
 #endif
     const unsigned hc = std::thread::hardware_concurrency();
-    return hc == 0 ? 4 : (hc <= 4 ? (int) hc : (int) hc / 2);
+    const int n = hc == 0 ? 4 : (hc <= 4 ? (int) hc : (int) hc / 2);
+    topo.physical_total = n;
+    topo.perf_cores     = n;
+    return topo;
 }
 
 // An environment variable, "" when unset. (MSVC's CRT deprecates getenv.)
@@ -1029,11 +1100,61 @@ iris_status broken(iris_session * s, const char * fn, const char * what) {
     return IRIS_E_INTERNAL;
 }
 
+// Strict first-maximum scan over `n >= 1` logits, 4-way unrolled for x86/ARM64 throughput.
+int32_t argmax_first(const float * row, int32_t n) {
+    if (n >= 4 && !(std::isnan(row[0]) || std::isnan(row[1]) || std::isnan(row[2]) || std::isnan(row[3]))) {
+        int32_t b0 = 0, b1 = 1, b2 = 2, b3 = 3;
+        float   v0 = row[0], v1 = row[1], v2 = row[2], v3 = row[3];
+        int32_t j = 4;
+        for (; j + 3 < n; j += 4) {
+            const float x0 = row[j], x1 = row[j + 1], x2 = row[j + 2], x3 = row[j + 3];
+            if (x0 > v0) { v0 = x0; b0 = j; }
+            if (x1 > v1) { v1 = x1; b1 = j + 1; }
+            if (x2 > v2) { v2 = x2; b2 = j + 2; }
+            if (x3 > v3) { v3 = x3; b3 = j + 3; }
+        }
+        int32_t best = b0;
+        float   bv   = v0;
+        if (v1 > bv || (v1 == bv && b1 < best)) { bv = v1; best = b1; }
+        if (v2 > bv || (v2 == bv && b2 < best)) { bv = v2; best = b2; }
+        if (v3 > bv || (v3 == bv && b3 < best)) { bv = v3; best = b3; }
+        for (; j < n; j++) {
+            if (row[j] > bv) { bv = row[j]; best = j; }
+        }
+        return best;
+    }
+    int32_t best = 0;
+    for (int32_t j = 1; j < n; j++) {
+        if (row[j] > row[best]) { best = j; }
+    }
+    return best;
+}
+
+bool token_is_biased_or_suppressed(const iris_session * s, int32_t tok) {
+    for (const llama_logit_bias & b : s->biases) {
+        if (b.token == tok) { return true; }
+    }
+    for (llama_token t : s->suppress) {
+        if (t == tok) { return true; }
+    }
+    return false;
+}
+
 // Biased logits row for batch index `idx` into s->row (when biases, suppression or a kept copy
 // need it) and its first maximum.
 iris_status pick_greedy(iris_session * s, int32_t idx, int32_t keep_row, llama_token * out, const char * fn) {
     const float * lg = llama_get_logits_ith(s->ctx, idx);
     if (!lg) { return broken(s, fn, "no logits for that row"); }
+    // Zero-copy fast path: when all active biases are non-positive (e.g. Hybrid Edit penalties)
+    // and we don't need to keep a copy of the row, scan `lg` directly. If the raw first-maximum
+    // isn't biased or suppressed, no non-positive adjustment can beat it (skips ~1 MB memcpy/tok).
+    if (keep_row < 0 && !s->has_positive_bias) {
+        const int32_t raw_best = argmax_first(lg, s->n_vocab);
+        if (!token_is_biased_or_suppressed(s, raw_best)) {
+            *out = raw_best;
+            return IRIS_OK;
+        }
+    }
     const float * row = lg;
     if (!s->biases.empty() || !s->suppress.empty() || keep_row >= 0) {
         std::memcpy(s->row.data(), lg, sizeof(float) * (size_t) s->n_vocab);
@@ -1044,12 +1165,7 @@ iris_status pick_greedy(iris_session * s, int32_t idx, int32_t keep_row, llama_t
             std::memcpy(s->kept.data() + (size_t) keep_row * (size_t) s->n_vocab, row, sizeof(float) * (size_t) s->n_vocab);
         }
     }
-    // First maximum, as llama.cpp's greedy sampler.
-    int32_t best = 0;
-    for (int32_t j = 1; j < s->n_vocab; j++) {
-        if (row[j] > row[best]) { best = j; }
-    }
-    *out = best;
+    *out = argmax_first(row, s->n_vocab);
     return IRIS_OK;
 }
 
@@ -1446,15 +1562,41 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         s->n_prefix_slots = p->n_prefix_slots;
         s->keep_logits    = p->keep_logits;
 
-        int n_threads       = p->n_threads > 0 ? p->n_threads : physical_cores();
-        int n_threads_batch = p->n_threads_batch > 0 ? p->n_threads_batch : n_threads;
+        const CpuTopology topo = detect_cpu_topology();
+        const bool full_gpu = m->using_gpu && m->info.n_gpu_layers >= m->info.n_layer;
+        int n_threads       = 0;
+        int n_threads_batch = 0;
+        bool use_pcore_mask = false;
         const int forced_threads = env_threads();
         if (forced_threads) {
             n_threads = n_threads_batch = forced_threads;
-        } else if (m->using_gpu && m->info.n_gpu_layers >= m->info.n_layer && p->n_threads <= 0) {
-            // Full GPU offload: avoid waking 8-16 OpenMP threads for tiny host-side ops.
-            n_threads = std::min(n_threads, 4);
-            if (p->n_threads_batch <= 0) { n_threads_batch = std::min(n_threads_batch, 4); }
+        } else if (full_gpu) {
+            // Full GPU offload: avoid waking 8-16 host threads for tiny host-side ops.
+            const int default_gpu_t = std::max(1, std::min(topo.perf_cores, 4));
+            n_threads       = p->n_threads > 0 ? p->n_threads : default_gpu_t;
+            n_threads_batch = p->n_threads_batch > 0 ? p->n_threads_batch : default_gpu_t;
+        } else {
+            // CPU / partial offload:
+            // - Decode is memory-bandwidth bound and barrier-sensitive: on hybrid CPUs with >=4 P-cores,
+            //   run decode on P-cores (with affinity mask) so E-core stragglers never stall every layer;
+            //   on 2P+E laptops, use 4 threads to saturate dual-channel RAM without 10-thread barrier overhead;
+            //   on homogeneous CPUs, cap decode at 8 physical cores where desktop/laptop RAM saturates.
+            // - Prefill/verify is compute bound: use all physical cores (P + E, capped at 16).
+            int auto_decode = topo.physical_total;
+            if (topo.hybrid) {
+                if (topo.perf_cores >= 4) {
+                    auto_decode    = topo.perf_cores;
+                    use_pcore_mask = topo.has_pcore_mask;
+                } else {
+                    auto_decode = std::min(topo.physical_total, std::max(4, topo.perf_cores * 2));
+                }
+            } else if (topo.physical_total > 8) {
+                auto_decode = 8;
+            }
+            const int auto_batch = std::max(1, std::min(topo.physical_total, 16));
+            n_threads       = p->n_threads > 0 ? p->n_threads : std::max(1, auto_decode);
+            n_threads_batch = p->n_threads_batch > 0 ? p->n_threads_batch : std::max(n_threads, auto_batch);
+            if (p->n_threads > 0) { use_pcore_mask = false; }
         }
 
         llama_context_params cp = llama_context_default_params();
@@ -1490,9 +1632,24 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
 
         if (g_tp_new) {
             struct ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
+            if (full_gpu) {
+                tpp.poll = 0;   // don't spin host threads while Vulkan computes
+            } else {
+                tpp.prio = GGML_SCHED_PRIO_MEDIUM;   // Above Normal: avoid background OS jitter mid-decode
+                if (use_pcore_mask) {
+                    std::memcpy(tpp.cpumask, topo.pcore_cpumask, sizeof(tpp.cpumask));
+                    tpp.strict_cpu = false;
+                }
+            }
             s->tp = g_tp_new(&tpp);
-            if (s->tp && n_threads_batch != n_threads) {
+            const bool need_separate_batch_tp = (n_threads_batch != n_threads) || use_pcore_mask;
+            if (s->tp && need_separate_batch_tp) {
                 struct ggml_threadpool_params tpb = ggml_threadpool_params_default(n_threads_batch);
+                if (full_gpu) {
+                    tpb.poll = 0;
+                } else {
+                    tpb.prio = GGML_SCHED_PRIO_MEDIUM;
+                }
                 s->tp_batch = g_tp_new(&tpb);
             } else {
                 s->tp_batch = s->tp;
@@ -1503,6 +1660,10 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
                 emit_log(IRIS_LOG_WARN, "iris_llama: couldn't create a thread pool; ggml will make its own\n");
             }
         }
+        emit_logf(IRIS_LOG_INFO, "iris_llama: threads decode=%d batch=%d%s%s\n",
+                  n_threads, n_threads_batch,
+                  topo.hybrid ? " (hybrid)" : "",
+                  use_pcore_mask ? " (p-core mask)" : "");
 
         s->batch    = llama_batch_init((int32_t) p->n_ubatch, 0, 1);
         s->batch_ok = s->batch.token != nullptr;
@@ -1789,9 +1950,14 @@ iris_status iris_session_set_sampling(iris_session * s, const iris_sampling * p)
             }
         }
         if (s->chain) { llama_sampler_free(s->chain); }
-        s->chain       = chain;
-        s->biases      = std::move(merged);
-        s->temperature = p->temperature > 0.0f ? p->temperature : 0.0f;
+        bool any_pos = false;
+        for (const llama_logit_bias & b : merged) {
+            if (b.bias > 0.0f) { any_pos = true; break; }
+        }
+        s->chain             = chain;
+        s->biases            = std::move(merged);
+        s->has_positive_bias = any_pos;
+        s->temperature       = p->temperature > 0.0f ? p->temperature : 0.0f;
         return IRIS_OK;
     } catch (const std::bad_alloc &) {
         return nomem(fn);

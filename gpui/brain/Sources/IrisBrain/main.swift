@@ -60,10 +60,10 @@ final class Out: @unchecked Sendable {
     }
 
     func send(_ object: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
+        guard var data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
+        data.append(0x0A)
         lock.lock()
         pipe.write(data)
-        pipe.write(Data([0x0A]))
         lock.unlock()
     }
 }

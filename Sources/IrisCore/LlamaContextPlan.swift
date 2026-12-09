@@ -97,6 +97,60 @@ public struct LlamaContextPlan: Equatable, Sendable {
         return overflow ? Int.max : bytes
     }
 
+    /// Persistent prefix slots kept resident in RAM alongside seq 0 on CPU-only sessions.
+    ///
+    /// On Qwen 3.5 (`Fast` / `Tiny`), each recurrent + unified-KV slot costs only ~21 MB and turns
+    /// every Fix re-check and Tab tone switch from full snapshot deserialization into an O(1) COW
+    /// copy (`llama_memory_seq_cp`), even on 4-8 GB laptops. Monotonic in `memoryGB` and
+    /// non-increasing when `lightMode` turns on.
+    public static func cpuPrefixSlots(
+        memoryGB: Int,
+        lightMode: Bool,
+        modelBytes: Int64,
+        family: LlamaModelFamily
+    ) -> Int {
+        if memoryGB <= 4 {
+            return (family == .qwen35 && modelBytes > 0 && modelBytes <= 1_000_000_000) ? 1 : 0
+        }
+        if memoryGB <= LlamaBudget.lightModeMemoryGB {
+            if modelBytes > 0 && modelBytes <= LlamaBudget.compactModelMaxBytes {
+                return lightMode ? 2 : 3
+            }
+            if !lightMode && modelBytes > 0 && modelBytes <= 3_500_000_000 {
+                return 1
+            }
+            return 0
+        }
+        return lightMode ? 2 : LlamaGpuPlan.maxPrefixSlots
+    }
+
+    /// Maximum GGUF download size eligible for live-RAM-gated x86 weight repacking on 6-10 GB PCs
+    /// (covers `Tiny` 471 MB and `Fast` 1.21 GB; excludes multi-GB Gemma 4 models).
+    public static let dynamicRepackMaxDownloadBytes: Int64 = 1_500_000_000
+
+    /// Extra free physical RAM headroom kept untouched above `2 * modelDownloadBytes` before
+    /// upgrading a compact x86 model from `--no-repack` to repacked SIMD weights on 6-10 GB PCs.
+    public static let dynamicRepackFreeHeadroomBytes: UInt64 = 1_000_000_000
+
+    /// Upgrades compact x86 models (e.g. `Fast` on 8 GB PCs) to repacked SIMD weights when live
+    /// free physical RAM comfortably covers the ~700 MB extra working set without paging.
+    /// Never enables repacking on ARM64 or `<= 4 GB` PCs, and never downgrades `baseRepack`.
+    public static func shouldEnableDynamicRepack(
+        baseRepack: Bool,
+        memoryGB: Int,
+        availableMemoryBytes: UInt64?,
+        modelDownloadBytes: Int64,
+        isARM64: Bool
+    ) -> Bool {
+        if baseRepack { return true }
+        guard !isARM64, memoryGB > 4,
+              let avail = availableMemoryBytes,
+              modelDownloadBytes > 0, modelDownloadBytes <= dynamicRepackMaxDownloadBytes
+        else { return false }
+        let need = UInt64(modelDownloadBytes) * 2 + dynamicRepackFreeHeadroomBytes
+        return avail >= need
+    }
+
     /// How many draft tokens are worth verifying at once on this machine.
     ///
     /// On a CPU, verifying k tokens costs about k prefill-speed tokens, and pays off only when

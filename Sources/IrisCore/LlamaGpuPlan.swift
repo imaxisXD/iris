@@ -138,6 +138,9 @@ public struct LlamaGpuPlan: Equatable, Sendable {
     public static let integratedMinHeadroomBytes: UInt64 = 768 * 1024 * 1024
     /// System RAM kept free for Windows and foreground apps when offloading to an iGPU.
     public static let integratedSystemReserveGB: Int = 4
+    /// Maximum GGUF size allowed to full-offload onto an integrated GPU in 8 GB light mode
+    /// (covers `Tiny` 471 MB and `Fast` 1.21 GB while keeping 4+ GB RAM free for Windows).
+    public static let compactIGPUMaxDownloadBytes: UInt64 = 1_500_000_000
 
     /// Decides how many layers of a model to offload to `device`, safely reserving VRAM for the
     /// Windows desktop and falling back to CPU when offloading wouldn't pay off or would starve RAM.
@@ -191,20 +194,6 @@ public struct LlamaGpuPlan: Equatable, Sendable {
             return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "disabled after previous GPU load failure")
         }
 
-        // Integrated GPU guardrails: UMA shares system RAM, so never starve small PCs or override
-        // "Go easy on this PC" on <= 8 GB laptops. Discrete GPUs have dedicated VRAM and reduce
-        // system RAM pressure, so they remain eligible even in light mode.
-        if device.kind == .integrated {
-            if systemMemoryGB <= 4 {
-                return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "iGPU skipped on <=4 GB PC")
-            }
-            if systemMemoryGB <= LlamaBudget.lightModeMemoryGB && lightMode {
-                return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "iGPU skipped in light mode on <=8 GB PC")
-            }
-        }
-
-        let layers = max(1, layerCount)
-
         // Compute usable VRAM budget safely (no unsigned underflow).
         // `ggml-vulkan` sets `memory_free = memory_total` when VK_EXT_memory_budget is absent,
         // so `vramFreeBytes == 0` means VRAM is exhausted (or unreported) -> stay on CPU.
@@ -213,6 +202,24 @@ public struct LlamaGpuPlan: Equatable, Sendable {
         }
         let usable = usableVRAM(device: device, systemMemoryGB: systemMemoryGB)
         let kindName = device.kind == .discrete ? "discrete" : "integrated"
+
+        // Integrated GPU guardrails: UMA shares system RAM, so never starve <=4 GB PCs.
+        // On <=8 GB PCs in default light mode, allow compact models (`Tiny` 471 MB, `Fast` 1.2 GB)
+        // when they fit completely inside `usable` (which already reserves 4 GB system RAM for Windows),
+        // while keeping multi-GB models (`Best`, `Lighter`) on CPU. Discrete GPUs have dedicated VRAM
+        // and reduce system RAM pressure, so they remain eligible even in light mode.
+        if device.kind == .integrated {
+            if systemMemoryGB <= 4 {
+                return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "iGPU skipped on <=4 GB PC")
+            }
+            if systemMemoryGB <= LlamaBudget.lightModeMemoryGB && lightMode {
+                if modelBytes == 0 || modelBytes > compactIGPUMaxDownloadBytes || usable < fullRequired {
+                    return LlamaGpuPlan(nGpuLayers: 0, offloadKQV: false, reason: "iGPU skipped in light mode on <=8 GB PC")
+                }
+            }
+        }
+
+        let layers = max(1, layerCount)
 
         if usable >= fullRequired && modelBytes > 0 {
             let slots = prefixSlotsOverride.map { max(0, min($0, 16)) }

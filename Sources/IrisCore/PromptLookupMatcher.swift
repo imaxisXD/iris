@@ -123,9 +123,10 @@ public struct PromptLookupMatcher: Sendable {
             return nil
         }
 
-        let minN = (lookupMissStreak == 0 && lookupLastAccepted >= 6) ? 2 : 3
+        let strongHit = max(4, min(6, maxDraft))
+        let minN = (lookupMissStreak == 0 && lookupLastAccepted >= strongHit) ? 2 : 3
         let maxN = min(4, histCount)
-        let minAvail = 5
+        let minAvail = max(2, min(5, maxDraft))
         if maxN >= minN {
             for n in stride(from: maxN, through: minN, by: -1) {
                 let forwardLo = max(n, min(lookupCursor, srcCount))
@@ -148,7 +149,7 @@ public struct PromptLookupMatcher: Sendable {
 
         // 1-gram continuation right at the expected cursor immediately after a strong PLD hit
         // so a single-token typo fix resumes full-speed PLD on the very next round.
-        if lookupMissStreak == 0, lookupLastAccepted >= 6, lookupCursor >= 1,
+        if lookupMissStreak == 0, lookupLastAccepted >= strongHit, lookupCursor >= 1,
             lookupCursor < srcCount
         {
             let lastTok = emittedHistory[histCount - 1]

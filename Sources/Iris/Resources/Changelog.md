@@ -12,6 +12,17 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.11 · All at once
+date: 2026-12-09
+
+## Much faster answers on every Windows PC
+Iris now runs over twice as fast on Windows—even on older, CPU-only, and 8 GB laptops—by keeping Fix and your favorite tones ready in memory, matching threads cleanly to performance cores, using integrated graphics on 8 GB laptops for lighter models, and reading your text without waiting on slow apps.
+
+## Answers arrive in one beat, not a trickle
+On Windows, Iris now lets quick checks finish behind the bud and bloom straight into your finished changes, just like on Mac. When a longer draft takes an extra moment on a slower PC, words land in clean phrases rather than one piece at a time.
+
+- Older and two-core Windows PCs now default to the lighter Tiny model so answers stay snappy out of the box.
+
 # 0.9.10 · Instant switch
 date: 2026-12-09
 

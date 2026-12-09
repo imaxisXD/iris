@@ -425,9 +425,10 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             return nil
         }
 
-        let minN = (lookupMissStreak == 0 && lookupLastAccepted >= 6) ? 2 : 3
+        let strongHit = Swift.max(4, Swift.min(6, promptLookupMaxDraft))
+        let minN = (lookupMissStreak == 0 && lookupLastAccepted >= strongHit) ? 2 : 3
         let maxN = Swift.min(4, histCount)
-        let minAvail = 5
+        let minAvail = Swift.max(2, Swift.min(5, promptLookupMaxDraft))
         if maxN >= minN {
             for n in stride(from: maxN, through: minN, by: -1) {
                 let forwardLo = Swift.max(n, Swift.min(lookupCursor, srcCount))
@@ -450,7 +451,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
 
         // 1-gram continuation right at the expected cursor immediately after a strong PLD hit
         // so a single-token typo fix resumes full-speed PLD on the very next round.
-        if lookupMissStreak == 0, lookupLastAccepted >= 6, lookupCursor >= 1,
+        if lookupMissStreak == 0, lookupLastAccepted >= strongHit, lookupCursor >= 1,
             lookupCursor < srcCount
         {
             let lastTok = emittedHistory[histCount - 1]

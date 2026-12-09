@@ -618,17 +618,20 @@ fn prewarm_shown_tones() {
     let starting = list.starting_for(None);
     let first = tones.iter().find(|m| m.id == starting).cloned().unwrap_or_else(Mode::fix);
     prewarm(&first);
-    // Prewarm the remaining shown tones in the background (real checks jump ahead in
-    // the engine's gate) so switching tones with Tab hits a warm prefix cache.
-    // Not on Windows: llama-server has no such gate (a warm-up shares the CPU with
-    // the first real check) and four slots, so more tones would push the one the
-    // panel opens on out; a tone used once is saved and comes back from disk in ms.
-    #[cfg(not(windows))]
+    // Prewarm the remaining shown tones in the background (real checks preempt background
+    // prewarms within one graph node on both MLX and in-process llama.cpp) so switching tones
+    // with Tab hits a resident prefix slot instead of cold-prefilling the system prompt.
+    // Under light mode on Windows, hydrate only the top secondary tone so 8 GB PCs keep Fix +
+    // primary tone hot in their 2 resident RAM/iGPU slots without extra background work.
     if !s.light_mode_active() {
         for m in &tones {
             if m.id != first.id {
                 prewarm(m);
             }
+        }
+    } else if cfg!(windows) {
+        if let Some(second) = tones.iter().find(|m| m.id != first.id) {
+            prewarm(second);
         }
     }
 }

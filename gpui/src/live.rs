@@ -166,19 +166,224 @@ impl RigFeed {
     }
 }
 
-/// Low-core machines (<=4 logical CPUs) pace the waiting flower to 8 Hz so rasterization never
-/// competes with local CPU inference; normal machines run ~30 fps for smooth pose curves.
-fn is_low_core_machine() -> bool {
+/// On Windows (and <=8-thread machines everywhere), pace the waiting flower bud to 8 Hz so
+/// tiny-skia CPU rasterization never steals CPU cores or L3 cache from local inference.
+/// Fast transitions (arrival, bloom, leave) still run at full display frame rate.
+fn use_light_waiting_cadence() -> bool {
+    if cfg!(windows) {
+        return true;
+    }
     static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LOW.get_or_init(|| std::thread::available_parallelism().is_ok_and(|n| n.get() <= 4))
+    *LOW.get_or_init(|| std::thread::available_parallelism().is_ok_and(|n| n.get() <= 8))
 }
 
 fn waiting_cadence_secs() -> f64 {
-    if is_low_core_machine() { 0.12 } else { 0.033 }
+    if use_light_waiting_cadence() { 0.125 } else { 0.033 }
 }
 
 fn waiting_tick_duration() -> Duration {
-    Duration::from_millis(if is_low_core_machine() { 125 } else { 33 })
+    Duration::from_millis(if use_light_waiting_cadence() { 125 } else { 33 })
+}
+
+/// Bloom-first hold window on initial panel opening (seconds): fast checks finish behind the
+/// breathing bud and bloom straight into the completed inline diff like Mac, never flashing a
+/// 1-token typewriter. Still well under `opening::UNFOLD_ANYWAY` (1.1 s).
+const INITIAL_BLOOM_HOLD_SECS: f64 = 0.80;
+/// Hold window on Tab tone switch when the panel is already open: keeps the calm breathing draft
+/// for short waits so fast tone switches cross-fade straight into the finished answer.
+const TAB_SWITCH_HOLD_SECS: f64 = 0.45;
+const CLAUSE_MIN_DELTA_BYTES: usize = 16;
+const PHRASE_MIN_DELTA_BYTES: usize = 36;
+const PHRASE_MIN_INTERVAL_SECS: f64 = 0.16;
+const SLOW_WORD_FALLBACK_SECS: f64 = 0.35;
+
+#[derive(Debug, PartialEq)]
+enum RevealAction {
+    HoldUntil(f64),
+    Update(String),
+    NoChange,
+}
+
+/// Gates streamed partials on Windows so fast checks bloom straight into the finished diff, and
+/// long slow-CPU generations reveal in calm clause/phrase bursts instead of subword trickling.
+pub(crate) struct RevealGate {
+    enabled: bool,
+    epoch: u64,
+    ask_started_t: f64,
+    latest_raw: String,
+    shown: String,
+    last_commit_t: f64,
+    timer_scheduled: bool,
+}
+
+impl RevealGate {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            epoch: 0,
+            ask_started_t: 0.0,
+            latest_raw: String::new(),
+            shown: String::new(),
+            last_commit_t: 0.0,
+            timer_scheduled: false,
+        }
+    }
+
+    fn reset(&mut self, t: f64) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.ask_started_t = t;
+        self.latest_raw.clear();
+        self.shown.clear();
+        self.last_commit_t = t;
+        self.timer_scheduled = false;
+    }
+
+    fn clear_pending(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.latest_raw.clear();
+        self.shown.clear();
+        self.timer_scheduled = false;
+    }
+
+    fn on_partial(&mut self, raw: String, t: f64, already_bloomed: bool) -> RevealAction {
+        if raw.is_empty() {
+            return RevealAction::NoChange;
+        }
+        if !self.enabled {
+            self.shown = raw.clone();
+            self.latest_raw = raw;
+            self.last_commit_t = t;
+            return RevealAction::Update(self.shown.clone());
+        }
+        self.latest_raw = raw;
+        let hold = if already_bloomed { TAB_SWITCH_HOLD_SECS } else { INITIAL_BLOOM_HOLD_SECS };
+        let hold_until = self.ask_started_t + hold;
+        if self.shown.is_empty() && t < hold_until {
+            return RevealAction::HoldUntil(hold_until);
+        }
+        match self.commit_ready(t, false) {
+            Some(text) => RevealAction::Update(text),
+            None => RevealAction::NoChange,
+        }
+    }
+
+    fn flush_hold(&mut self, t: f64, already_bloomed: bool) -> Option<String> {
+        self.timer_scheduled = false;
+        if !self.enabled || self.latest_raw.is_empty() || !self.shown.is_empty() {
+            return None;
+        }
+        let hold = if already_bloomed { TAB_SWITCH_HOLD_SECS } else { INITIAL_BLOOM_HOLD_SECS };
+        if t + 1e-4 < self.ask_started_t + hold {
+            return None;
+        }
+        self.commit_ready(t, true)
+    }
+
+    fn commit_ready(&mut self, t: f64, force_first: bool) -> Option<String> {
+        let raw = self.latest_raw.as_str();
+        if raw.is_empty() || raw == self.shown {
+            return None;
+        }
+        // Non-prefix update (Hybrid Edit `§k` patching an interior sentence inside the full draft):
+        // show the completed sentence edit immediately without re-buffering from byte 0.
+        if !self.shown.is_empty() && !raw.starts_with(&self.shown) {
+            self.shown = raw.to_string();
+            self.last_commit_t = t;
+            return Some(self.shown.clone());
+        }
+
+        let shown_len = self.shown.len();
+        let since = (t - self.last_commit_t).max(0.0);
+
+        let min_clause = if shown_len == 0 { 12 } else { shown_len + CLAUSE_MIN_DELTA_BYTES };
+        if let Some(end) = last_clause_boundary(raw)
+            && end >= min_clause
+            && end > shown_len
+        {
+            let slice = raw[..end].trim_end_matches([' ', '\t']);
+            if !slice.is_empty() && slice != self.shown {
+                self.shown = slice.to_string();
+                self.last_commit_t = t;
+                return Some(self.shown.clone());
+            }
+        }
+
+        if force_first || shown_len == 0 {
+            if let Some(end) = last_word_boundary(raw)
+                && end > shown_len
+            {
+                let slice = raw[..end].trim_end();
+                if !slice.is_empty() && slice != self.shown {
+                    self.shown = slice.to_string();
+                    self.last_commit_t = t;
+                    return Some(self.shown.clone());
+                }
+            }
+            if force_first {
+                self.shown = raw.to_string();
+                self.last_commit_t = t;
+                return Some(self.shown.clone());
+            }
+            return None;
+        }
+
+        let want_phrase = since >= PHRASE_MIN_INTERVAL_SECS && raw.len() >= shown_len + PHRASE_MIN_DELTA_BYTES;
+        let want_slow_word = since >= SLOW_WORD_FALLBACK_SECS;
+        if (want_phrase || want_slow_word)
+            && let Some(end) = last_word_boundary(raw)
+            && end > shown_len
+        {
+            let slice = raw[..end].trim_end();
+            if !slice.is_empty() && slice != self.shown {
+                self.shown = slice.to_string();
+                self.last_commit_t = t;
+                return Some(self.shown.clone());
+            }
+        }
+        None
+    }
+}
+
+fn is_clause_punct(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | ',' | ';' | ':' | '\u{2014}' | '\u{2013}' | '\u{0964}' | '\u{0965}')
+}
+
+/// Byte index of the last natural clause/sentence boundary in `s` (never splitting UTF-8).
+fn last_clause_boundary(s: &str) -> Option<usize> {
+    let mut best = None;
+    let mut iter = s.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        let next_idx = idx + ch.len_utf8();
+        if ch == '\n' {
+            best = Some(next_idx);
+        } else if is_clause_punct(ch) {
+            if let Some(&(_, next_ch)) = iter.peek() {
+                if next_ch.is_whitespace() {
+                    best = Some(next_idx);
+                }
+            } else if matches!(ch, '.' | '!' | '?' | '\u{0964}' | '\u{0965}') {
+                best = Some(next_idx);
+            }
+        }
+    }
+    best
+}
+
+/// Byte index of the last complete word boundary (just before trailing whitespace) in `s`.
+fn last_word_boundary(s: &str) -> Option<usize> {
+    let mut best = None;
+    let mut prev_non_ws = false;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if prev_non_ws {
+                best = Some(idx);
+            }
+            prev_non_ws = false;
+        } else {
+            prev_non_ws = true;
+        }
+    }
+    best
 }
 
 /// The live moment.
@@ -219,6 +424,8 @@ pub struct OpeningView {
     pub asked_h: f32,
     /// Whether an 8 Hz waiting tick is already scheduled (prevents 60 FPS spin while streaming).
     pub tick_scheduled: bool,
+    /// Bloom-first hold & clause-burst reveal gate for Windows streaming.
+    pub(crate) reveal: RevealGate,
     /// Cached `(window.bounds(), origin, visible_frame)` so `room()` avoids 60fps `NSScreen` queries.
     pub cached_screen: Option<(Bounds<Pixels>, (f64, f64), [f64; 4])>,
     pub(crate) _watch_updates: Subscription,
@@ -396,6 +603,7 @@ impl OpeningView {
             readable: None,
             asked_h: 0.0,
             tick_scheduled: false,
+            reveal: RevealGate::new(cfg!(windows) && !crate::mock::on()),
             cached_screen: None,
             _watch_updates: {
                 let st = crate::update_watch::state(cx);
@@ -541,6 +749,7 @@ impl OpeningView {
             }
         }
         let ready_for_chosen = matches!(&b.engine, crate::brain::Engine::Ready(m) if model_id.is_empty() || m == model_id);
+        self.reveal.reset(self.t());
         self.panel.phase = if ready_for_chosen { Phase::Generating(String::new()) } else { Phase::Preparing };
         if matches!(self.panel.phase, Phase::Preparing) {
             // The model is waking up: unroll at once (even on first-of-day full arrival) so the
@@ -551,16 +760,55 @@ impl OpeningView {
         let this = cx.entity().downgrade();
         let id = crate::brain::check(&self.panel.original, &mode, retry, move |event, cx| {
             let _ = this.update(cx, |v, cx| {
+                let mut notify = true;
                 match event {
                     crate::brain::Event::Partial(p) => {
-                        if !p.is_empty() && v.bloomed.is_none() {
-                            // First streamed token: open the panel after `bud_moment` instead of
-                            // holding behind the bud for the full 1.1 s UNFOLD_ANYWAY delay.
-                            v.read_now();
+                        let now = v.t();
+                        let already_bloomed = v.bloomed.is_some();
+                        match v.reveal.on_partial(p, now, already_bloomed) {
+                            RevealAction::HoldUntil(until) => {
+                                notify = false;
+                                if !v.reveal.timer_scheduled {
+                                    v.reveal.timer_scheduled = true;
+                                    let expected_epoch = v.reveal.epoch;
+                                    let wait = Duration::from_secs_f64((until - now).max(0.01));
+                                    cx.spawn(async move |this, cx| {
+                                        cx.background_executor().timer(wait).await;
+                                        let _ = this.update(cx, |v, cx| {
+                                            if v.reveal.epoch != expected_epoch
+                                                || !matches!(v.panel.phase, Phase::Generating(_) | Phase::Preparing)
+                                            {
+                                                return;
+                                            }
+                                            let t_now = v.t();
+                                            let bloomed = v.bloomed.is_some();
+                                            if let Some(text) = v.reveal.flush_hold(t_now, bloomed) {
+                                                if v.bloomed.is_none() {
+                                                    v.read_now();
+                                                }
+                                                v.panel.phase = Phase::Generating(text);
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                                }
+                            }
+                            RevealAction::Update(text) => {
+                                if !text.is_empty() && v.bloomed.is_none() {
+                                    // First revealed clause (or immediate on macOS/mock): open the
+                                    // panel after `bud_moment` instead of waiting to UNFOLD_ANYWAY.
+                                    v.read_now();
+                                }
+                                v.panel.phase = Phase::Generating(text);
+                            }
+                            RevealAction::NoChange => {
+                                notify = false;
+                            }
                         }
-                        v.panel.phase = Phase::Generating(p);
                     }
                     crate::brain::Event::Finished(a, _) => {
+                        v.reveal.clear_pending();
                         let policy = crate::app::with_settings(|s| s.answer_cache);
                         if policy != AnswerCache::Off {
                             v.results.insert(mode_id.clone(), a.clone());
@@ -581,13 +829,16 @@ impl OpeningView {
                         }
                     }
                     crate::brain::Event::Failed(p) => {
+                        v.reveal.clear_pending();
                         v.panel.phase = Phase::Failed(model::Failure { note: p.note.into(), can_retry: p.can_retry });
                         v.check = None;
                         // A failed check leaves the flower shut; the panel says what's wrong.
                         v.read_now();
                     }
                 }
-                cx.notify();
+                if notify {
+                    cx.notify();
+                }
             });
         });
         self.check = Some(id);
@@ -971,9 +1222,76 @@ fn put_on_clipboard(text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AnswerMemo, MEMO_LIMIT, memo_key};
+    use super::{
+        AnswerMemo, INITIAL_BLOOM_HOLD_SECS, MEMO_LIMIT, RevealAction, RevealGate,
+        TAB_SWITCH_HOLD_SECS, memo_key,
+    };
     use crate::brain::Mode;
     use crate::model::Answer;
+
+    #[test]
+    fn reveal_gate_disabled_passes_every_partial_immediately() {
+        let mut gate = RevealGate::new(false);
+        gate.reset(0.0);
+        assert_eq!(gate.on_partial("Hey".into(), 0.05, false), RevealAction::Update("Hey".into()));
+        assert_eq!(gate.on_partial("Hey,".into(), 0.07, false), RevealAction::Update("Hey,".into()));
+    }
+
+    #[test]
+    fn reveal_gate_holds_behind_bud_then_flushes_clean_clause() {
+        let mut gate = RevealGate::new(true);
+        gate.reset(0.10);
+        // Inside the initial 0.80 s bloom hold: never snaps panel open on token #1.
+        assert_eq!(
+            gate.on_partial("Hey".into(), 0.25, false),
+            RevealAction::HoldUntil(0.10 + INITIAL_BLOOM_HOLD_SECS)
+        );
+        assert_eq!(gate.flush_hold(0.50, false), None);
+        // More tokens arrive while still inside hold.
+        assert_eq!(
+            gate.on_partial("Hey, I checked the PR and it looks good. Just one".into(), 0.70, false),
+            RevealAction::HoldUntil(0.10 + INITIAL_BLOOM_HOLD_SECS)
+        );
+        // When the hold window elapses, flush commits up to the clean sentence boundary (never mid-clause).
+        assert_eq!(
+            gate.flush_hold(0.95, false),
+            Some("Hey, I checked the PR and it looks good.".into())
+        );
+        // A tiny subword trickle afterward doesn't spam repaints.
+        assert_eq!(
+            gate.on_partial("Hey, I checked the PR and it looks good. Just one sm".into(), 1.00, false),
+            RevealAction::NoChange
+        );
+        // Completing the next sentence commits cleanly in one burst.
+        assert_eq!(
+            gate.on_partial("Hey, I checked the PR and it looks good. Just one small fix needed.".into(), 1.15, false),
+            RevealAction::Update("Hey, I checked the PR and it looks good. Just one small fix needed.".into())
+        );
+    }
+
+    #[test]
+    fn reveal_gate_tab_switch_hold_and_unicode_word_boundaries() {
+        let mut gate = RevealGate::new(true);
+        gate.reset(2.0);
+        // Tab switch uses shorter 0.45 s hold.
+        assert_eq!(
+            gate.on_partial("नमस्ते दुनिया, यह परीक्षण है। आगे का भाग".into(), 2.20, true),
+            RevealAction::HoldUntil(2.0 + TAB_SWITCH_HOLD_SECS)
+        );
+        // UTF-8 Devanagari danda (।) commits safely on a char boundary without panicking.
+        let flushed = gate.flush_hold(2.50, true).unwrap();
+        assert_eq!(flushed, "नमस्ते दुनिया, यह परीक्षण है।");
+    }
+
+    #[test]
+    fn reveal_gate_hybrid_edit_full_doc_patch_commits_immediately_after_hold() {
+        let mut gate = RevealGate::new(true);
+        gate.reset(0.0);
+        let patched1 = "First sentence has no errors at all. Second sentence has a typo here. Third sentence is fine too.";
+        let patched2 = "First sentence has no errors at all. Second sentence has a typo here. Third sentence is great too.";
+        assert_eq!(gate.on_partial(patched1.into(), 0.85, false), RevealAction::Update(patched1.into()));
+        assert_eq!(gate.on_partial(patched2.into(), 0.90, false), RevealAction::Update(patched2.into()));
+    }
 
     #[test]
     fn answer_memo_lru_cap_and_remove() {

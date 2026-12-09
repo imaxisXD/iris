@@ -566,12 +566,18 @@ final class LlamaRuntime: @unchecked Sendable {
     static func start(
         model: LlamaModel, budget: LlamaBudget, file: URL? = nil,
         modelsDirectory: URL = LlamaEngine.modelsDirectory,
-        memoryGB: Int = LlamaModel.memoryGB, lightMode: Bool = false
+        memoryGB: Int = LlamaModel.memoryGB,
+        availableMemoryBytes: UInt64? = nil,
+        lightMode: Bool = false,
+        isARM64: Bool = false
     ) async throws -> LlamaRuntime {
         let plan = LlamaContextPlan.make(budget: budget, family: model.family)
         let breadcrumb = LoadingBreadcrumb(modelsDirectory: modelsDirectory)
         let safeModeRepack = breadcrumb.crashedWithRepack(model: model.rawValue)
-        let repack = plan.repack && !safeModeRepack
+        let dynamicRepack = LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: plan.repack, memoryGB: memoryGB, availableMemoryBytes: availableMemoryBytes,
+            modelDownloadBytes: model.downloadBytes, isARM64: isARM64)
+        let repack = dynamicRepack && !safeModeRepack
         if safeModeRepack { stderrLog("llama: the last load of \(model.rawValue) didn't finish; loading without repacking") }
         if breadcrumb.crashedWithGPU(model: model.rawValue, commit: LlamaPin.commit) {
             breadcrumb.markGPUDisabled(commit: LlamaPin.commit)
@@ -585,6 +591,8 @@ final class LlamaRuntime: @unchecked Sendable {
         let env = ProcessInfo.processInfo.environment
         let gpuOverride = LlamaGpuOverride.fromEnvironment(env)
         let prefixSlotsOverride = LlamaGpuOverride.prefixSlotsFromEnvironment(env)
+        let cpuPrefixSlots = prefixSlotsOverride ?? LlamaContextPlan.cpuPrefixSlots(
+            memoryGB: memoryGB, lightMode: lightMode, modelBytes: model.modelBytes, family: model.family)
 
         struct StartOutcome: Sendable {
             let backend: String
@@ -658,11 +666,26 @@ final class LlamaRuntime: @unchecked Sendable {
                 } else {
                     breadcrumb.write(model: model.rawValue, repack: repack, gpu: false, commit: LlamaPin.commit)
                     defer { breadcrumb.clear() }
-                    _ = try Self.load(
-                        path: path, repack: repack, nGpuLayers: 0, offloadKQV: false,
-                        hostPerLayerEmbd: false, prefixSlots: 0, plan: plan, token: token, into: &state, handle: handle)
+                    var effectiveSlots = cpuPrefixSlots
+                    do {
+                        _ = try Self.load(
+                            path: path, repack: repack, nGpuLayers: 0, offloadKQV: false,
+                            hostPerLayerEmbd: false, prefixSlots: effectiveSlots, plan: plan, token: token,
+                            into: &state, handle: handle)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch where effectiveSlots > 0 {
+                        // If multi-slot RAM KV/recurrent exceeded free RAM, retry cleanly single-sequence.
+                        Self.teardownWorker(state: &state, handle: handle)
+                        stderrLog("llama: CPU load with \(effectiveSlots) prefix slots failed (\(error)); retrying single-sequence")
+                        effectiveSlots = 0
+                        _ = try Self.load(
+                            path: path, repack: repack, nGpuLayers: 0, offloadKQV: false,
+                            hostPerLayerEmbd: false, prefixSlots: 0, plan: plan, token: token,
+                            into: &state, handle: handle)
+                    }
                     return StartOutcome(
-                        backend: backend, usingGPU: false, gpuLayers: 0, prefixSlots: 0,
+                        backend: backend, usingGPU: false, gpuLayers: 0, prefixSlots: effectiveSlots,
                         effectiveRepack: repack, gpuReason: gpuPlan.reason)
                 }
             }
@@ -685,7 +708,7 @@ final class LlamaRuntime: @unchecked Sendable {
         let slotNote = outcome.prefixSlots > 0 ? ", \(outcome.prefixSlots) prefix slots" : ""
         let execSummary = outcome.usingGPU
             ? "gpu \(outcome.gpuLayers) layers\(slotNote) (\(outcome.gpuReason))"
-            : "cpu (\(outcome.gpuReason))"
+            : "cpu\(slotNote) (\(outcome.gpuReason))"
         stderrLog("llama: \(model.rawValue) ready on \(runtime.backend) [\(execSummary)] "
             + "(n_ctx \(plan.nCtx), n_ubatch \(plan.nUBatch), kv \(plan.kvType), repack \(outcome.effectiveRepack))")
         runtime.warmUp()
@@ -757,7 +780,7 @@ final class LlamaRuntime: @unchecked Sendable {
         // On Vulkan GPU, use a 512-token microbatch so prompt prefill saturates GPU cores with
         // fewer command-buffer submissions; CPU keeps the smaller plan.nUBatch (64/256) for cancel.
         let effectiveUBatch = info.using_gpu ? min(plan.nCtx, max(plan.nUBatch, 512)) : plan.nUBatch
-        let effectiveSlots = info.using_gpu ? max(0, min(prefixSlots, 16)) : 0
+        let effectiveSlots = max(0, min(prefixSlots, 16))
         var params = iris_session_params(
             n_ctx: UInt32(clamping: plan.nCtx), n_ubatch: UInt32(clamping: effectiveUBatch),
             n_outputs_max: UInt32(clamping: plan.nOutputsMax), n_threads: 0, n_threads_batch: 0,
