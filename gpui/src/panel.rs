@@ -3,9 +3,13 @@
 //! bottom row: what you need to know, the app Replace types into, and the one button.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
-use gpui::{Role, AnyElement, BoxShadow, Div, HighlightStyle, InteractiveElement, IntoElement, ParentElement, ScrollHandle, StatefulInteractiveElement,
-           StrikethroughStyle, Styled, StyledText, canvas, div, point};
+use gpui::{AnyElement, Bounds, BoxShadow, Div, HighlightStyle, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Role, ScrollHandle, StatefulInteractiveElement,
+           StrikethroughStyle, Styled, StyledText, canvas, div, point, px, size};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::model::{Action, AppLabel, Note, Panel, Phase, Seg, TONES};
@@ -224,19 +228,23 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
     let scrolls = !(height_moving || swap.is_some()) && natural_height(p) > MAX_BODY.get() + 0.5;
     let body = if height_moving || swap.is_some() {
         let mut stage = div().relative().w(z(tw)).h(z(cur_h.max(0.0))).overflow_hidden();
+        let vis_in = Some((0.0, cur_h.max(0.0) + 44.0));
         let (in_alpha, in_dy) = match swap {
             Some((out_panel, elapsed)) => {
+                let out_scroll = scrolled(&out_panel);
+                let out_y = (-out_scroll).max(0.0);
+                let vis_out = Some((out_y, out_y + cur_h.max(0.0) + 44.0));
                 if l.reduce_motion {
                     let a = ds_curve((elapsed / 0.14).clamp(0.0, 1.0));
                     if a < 0.996 {
-                        stage = stage.child(at(content(&out_panel, scale).opacity(1.0 - a), 0.0, scrolled(&out_panel)));
+                        stage = stage.child(at(content_view(&out_panel, scale, vis_out).opacity(1.0 - a), 0.0, out_scroll));
                     }
                     (a, 0.0)
                 } else {
                     let out_k = ds_curve((elapsed / 0.095).clamp(0.0, 1.0));
                     let in_k = ds_curve((elapsed / 0.16).clamp(0.0, 1.0));
                     if out_k < 0.996 {
-                        stage = stage.child(at(content(&out_panel, scale).opacity(1.0 - out_k), 0.0, scrolled(&out_panel) - 1.5 * out_k));
+                        stage = stage.child(at(content_view(&out_panel, scale, vis_out).opacity(1.0 - out_k), 0.0, out_scroll - 1.5 * out_k));
                     }
                     (in_k, 2.5 * (1.0 - in_k))
                 }
@@ -244,9 +252,9 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
             None => (1.0, 0.0),
         };
         let incoming = if in_alpha < 0.996 {
-            content(p, scale).opacity(in_alpha)
+            content_view(p, scale, vis_in).opacity(in_alpha)
         } else {
-            content(p, scale)
+            content_view(p, scale, vis_in)
         };
         stage.child(at(incoming, 0.0, in_dy)).into_any_element()
     } else if scrolls {
@@ -265,12 +273,12 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
                 .bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(from, 0.0), gpui::linear_color_stop(to, 1.0)))
         };
         div().relative().w(z(tw)).h(z(room))
-            .child(div().id("answer-scroll").w(z(tw)).h(z(room)).overflow_y_scroll().track_scroll(&handle).child(content(p, scale)))
+            .child(div().id("answer-scroll").w(z(tw)).h(z(room)).overflow_y_scroll().track_scroll(&handle).child(content_view(p, scale, Some((y, y + room)))))
             .child(fade((y / (LINE + LINE_GAP)).min(1.0), false).top_0())
             .child(fade(((travel - y) / (LINE + LINE_GAP)).min(1.0), true).bottom_0())
             .into_any_element()
     } else {
-        content(p, scale).into_any_element()
+        content_view(p, scale, None).into_any_element()
     };
 
     let paper = div().relative().flex().flex_col().w(z(pw)).overflow_hidden().bg(col(ink::PAPER))
@@ -284,37 +292,14 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
         .children(look.update_strip.as_ref().map(|(lead, action, on_click)| {
             update_strip_row(lead, action, on_click.clone(), pw, tw, scale, &l)
         }))
-        // The paper's tooth over everything on it, sized at paint time to the paper.
-        .child(div().absolute().top_0().left_0().size_full().child(grain_canvas(scale, height_moving)));
+        // The paper's tooth over everything on it, tiled from one cached 256×256 grain plate.
+        .child(riso::grain_layer(scale, 0.22));
     // `paperShadow(spread: 16, drop: 18, opacity: 0.24)`: a black sheet pulled in 16 points at
     // the sides, dropped 18 and blurred (sigma 18, which is what GPUI's blur radius is), so the
     // shadow pools below. The sheet itself is clear: only its shadow is drawn.
     let sheet = div().absolute().top(z(18.0)).bottom(z(-18.0)).left(z(16.0)).right(z(16.0))
         .shadow(vec![BoxShadow { color: gpui::black().opacity(0.24), offset: point(z(0.0), z(0.0)), blur_radius: z(18.0), spread_radius: z(0.0), inset: false }]);
     div().relative().w(z(pw)).child(sheet).child(paper)
-}
-
-/// `.grain(0.22)` over the paper, printed for whatever size the paper comes out.
-fn grain_canvas(scale: f32, height_moving: bool) -> AnyElement {
-    // Printed for the paper at full size; while it unrolls or smoothly resizes, reuse the last
-    // full-size grain texture so intermediate heights never allocate and cache temporary plates.
-    // Kept as its size and asked for again through the print cache, so this window still hears
-    // when the cache lets go of it (a plate held here would be painted, and kept, after that).
-    thread_local! { static LAST: std::cell::Cell<Option<(f32, f32, f32)>> = const { std::cell::Cell::new(None) }; }
-    let k = zoom();
-    canvas(|_, _, _| (), move |b, _, window, _| {
-        let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
-        let img: Img = match LAST.with(|l| l.get()) {
-            Some((lw, lh, ls)) if k != 1.0 || height_moving => riso::grain(lw, lh, ls, 0.22),
-            _ => {
-                let size = ((w / k).round(), (h / k).round(), scale);
-                LAST.with(|l| l.set(Some(size)));
-                riso::grain(size.0, size.1, size.2, 0.22)
-            }
-        };
-        let _ = window.paint_image(b, b, Default::default(), img, 0, false);
-    })
-    .size_full().into_any_element()
 }
 
 /// How long the paper takes to reach a new height (critically damped, no bounce). While an
@@ -391,7 +376,7 @@ fn answer_scroll(p: &Panel, selected: usize, l: &crate::interact::Live) -> Scrol
         }
         // Down to the last streamed line (not the bottom of the draft holding the height).
         let shown = match &p.phase {
-            Phase::Generating(partial) => para_height(&plain(partial)),
+            Phase::Generating(partial) => para_height(&[(partial.as_str(), Ink::Plain)]),
             Phase::Preparing => natural_height(p),
             _ => 0.0,
         };
@@ -430,7 +415,7 @@ fn display_draft(s: &str) -> Cow<'_, str> {
 /// answer may take (`max_body`), for choosing above or below its box.
 pub fn paper_guess(text: &str, screen_h: f32) -> f32 {
     let draft = display_draft(text);
-    CHROME + (para_height(&plain(&draft)) + LINE + LINE_GAP).min(max_body(screen_h))
+    CHROME + (para_height(&[(draft.as_ref(), Ink::Plain)]) + LINE + LINE_GAP).min(max_body(screen_h))
 }
 
 /// Deterministic height of the answer's room (`content`, up to where it scrolls) in points,
@@ -447,8 +432,8 @@ fn you_wrote_lines(original: &str) -> (Vec<String>, bool) {
     let draft = display_draft(original);
     let wrote = format!("You wrote: {draft}");
     let tw = text_w();
-    let wrapped = wrap_runs(&[(wrote, Ink::Plain)], tw, caption());
-    let mut lines: Vec<String> = wrapped.into_iter().map(|line| line.into_iter().map(|(g, _)| g).collect()).collect();
+    let wrapped = cached_wrap(&[(wrote.as_str(), Ink::Plain)], tw, caption());
+    let mut lines: Vec<String> = wrapped.lines.iter().map(|line| line.text.clone()).collect();
     if lines.is_empty() {
         lines.push(String::new());
     }
@@ -477,17 +462,17 @@ fn natural_height(p: &Panel) -> f32 {
     match &p.phase {
         Phase::Preparing => {
             let draft = display_draft(&p.original);
-            para_height(&plain(&draft)) + 8.0 + 11.0 * MONO_LINE
+            para_height(&[(draft.as_ref(), Ink::Plain)]) + 8.0 + 11.0 * MONO_LINE
         }
         // The draft holds the height while the answer streams in; an answer that runs past it
         // grows the paper a line at a time (Swift's `ZStack` is as tall as the taller of the two).
         Phase::Generating(partial) => {
             let draft = display_draft(&p.original);
-            para_height(&plain(&draft)).min(MAX_BODY.get()).max(para_height(&plain(partial)))
+            para_height(&[(draft.as_ref(), Ink::Plain)]).min(MAX_BODY.get()).max(para_height(&[(partial.as_str(), Ink::Plain)]))
         }
         Phase::Failed(_) => {
             let draft = display_draft(&p.original);
-            para_height(&plain(&draft))
+            para_height(&[(draft.as_ref(), Ink::Plain)])
         }
         Phase::Done(a) => {
             let mut h = para_height(&runs(p));
@@ -500,8 +485,8 @@ fn natural_height(p: &Panel) -> f32 {
     }
 }
 
-fn para_height(runs: &[(String, Ink)]) -> f32 {
-    let n = wrap_runs(runs, text_w(), subtitle()).len();
+fn para_height(runs: &[(&str, Ink)]) -> f32 {
+    let n = cached_wrap(runs, text_w(), subtitle()).lines.len();
     if n == 0 {
         0.0
     } else {
@@ -521,56 +506,82 @@ fn body_swap_key(p: &Panel, selected: usize) -> String {
 
 // MARK: - The answer
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Ink {
     Plain,
     Struck,
     Added,
 }
 
-/// `resultText`: the diff inline, Iris's words marked, removed words struck, as runs.
-fn runs(p: &Panel) -> Vec<(String, Ink)> {
+/// `resultText`: the diff inline, Iris's words marked, removed words struck, as borrowed runs.
+fn runs(p: &Panel) -> Vec<(&str, Ink)> {
     let Some(a) = p.answer() else { return vec![] };
     // `resultText`: plain when there's nothing to mark, for a translation, and when Settings ›
     // General › Show what changed is off.
-    if a.verdict == Some(crate::model::Verdict::Unchanged) || a.translated || !crate::app::settings().show_changes {
-        return vec![(a.text.clone(), Ink::Plain)];
+    if a.verdict == Some(crate::model::Verdict::Unchanged) || a.translated || !crate::app::with_settings(|s| s.show_changes) {
+        return vec![(a.text.as_str(), Ink::Plain)];
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(a.segments.len() + 4);
     for (i, seg) in a.segments.iter().enumerate() {
         match seg {
-            Seg::Same(s) => out.push((s.clone(), Ink::Plain)),
+            Seg::Same(s) => out.push((s.as_str(), Ink::Plain)),
             Seg::Removed(s) => {
                 if s.chars().all(char::is_whitespace) {
                     continue;
                 }
-                out.push((s.clone(), Ink::Struck));
+                out.push((s.as_str(), Ink::Struck));
                 if matches!(a.segments.get(i + 1), Some(Seg::Added(_))) {
-                    out.push((" ".into(), Ink::Plain));
+                    out.push((" ", Ink::Plain));
                 }
             }
-            Seg::Added(s) => out.push((s.clone(), Ink::Added)),
+            Seg::Added(s) => out.push((s.as_str(), Ink::Added)),
         }
     }
     out
 }
 
-/// Splits runs into grapheme clusters (normalizing `\r\n` and `\r` to `\n`) and wraps them to
-/// `max_w` points in `ts`: fast fixed-column math for printable ASCII (preserving exact Core Text
-/// mono line breaks while still bounding long space runs), and GPUI-shaped visual widths +
-/// CJK/grapheme boundaries for non-ASCII, RTL, emoji ZWJ, and tabs.
-fn wrap_runs(runs: &[(String, Ink)], max_w: f32, ts: Ts) -> Vec<Vec<(String, Ink)>> {
-    let mut gs: Vec<(String, Ink)> = Vec::new();
-    let mut ascii_mono = ts.mono;
-    for (s, ink) in runs {
+#[derive(Clone)]
+struct WrappedLine {
+    text: String,
+    struck: Vec<std::ops::Range<usize>>,
+    markers: Vec<(f32, f32)>,
+}
+
+struct WrappedPara {
+    lines: Vec<WrappedLine>,
+}
+
+struct WrapCacheEntry {
+    hash: u64,
+    max_w_bits: u32,
+    size_bits: u32,
+    mono: bool,
+    runs: Vec<(String, Ink)>,
+    wrapped: Rc<WrappedPara>,
+}
+
+fn is_printable_ascii_grapheme(g: &str) -> bool {
+    g.len() == 1 && (0x20..=0x7E).contains(&g.as_bytes()[0])
+}
+
+fn is_rtl_char(c: char) -> bool {
+    let cp = c as u32;
+    (0x0590..=0x08FF).contains(&cp) || (0xFB1D..=0xFDFF).contains(&cp) || (0xFE70..=0xFEFF).contains(&cp)
+}
+
+/// Splits borrowed runs into grapheme slices (normalizing `\r\n` and `\r` to `\n`) and wraps them
+/// to `max_w` points in `ts`: per-line O(1) fixed-column math for printable ASCII (even when other
+/// lines contain em-dashes, smart quotes, or emoji), and 1-shape `closest_index_for_x` (with
+/// bidi-safe binary search for RTL) + CJK/grapheme boundaries for non-ASCII and tabs.
+fn wrap_lines_raw<'a>(runs: &'a [(&'a str, Ink)], max_w: f32, ts: Ts) -> Vec<Vec<(&'a str, Ink)>> {
+    let cap: usize = runs.iter().map(|(s, _)| s.len()).sum::<usize>().min(8192);
+    let mut gs: Vec<(&'a str, Ink)> = Vec::with_capacity(cap);
+    for &(s, ink) in runs {
         for g in s.graphemes(true) {
             if g == "\r\n" || g == "\r" || g == "\n" {
-                gs.push(("\n".into(), *ink));
+                gs.push(("\n", ink));
             } else {
-                if ascii_mono && (!g.is_ascii() || g == "\t") {
-                    ascii_mono = false;
-                }
-                gs.push((g.to_string(), *ink));
+                gs.push((g, ink));
             }
         }
     }
@@ -578,100 +589,260 @@ fn wrap_runs(runs: &[(String, Ink)], max_w: f32, ts: Ts) -> Vec<Vec<(String, Ink
         return vec![];
     }
 
-    if ascii_mono {
-        let adv = ts.size * MONO_ADVANCE;
-        let columns = (max_w / adv).floor().max(1.0) as usize;
-        let mut lines = Vec::new();
-        let mut start = 0;
-        while start < gs.len() {
-            let mut end = start;
-            let mut last_break = None;
-            let mut i = start;
-            while i < gs.len() {
-                if gs[i].0 == "\n" {
-                    break;
-                }
-                let ws = is_ws_grapheme(&gs[i].0);
-                // Allow a single trailing space to hang past the edge (matching Core Text),
-                // but break long space-only runs so 80+ consecutive spaces never overflow.
-                if (!ws && i - start + 1 > columns) || (ws && i - start >= columns + 1) {
-                    break;
-                }
-                if ws && (i + 1 == gs.len() || !is_ws_grapheme(&gs[i + 1].0)) {
-                    last_break = Some(i + 1);
-                }
-                i += 1;
-            }
-            if i >= gs.len() {
-                end = gs.len();
-            } else if gs[i].0 == "\n" {
-                end = i;
-            } else if let Some(b) = last_break {
-                end = b;
-            } else {
-                end = end.max(i).max(start + 1);
-            }
-            lines.push(gs[start..end].to_vec());
-            start = if end < gs.len() && gs[end].0 == "\n" { end + 1 } else { end };
-        }
-        return lines;
-    }
-
-    // Shaped / grapheme-safe wrapper for non-ASCII, CJK, Arabic RTL, emoji ZWJ, and tabs.
-    let mut lines = Vec::new();
-    let mut start = 0;
+    let adv = ts.size * MONO_ADVANCE;
+    let columns = (max_w / adv).floor().max(1.0) as usize;
+    let probe_step = ((max_w / (adv * 0.35)).ceil() as usize).max(48);
+    let mut lines: Vec<Vec<(&'a str, Ink)>> = Vec::new();
+    let mut start = 0usize;
     let mut buf = String::new();
+    let mut byte_ends: Vec<usize> = Vec::new();
+
     while start < gs.len() {
-        buf.clear();
-        let mut last_break: Option<usize> = None;
-        let mut i = start;
-        let mut est_w = 0.0f32;
-        let adv = ts.size * MONO_ADVANCE;
-        while i < gs.len() {
-            let g = gs[i].0.as_str();
-            if g == "\n" {
-                break;
+        if gs[start].0 == "\n" {
+            lines.push(Vec::new());
+            start += 1;
+            continue;
+        }
+        let mut para_end = start;
+        while para_end < gs.len() && gs[para_end].0 != "\n" {
+            para_end += 1;
+        }
+
+        // Per-line ASCII mono fast path: if the next `columns + 2` graphemes are printable ASCII,
+        // fixed-column math is exact without touching the platform text shaper.
+        if ts.mono {
+            let win_end = (start + columns + 2).min(para_end);
+            if gs[start..win_end].iter().all(|(g, _)| is_printable_ascii_grapheme(g)) {
+                let mut last_break = None;
+                let mut i = start;
+                while i < para_end {
+                    let g = gs[i].0;
+                    let ws = g == " ";
+                    // Allow a single trailing space to hang past the edge (matching Core Text),
+                    // but break long space-only runs so 80+ consecutive spaces never overflow.
+                    if (!ws && i - start + 1 > columns) || (ws && i - start >= columns + 1) {
+                        break;
+                    }
+                    if ws && (i + 1 == para_end || !is_ws_grapheme(gs[i + 1].0)) {
+                        last_break = Some(i + 1);
+                    }
+                    i += 1;
+                }
+                let end = if i >= para_end {
+                    para_end
+                } else if let Some(b) = last_break {
+                    b
+                } else {
+                    i.max(start + 1)
+                };
+                lines.push(gs[start..end].to_vec());
+                start = if end < gs.len() && gs[end].0 == "\n" { end + 1 } else { end };
+                continue;
             }
-            let ws = is_ws_grapheme(g);
-            buf.push_str(g);
-            est_w += fallback_grapheme_w(g, adv);
-            // Only invoke the platform shaper once the rough width approaches `max_w` (or on
-            // wide/complex runs), keeping long multi-script lines fast and pixel-exact.
-            let over = if est_w > max_w * 0.65 || g == "\t" {
-                measured_w(ts, &buf) > max_w + 0.5
-            } else {
-                false
-            };
-            if over {
-                if !ws || i - start >= 1 {
-                    // Allow a single trailing space at the end of a wrapped line.
-                    if ws && i > start && !is_ws_grapheme(&gs[i - 1].0) {
-                        i += 1;
+        }
+
+        // Shaped / grapheme-safe wrapper for non-ASCII, CJK, Arabic RTL, emoji ZWJ, and tabs.
+        let mut probe_end = (start + probe_step).min(para_end);
+        let end = loop {
+            buf.clear();
+            byte_ends.clear();
+            let mut has_rtl = false;
+            for &(g, _) in &gs[start..probe_end] {
+                if !has_rtl && !g.is_ascii() && g.chars().any(is_rtl_char) {
+                    has_rtl = true;
+                }
+                buf.push_str(g);
+                byte_ends.push(buf.len());
+            }
+            if let Some(shaped) = shape_line(ts, &buf) {
+                if f32::from(shaped.width()) <= max_w + 0.5 {
+                    if probe_end < para_end {
+                        probe_end = (probe_end + probe_step).min(para_end);
                         continue;
                     }
-                    break;
+                    break para_end;
                 }
+                let fit_count = if !has_rtl {
+                    let cut_byte = shaped.closest_index_for_x(px(max_w + 0.5));
+                    let mut k = byte_ends.partition_point(|&b| b <= cut_byte);
+                    while k > 0 && f32::from(shaped.x_for_index(byte_ends[k - 1])) > max_w + 0.5 {
+                        k -= 1;
+                    }
+                    while k < byte_ends.len() && f32::from(shaped.x_for_index(byte_ends[k])) <= max_w + 0.5 {
+                        k += 1;
+                    }
+                    k
+                } else {
+                    let (mut lo, mut hi) = (0usize, byte_ends.len());
+                    while lo < hi {
+                        let mid = (lo + hi + 1) / 2;
+                        if measured_w(ts, &buf[..byte_ends[mid - 1]]) <= max_w + 0.5 {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    lo
+                };
+                let mut i = start + fit_count;
+                // Allow a single trailing space at the end of a wrapped line.
+                if i < para_end && i > start && is_ws_grapheme(gs[i].0) && !is_ws_grapheme(gs[i - 1].0) {
+                    i += 1;
+                }
+                if i >= para_end {
+                    break para_end;
+                }
+                let mut last_break: Option<usize> = None;
+                for j in start..i {
+                    let g = gs[j].0;
+                    if is_ws_grapheme(g) && (j + 1 == para_end || !is_ws_grapheme(gs[j + 1].0)) {
+                        last_break = Some(j + 1);
+                    } else if is_cjk_grapheme(g) {
+                        last_break = Some(j + 1);
+                    }
+                }
+                break last_break.unwrap_or_else(|| i.max(start + 1));
+            } else {
+                // Fallback for unit tests with no active GPUI `TextSystem`.
+                let mut last_break: Option<usize> = None;
+                let mut i = start;
+                let mut est_w = 0.0f32;
+                while i < para_end {
+                    let g = gs[i].0;
+                    let ws = is_ws_grapheme(g);
+                    est_w += fallback_grapheme_w(g, adv);
+                    if est_w > max_w + 0.5 && (!ws || i - start >= 1) {
+                        if ws && i > start && !is_ws_grapheme(gs[i - 1].0) {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if ws && (i + 1 == para_end || !is_ws_grapheme(gs[i + 1].0)) {
+                        last_break = Some(i + 1);
+                    } else if is_cjk_grapheme(g) {
+                        last_break = Some(i + 1);
+                    }
+                    i += 1;
+                }
+                break if i >= para_end {
+                    para_end
+                } else if let Some(b) = last_break {
+                    b
+                } else {
+                    i.max(start + 1)
+                };
             }
-            if ws && (i + 1 == gs.len() || !is_ws_grapheme(&gs[i + 1].0)) {
-                last_break = Some(i + 1);
-            } else if is_cjk_grapheme(g) {
-                last_break = Some(i + 1);
-            }
-            i += 1;
-        }
-        let end = if i >= gs.len() {
-            gs.len()
-        } else if gs[i].0 == "\n" {
-            i
-        } else if let Some(b) = last_break {
-            b
-        } else {
-            i.max(start + 1)
         };
         lines.push(gs[start..end].to_vec());
         start = if end < gs.len() && gs[end].0 == "\n" { end + 1 } else { end };
     }
     lines
+}
+
+#[cfg(test)]
+fn wrap_runs(runs: &[(String, Ink)], max_w: f32, ts: Ts) -> Vec<Vec<(String, Ink)>> {
+    let borrowed: Vec<(&str, Ink)> = runs.iter().map(|(s, i)| (s.as_str(), *i)).collect();
+    wrap_lines_raw(&borrowed, max_w, ts)
+        .into_iter()
+        .map(|l| l.into_iter().map(|(g, i)| (g.to_string(), i)).collect())
+        .collect()
+}
+
+/// Memoizes wrapped lines, struck byte ranges, and marker spans across the 6–10 height/scroll/render
+/// calls made on every panel frame (8-entry MRU cache, zero allocations on hit).
+fn cached_wrap(runs: &[(&str, Ink)], max_w: f32, ts: Ts) -> Rc<WrappedPara> {
+    thread_local! {
+        static CACHE: RefCell<Vec<WrapCacheEntry>> = const { RefCell::new(Vec::new()) };
+    }
+    let max_w_bits = max_w.to_bits();
+    let size_bits = ts.size.to_bits();
+    let mut h = DefaultHasher::new();
+    max_w_bits.hash(&mut h);
+    size_bits.hash(&mut h);
+    ts.mono.hash(&mut h);
+    runs.len().hash(&mut h);
+    for &(s, ink) in runs {
+        s.hash(&mut h);
+        ink.hash(&mut h);
+    }
+    let hash = h.finish();
+
+    if let Some(hit) = CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let pos = c.iter().position(|e| {
+            e.hash == hash
+                && e.max_w_bits == max_w_bits
+                && e.size_bits == size_bits
+                && e.mono == ts.mono
+                && e.runs.len() == runs.len()
+                && e.runs.iter().zip(runs).all(|((es, ei), (rs, ri))| ei == ri && es.as_str() == *rs)
+        })?;
+        if pos > 0 {
+            let entry = c.remove(pos);
+            c.insert(0, entry);
+        }
+        Some(c[0].wrapped.clone())
+    }) {
+        return hit;
+    }
+
+    let raw_lines = wrap_lines_raw(runs, max_w, ts);
+    let adv = ts.size * MONO_ADVANCE;
+    let mut lines = Vec::with_capacity(raw_lines.len());
+    for line in &raw_lines {
+        let cap: usize = line.iter().map(|(g, _)| g.len()).sum();
+        let mut text = String::with_capacity(cap);
+        for &(g, _) in line {
+            text.push_str(g);
+        }
+        let ascii_fast = text.bytes().all(|b| (0x20..=0x7E).contains(&b));
+        let mut struck = Vec::new();
+        let mut markers = Vec::new();
+        let mut added_bytes = Vec::new();
+        let mut byte = 0usize;
+        let mut i = 0usize;
+        while i < line.len() {
+            let kind = line[i].1;
+            let (start_col, start_byte) = (i, byte);
+            while i < line.len() && line[i].1 == kind {
+                byte += line[i].0.len();
+                i += 1;
+            }
+            match kind {
+                Ink::Struck => struck.push(start_byte..byte),
+                Ink::Added => {
+                    if ascii_fast {
+                        markers.push((start_col as f32 * adv, i as f32 * adv));
+                    } else {
+                        added_bytes.push((start_byte, byte));
+                    }
+                }
+                Ink::Plain => {}
+            }
+        }
+        if !added_bytes.is_empty() {
+            markers.extend(shaped_marker_spans(&text, &added_bytes, max_w));
+        }
+        lines.push(WrappedLine { text, struck, markers });
+    }
+    let wrapped = Rc::new(WrappedPara { lines });
+    let entry = WrapCacheEntry {
+        hash,
+        max_w_bits,
+        size_bits,
+        mono: ts.mono,
+        runs: runs.iter().map(|&(s, i)| (s.to_string(), i)).collect(),
+        wrapped: wrapped.clone(),
+    };
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.insert(0, entry);
+        if c.len() > 8 {
+            c.truncate(8);
+        }
+    });
+    wrapped
 }
 
 /// Computes visual horizontal `(x0, x1)` spans for `added_ranges` on one line using GPUI's shaped
@@ -750,108 +921,167 @@ fn shaped_marker_spans(line: &str, added_ranges: &[(usize, usize)], max_w: f32) 
 
 /// A paragraph of the panel's text at 13.5 with 5 points between lines, the pink marker
 /// printed behind Iris's words (`PrintedMarker`) and removals struck in espresso.
-fn paragraph(runs: &[(String, Ink)], color: Rgb8, scale: f32) -> Div {
+/// Virtualizes long scrolling paragraphs (`> 20` lines) to the visible viewport + 2-line overscan
+/// and paints all markers in a single `canvas` using ONE shared 96×96 pink screen texture.
+fn paragraph_view(runs: &[(&str, Ink)], color: Rgb8, scale: f32, visible: Option<(f32, f32)>) -> Div {
     let tw = text_w();
-    let adv = SUB * MONO_ADVANCE;
-    let lines = wrap_runs(runs, tw, subtitle());
-    let mut para = div().flex().flex_col().gap(z(LINE_GAP)).w(z(tw)).overflow_hidden();
-    let mut markers: Vec<(usize, f32, f32)> = Vec::new();
-    for (n, line) in lines.iter().enumerate() {
-        let s: String = line.iter().map(|(g, _)| g.as_str()).collect();
-        let ascii_fast = s.bytes().all(|b| (0x20..=0x7E).contains(&b));
-        let mut highlights = Vec::new();
-        let mut added_bytes = Vec::new();
-        let mut byte = 0;
-        let mut i = 0;
-        while i < line.len() {
-            let kind = line[i].1;
-            let (start_col, start_byte) = (i, byte);
-            while i < line.len() && line[i].1 == kind {
-                byte += line[i].0.len();
-                i += 1;
-            }
-            match kind {
-                Ink::Struck => highlights.push((start_byte..byte, HighlightStyle {
-                    color: Some(col(ink::ESPRESSO).into()),
-                    strikethrough: Some(StrikethroughStyle { thickness: z(1.0), color: Some(col(ink::ESPRESSO).into()) }),
-                    ..Default::default()
-                })),
-                Ink::Added => {
-                    if ascii_fast {
-                        let x0 = start_col as f32 * adv;
-                        let x1 = i as f32 * adv;
-                        markers.push((n, x0, x1));
-                    } else {
-                        added_bytes.push((start_byte, byte));
-                    }
-                }
-                Ink::Plain => {}
-            }
+    let wrapped = cached_wrap(runs, tw, subtitle());
+    let total_lines = wrapped.lines.len();
+    let pitch = LINE + LINE_GAP;
+    let total_h = if total_lines == 0 {
+        0.0
+    } else {
+        total_lines as f32 * LINE + (total_lines - 1) as f32 * LINE_GAP
+    };
+    let (first, last) = match visible {
+        Some((vis_top, vis_bot)) if total_lines > 20 => {
+            let f = ((vis_top / pitch).floor() as isize - 2).max(0) as usize;
+            let l = (((vis_bot / pitch).ceil() as isize) + 2).clamp(0, total_lines as isize) as usize;
+            let f = f.min(total_lines);
+            (f, l.max(f))
         }
-        if !added_bytes.is_empty() {
-            for (x0, x1) in shaped_marker_spans(&s, &added_bytes, tw) {
-                markers.push((n, x0, x1));
+        _ => (0, total_lines),
+    };
+    let mut para = div().flex().flex_col().gap(z(LINE_GAP)).w(z(tw)).overflow_hidden();
+    let mut marker_rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for (n, line) in wrapped.lines[first..last].iter().enumerate() {
+        let line_idx = first + n;
+        let highlights: Vec<_> = line
+            .struck
+            .iter()
+            .map(|r| {
+                (
+                    r.clone(),
+                    HighlightStyle {
+                        color: Some(col(ink::ESPRESSO).into()),
+                        strikethrough: Some(StrikethroughStyle { thickness: z(1.0), color: Some(col(ink::ESPRESSO).into()) }),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        for &(x0, x1) in &line.markers {
+            let x = x0 - 1.5;
+            let y = line_idx as f32 * pitch + 1.0;
+            let w = (x1 - x0) + 3.0;
+            let h = LINE - 2.0;
+            if w > 0.5 {
+                marker_rects.push((x, y, w, h));
             }
         }
         // Lines spaced out (`lineSpacing(5)`) sit on whole-point lines in SwiftUI: 17, not 16.2.
-        para = para.child(styled(subtitle().line(LINE), color).child(StyledText::new(s).with_highlights(highlights)));
+        para = para.child(styled(subtitle().line(LINE), color).child(StyledText::new(line.text.clone()).with_highlights(highlights)));
     }
     // The markers go first, behind the words.
     let mut with_markers = div().relative().w(z(tw));
-    for (n, x0, x1) in markers {
-        let x = x0 - 1.5;
-        let y = n as f32 * (LINE + LINE_GAP) + 1.0;
-        let (w, h) = ((x1 - x0) + 3.0, LINE - 2.0);
-        if w > 0.5 {
-            with_markers = with_markers.child(at(printed(w, h, &marker_tile(x, y, w, h, scale)), x, y));
+    if first > 0 || last < total_lines {
+        with_markers = with_markers.h(z(total_h));
+    }
+    if !marker_rects.is_empty() {
+        let tile = marker_screen_tile(scale);
+        let k = zoom();
+        let markers_layer = canvas(|_, _, _| (), move |b, _, window, _| {
+            for &(x, y, w, h) in &marker_rects {
+                paint_marker_rect(window, b.origin, x, y, w, h, k, &tile);
+            }
+        })
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(z(tw))
+        .h(z(total_h));
+        with_markers = with_markers.child(markers_layer);
+    }
+    if first > 0 {
+        with_markers.child(at(para, 0.0, first as f32 * pitch))
+    } else {
+        with_markers.child(para)
+    }
+}
+
+/// One shared 96×96 pt pink riso screen tile (at 62% opacity, straight BGRA), reused across every
+/// diff marker in the panel and Setup previews via GPUI's native sub-tile UV cropping.
+fn marker_screen_tile(scale: f32) -> Img {
+    let plate = Plate { w: 96.0, h: 96.0, scale };
+    riso::cached_bgra("marker-screen-96".into(), &plate, || {
+        let tile = riso::screen(96, 96, ink::PINK, 31, 0.55, 0.6);
+        let (pw, ph) = plate.px();
+        let a = (0.62f32 * 255.0).round() as u8;
+        let mut out = vec![0u8; (pw * ph * 4) as usize];
+        for py in 0..ph {
+            let ty = (((py as f32 + 0.5) / scale).floor() as i64).rem_euclid(96) as usize;
+            for px_ in 0..pw {
+                let tx = (((px_ as f32 + 0.5) / scale).floor() as i64).rem_euclid(96) as usize;
+                let c = tile[ty * 96 + tx];
+                let o = ((py * pw + px_) * 4) as usize;
+                out[o] = c.2;
+                out[o + 1] = c.1;
+                out[o + 2] = c.0;
+                out[o + 3] = a;
+            }
+        }
+        out
+    })
+}
+
+/// Paints a single marker rectangle `(x, y, w, h)` aligned to the paragraph origin `origin`
+/// by tiling the single cached 96×96 pink screen via `window.paint_image`'s sub-tile cropping.
+#[allow(clippy::too_many_arguments)]
+fn paint_marker_rect(
+    window: &mut gpui::Window,
+    origin: Point<Pixels>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    k: f32,
+    tile: &Img,
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let tile_span = 96.0 * k;
+    let marker_bounds = Bounds {
+        origin: point(origin.x + px(x * k), origin.y + px(y * k)),
+        size: size(px(w * k), px(h * k)),
+    };
+    let tx0 = (x / 96.0).floor() as i32;
+    let tx1 = ((x + w) / 96.0).ceil() as i32;
+    let ty0 = (y / 96.0).floor() as i32;
+    let ty1 = ((y + h) / 96.0).ceil() as i32;
+    for ty in ty0..ty1 {
+        for tx in tx0..tx1 {
+            let tile_bounds = Bounds {
+                origin: point(origin.x + px(tx as f32 * tile_span), origin.y + px(ty as f32 * tile_span)),
+                size: size(px(tile_span), px(tile_span)),
+            };
+            let _ = window.paint_image(marker_bounds, tile_bounds, Default::default(), tile.clone(), 0, false);
         }
     }
-    with_markers.child(para)
 }
 
 /// Shared `PrintedMarker` tile (the 62% pink riso screen printed behind Iris's added/changed words)
 /// used by both the live panel and Setup's interactive rewrite previews.
 pub(crate) fn printed_marker(x: f32, y: f32, w: f32, h: f32, scale: f32) -> gpui::AnyElement {
-    printed(w, h, &marker_tile(x, y, w, h, scale))
-}
-
-/// The pink behind Iris's words: a 96-point tile of the pink screen, laid from the text's
-/// origin, at 62%.
-fn marker_tile(x: f32, y: f32, w: f32, h: f32, scale: f32) -> Img {
-    thread_local! { static TILE: Vec<Rgb8> = riso::screen(96, 96, ink::PINK, 31, 0.55, 0.6); }
-    let plate = Plate { w, h, scale };
-    // The screen repeats every 96 points vertically (`y` is always an integer line offset), so
-    // reducing `y` modulo 96 yields identical pixels while keeping cache keys bounded across lines.
-    let ym = y.rem_euclid(96.0);
-    riso::cached(format!("mark-{x}-{ym}-{w}"), &plate, || {
-        let (pw, ph) = plate.px();
-        let mut out = vec![0u8; (pw * ph * 4) as usize];
-        TILE.with(|tile| {
-            for py in 0..ph {
-                let ty = ((ym + (py as f32 + 0.5) / scale).floor() as i64).rem_euclid(96) as usize;
-                for px_ in 0..pw {
-                    let tx = ((x + (px_ as f32 + 0.5) / scale).floor() as i64).rem_euclid(96) as usize;
-                    let c = tile[ty * 96 + tx];
-                    let o = ((py * pw + px_) * 4) as usize;
-                    out[o..o + 4].copy_from_slice(&[c.0, c.1, c.2, (0.62f32 * 255.0).round() as u8]);
-                }
-            }
-        });
-        out
+    let tile = marker_screen_tile(scale);
+    let k = zoom();
+    canvas(|_, _, _| (), move |b, _, window, _| {
+        let origin = point(b.origin.x - px(x * k), b.origin.y - px(y * k));
+        paint_marker_rect(window, origin, x, y, w, h, k, &tile);
     })
+    .flex_none()
+    .w(z(w))
+    .h(z(h))
+    .into_any_element()
 }
 
-fn plain(s: &str) -> Vec<(String, Ink)> {
-    vec![(s.to_string(), Ink::Plain)]
-}
-
-fn content(p: &Panel, scale: f32) -> Div {
+fn content_view(p: &Panel, scale: f32, visible: Option<(f32, f32)>) -> Div {
     let tw = text_w();
     match &p.phase {
         Phase::Preparing => {
             let draft = display_draft(&p.original);
             div().flex().flex_col().gap(z(8.0))
-                .child(paragraph(&plain(&draft), hue::I9, scale))
+                .child(paragraph_view(&[(draft.as_ref(), Ink::Plain)], hue::I9, scale, visible))
                 .child(div().flex().flex_row().gap(z(6.0)).items_center().child(ink_dots(hue::I11, 4.0)).child(t("Loading the model…", caption(), hue::I11)))
         }
         Phase::Generating(partial) => {
@@ -859,11 +1089,11 @@ fn content(p: &Panel, scale: f32) -> Div {
             // The draft's height is held while the answer streams in (up to what the paper shows,
             // so a long draft leaves nothing blank to scroll into); once the answer runs past it,
             // the answer so far holds it (as `body_height` says).
-            let held = para_height(&plain(&draft)).min(MAX_BODY.get());
+            let held = para_height(&[(draft.as_ref(), Ink::Plain)]).min(MAX_BODY.get());
             let shown = if partial.is_empty() {
                 // `WaitingText`: breathe gently (1.0 ↔ 0.45 over 0.8 s each way) while waiting
                 // for the first word; still in snapshots and under Reduce Motion.
-                let waiting = paragraph(&plain(&draft), hue::I9, scale);
+                let waiting = paragraph_view(&[(draft.as_ref(), Ink::Plain)], hue::I9, scale, visible);
                 if let Some(l) = crate::interact::get().filter(|l| l.view.is_some() && !l.reduce_motion && !crate::app::with_settings(|s| s.light_mode_active())) {
                     let t = l.pulse_elapsed();
                     let wave = 0.5 + 0.5 * (std::f32::consts::PI * t / 0.8).cos();
@@ -872,12 +1102,12 @@ fn content(p: &Panel, scale: f32) -> Div {
                     waiting
                 }
             } else {
-                paragraph(&plain(partial), hue::I12, scale)
+                paragraph_view(&[(partial.as_str(), Ink::Plain)], hue::I12, scale, visible)
             };
             div().w(z(tw)).min_h(z(held)).child(shown)
         }
         Phase::Done(a) => {
-            let mut c = div().flex().flex_col().gap(z(12.0)).child(paragraph(&runs(p), hue::I12, scale));
+            let mut c = div().flex().flex_col().gap(z(12.0)).child(paragraph_view(&runs(p), hue::I12, scale, visible));
             if a.translated {
                 let wrote_full = format!("You wrote: {}", p.original);
                 let (lines, truncated) = you_wrote_lines(&p.original);
@@ -903,7 +1133,7 @@ fn content(p: &Panel, scale: f32) -> Div {
         // The draft in grey, untouched: what went wrong is the red pen at the bottom left.
         Phase::Failed(_) => {
             let draft = display_draft(&p.original);
-            paragraph(&plain(&draft), hue::I9, scale)
+            paragraph_view(&[(draft.as_ref(), Ink::Plain)], hue::I9, scale, visible)
         }
     }
 }
@@ -1008,12 +1238,7 @@ fn footer(p: &Panel, look: &Look) -> Div {
             AppLabel::PastesInto(n) => ("into", n.as_str()),
             AppLabel::NothingToChange(n) => ("nothing to change in", n.as_str()),
         };
-        // An app that isn't on this Mac gets Iris's own apps icon, faded (`AppIconView`).
-        let icon = p.app_bundle.as_deref().map(|b| match (look.icon)(b) {
-            Some(px_) => (px_, false),
-            None => (riso::apps_icon(), true),
-        });
-        (lead, name, icon)
+        (lead, name, p.app_bundle.is_some())
     });
 
     // The note, fixed unless it's a badge; constrained so long problem/retry notes never push
@@ -1080,8 +1305,8 @@ fn footer(p: &Panel, look: &Look) -> Div {
 
     let tape_ts = martian(10.5, 430);
     let badge_nat = badge_words.map(badge_w);
-    let app_metrics = app.as_ref().map(|(_, name, icon)| {
-        let fixed_part = tape_w(0.0, icon.is_some());
+    let app_metrics = app.as_ref().map(|(_, name, has_icon)| {
+        let fixed_part = tape_w(0.0, *has_icon);
         let text_nat = measured_w(tape_ts, name);
         let nat = fixed_part + text_nat;
         // Minimum readable tape (~4 chars); below this we omit the tape rather than show "…".
@@ -1153,15 +1378,23 @@ fn footer(p: &Panel, look: &Look) -> Div {
         r = r.child(el);
     }
     r = r.child(div().flex_grow_1());
-    if let (Some((lead, name, icon)), Some(w)) = (app, app_given) {
-        let fixed_part = tape_w(0.0, icon.is_some());
+    if let (Some((lead, name, has_icon)), Some(w)) = (app, app_given) {
+        let fixed_part = tape_w(0.0, has_icon);
         let shown = cut_middle(name, tape_ts, (w - fixed_part).max(8.0));
         let shown_w = measured_w(tape_ts, &shown);
         let icon_key = p.app_bundle.as_deref().unwrap_or(name);
-        let tape = match &icon {
-            Some((px_, faded)) => tape_label_keyed(&shown, icon_key, Some(px_), *faded, shown_w, scale),
-            None => tape_label_keyed(&shown, icon_key, None, false, shown_w, scale),
-        };
+        let bundle = p.app_bundle.as_deref();
+        let tape = tape_label_lazy(
+            &shown,
+            icon_key,
+            has_icon,
+            || match bundle.and_then(|b| (look.icon)(b)) {
+                Some(px_) => (px_, false),
+                None => (riso::apps_icon_cached().clone(), true),
+            },
+            shown_w,
+            scale,
+        );
         // VoiceOver says what the tape means.
         let spoken = if lead == "into" { format!("Replaces your text in {name}") } else { format!("Nothing to change in {name}") };
         let mut el = div().flex().flex_row().flex_none().items_center().child(tape)

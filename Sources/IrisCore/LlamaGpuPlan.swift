@@ -119,9 +119,9 @@ public struct LlamaGpuPlan: Equatable, Sendable {
 
     // MARK: Constants
 
-    /// Maximum number of persistent tone prefix slots kept hot in VRAM simultaneously
-    /// (covers Fix + top 3 tones such as Professional, Friendly, Shorter).
-    public static let maxPrefixSlots: Int = 4
+    /// Maximum number of persistent tone prefix slots kept hot in VRAM/RAM simultaneously
+    /// (covers Fix + all 5 primary tones: Professional, Friendly, Casual, Concise, Funny).
+    public static let maxPrefixSlots: Int = 6
     /// Conservative VRAM estimate per persistent prefix slot (covers Gemma 4 SWA expansion +
     /// 256 unified base KV cells, or Qwen 3.5 recurrent state + 256 attention KV cells).
     public static let defaultPerSlotBytes: UInt64 = 64 * 1024 * 1024
@@ -169,7 +169,13 @@ public struct LlamaGpuPlan: Equatable, Sendable {
         let modelBytes = UInt64(max(0, modelDownloadBytes))
         let kvBytes = UInt64(max(0, kvEstimateBytes))
         let fixedOverhead = saturatingAdd(computeOverheadBytes, kvBytes)
-        let fullRequired = saturatingAdd(modelBytes, fixedOverhead)
+        // Always keep Gemma 4's `per_layer_token_embd` (pure row-lookup table, ~1.1-1.6 GB; ~6 KB
+        // read per token) in host RAM: saves 1.5 GB VRAM + load-time PCIe upload on every GPU tier
+        // with zero compute penalty, unlocks full offload on 4-6 GB GPUs, and buys 6 prefix slots on 8 GB.
+        let pleBytes = min(modelBytes / 2, UInt64(max(0, perLayerEmbdBytes)))
+        let useHostPLE = pleBytes > 0
+        let transformerBytes = useHostPLE ? (modelBytes - pleBytes) : modelBytes
+        let fullRequired = saturatingAdd(transformerBytes, fixedOverhead)
 
         if case .force(let forcedLayers) = override {
             let n = forcedLayers ?? -1
@@ -187,7 +193,7 @@ public struct LlamaGpuPlan: Equatable, Sendable {
                 slots = 0
             }
             return LlamaGpuPlan(
-                nGpuLayers: clamped, offloadKQV: true, prefixSlots: slots,
+                nGpuLayers: clamped, offloadKQV: true, hostPerLayerEmbd: useHostPLE, prefixSlots: slots,
                 reason: clamped < 0 ? "forced full offload" : "forced \(clamped) layers")
         }
         if safeModeDisabled {
@@ -221,28 +227,14 @@ public struct LlamaGpuPlan: Equatable, Sendable {
 
         let layers = max(1, layerCount)
 
-        if usable >= fullRequired && modelBytes > 0 {
+        if usable >= fullRequired && transformerBytes > 0 {
             let slots = prefixSlotsOverride.map { max(0, min($0, 16)) }
                 ?? computePrefixSlots(usable: usable, required: fullRequired, perSlotBytes: perSlotBytes)
             return LlamaGpuPlan(
-                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: false, prefixSlots: slots,
-                reason: "full offload (\(kindName), \(formatGB(usable)) usable)")
-        }
-
-        // For Gemma 4 (Best / Lighter), keeping `per_layer_token_embd` (pure row-lookup table,
-        // ~1.1-1.6 GB) in host RAM drops VRAM demand enough for all 42 transformer layers + KV
-        // cache to fit cleanly into 4-6 GB discrete GPUs and 16 GB laptop iGPUs with zero PCIe
-        // layer bouncing.
-        let pleBytes = min(modelBytes / 2, UInt64(max(0, perLayerEmbdBytes)))
-        let useHostPLE = pleBytes > 0
-        let transformerBytes = useHostPLE ? (modelBytes - pleBytes) : modelBytes
-        let fullNoPLERequired = saturatingAdd(transformerBytes, fixedOverhead)
-        if useHostPLE && usable >= fullNoPLERequired && transformerBytes > 0 {
-            let slots = prefixSlotsOverride.map { max(0, min($0, 16)) }
-                ?? computePrefixSlots(usable: usable, required: fullNoPLERequired, perSlotBytes: perSlotBytes)
-            return LlamaGpuPlan(
-                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: true, prefixSlots: slots,
-                reason: "full offload + host PLE (\(kindName), \(formatGB(usable)) usable)")
+                nGpuLayers: -1, offloadKQV: true, hostPerLayerEmbd: useHostPLE, prefixSlots: slots,
+                reason: useHostPLE
+                    ? "full offload + host PLE (\(kindName), \(formatGB(usable)) usable)"
+                    : "full offload (\(kindName), \(formatGB(usable)) usable)")
         }
 
         // Partial offload: keep KV + compute on GPU to avoid per-token PCIe attention thrashing,

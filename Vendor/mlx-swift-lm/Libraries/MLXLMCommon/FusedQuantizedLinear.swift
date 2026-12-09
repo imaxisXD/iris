@@ -77,10 +77,15 @@ package final class FusedQuantizedLinearProjectionCache {
     /// Build and publish the fused projection once for the current source
     /// topology. A failed or ineligible attempt is terminal until a subsequent
     /// source update calls ``invalidate()``.
+    ///
+    /// When `deferredEval` is provided, newly concatenated arrays are appended
+    /// to it instead of synchronously calling `eval(...)`, allowing callers to
+    /// batch all layers into a single GPU submission at model load.
     @discardableResult
     package func prepare(
         enabled: Bool,
         linears: [Linear],
+        deferredEval: inout [MLXArray],
         installSourceModules: ([Linear]) throws -> Void
     ) throws -> Bool {
         guard enabled else { return false }
@@ -95,7 +100,7 @@ package final class FusedQuantizedLinearProjectionCache {
         }
 
         state = .preparing
-        guard let projection = fuseQuantizedLinearProjections(linears),
+        guard let projection = fuseQuantizedLinearProjections(linears, deferredEval: &deferredEval),
             projection.sourceViews.count == linears.count
         else {
             state = .ineligible
@@ -123,6 +128,22 @@ package final class FusedQuantizedLinearProjectionCache {
         state = .ready
         return true
     }
+
+    @discardableResult
+    package func prepare(
+        enabled: Bool,
+        linears: [Linear],
+        installSourceModules: ([Linear]) throws -> Void
+    ) throws -> Bool {
+        var pending: [MLXArray] = []
+        let ok = try prepare(
+            enabled: enabled, linears: linears, deferredEval: &pending,
+            installSourceModules: installSourceModules)
+        if !pending.isEmpty {
+            eval(pending)
+        }
+        return ok
+    }
 }
 
 /// Coalesce compatible quantized linears along their output dimension.
@@ -133,6 +154,18 @@ package final class FusedQuantizedLinearProjectionCache {
 /// `nil` and callers keep their original projections.
 package func fuseQuantizedLinearProjections(
     _ linears: [Linear]
+) -> FusedQuantizedLinearProjection? {
+    var pending: [MLXArray] = []
+    let result = fuseQuantizedLinearProjections(linears, deferredEval: &pending)
+    if !pending.isEmpty {
+        eval(pending)
+    }
+    return result
+}
+
+package func fuseQuantizedLinearProjections(
+    _ linears: [Linear],
+    deferredEval: inout [MLXArray]
 ) -> FusedQuantizedLinearProjection? {
     guard linears.count > 1 else { return nil }
 
@@ -186,11 +219,12 @@ package func fuseQuantizedLinearProjections(
         ? concatenated(projections.compactMap(\.biases), axis: 0)
         : nil
 
-    // Realize the concatenations once. The fused projection and the named
-    // source views below then share this materialized backing storage.
-    eval(fusedWeight, fusedScales)
+    // Queue concatenated backing tensors for evaluation (either immediately by the
+    // single-layer wrapper or batched once across all layers at model load).
+    deferredEval.append(fusedWeight)
+    deferredEval.append(fusedScales)
     if let fusedBiases {
-        eval(fusedBiases)
+        deferredEval.append(fusedBiases)
     }
 
     let fused = QuantizedLinear(

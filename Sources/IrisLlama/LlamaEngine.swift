@@ -83,18 +83,33 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         }
     }
 
-    /// Approximate KV + recurrent cache size at `n_ctx = 6144` for VRAM offload planning.
-    public func kvEstimateBytes(for kvType: LlamaKVType) -> Int64 {
-        switch self {
-        case .best: 380_000_000
+    /// Approximate KV + recurrent cache size at `nCtx` (defaulting to the initial dynamic context
+    /// of 2048 tokens) for VRAM offload planning. `Q8_0` roughly halves attention KV bytes vs `F16`.
+    public func kvEstimateBytes(
+        for kvType: LlamaKVType,
+        nCtx: Int = LlamaContextPlan.initialDynamicContextTokens
+    ) -> Int64 {
+        let full6144: Int64 = switch self {
+        case .best: kvType == .q8_0 ? 210_000_000 : 380_000_000
         case .fast: kvType == .q8_0 ? 180_000_000 : 300_000_000
         case .tiny: kvType == .q8_0 ? 120_000_000 : 200_000_000
-        case .lighter: 300_000_000
+        case .lighter: kvType == .q8_0 ? 165_000_000 : 300_000_000
         }
+        // Recurrent / SWA floor stays constant while global attention KV scales linearly with nCtx.
+        let fixedFloor: Int64 = switch self {
+        case .best: kvType == .q8_0 ? 55_000_000 : 100_000_000
+        case .fast: kvType == .q8_0 ? 45_000_000 : 50_000_000
+        case .tiny: kvType == .q8_0 ? 30_000_000 : 35_000_000
+        case .lighter: kvType == .q8_0 ? 45_000_000 : 80_000_000
+        }
+        let clampedCtx = max(256, min(nCtx, 6144))
+        let variable = max(0, full6144 - fixedFloor)
+        return fixedFloor + (variable * Int64(clampedCtx)) / 6144
     }
 
     /// Approximate size of Gemma 4's `per_layer_token_embd` lookup table (kept in host RAM on
-    /// 4-6 GB GPUs so all transformer layers fit in VRAM). Zero for Qwen 3.5 models.
+    /// every GPU tier so all transformer layers + prefix slots fit in VRAM without PCIe bloat).
+    /// Zero for Qwen 3.5 models.
     public var perLayerEmbdBytes: Int64 {
         switch self {
         case .best: 1_600_000_000
@@ -104,12 +119,18 @@ public enum LlamaModel: String, CaseIterable, Sendable {
     }
 
     /// Conservative VRAM cost per persistent tone prefix slot for `LlamaGpuPlan`.
-    public var perSlotBytes: Int64 {
+    public func perSlotBytes(for kvType: LlamaKVType) -> Int64 {
         switch self {
-        case .best: 64_000_000
-        case .lighter, .fast: 48_000_000
-        case .tiny: 36_000_000
+        case .best: kvType == .q8_0 ? 48_000_000 : 64_000_000
+        case .lighter: kvType == .q8_0 ? 36_000_000 : 48_000_000
+        case .fast: kvType == .q8_0 ? 32_000_000 : 48_000_000
+        case .tiny: kvType == .q8_0 ? 24_000_000 : 36_000_000
         }
+    }
+
+    /// Conservative VRAM cost per persistent tone prefix slot (default `Q8_0` KV).
+    public var perSlotBytes: Int64 {
+        perSlotBytes(for: .q8_0)
     }
 
     /// Tiny's x86 weight repack costs only ~250 MB extra private RAM (with Q5_K token_embd kept
@@ -222,11 +243,11 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         #endif
     }
 
-    static var hostLogicalCores: Int { max(1, ProcessInfo.processInfo.processorCount) }
+    public static var hostLogicalCores: Int { max(1, ProcessInfo.processInfo.processorCount) }
 
     /// Whether the host CPU exposes AVX2 instructions (`PF_AVX2_INSTRUCTIONS_AVAILABLE == 40` on
     /// Windows). Returns `true` on non-Windows hosts so macOS tests keep the baseline tier.
-    static var hostHasAVX2: Bool {
+    public static var hostHasAVX2: Bool {
         #if os(Windows)
         guard let kernel32 = GetModuleHandleA("kernel32.dll"),
               let sym = GetProcAddress(kernel32, "IsProcessorFeaturePresent")
@@ -242,8 +263,13 @@ public enum LlamaModel: String, CaseIterable, Sendable {
 
     /// The model to start on: the recommended one if on disk, else one already on this PC
     /// (so existing installs keep their downloaded model), else the recommended one.
-    public static func starting(onDisk: (LlamaModel) -> Bool, memoryGB: Int = LlamaModel.memoryGB) -> LlamaModel {
-        let rec = recommended(memoryGB: memoryGB)
+    public static func starting(
+        onDisk: (LlamaModel) -> Bool,
+        memoryGB: Int = LlamaModel.memoryGB,
+        logicalCores: Int = LlamaModel.hostLogicalCores,
+        hasAVX2: Bool = LlamaModel.hostHasAVX2
+    ) -> LlamaModel {
+        let rec = recommended(memoryGB: memoryGB, logicalCores: logicalCores, hasAVX2: hasAVX2)
         if onDisk(rec) { return rec }
         return [LlamaModel.fast, .tiny, .lighter, .best].first(where: onDisk) ?? rec
     }
@@ -489,6 +515,12 @@ public actor LlamaEngine {
             }
         }
         PrefixSnapshotStore.removeAll(model: model.rawValue, modelsDirectory: Self.modelsDirectory)
+        let warmupPrefix = "warmup-\(model.sha256.prefix(8))-"
+        if let files = try? fm.contentsOfDirectory(at: Self.modelsDirectory, includingPropertiesForKeys: nil) {
+            for file in files where file.lastPathComponent.hasPrefix(warmupPrefix) {
+                try? fm.removeItem(at: file)
+            }
+        }
     }
 
     /// Ready to answer: the model loaded if it's on disk (never downloaded here).
@@ -566,10 +598,22 @@ public struct LlamaGenerator: TextGenerator {
                 do {
                     let runtime = try await LlamaEngine.shared.ready()
                     try Self.checkProtocol(cacheKey, model: runtime.model)
+                    // Hybrid Edit Fix clean-draft fast path: when greedy Fix (`fix-v2:`) allows
+                    // `✓` (not suppressed by Retry's -100 bias), stop synchronously right after
+                    // emitting token 0 (`✓`) with zero trailing `step()` decode and a clean session.
+                    let stopOnFirstTokenId: Int? = {
+                        guard temperature == 0,
+                              cacheKey?.hasPrefix("fix-v2:") == true,
+                              let checkId = runtime.model.fixProtocol.editConfig?.checkTokenId
+                        else { return nil }
+                        let hardBanned = logitBiases.contains { $0.0 == checkId && $0.1 <= -50 }
+                        return hardBanned ? nil : checkId
+                    }()
                     // Ending this task ends the runtime's stream, which fires the job's token.
                     for try await event in runtime.stream(
                         turns: turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
-                        logitBiases: logitBiases, sectionTokenId: sectionTokenId
+                        logitBiases: logitBiases, sectionTokenId: sectionTokenId,
+                        stopOnFirstTokenId: stopOnFirstTokenId, chunkDelimiterTokenId: sectionTokenId
                     ) {
                         continuation.yield(event)
                     }

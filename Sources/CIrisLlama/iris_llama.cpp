@@ -245,6 +245,9 @@ void iris_cancel_free(iris_cancel * c) { delete c; }
 #  endif
 #  include <stdlib.h>
 #  include <windows.h>
+#  if defined(_M_X64) || defined(__x86_64__)
+#    include <intrin.h>
+#  endif
 #  if defined(IRIS_GGML_DELAYLOAD)
 #    include <delayimp.h>
 #  endif
@@ -255,6 +258,10 @@ void iris_cancel_free(iris_cancel * c) { delete c; }
 #  if defined(__APPLE__)
 #    include <sys/sysctl.h>
 #  endif
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+#  include <immintrin.h>
 #endif
 
 static_assert(sizeof(iris_token) == sizeof(llama_token), "iris_token must match llama_token");
@@ -291,11 +298,15 @@ struct iris_session {
     std::atomic<iris_cancel *> active{nullptr};
 
     // sampling
-    float                         temperature       = 0.0f;
-    bool                          has_positive_bias = false;
+    float                         temperature              = 0.0f;
+    bool                          has_positive_bias        = false;
     std::vector<llama_logit_bias> biases;      // merged, sorted by token, in range, finite, != 0
     std::vector<llama_token>      suppress;    // GGUF tokenizer.ggml.suppress_tokens (-inf)
-    llama_sampler *               chain = nullptr;   // temperature > 0 only
+    llama_sampler *               chain                    = nullptr;   // temperature > 0 only
+    llama_sampler *               backend_greedy           = nullptr;   // GPU argmax chain (temp == 0, unbiased)
+    bool                          backend_greedy_supported = false;
+    bool                          backend_greedy_attached  = false;
+    bool                          on_device_ckpt           = false;     // GPU-resident verify checkpoints
 
     std::vector<float>   row;                  // scratch: one biased logits row
     std::vector<uint8_t> ckpt;                 // PARTIAL_ONLY checkpoint for verify
@@ -418,11 +429,14 @@ std::string features_of(ggml_backend_reg_t reg) {
 }
 
 struct CpuTopology {
-    int  physical_total = 4;
-    int  perf_cores     = 4;
-    bool hybrid         = false;
-    bool has_pcore_mask = false;
-    bool pcore_cpumask[GGML_MAX_N_THREADS] = {};
+    int  physical_total   = 4;
+    int  perf_cores       = 4;
+    bool hybrid           = false;
+    bool has_pcore_mask   = false;
+    bool pcore_cpumask[GGML_MAX_N_THREADS]   = {};
+    bool has_hybrid4_mask = false;
+    int  hybrid4_threads  = 0;
+    bool hybrid4_cpumask[GGML_MAX_N_THREADS] = {};
 };
 
 CpuTopology detect_cpu_topology() {
@@ -465,28 +479,53 @@ CpuTopology detect_cpu_topology() {
                 int perf = 0;
                 int mask_bits = 0;
                 bool all_group0 = true;
+                auto first_bit = [](const CoreRec & c) -> int {
+                    if (!c.has_group || c.group != 0 || c.mask == 0) { return -1; }
+                    int bit = 0;
+                    uintptr_t m = c.mask;
+                    while ((m & 1u) == 0u && bit < 64) { m >>= 1; bit++; }
+                    return bit < GGML_MAX_N_THREADS ? bit : -1;
+                };
                 for (const CoreRec & c : cores) {
                     if (c.eff == max_eff) {
                         perf++;
-                        if (!c.has_group || c.group != 0 || c.mask == 0) {
+                        const int bit = first_bit(c);
+                        if (bit < 0) {
                             all_group0 = false;
                         } else {
-                            // First hardware thread (lowest set bit) of this P-core.
-                            int bit = 0;
-                            uintptr_t m = c.mask;
-                            while ((m & 1u) == 0u && bit < 64) { m >>= 1; bit++; }
-                            if (bit < GGML_MAX_N_THREADS) {
-                                topo.pcore_cpumask[bit] = true;
-                                mask_bits++;
-                            } else {
-                                all_group0 = false;
-                            }
+                            topo.pcore_cpumask[bit] = true;
+                            mask_bits++;
                         }
                     }
                 }
                 topo.perf_cores     = perf > 0 ? perf : topo.physical_total;
                 topo.hybrid         = max_eff > min_eff && topo.perf_cores > 0 && topo.perf_cores < topo.physical_total;
                 topo.has_pcore_mask = topo.hybrid && all_group0 && mask_bits == topo.perf_cores;
+                // On 2P+E laptops (1-3 P-cores), pin decode threads to ALL P-cores plus the highest-
+                // efficiency E-cores so Windows never migrates decode entirely onto E/LP-E cores.
+                if (topo.hybrid && topo.has_pcore_mask && topo.perf_cores < 4) {
+                    const int target = std::min(topo.physical_total, std::max(4, topo.perf_cores * 2));
+                    std::memcpy(topo.hybrid4_cpumask, topo.pcore_cpumask, sizeof(topo.hybrid4_cpumask));
+                    int picked = topo.perf_cores;
+                    std::vector<CoreRec> e_cores;
+                    for (const CoreRec & c : cores) {
+                        if (c.eff < max_eff) { e_cores.push_back(c); }
+                    }
+                    std::stable_sort(e_cores.begin(), e_cores.end(),
+                                     [](const CoreRec & a, const CoreRec & b) { return a.eff > b.eff; });
+                    for (const CoreRec & c : e_cores) {
+                        if (picked >= target) { break; }
+                        const int bit = first_bit(c);
+                        if (bit >= 0 && !topo.hybrid4_cpumask[bit]) {
+                            topo.hybrid4_cpumask[bit] = true;
+                            picked++;
+                        }
+                    }
+                    if (picked == target) {
+                        topo.has_hybrid4_mask = true;
+                        topo.hybrid4_threads  = picked;
+                    }
+                }
                 return topo;
             }
         }
@@ -562,6 +601,22 @@ int env_threads() {
     return iequals(s, "0") || iequals(s, "off") || iequals(s, "cpu") ||
            iequals(s, "none") || iequals(s, "false");
 }
+
+bool env_backend_sampling_enabled() {
+    const std::string s = env_string("IRIS_LLAMA_BACKEND_SAMPLING");
+    if (s.empty()) { return true; }
+    return !(iequals(s, "0") || iequals(s, "off") || iequals(s, "false") || iequals(s, "no"));
+}
+
+#if defined(_WIN32)
+void set_env_if_unset(const wchar_t * name, const wchar_t * value) {
+    if (!name || !value) { return; }
+    if (GetEnvironmentVariableW(name, nullptr, 0) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+        SetEnvironmentVariableW(name, value);
+        (void) _wputenv_s(name, value);
+    }
+}
+#endif
 
 // Non-negative device index when IRIS_LLAMA_GPU="vulkan:<n>" or "dev<n>" pins a specific GPU.
 // Plain "1", "on", "true", "vulkan" mean "enable best hardware GPU" (not device index 1).
@@ -690,14 +745,6 @@ ggml_backend_reg_t safe_backend_init(ggml_backend_reg_t (*init_fn)(void)) {
     return reg;
 }
 
-void set_env_if_unset(const wchar_t * name, const wchar_t * value) {
-    if (!name || !value) { return; }
-    if (GetEnvironmentVariableW(name, nullptr, 0) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
-        SetEnvironmentVariableW(name, value);
-        (void) _wputenv_s(name, value);
-    }
-}
-
 bool ensure_directory_w(const std::wstring & path) {
     if (path.empty()) { return false; }
     const DWORD attrs = GetFileAttributesW(path.c_str());
@@ -708,6 +755,182 @@ bool ensure_directory_w(const std::wstring & path) {
     }
     return false;
 }
+
+std::wstring iris_local_appdata_dir_w() {
+    const DWORD need = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    if (need == 0 || need > 16384) { return std::wstring(); }
+    std::wstring local_app((size_t) need, L'\0');
+    const DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", &local_app[0], need);
+    if (got == 0 || got >= need) { return std::wstring(); }
+    local_app.resize((size_t) got);
+    while (!local_app.empty() && (local_app.back() == L'\\' || local_app.back() == L'/')) {
+        local_app.pop_back();
+    }
+    if (local_app.empty()) { return std::wstring(); }
+    const std::wstring iris_dir = local_app + L"\\Iris";
+    return ensure_directory_w(iris_dir) ? iris_dir : std::wstring();
+}
+
+#if defined(_M_X64) || defined(__x86_64__)
+// Stable CPU + llama.cpp pin fingerprint for `%LOCALAPPDATA%\Iris\cpu-variant.cache`.
+std::string cpu_variant_fingerprint() {
+    int r0[4] = {}, r1[4] = {}, r7_0[4] = {}, r7_1[4] = {}, ext0[4] = {};
+    int brand[12] = {};
+    __cpuid(r0, 0);
+    if (r0[0] >= 1) { __cpuid(r1, 1); }
+    if (r0[0] >= 7) {
+        __cpuidex(r7_0, 7, 0);
+        if (r7_0[0] >= 1) { __cpuidex(r7_1, 7, 1); }
+    }
+    __cpuid(ext0, (int) 0x80000000u);
+    if ((uint32_t) ext0[0] >= 0x80000004u) {
+        __cpuid(brand + 0, (int) 0x80000002u);
+        __cpuid(brand + 4, (int) 0x80000003u);
+        __cpuid(brand + 8, (int) 0x80000004u);
+    }
+    const bool osxsave = (r1[2] & (1 << 27)) != 0;
+    const uint64_t xcr0 = osxsave ? _xgetbv(0) : 0;
+
+    uint8_t raw[128] = {};
+    size_t off = 0;
+    auto push = [&](const void * src, size_t n) {
+        if (off + n <= sizeof(raw)) { std::memcpy(raw + off, src, n); off += n; }
+    };
+    push(&r1[0], 4); push(&r1[2], 4); push(&r1[3], 4);
+    push(&r7_0[1], 4); push(&r7_0[2], 4); push(&r7_0[3], 4);
+    push(&r7_1[0], 4); push(&xcr0, 8); push(brand, sizeof(brand));
+
+    uint8_t digest[32] = {};
+    iris_sha256(raw, off, digest);
+    static const char hex[] = "0123456789abcdef";
+    std::string out = "b12110:";
+    out.reserve(7 + 16);
+    for (int i = 0; i < 8; i++) {
+        out.push_back(hex[digest[i] >> 4]);
+        out.push_back(hex[digest[i] & 0x0Fu]);
+    }
+    return out;
+}
+
+// Predicts the highest-scoring upstream llama.cpp b12110 x64 CPU backend DLL using CPUID + XCR0
+// so Iris loads 1 DLL instead of scanning and Defender-checking all 14 on startup.
+const char * predict_x64_cpu_variant() {
+    int r[4] = {};
+    __cpuid(r, 0);
+    const int max_leaf = r[0];
+    if (max_leaf < 1) { return "x64"; }
+
+    __cpuid(r, 1);
+    const bool sse42   = (r[2] & (1 << 20)) != 0;
+    const bool osxsave = (r[2] & (1 << 27)) != 0;
+    const bool avx     = (r[2] & (1 << 28)) != 0;
+    const bool fma     = (r[2] & (1 << 12)) != 0;
+    const bool f16c    = (r[2] & (1 << 29)) != 0;
+
+    const uint64_t xcr0 = osxsave ? _xgetbv(0) : 0;
+    const bool os_avx    = osxsave && ((xcr0 & 0x6u) == 0x6u);
+    const bool os_avx512 = os_avx && ((xcr0 & 0xE0u) == 0xE0u);
+    const bool os_amx    = osxsave && ((xcr0 & (0x3ull << 17)) == (0x3ull << 17));
+
+    bool bmi1 = false, avx2 = false, bmi2 = false;
+    bool avx512f = false, avx512dq = false, avx512cd = false, avx512bw = false, avx512vl = false;
+    bool avx512vbmi = false, avx512vnni = false, avx512bf16 = false;
+    bool avxvnni = false, amx_tile = false, amx_int8 = false;
+
+    if (max_leaf >= 7) {
+        int r7[4] = {};
+        __cpuidex(r7, 7, 0);
+        bmi1       = (r7[1] & (1 << 3)) != 0;
+        avx2       = (r7[1] & (1 << 5)) != 0;
+        bmi2       = (r7[1] & (1 << 8)) != 0;
+        avx512f    = (r7[1] & (1 << 16)) != 0;
+        avx512dq   = (r7[1] & (1 << 17)) != 0;
+        avx512cd   = (r7[1] & (1 << 28)) != 0;
+        avx512bw   = (r7[1] & (1 << 30)) != 0;
+        avx512vl   = (r7[1] & (1 << 31)) != 0;
+        avx512vbmi = (r7[2] & (1 << 1)) != 0;
+        avx512vnni = (r7[2] & (1 << 11)) != 0;
+        amx_tile   = (r7[3] & (1 << 24)) != 0;
+        amx_int8   = (r7[3] & (1 << 25)) != 0;
+        if (r7[0] >= 1) {
+            int r71[4] = {};
+            __cpuidex(r71, 7, 1);
+            avxvnni    = (r71[0] & (1 << 4)) != 0;
+            avx512bf16 = (r71[0] & (1 << 5)) != 0;
+        }
+    }
+
+    const bool has_haswell = os_avx && avx && avx2 && fma && f16c && bmi2;
+    const bool has_skx = has_haswell && os_avx512 && avx512f && avx512dq && avx512cd && avx512bw && avx512vl;
+    if (has_skx) {
+        if (avx512vnni && avx512vbmi && avx512bf16 && os_amx && amx_tile && amx_int8) { return "sapphirerapids"; }
+        if (avx512vnni && avx512vbmi && avx512bf16) { return "zen4"; }
+        if (avx512vnni && avx512bf16) { return "cooperlake"; }
+        if (avx512vnni && avx512vbmi) { return "icelake"; }
+        if (avx512vnni) { return "cascadelake"; }
+        if (avx512vbmi) { return "cannonlake"; }
+        return "skylakex";
+    }
+    if (has_haswell) {
+        if (avxvnni) { return "alderlake"; }
+        return "haswell";
+    }
+    if (os_avx && avx && fma && f16c && bmi1) { return "piledriver"; }
+    if (os_avx && avx && f16c) { return "ivybridge"; }
+    if (os_avx && avx) { return "sandybridge"; }
+    if (sse42) { return "sse42"; }
+    return "x64";
+}
+
+bool is_known_x64_variant(const std::string & v) {
+    static const char * const known[] = {
+        "x64", "sse42", "sandybridge", "ivybridge", "piledriver", "haswell",
+        "skylakex", "cannonlake", "cascadelake", "icelake", "cooperlake",
+        "zen4", "alderlake", "sapphirerapids",
+    };
+    for (const char * k : known) {
+        if (iequals(v, k)) { return true; }
+    }
+    return false;
+}
+
+std::string read_cached_cpu_variant(const std::string & fp) {
+    const std::wstring dir = iris_local_appdata_dir_w();
+    if (dir.empty()) { return std::string(); }
+    const std::wstring path = dir + L"\\cpu-variant.cache";
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) { return std::string(); }
+    char buf[128] = {};
+    DWORD nread = 0;
+    const BOOL ok = ReadFile(hf, buf, sizeof(buf) - 1, &nread, nullptr);
+    CloseHandle(hf);
+    if (!ok || nread == 0) { return std::string(); }
+    std::string line(buf, (size_t) nread);
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+        line.pop_back();
+    }
+    const size_t sep = line.find('|');
+    if (sep == std::string::npos) { return std::string(); }
+    if (line.substr(0, sep) != fp) { return std::string(); }
+    const std::string v = line.substr(sep + 1);
+    return valid_variant_name(v.c_str()) ? v : std::string();
+}
+
+void write_cached_cpu_variant(const std::string & fp, const std::string & variant) {
+    if (fp.empty() || !valid_variant_name(variant.c_str())) { return; }
+    const std::wstring dir = iris_local_appdata_dir_w();
+    if (dir.empty()) { return; }
+    const std::wstring path = dir + L"\\cpu-variant.cache";
+    const std::string content = fp + "|" + variant + "\n";
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) { return; }
+    DWORD written = 0;
+    (void) WriteFile(hf, content.data(), (DWORD) content.size(), &written, nullptr);
+    CloseHandle(hf);
+}
+#endif  // x64 Windows
 
 // Configures persistent vendor Vulkan shader/pipeline disk cache environment variables BEFORE
 // loading `ggml-vulkan.dll` / `vkCreateInstance`, so NVIDIA, AMD and Mesa ICDs store Iris's
@@ -861,35 +1084,99 @@ bool register_cpu_variant(const LibDir & dir, const char * force, std::string * 
     using score_fn = int (*)(void);
     using init_fn  = ggml_backend_reg_t (*)(void);
 
-    std::vector<std::string> files = list_dir(dir);
-    std::sort(files.begin(), files.end());
-
     void *      best_h = nullptr;
     int         best_score = 0;
     std::string best_variant;
     bool        found_forced = false;
     int         candidates = 0;
 
-    for (const std::string & file : files) {
-        std::string variant;
-        if (!variant_of(file, &variant)) { continue; }
-        if (force && !iequals(variant, force)) { continue; }
-        candidates++;
-        if (force) { found_forced = true; }
+    auto try_single_variant = [&](const std::string & want_variant) -> bool {
+        const std::string file = std::string(kVariantPrefix) + "-" + want_variant + kVariantSuffix;
+        if (!lib_exists(dir, file)) { return false; }
         unsigned long err = 0;
         void * h = lib_open(dir, file, &err);
-        if (!h) {
-            emit_logf(IRIS_LOG_WARN, "iris_llama: couldn't load %s (error %lu)\n", file.c_str(), err);
-            continue;
-        }
+        if (!h) { return false; }
         auto score = (score_fn) lib_sym(h, "ggml_backend_score");
-        // A library without a score (a single-variant DL build) runs anywhere it loads.
         const int s = score ? score() : 1;
-        if (s > best_score) {
-            lib_close(best_h);
-            best_h = h; best_score = s; best_variant = variant;
+        if (s > 0) {
+            best_h       = h;
+            best_score   = s;
+            best_variant = want_variant;
+            return true;
+        }
+        lib_close(h);
+        return false;
+    };
+
+    std::vector<std::string> files;
+    auto load_files = [&]() {
+        if (files.empty()) {
+            files = list_dir(dir);
+            std::sort(files.begin(), files.end());
+        }
+    };
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    std::string cpu_fp;
+    bool from_cache = false;
+    if (!force) {
+        cpu_fp = cpu_variant_fingerprint();
+        // Fast path 1: load the single cached variant for this CPU + llama.cpp pin (1 LoadLibraryExW, no dir scan).
+        const std::string cached = read_cached_cpu_variant(cpu_fp);
+        if (!cached.empty() && try_single_variant(cached)) {
+            from_cache = true;
+            emit_logf(IRIS_LOG_INFO, "iris_llama: CPU variant \"%s\" loaded from cache (1 DLL)\n", cached.c_str());
         } else {
-            lib_close(h);
+            // Fast path 2 (cold launch): if all variant DLLs in `dir` are standard upstream x64
+            // variants, probe our exact CPUID prediction first so we avoid Defender-scanning 13 DLLs.
+            load_files();
+            bool all_known = !files.empty();
+            bool has_any_variant = false;
+            for (const std::string & file : files) {
+                std::string variant;
+                if (!variant_of(file, &variant)) { continue; }
+                has_any_variant = true;
+                if (variant.empty() || !is_known_x64_variant(variant)) {
+                    all_known = false;
+                    break;
+                }
+            }
+            if (has_any_variant && all_known) {
+                const std::string predicted = predict_x64_cpu_variant();
+                if (try_single_variant(predicted)) {
+                    emit_logf(IRIS_LOG_INFO, "iris_llama: CPU variant \"%s\" selected via CPUID (1 DLL)\n",
+                              predicted.c_str());
+                }
+            }
+        }
+    }
+#else
+    (void) try_single_variant;
+#endif
+
+    if (!best_h) {
+        load_files();
+        for (const std::string & file : files) {
+            std::string variant;
+            if (!variant_of(file, &variant)) { continue; }
+            if (force && !iequals(variant, force)) { continue; }
+            candidates++;
+            if (force) { found_forced = true; }
+            unsigned long err = 0;
+            void * h = lib_open(dir, file, &err);
+            if (!h) {
+                emit_logf(IRIS_LOG_WARN, "iris_llama: couldn't load %s (error %lu)\n", file.c_str(), err);
+                continue;
+            }
+            auto score = (score_fn) lib_sym(h, "ggml_backend_score");
+            // A library without a score (a single-variant DL build) runs anywhere it loads.
+            const int s = score ? score() : 1;
+            if (s > best_score) {
+                lib_close(best_h);
+                best_h = h; best_score = s; best_variant = variant;
+            } else {
+                lib_close(h);
+            }
         }
     }
 
@@ -914,6 +1201,11 @@ bool register_cpu_variant(const LibDir & dir, const char * force, std::string * 
         return false;
     }
     ggml_backend_register(reg);   // the library stays loaded for the life of the process
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    if (!force && !from_cache && !best_variant.empty()) {
+        write_cached_cpu_variant(cpu_fp, best_variant);
+    }
+#endif
     *chosen = best_variant.empty() ? "cpu" : best_variant;
     return true;
 }
@@ -1014,7 +1306,7 @@ void try_register_vulkan(const LibDir & dir) {
 #endif  // IRIS_GGML_DL
 
 constexpr uint32_t kMaxPrefixSlots         = 16u;
-constexpr uint32_t kSlotPrefixTokensBudget = 256u;
+constexpr uint32_t kSlotPrefixTokensBudget = 512u;
 
 // Clears ONLY active sequence 0, leaving persistent prefix slots (1..n_prefix_slots) intact.
 void clear_active_seq(iris_session * s) {
@@ -1100,8 +1392,104 @@ iris_status broken(iris_session * s, const char * fn, const char * what) {
     return IRIS_E_INTERNAL;
 }
 
-// Strict first-maximum scan over `n >= 1` logits, 4-way unrolled for x86/ARM64 throughput.
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+bool cpu_has_avx2_runtime() {
+    static const bool has = []() -> bool {
+#if defined(_WIN32)
+        int r[4] = {};
+        __cpuid(r, 0);
+        if (r[0] < 7) { return false; }
+        __cpuid(r, 1);
+        const bool osxsave = (r[2] & (1 << 27)) != 0;
+        const bool avx     = (r[2] & (1 << 28)) != 0;
+        if (!osxsave || !avx) { return false; }
+        if ((_xgetbv(0) & 0x6u) != 0x6u) { return false; }
+        __cpuidex(r, 7, 0);
+        return (r[1] & (1 << 5)) != 0;
+#else
+        return __builtin_cpu_supports("avx2");
+#endif
+    }();
+    return has;
+}
+
+__attribute__((target("avx2")))
+int32_t argmax_first_avx2(const float * row, int32_t n) {
+    __m256 v0 = _mm256_loadu_ps(row + 0);
+    __m256 v1 = _mm256_loadu_ps(row + 8);
+    __m256 v2 = _mm256_loadu_ps(row + 16);
+    __m256 v3 = _mm256_loadu_ps(row + 24);
+    const __m256 nan_chk = _mm256_or_ps(
+        _mm256_or_ps(_mm256_cmp_ps(v0, v0, _CMP_UNORD_Q), _mm256_cmp_ps(v1, v1, _CMP_UNORD_Q)),
+        _mm256_or_ps(_mm256_cmp_ps(v2, v2, _CMP_UNORD_Q), _mm256_cmp_ps(v3, v3, _CMP_UNORD_Q)));
+    if (_mm256_movemask_ps(nan_chk) != 0) {
+        return -1;
+    }
+    const __m256i base = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    __m256i i0 = base;
+    __m256i i1 = _mm256_add_epi32(base, _mm256_set1_epi32(8));
+    __m256i i2 = _mm256_add_epi32(base, _mm256_set1_epi32(16));
+    __m256i i3 = _mm256_add_epi32(base, _mm256_set1_epi32(24));
+    const __m256i step32 = _mm256_set1_epi32(32);
+    __m256i c0 = _mm256_add_epi32(i0, step32);
+    __m256i c1 = _mm256_add_epi32(i1, step32);
+    __m256i c2 = _mm256_add_epi32(i2, step32);
+    __m256i c3 = _mm256_add_epi32(i3, step32);
+
+    int32_t j = 32;
+    for (; j + 31 < n; j += 32) {
+        const __m256 x0 = _mm256_loadu_ps(row + j + 0);
+        const __m256 x1 = _mm256_loadu_ps(row + j + 8);
+        const __m256 x2 = _mm256_loadu_ps(row + j + 16);
+        const __m256 x3 = _mm256_loadu_ps(row + j + 24);
+        const __m256 m0 = _mm256_cmp_ps(x0, v0, _CMP_GT_OQ);
+        const __m256 m1 = _mm256_cmp_ps(x1, v1, _CMP_GT_OQ);
+        const __m256 m2 = _mm256_cmp_ps(x2, v2, _CMP_GT_OQ);
+        const __m256 m3 = _mm256_cmp_ps(x3, v3, _CMP_GT_OQ);
+        v0 = _mm256_blendv_ps(v0, x0, m0);
+        v1 = _mm256_blendv_ps(v1, x1, m1);
+        v2 = _mm256_blendv_ps(v2, x2, m2);
+        v3 = _mm256_blendv_ps(v3, x3, m3);
+        i0 = _mm256_blendv_epi8(i0, c0, _mm256_castps_si256(m0));
+        i1 = _mm256_blendv_epi8(i1, c1, _mm256_castps_si256(m1));
+        i2 = _mm256_blendv_epi8(i2, c2, _mm256_castps_si256(m2));
+        i3 = _mm256_blendv_epi8(i3, c3, _mm256_castps_si256(m3));
+        c0 = _mm256_add_epi32(c0, step32);
+        c1 = _mm256_add_epi32(c1, step32);
+        c2 = _mm256_add_epi32(c2, step32);
+        c3 = _mm256_add_epi32(c3, step32);
+    }
+
+    alignas(32) float   vals[32];
+    alignas(32) int32_t idxs[32];
+    _mm256_store_ps(vals + 0,  v0); _mm256_store_si256((__m256i *) (idxs + 0),  i0);
+    _mm256_store_ps(vals + 8,  v1); _mm256_store_si256((__m256i *) (idxs + 8),  i1);
+    _mm256_store_ps(vals + 16, v2); _mm256_store_si256((__m256i *) (idxs + 16), i2);
+    _mm256_store_ps(vals + 24, v3); _mm256_store_si256((__m256i *) (idxs + 24), i3);
+
+    int32_t best = idxs[0];
+    float   bv   = vals[0];
+    for (int k = 1; k < 32; k++) {
+        if (vals[k] > bv || (vals[k] == bv && idxs[k] < best)) {
+            bv   = vals[k];
+            best = idxs[k];
+        }
+    }
+    for (; j < n; j++) {
+        if (row[j] > bv) { bv = row[j]; best = j; }
+    }
+    return best;
+}
+#endif
+
+// Strict first-maximum scan over `n >= 1` logits: AVX2 32-wide on x64, 4-way unrolled fallback.
 int32_t argmax_first(const float * row, int32_t n) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+    if (n >= 32 && cpu_has_avx2_runtime()) {
+        const int32_t avx = argmax_first_avx2(row, n);
+        if (avx >= 0) { return avx; }
+    }
+#endif
     if (n >= 4 && !(std::isnan(row[0]) || std::isnan(row[1]) || std::isnan(row[2]) || std::isnan(row[3]))) {
         int32_t b0 = 0, b1 = 1, b2 = 2, b3 = 3;
         float   v0 = row[0], v1 = row[1], v2 = row[2], v3 = row[3];
@@ -1140,9 +1528,39 @@ bool token_is_biased_or_suppressed(const iris_session * s, int32_t tok) {
     return false;
 }
 
+void sync_backend_sampler(iris_session * s) {
+    if (!s || !s->ctx || !s->backend_greedy || !s->backend_greedy_supported) { return; }
+    const bool want = s->model->using_gpu && !s->keep_logits &&
+                      s->temperature <= 0.0f && s->biases.empty() && s->suppress.empty();
+    if (want == s->backend_greedy_attached) { return; }
+    if (want) {
+        if (llama_set_sampler(s->ctx, 0, s->backend_greedy)) {
+            s->backend_greedy_attached = true;
+        } else {
+            s->backend_greedy_supported = false;
+            s->backend_greedy_attached  = false;
+        }
+    } else {
+        (void) llama_set_sampler(s->ctx, 0, nullptr);
+        s->backend_greedy_attached = false;
+    }
+}
+
 // Biased logits row for batch index `idx` into s->row (when biases, suppression or a kept copy
 // need it) and its first maximum.
 iris_status pick_greedy(iris_session * s, int32_t idx, int32_t keep_row, llama_token * out, const char * fn) {
+    // GPU backend sampling fast path: read the 4-byte argmax token directly instead of pulling a
+    // ~1 MB logits row over PCIe. Falls back seamlessly to host logits if the backend didn't sample.
+    if (keep_row < 0 && s->backend_greedy_attached) {
+        const llama_token sampled = llama_get_sampled_token_ith(s->ctx, idx);
+        if (valid_token(s, sampled)) {
+            *out = sampled;
+            return IRIS_OK;
+        }
+        (void) llama_set_sampler(s->ctx, 0, nullptr);
+        s->backend_greedy_attached  = false;
+        s->backend_greedy_supported = false;
+    }
     const float * lg = llama_get_logits_ith(s->ctx, idx);
     if (!lg) { return broken(s, fn, "no logits for that row"); }
     // Zero-copy fast path: when all active biases are non-positive (e.g. Hybrid Edit penalties)
@@ -1212,6 +1630,10 @@ iris_status prefill_chunks(iris_session * s, const llama_token * toks, int32_t n
 void free_session(iris_session * s) {
     if (!s) { return; }
     if (s->ctx) {
+        if (s->backend_greedy_attached) {
+            (void) llama_set_sampler(s->ctx, 0, nullptr);
+            s->backend_greedy_attached = false;
+        }
         llama_detach_threadpool(s->ctx);
         llama_free(s->ctx);
         s->ctx = nullptr;
@@ -1222,6 +1644,7 @@ void free_session(iris_session * s) {
     }
     s->tp = s->tp_batch = nullptr;
     if (s->chain) { llama_sampler_free(s->chain); s->chain = nullptr; }
+    if (s->backend_greedy) { llama_sampler_free(s->backend_greedy); s->backend_greedy = nullptr; }
     if (s->batch_ok) { llama_batch_free(s->batch); s->batch_ok = false; }
     delete s;
 }
@@ -1271,6 +1694,9 @@ iris_status iris_backend_init(const char * dir, const char * force_variant, char
 #if defined(_WIN32)
         // Suppress modal CRT abort/WER dialogs if ggml ever calls abort() inside this process.
         _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+        // Disable LLVM OpenMP's 200 ms busy-spin before libomp.dll initialises: stops idle worker
+        // spin from burning laptop battery/thermals and contending with ggml's own threadpool.
+        set_env_if_unset(L"KMP_BLOCKTIME", L"0");
 #endif
         const char * force = (force_variant && *force_variant) ? force_variant : nullptr;
         if (force && !valid_variant_name(force)) {
@@ -1395,8 +1821,9 @@ iris_status iris_model_load(const iris_model_params * params, iris_model ** out)
         }
         mp.split_mode      = LLAMA_SPLIT_MODE_NONE;
         mp.main_gpu        = 0;
-        mp.load_mode       = LLAMA_LOAD_MODE_MMAP;
-        mp.lazy_mode       = LLAMA_LAZY_MODE_AUTO;
+        const bool try_direct_io = use_gpu && params->n_gpu_layers < 0 && !params->host_per_layer_embd;
+        mp.load_mode       = try_direct_io ? LLAMA_LOAD_MODE_DIRECT_IO : LLAMA_LOAD_MODE_MMAP;
+        mp.lazy_mode       = try_direct_io ? LLAMA_LAZY_MODE_OFF : LLAMA_LAZY_MODE_ON;
         mp.use_extra_bufts = params->repack;
         mp.vocab_only      = params->vocab_only;
         mp.check_tensors   = false;
@@ -1406,6 +1833,12 @@ iris_status iris_model_load(const iris_model_params * params, iris_model ** out)
         mp.progress_callback_user_data = cancel;
 
         llama_model * model = llama_model_load_from_file(params->path, mp);
+        if (!model && try_direct_io && !iris_cancel_fired(cancel)) {
+            emit_log(IRIS_LOG_INFO, "iris_llama: direct I/O load unavailable; retrying with mmap + lazy\n");
+            mp.load_mode = LLAMA_LOAD_MODE_MMAP;
+            mp.lazy_mode = LLAMA_LAZY_MODE_ON;
+            model = llama_model_load_from_file(params->path, mp);
+        }
         if (!model) {
             if (iris_cancel_fired(cancel)) {
                 set_error("%s: cancelled", fn);
@@ -1564,9 +1997,10 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
 
         const CpuTopology topo = detect_cpu_topology();
         const bool full_gpu = m->using_gpu && m->info.n_gpu_layers >= m->info.n_layer;
-        int n_threads       = 0;
-        int n_threads_batch = 0;
-        bool use_pcore_mask = false;
+        int n_threads        = 0;
+        int n_threads_batch  = 0;
+        bool use_pcore_mask  = false;
+        bool use_hybrid4_mask = false;
         const int forced_threads = env_threads();
         if (forced_threads) {
             n_threads = n_threads_batch = forced_threads;
@@ -1578,9 +2012,9 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         } else {
             // CPU / partial offload:
             // - Decode is memory-bandwidth bound and barrier-sensitive: on hybrid CPUs with >=4 P-cores,
-            //   run decode on P-cores (with affinity mask) so E-core stragglers never stall every layer;
-            //   on 2P+E laptops, use 4 threads to saturate dual-channel RAM without 10-thread barrier overhead;
-            //   on homogeneous CPUs, cap decode at 8 physical cores where desktop/laptop RAM saturates.
+            //   strictly pin decode to P-cores so E-core stragglers never stall every layer;
+            //   on 2P+E laptops, pin 4 threads to both P-cores + 2 fastest E-cores so Windows never
+            //   migrates decode onto E/LP-E cores only; on homogeneous CPUs, cap decode at 8 cores.
             // - Prefill/verify is compute bound: use all physical cores (P + E, capped at 16).
             int auto_decode = topo.physical_total;
             if (topo.hybrid) {
@@ -1588,7 +2022,8 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
                     auto_decode    = topo.perf_cores;
                     use_pcore_mask = topo.has_pcore_mask;
                 } else {
-                    auto_decode = std::min(topo.physical_total, std::max(4, topo.perf_cores * 2));
+                    auto_decode      = std::min(topo.physical_total, std::max(4, topo.perf_cores * 2));
+                    use_hybrid4_mask = topo.has_hybrid4_mask && topo.hybrid4_threads == auto_decode;
                 }
             } else if (topo.physical_total > 8) {
                 auto_decode = 8;
@@ -1596,7 +2031,16 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
             const int auto_batch = std::max(1, std::min(topo.physical_total, 16));
             n_threads       = p->n_threads > 0 ? p->n_threads : std::max(1, auto_decode);
             n_threads_batch = p->n_threads_batch > 0 ? p->n_threads_batch : std::max(n_threads, auto_batch);
-            if (p->n_threads > 0) { use_pcore_mask = false; }
+            if (p->n_threads > 0) {
+                use_pcore_mask   = false;
+                use_hybrid4_mask = false;
+            }
+        }
+
+        int32_t n_sup = 0;
+        const llama_token * sup = llama_vocab_get_suppress_tokens(s->vocab, &n_sup);
+        for (int32_t i = 0; sup && i < n_sup; i++) {
+            if (sup[i] >= 0 && sup[i] < s->n_vocab) { s->suppress.push_back(sup[i]); }
         }
 
         llama_context_params cp = llama_context_default_params();
@@ -1611,7 +2055,9 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         cp.n_outputs_max_per_seq = p->n_outputs_max;
         cp.n_threads             = n_threads;
         cp.n_threads_batch       = n_threads_batch;
-        cp.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cp.flash_attn_type       = p->kv_type == IRIS_KV_Q8_0
+            ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+            : LLAMA_FLASH_ATTN_TYPE_AUTO;
         cp.type_k                = p->kv_type == IRIS_KV_Q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
         cp.type_v                = cp.type_k;
         cp.abort_callback        = abort_callback;
@@ -1620,14 +2066,43 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         cp.offload_kqv           = m->using_gpu && p->offload_kqv;
         cp.op_offload            = m->using_gpu;
         cp.no_perf               = true;
-        cp.swa_full              = false;   // the C default is true; llama-server sets false
+        cp.swa_full              = p->swa_full;
         cp.kv_unified            = p->n_prefix_slots > 0;
 
+        llama_sampler_seq_config sampler_cfg{};
+        if (m->using_gpu && !p->keep_logits && s->suppress.empty() && env_backend_sampling_enabled()) {
+            llama_sampler * greedy_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler * greedy = greedy_chain ? llama_sampler_init_greedy() : nullptr;
+            if (greedy_chain && greedy) {
+                llama_sampler_chain_add(greedy_chain, greedy);
+                s->backend_greedy = greedy_chain;
+                sampler_cfg.seq_id  = 0;
+                sampler_cfg.sampler = s->backend_greedy;
+                cp.samplers         = &sampler_cfg;
+                cp.n_samplers       = 1;
+            } else if (greedy_chain) {
+                llama_sampler_free(greedy_chain);
+            }
+        }
+
         s->ctx = llama_init_from_model(m->model, cp);
+        if (!s->ctx && cp.samplers != nullptr) {
+            emit_log(IRIS_LOG_INFO, "iris_llama: backend sampler init declined; retrying with host sampling\n");
+            cp.samplers   = nullptr;
+            cp.n_samplers = 0;
+            llama_sampler_free(s->backend_greedy);
+            s->backend_greedy = nullptr;
+            s->ctx = llama_init_from_model(m->model, cp);
+        }
         if (!s->ctx) {
             set_error("%s: llama.cpp couldn't create the context (memory, or an unsupported KV type)", fn);
             return IRIS_E_NOMEM;
         }
+        if (cp.samplers != nullptr && s->backend_greedy != nullptr) {
+            s->backend_greedy_supported = true;
+            s->backend_greedy_attached  = true;
+        }
+        s->on_device_ckpt = m->using_gpu;
         s->mem = llama_get_memory(s->ctx);
 
         if (g_tp_new) {
@@ -1638,11 +2113,14 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
                 tpp.prio = GGML_SCHED_PRIO_MEDIUM;   // Above Normal: avoid background OS jitter mid-decode
                 if (use_pcore_mask) {
                     std::memcpy(tpp.cpumask, topo.pcore_cpumask, sizeof(tpp.cpumask));
-                    tpp.strict_cpu = false;
+                    tpp.strict_cpu = true;
+                } else if (use_hybrid4_mask) {
+                    std::memcpy(tpp.cpumask, topo.hybrid4_cpumask, sizeof(tpp.cpumask));
+                    tpp.strict_cpu = true;
                 }
             }
             s->tp = g_tp_new(&tpp);
-            const bool need_separate_batch_tp = (n_threads_batch != n_threads) || use_pcore_mask;
+            const bool need_separate_batch_tp = (n_threads_batch != n_threads) || use_pcore_mask || use_hybrid4_mask;
             if (s->tp && need_separate_batch_tp) {
                 struct ggml_threadpool_params tpb = ggml_threadpool_params_default(n_threads_batch);
                 if (full_gpu) {
@@ -1663,18 +2141,12 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         emit_logf(IRIS_LOG_INFO, "iris_llama: threads decode=%d batch=%d%s%s\n",
                   n_threads, n_threads_batch,
                   topo.hybrid ? " (hybrid)" : "",
-                  use_pcore_mask ? " (p-core mask)" : "");
+                  use_pcore_mask ? " (strict p-core mask)" : (use_hybrid4_mask ? " (strict 2P+E mask)" : ""));
 
         s->batch    = llama_batch_init((int32_t) p->n_ubatch, 0, 1);
         s->batch_ok = s->batch.token != nullptr;
         if (!s->batch_ok) { return nomem(fn); }
         s->row.resize((size_t) s->n_vocab);
-
-        int32_t n_sup = 0;
-        const llama_token * sup = llama_vocab_get_suppress_tokens(s->vocab, &n_sup);
-        for (int32_t i = 0; sup && i < n_sup; i++) {
-            if (sup[i] >= 0 && sup[i] < s->n_vocab) { s->suppress.push_back(sup[i]); }
-        }
 
         s->n_rs_seq = llama_n_rs_seq(s->ctx);   // silently clamped to 0 for archs without rollback
         const llama_model * lm = m->model;
@@ -1827,6 +2299,45 @@ iris_status iris_session_slot_clear(iris_session * s, int32_t slot) {
     });
 }
 
+size_t iris_session_slot_snapshot_size(iris_session * s, int32_t slot) {
+    if (!s || slot < 1 || (uint32_t) slot > s->n_prefix_slots) {
+        set_error("iris_session_slot_snapshot_size: invalid session or slot");
+        return 0;
+    }
+    try {
+        return llama_state_seq_get_size(s->ctx, (llama_seq_id) slot);
+    } catch (...) {
+        set_error("iris_session_slot_snapshot_size: internal error (exception)");
+        return 0;
+    }
+}
+
+iris_status iris_session_slot_snapshot(iris_session * s, int32_t slot, uint8_t * dst, size_t cap, size_t * written) {
+    static const char * fn = "iris_session_slot_snapshot";
+    if (written) { *written = 0; }
+    if (!s || slot < 1 || (uint32_t) slot > s->n_prefix_slots || !dst || !written) {
+        set_error("%s: invalid arguments", fn);
+        return IRIS_E_INVALID;
+    }
+    try {
+        clear_error();
+        const llama_seq_id seq = (llama_seq_id) slot;
+        const size_t need = llama_state_seq_get_size(s->ctx, seq);
+        if (need == 0 || cap < need) {
+            set_error("%s: the buffer holds %zu bytes, slot %d needs %zu", fn, cap, slot, need);
+            return IRIS_E_INVALID;
+        }
+        const size_t w = llama_state_seq_get_data(s->ctx, dst, cap, seq);
+        if (w == 0) { set_error("%s: llama.cpp couldn't write slot %d state", fn, slot); return IRIS_E_STATE; }
+        *written = w;
+        return IRIS_OK;
+    } catch (const std::bad_alloc &) {
+        return nomem(fn);
+    } catch (...) {
+        return internal(fn);
+    }
+}
+
 iris_status iris_session_warmup(iris_session * s, iris_cancel * cancel, iris_rates * out) {
     static const char * fn = "iris_session_warmup";
     if (!s) { set_error("%s: no session", fn); return IRIS_E_INVALID; }
@@ -1839,9 +2350,38 @@ iris_status iris_session_warmup(iris_session * s, iris_cancel * cancel, iris_rat
         // Any real token works; BOS when the vocabulary has one.
         llama_token tok = llama_vocab_bos(s->vocab);
         if (!valid_token(s, tok)) { tok = 0; }
-        const int32_t n_steps  = 4;
-        const int32_t n_prompt = std::min<int32_t>(64, (int32_t) s->n_ctx - n_steps);
+        const int32_t n_steps        = 4;
+        const int32_t target_prompt  = s->model->using_gpu ? 256 : 64;
+        const int32_t n_prompt       = std::min<int32_t>(target_prompt, std::max<int32_t>(1, (int32_t) s->n_ctx - n_steps));
         std::vector<llama_token> toks((size_t) n_prompt, tok);
+
+        // On GPU, run an untimed prime pass across all three pipeline shapes (prefill, 1-token
+        // decode, multi-output verify) BEFORE starting the rate timer so cold SPIR-V shader
+        // compilation never depresses measured `prefill_tok_s` and collapses PLD `maxDraft`.
+        if (s->model->using_gpu) {
+            const int32_t n_prime = std::min<int32_t>(32, std::max<int32_t>(1, (int32_t) s->n_ctx - 2));
+            iris_status pst = prefill_chunks(s, toks.data(), n_prime, cancel, true, fn);
+            if (pst != IRIS_OK) { return pst; }
+            if (s->n_past + 1 <= (int32_t) s->n_ctx && !stop_requested(s, cancel)) {
+                fill_batch(s, 1, s->n_past, &tok, 1, nullptr, true, true);
+                pst = decode(s, fn);
+                if (pst != IRIS_OK) { return pst; }
+                s->n_past += 1;
+            }
+            if (!stop_requested(s, cancel)) {
+                const int32_t avail = (int32_t) s->n_ctx - s->n_past;
+                const int32_t n_verify = std::min<int32_t>(
+                    8, std::min<int32_t>((int32_t) s->n_outputs_max, std::min<int32_t>(avail, n_prompt)));
+                if (n_verify >= 2) {
+                    fill_batch(s, n_verify, s->n_past, toks.data(), n_verify, nullptr, true, true);
+                    pst = decode(s, fn);
+                    if (pst != IRIS_OK) { return pst; }
+                    s->n_past += n_verify;
+                }
+            }
+            clear_active_seq(s);
+            if (stop_requested(s, cancel)) { return cancelled_before(s, fn); }
+        }
 
         using clock = std::chrono::steady_clock;
         const auto t0 = clock::now();
@@ -1856,21 +2396,6 @@ iris_status iris_session_warmup(iris_session * s, iris_cancel * cancel, iris_rat
             s->n_past += 1;
         }
         const auto t2 = clock::now();
-
-        // On GPU, also warm a multi-output verify-sized batch (logits_all) after measuring rates so
-        // Vulkan compiles and persists all three compute pipeline shapes (prefill, decode, PLD verify)
-        // to the vendor shader disk cache before the user's first Fix.
-        if (s->model->using_gpu && !stop_requested(s, cancel)) {
-            const int32_t avail = (int32_t) s->n_ctx - s->n_past;
-            const int32_t n_verify = std::min<int32_t>(
-                8, std::min<int32_t>((int32_t) s->n_outputs_max, std::min<int32_t>(avail, n_prompt)));
-            if (n_verify >= 2) {
-                fill_batch(s, n_verify, s->n_past, toks.data(), n_verify, nullptr, true, true);
-                st = decode(s, fn);
-                if (st != IRIS_OK) { return st; }
-                s->n_past += n_verify;
-            }
-        }
 
         clear_active_seq(s);
         if (out) {
@@ -1958,6 +2483,7 @@ iris_status iris_session_set_sampling(iris_session * s, const iris_sampling * p)
         s->biases            = std::move(merged);
         s->has_positive_bias = any_pos;
         s->temperature       = p->temperature > 0.0f ? p->temperature : 0.0f;
+        sync_backend_sampler(s);
         return IRIS_OK;
     } catch (const std::bad_alloc &) {
         return nomem(fn);
@@ -2051,7 +2577,8 @@ iris_status iris_session_prefill(iris_session * s, const iris_token * toks, int3
         if (st != IRIS_OK) { return st; }
         if (next) {
             llama_token t = 0;
-            st = sample_next(s, -1, &t, fn);
+            const int32_t last_idx = s->batch.n_tokens > 0 ? s->batch.n_tokens - 1 : -1;
+            st = sample_next(s, last_idx, &t, fn);
             if (st != IRIS_OK) { return st; }
             *next = t;
         }
@@ -2120,17 +2647,32 @@ iris_status iris_session_verify(iris_session * s, iris_token y, const iris_token
         const bool use_ckpt = s->rollback == IRIS_ROLLBACK_CHECKPOINT ||
                               (s->rollback == IRIS_ROLLBACK_RS && (uint32_t) n > s->n_rs_seq);
         size_t ckpt_bytes = 0;
+        llama_state_seq_flags ckpt_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
         if (use_ckpt) {
             // Only the partial state (recurrent / SWA): the attention tail is trimmed by seq_rm.
-            const size_t need = llama_state_seq_get_size_ext(s->ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-            if (need == 0) { return broken(s, fn, "no partial state to checkpoint"); }
-            if (s->ckpt.size() < need) { s->ckpt.resize(need); }
-            ckpt_bytes = llama_state_seq_get_data_ext(s->ctx, s->ckpt.data(), s->ckpt.size(), 0,
-                                                      LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            // On GPU, try ON_DEVICE first to keep recurrent state copies in VRAM (zero PCIe).
+            if (s->on_device_ckpt) {
+                const llama_state_seq_flags dev_flags =
+                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+                const size_t need = llama_state_seq_get_size_ext(s->ctx, 0, dev_flags);
+                if (need > 0) {
+                    if (s->ckpt.size() < need) { s->ckpt.resize(need); }
+                    ckpt_bytes = llama_state_seq_get_data_ext(s->ctx, s->ckpt.data(), s->ckpt.size(), 0, dev_flags);
+                    if (ckpt_bytes > 0) { ckpt_flags = dev_flags; }
+                }
+                if (ckpt_bytes == 0) { s->on_device_ckpt = false; }
+            }
             if (ckpt_bytes == 0) {
-                s->dirty = true;
-                set_error("%s: couldn't checkpoint the partial state", fn);
-                return IRIS_E_STATE;
+                const size_t need = llama_state_seq_get_size_ext(s->ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                if (need == 0) { return broken(s, fn, "no partial state to checkpoint"); }
+                if (s->ckpt.size() < need) { s->ckpt.resize(need); }
+                ckpt_bytes = llama_state_seq_get_data_ext(s->ctx, s->ckpt.data(), s->ckpt.size(), 0,
+                                                          LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                if (ckpt_bytes == 0) {
+                    s->dirty = true;
+                    set_error("%s: couldn't checkpoint the partial state", fn);
+                    return IRIS_E_STATE;
+                }
             }
         }
 
@@ -2140,27 +2682,38 @@ iris_status iris_session_verify(iris_session * s, iris_token y, const iris_token
         iris_status st = decode(s, fn);
         if (st != IRIS_OK) { return st; }
 
+        int32_t a = 0;
         if (s->keep_logits) {
             s->kept.resize((size_t) (n + 1) * (size_t) s->n_vocab);
+            for (int32_t i = 0; i <= n; i++) {
+                llama_token t = 0;
+                st = pick_greedy(s, i, i, &t, fn);
+                if (st != IRIS_OK) { return st; }
+                targets[i] = t;
+            }
+            s->kept_rows = n + 1;
+            while (a < n && targets[a] == d[a]) { a++; }
+        } else {
+            // Early-exit argmax: stop scanning remaining draft rows on the first mismatch.
+            a = n;
+            for (int32_t i = 0; i <= n; i++) {
+                llama_token t = 0;
+                st = pick_greedy(s, i, -1, &t, fn);
+                if (st != IRIS_OK) { return st; }
+                targets[i] = t;
+                if (i < n && t != d[i]) {
+                    a = i;
+                    break;
+                }
+            }
         }
-        for (int32_t i = 0; i <= n; i++) {
-            llama_token t = 0;
-            st = pick_greedy(s, i, s->keep_logits ? i : -1, &t, fn);
-            if (st != IRIS_OK) { return st; }
-            targets[i] = t;
-        }
-        if (s->keep_logits) { s->kept_rows = n + 1; }
-
-        int32_t a = 0;
-        while (a < n && targets[a] == d[a]) { a++; }
         const int32_t keep = p_before + a + 1;   // y and the accepted drafts stay
 
         if (a < n) {
             if (use_ckpt) {
                 // Restore the partial state from before the batch, drop everything the batch wrote,
                 // and replay [y, d0 .. d(a-1)] without logits (llama-server's own path).
-                if (llama_state_seq_set_data_ext(s->ctx, s->ckpt.data(), ckpt_bytes, 0,
-                                                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+                if (llama_state_seq_set_data_ext(s->ctx, s->ckpt.data(), ckpt_bytes, 0, ckpt_flags) == 0) {
                     s->dirty = true;
                     set_error("%s: couldn't restore the checkpoint", fn);
                     return IRIS_E_STATE;
@@ -2265,6 +2818,14 @@ int32_t     iris_session_prefix_slots(const iris_session *) { return 0; }
 iris_status iris_session_slot_save(iris_session *, int32_t) { return unavailable("iris_session_slot_save"); }
 iris_status iris_session_slot_load(iris_session *, int32_t, int32_t) { return unavailable("iris_session_slot_load"); }
 iris_status iris_session_slot_clear(iris_session *, int32_t) { return unavailable("iris_session_slot_clear"); }
+size_t      iris_session_slot_snapshot_size(iris_session *, int32_t) {
+    unavailable("iris_session_slot_snapshot_size");
+    return 0;
+}
+iris_status iris_session_slot_snapshot(iris_session *, int32_t, uint8_t *, size_t, size_t * written) {
+    if (written) { *written = 0; }
+    return unavailable("iris_session_slot_snapshot");
+}
 void        iris_session_request_shutdown(iris_session *) {}
 int32_t     iris_session_rollback_kind(const iris_session *) { return IRIS_ROLLBACK_UNSUPPORTED; }
 

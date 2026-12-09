@@ -74,14 +74,25 @@ import Testing
         #expect(best6HostPLE.hostPerLayerEmbd)
         #expect(best6HostPLE.prefixSlots == LlamaGpuPlan.maxPrefixSlots)
 
-        // 8 GB discrete GPU (7.5 GB free): Best fits completely on GPU without host PLE + 4 slots!
+        // 8 GB discrete GPU (7.5 GB free): Best always keeps 1.6 GB PLE on host RAM (saves VRAM +
+        // PCIe upload with zero compute penalty), getting full offload + all 6 prefix slots!
         let best8PLE = LlamaGpuPlan.make(
             device: rtx8, modelDownloadBytes: 4_608_623_680, layerCount: 42,
-            kvEstimateBytes: 380_000_000, perLayerEmbdBytes: 1_600_000_000,
-            systemMemoryGB: 16, lightMode: false)
+            kvEstimateBytes: 115_000_000, perLayerEmbdBytes: 1_600_000_000,
+            perSlotBytes: 48_000_000, systemMemoryGB: 16, lightMode: false)
         #expect(best8PLE.nGpuLayers == -1)
-        #expect(!best8PLE.hostPerLayerEmbd)
+        #expect(best8PLE.hostPerLayerEmbd)
         #expect(best8PLE.prefixSlots == LlamaGpuPlan.maxPrefixSlots)
+
+        // 4 GB discrete GPU (3.8 GB free, 3.3 GB usable): Best with host PLE + Q8_0@2048 KV (~115 MB)
+        // fits all 42 transformer layers (or high partial offload when tighter) instead of crawling on CPU.
+        let rtx4Full = Self.discrete(freeGB: 3.9, totalGB: 4.0)
+        let best4Full = LlamaGpuPlan.make(
+            device: rtx4Full, modelDownloadBytes: 4_608_623_680, layerCount: 42,
+            kvEstimateBytes: 115_000_000, perLayerEmbdBytes: 1_600_000_000,
+            perSlotBytes: 48_000_000, systemMemoryGB: 16, lightMode: false)
+        #expect(best4Full.nGpuLayers == -1)
+        #expect(best4Full.hostPerLayerEmbd)
 
         // 4 GB discrete GPU on an 8 GB PC with lightMode ON: discrete VRAM doesn't steal system RAM,
         // so Fast still gets full offload + 4 slots!
@@ -198,10 +209,8 @@ import Testing
                     #expect(!plan.hostPerLayerEmbd)
                     #expect(plan.prefixSlots == 0)
                 }
-                if pleBytes == 0 {
-                    #expect(plan.prefixSlots >= previousSlots, "non-monotonic slots at step=\(step): \(plan.prefixSlots) < \(previousSlots)")
-                    previousSlots = plan.prefixSlots
-                }
+                #expect(plan.prefixSlots >= previousSlots, "non-monotonic slots at ple=\(pleBytes) step=\(step): \(plan.prefixSlots) < \(previousSlots)")
+                previousSlots = plan.prefixSlots
                 previousEffective = effective
             }
         }
@@ -530,13 +539,13 @@ import Testing
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 4, lightMode: true, modelBytes: tinyBytes, family: .qwen35) == 1)
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 4, lightMode: true, modelBytes: bestBytes, family: .gemma4) == 0)
 
-        // 8 GB PC: Fast & Tiny keep Fix + top tone(s) resident (2 in light mode, 3 otherwise).
+        // 8 GB PC: Fast & Tiny keep Fix + top tones resident (2 in light mode, 4 otherwise).
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 8, lightMode: true, modelBytes: fastBytes, family: .qwen35) == 2)
-        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 8, lightMode: false, modelBytes: fastBytes, family: .qwen35) == 3)
+        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 8, lightMode: false, modelBytes: fastBytes, family: .qwen35) == 4)
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 8, lightMode: true, modelBytes: bestBytes, family: .gemma4) == 0)
 
-        // 16 GB PC: full 4 slots when light mode is off, 2 when light mode is on.
-        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 16, lightMode: false, modelBytes: fastBytes, family: .qwen35) == 4)
+        // 16 GB PC: full 6 slots when light mode is off, 2 when light mode is on.
+        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 16, lightMode: false, modelBytes: fastBytes, family: .qwen35) == 6)
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 16, lightMode: true, modelBytes: fastBytes, family: .qwen35) == 2)
 
         // Monotonicity in RAM and non-increasing in lightMode across all tiers.
@@ -617,5 +626,236 @@ import Testing
         matcher.recordSingleStep()
         let resumed = matcher.propose(maxCount: 4)
         #expect(resumed?.drafts == [110, 111, 112, 113])
+    }
+
+    @Test func tokenZeroCleanStopSkipsTrailingStepAndKeepsSessionClean() throws {
+        final class FakeCheckmarkSession: LlamaTokenSession {
+            let nCtx = 512
+            let nVocab = 128
+            var nPast = 0
+            var isDirty = false
+            var isCancelled = false
+            let supportsVerify = true
+            let supportsPrefixTrim = true
+            var stepCalls = 0
+            var trimCalls = 0
+            let checkTok: Int32 = 77
+            let eog: Int32 = 99
+
+            func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32] {
+                text.utf8.map { Int32($0 % 70) + 1 }
+            }
+            func tokenBytes(_ token: Int32) -> [UInt8] {
+                token == checkTok ? Array("✓".utf8) : [UInt8(65)]
+            }
+            func isEOG(_ token: Int32) -> Bool { token == eog }
+            func isControl(_ token: Int32) -> Bool { false }
+            func clear() throws { nPast = 0; isDirty = false }
+            func trim(to nKeep: Int) throws -> Bool {
+                trimCalls += 1
+                guard !isDirty, nKeep <= nPast else { return false }
+                nPast = nKeep
+                return true
+            }
+            func restore(snapshot: Data, nPast: Int) throws { self.nPast = nPast; isDirty = false }
+            func snapshot() throws -> Data { Data([1, 2]) }
+            func setSampling(temperature: Float, topP: Float, minP: Float, topK: Int, seed: UInt32, logitBiases: [(Int32, Float)]) throws {}
+            func prefill(_ tokens: [Int32], sampleNext: Bool) throws -> Int32? {
+                nPast += tokens.count
+                return sampleNext ? checkTok : nil
+            }
+            func step(_ token: Int32) throws -> Int32 {
+                stepCalls += 1
+                nPast += 1
+                return eog
+            }
+            func verify(y: Int32, drafts: [Int32]) throws -> (targets: [Int32], accepted: Int) { ([eog], 0) }
+        }
+
+        let session = FakeCheckmarkSession()
+        let turns = [PromptTurn(.system, "Fix grammar."), PromptTurn(.user, "<message>\nLooks clean.\n</message>")]
+        let plan = try #require(try LlamaPrefixPlanner.plan(turns: turns, family: .gemma4) {
+            try session.tokenize($0, addSpecial: true, parseSpecial: true)
+        })
+        let req = LlamaGenerationRequest(
+            turns: turns, family: .gemma4, temperature: 0, maxTokens: 32,
+            cacheKey: "fix-v2:1", stopOnFirstTokenId: Int(session.checkTok), pldEnabled: true)
+
+        var output = ""
+        let s1 = try LlamaGenerationDriver.generate(
+            session: session, request: req, prefixPlan: plan, existingSnapshot: nil,
+            onCapturedSnapshot: nil, onEvent: { if case .text(let t) = $0 { output += t } })
+        #expect(output == "✓")
+        #expect(s1.emittedTokens == 1)
+        #expect(session.stepCalls == 0)
+        #expect(!session.isDirty)
+
+        // Because the session stayed clean, the very next check trims in place with zero restore.
+        var output2 = ""
+        let s2 = try LlamaGenerationDriver.generate(
+            session: session, request: req, prefixPlan: plan, existingSnapshot: nil,
+            reuseInPlacePrefix: true, onCapturedSnapshot: nil,
+            onEvent: { if case .text(let t) = $0 { output2 += t } })
+        #expect(output2 == "✓")
+        #expect(s2.prefixTrimmed)
+        #expect(session.trimCalls == 1)
+        #expect(session.stepCalls == 0)
+    }
+
+    @Test func lazySnapshotLoadSkippedOnSlotHitAndDeferredWhenPinned() throws {
+        final class FakeLazySession: LlamaTokenSession {
+            let nCtx = 512
+            let nVocab = 128
+            var nPast = 0
+            var isDirty = false
+            var isCancelled = false
+            let supportsVerify = false
+            let supportsPrefixTrim = false
+            let prefixSlotCount = 2
+            var snapshotCalls = 0
+            var savedSlots: [Int: Int] = [:]
+            let eog: Int32 = 99
+
+            func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32] {
+                text.utf8.map { Int32($0 % 90) + 1 }
+            }
+            func tokenBytes(_ token: Int32) -> [UInt8] { [65] }
+            func isEOG(_ token: Int32) -> Bool { token == eog }
+            func isControl(_ token: Int32) -> Bool { false }
+            func clear() throws { nPast = 0; isDirty = false }
+            func savePrefixSlot(_ slot: Int) -> Bool { savedSlots[slot] = nPast; return true }
+            func loadPrefixSlot(_ slot: Int, nPast expected: Int) -> Bool {
+                guard savedSlots[slot] == expected else { return false }
+                nPast = expected
+                return true
+            }
+            func restore(snapshot: Data, nPast: Int) throws { self.nPast = nPast }
+            func snapshot() throws -> Data { snapshotCalls += 1; return Data([7, 8]) }
+            func setSampling(temperature: Float, topP: Float, minP: Float, topK: Int, seed: UInt32, logitBiases: [(Int32, Float)]) throws {}
+            func prefill(_ tokens: [Int32], sampleNext: Bool) throws -> Int32? {
+                nPast += tokens.count
+                return sampleNext ? eog : nil
+            }
+            func step(_ token: Int32) throws -> Int32 { eog }
+            func verify(y: Int32, drafts: [Int32]) throws -> (targets: [Int32], accepted: Int) { ([eog], 0) }
+        }
+
+        let session = FakeLazySession()
+        let turns = [PromptTurn(.system, "Rewrite professionally."), PromptTurn(.user, "hello")]
+        let plan = try #require(try LlamaPrefixPlanner.plan(turns: turns, family: .qwen35) {
+            try session.tokenize($0, addSpecial: true, parseSpecial: true)
+        })
+        let req = LlamaGenerationRequest(turns: turns, family: .qwen35, temperature: 0, maxTokens: 8, cacheKey: "pro:1", pldEnabled: false)
+
+        // Cold miss: pinPrefix succeeds -> synchronous snapshot() is skipped (deferred off hot TTFT path).
+        var loadCalls = 0
+        var captured: Data?
+        let s1 = try LlamaGenerationDriver.generate(
+            session: session, request: req, prefixPlan: plan, existingSnapshot: nil,
+            loadSnapshot: { loadCalls += 1; return nil },
+            pinPrefix: { session.savePrefixSlot(1) },
+            onCapturedSnapshot: { captured = $0 }, onEvent: { _ in })
+        #expect(loadCalls == 1)
+        #expect(session.snapshotCalls == 0)
+        #expect(captured == nil)
+        #expect(!s1.snapshotCaptured)
+
+        // Warm slot hit: loadSnapshot closure is NEVER called (zero disk I/O / SHA-256).
+        let s2 = try LlamaGenerationDriver.generate(
+            session: session, request: req, prefixPlan: plan, existingSnapshot: nil,
+            loadSnapshot: { loadCalls += 1; return Data([1, 2]) },
+            residentPrefixSlot: 1,
+            onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(s2.prefixSlotHit)
+        #expect(loadCalls == 1)
+    }
+
+    @Test func tonePLDRunsWithCircuitBreakerAndRespectsCPUvsGPUPolicy() throws {
+        // Policy check: Funny & Concise enabled on CPU; all non-translate tones enabled on GPU.
+        #expect(LlamaGenerationDriver.isTonePLDCacheKey("funny:1", allowAllTones: false))
+        #expect(LlamaGenerationDriver.isTonePLDCacheKey("concise:1", allowAllTones: false))
+        #expect(!LlamaGenerationDriver.isTonePLDCacheKey("professional:1", allowAllTones: false))
+        #expect(LlamaGenerationDriver.isTonePLDCacheKey("professional:1", allowAllTones: true))
+        #expect(!LlamaGenerationDriver.isTonePLDCacheKey("translate:es", allowAllTones: true))
+        #expect(!LlamaGenerationDriver.isTonePLDCacheKey("custom-fix:1", allowAllTones: true))
+
+        // Circuit breaker test: a creative rewrite with 0% acceptance disables PLD after 3 rounds.
+        final class FakeToneSession: LlamaTokenSession {
+            let nCtx = 512
+            let nVocab = 200
+            var nPast = 0
+            var isDirty = false
+            var isCancelled = false
+            let supportsVerify = true
+            let eog: Int32 = 199
+            var stepIdx = 0
+            var verifyMaxDraftSeen = 0
+            let draftToks: [Int32]
+            let creativeOutputs: [Int32]
+
+            init(draftToks: [Int32], creativeOutputs: [Int32]) {
+                self.draftToks = draftToks
+                self.creativeOutputs = creativeOutputs
+            }
+
+            func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32] {
+                // Prefix ends at first '|'; user text uses draftToks when it contains "USER_DRAFT".
+                if text.contains("USER_DRAFT") {
+                    return Array(1 ... 20) + draftToks + [21, 22]
+                }
+                let tag: Int32 = text.contains("alpha") ? 180 : 181
+                return Array(1 ... 20) + [tag] + [21, 22]
+            }
+            func tokenBytes(_ token: Int32) -> [UInt8] { [65] }
+            func isEOG(_ token: Int32) -> Bool { token == eog }
+            func isControl(_ token: Int32) -> Bool { false }
+            func clear() throws { nPast = 0; isDirty = false }
+            func restore(snapshot: Data, nPast: Int) throws { self.nPast = nPast }
+            func snapshot() throws -> Data { Data([1]) }
+            func setSampling(temperature: Float, topP: Float, minP: Float, topK: Int, seed: UInt32, logitBiases: [(Int32, Float)]) throws {}
+            func prefill(_ tokens: [Int32], sampleNext: Bool) throws -> Int32? {
+                nPast += tokens.count
+                guard sampleNext else { return nil }
+                return nextTok()
+            }
+            func nextTok() -> Int32 {
+                defer { stepIdx += 1 }
+                return stepIdx < creativeOutputs.count ? creativeOutputs[stepIdx] : eog
+            }
+            func step(_ token: Int32) throws -> Int32 {
+                nPast += 1
+                return nextTok()
+            }
+            func verify(y: Int32, drafts: [Int32]) throws -> (targets: [Int32], accepted: Int) {
+                verifyMaxDraftSeen = max(verifyMaxDraftSeen, drafts.count)
+                // Always reject draft[0] (0% acceptance), advancing by 1 creative token.
+                nPast += 1
+                return ([nextTok()], 0)
+            }
+        }
+
+        let draft = Array(Int32(40) ..< Int32(70))
+        // Repeatedly trigger 3-gram matches from draft, then immediately diverge so verify accepts 0/draft.
+        let outputs: [Int32] = [
+            40, 150, 151, 152,   // round 1 (t0=40 matches draft[0], verify rejects -> 150, cooldown 2 -> 151, 152)
+            41, 42, 43, 153, 154, 155, // round 2 (3-gram 41,42,43 matches, verify rejects -> 153, cooldown 2)
+            44, 45, 46, 156, 157, 158, // round 3 (3-gram 44,45,46 matches, verify rejects -> 156 -> circuit breaker trips!)
+            47, 48, 49, 159, 160,      // would match again if circuit breaker hadn't shut PLD off!
+        ]
+        let session = FakeToneSession(draftToks: draft, creativeOutputs: outputs)
+        let turns = [PromptTurn(.system, "Rewrite professionally."), PromptTurn(.user, "USER_DRAFT")]
+        let plan = try #require(try LlamaPrefixPlanner.plan(turns: turns, family: .gemma4) {
+            try session.tokenize($0, addSpecial: true, parseSpecial: true)
+        })
+        let req = LlamaGenerationRequest(
+            turns: turns, family: .gemma4, temperature: 0, maxTokens: 40,
+            cacheKey: "professional:1", allowAllTonesPLD: true, pldEnabled: true, maxDraft: 24)
+        let stats = try LlamaGenerationDriver.generate(
+            session: session, request: req, prefixPlan: plan, existingSnapshot: nil,
+            onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(stats.pldRounds == 3)
+        #expect(stats.pldAccepted == 0)
+        #expect(stats.pldPassthroughReason == "low_accept")
+        #expect(session.verifyMaxDraftSeen <= LlamaGenerationDriver.tonePLDMaxDraft)
     }
 }

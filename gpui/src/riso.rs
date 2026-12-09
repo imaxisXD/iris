@@ -52,13 +52,18 @@ pub mod hue {
 /// A printed picture, as GPUI draws it: BGRA, straight alpha, at the window's device scale.
 pub type Img = Arc<RenderImage>;
 
+/// Straight-alpha BGRA `w`×`h` pixels as a GPUI image (zero channel swap).
+pub fn image_bgra(w: u32, h: u32, bgra: Vec<u8>) -> Img {
+    let buf = image::RgbaImage::from_raw(w, h, bgra).expect("w×h×4 bytes");
+    Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+}
+
 /// Straight-alpha RGBA `w`×`h` pixels as a GPUI image.
 pub fn image(w: u32, h: u32, mut rgba: Vec<u8>) -> Img {
     for px in rgba.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
-    let buf = image::RgbaImage::from_raw(w, h, rgba).expect("w×h×4 bytes");
-    Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+    image_bgra(w, h, rgba)
 }
 
 /// Maximum queued evicted textures per idle window so a window that never re-renders cannot
@@ -85,6 +90,14 @@ pub fn frame_image(w: u32, h: u32, rgba: Vec<u8>) -> Img {
     img
 }
 
+/// Same as `frame_image`, for callers that already produced straight-alpha BGRA.
+pub fn frame_image_bgra(w: u32, h: u32, bgra: Vec<u8>) -> Img {
+    let img = image_bgra(w, h, bgra);
+    let win = CURRENT_WINDOW.get();
+    FRAME_PICTURES.with(|f| f.borrow_mut().entry(win).or_default().0.push(img.clone()));
+    img
+}
+
 /// At the start of a frame: drops this window's pictures from the frame before last, and drops
 /// any `PRINTS` entries evicted since this window's last frame from this window's atlas only.
 pub fn let_go_of_last_frame(window: &mut gpui::Window) {
@@ -103,6 +116,7 @@ pub fn let_go_of_last_frame(window: &mut gpui::Window) {
     for img in evicted {
         let _ = window.drop_image(img);
     }
+    crate::parts::maybe_reset_text_cache();
 }
 
 /// Releases any retained per-frame pictures and queued evictions for a window that just closed.
@@ -447,6 +461,37 @@ impl<V: Clone, W: Eq + std::hash::Hash + Copy> PrintLru<V, W> {
             entry.windows.remove(&win);
         }
     }
+
+    fn evict_prefixes(&mut self, prefixes: &[&str]) -> Vec<(V, HashSet<W>)> {
+        let keys: Vec<String> = self
+            .map
+            .keys()
+            .filter(|k| prefixes.iter().any(|p| k.starts_with(p)))
+            .cloned()
+            .collect();
+        let mut evicted = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(old) = self.map.remove(&k) {
+                self.bytes = self.bytes.saturating_sub(old.bytes);
+                evicted.push((old.val, old.windows));
+            }
+        }
+        evicted
+    }
+
+    fn trim_to(&mut self, max_bytes: usize) -> Vec<(V, HashSet<W>)> {
+        let mut evicted = Vec::new();
+        while !self.map.is_empty() && self.bytes > max_bytes {
+            let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some(old) = self.map.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(old.bytes);
+                evicted.push((old.val, old.windows));
+            }
+        }
+        evicted
+    }
 }
 
 thread_local! {
@@ -458,9 +503,7 @@ fn cache_get(key: &str) -> Option<Img> {
     PRINTS.with(|m| m.borrow_mut().get(key, win))
 }
 
-fn cache_insert(key: String, img: Img, bytes: usize) {
-    let win = CURRENT_WINDOW.get();
-    let evicted = PRINTS.with(|m| m.borrow_mut().insert(key, img, bytes, win));
+fn queue_evicted(evicted: Vec<(Img, HashSet<gpui::WindowId>)>) {
     if !evicted.is_empty() {
         WINDOW_EVICTED.with(|e| {
             let mut queues = e.borrow_mut();
@@ -477,9 +520,45 @@ fn cache_insert(key: String, img: Img, bytes: usize) {
     }
 }
 
+fn cache_insert(key: String, img: Img, bytes: usize) {
+    let win = CURRENT_WINDOW.get();
+    let evicted = PRINTS.with(|m| m.borrow_mut().insert(key, img, bytes, win));
+    queue_evicted(evicted);
+}
+
+/// Evicts every cached print whose key begins with any prefix in `prefixes`, queueing GPU atlas
+/// drops for any window that previously painted them.
+pub fn evict_prefixes(prefixes: &[&str]) {
+    let evicted = PRINTS.with(|m| m.borrow_mut().evict_prefixes(prefixes));
+    queue_evicted(evicted);
+}
+
+/// Trims the `PRINTS` cache down to at most `max_bytes`, evicting least-recently-used textures.
+pub fn trim_to(max_bytes: usize) {
+    let evicted = PRINTS.with(|m| m.borrow_mut().trim_to(max_bytes));
+    queue_evicted(evicted);
+}
+
 /// Prints once per key and keeps it (bounded by an LRU byte budget), so a redraw never re-dithers.
 pub fn cached(key: String, plate: &Plate, make: impl FnOnce() -> Vec<u8>) -> Img {
     try_cached(key, plate, || Some(make())).expect("`make` always gives a picture")
+}
+
+/// Same as `cached`, when `make` already returns straight-alpha BGRA (skips RB channel swap).
+pub fn cached_bgra(key: String, plate: &Plate, make: impl FnOnce() -> Vec<u8>) -> Img {
+    let key = format!("{key}@{}x{}x{}", plate.w, plate.h, plate.scale);
+    if let Some(p) = cache_get(&key) {
+        return p;
+    }
+    let (w, h) = plate.px();
+    let began = std::time::Instant::now();
+    let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    let p = image_bgra(w, h, make());
+    if crate::trace_enabled() {
+        eprintln!("print ms={:.2} {key}", began.elapsed().as_secs_f64() * 1000.0);
+    }
+    cache_insert(key, p.clone(), bytes);
+    p
 }
 
 /// `cached` for a picture that may not exist (an app without an icon): `make` runs only on a
@@ -493,7 +572,7 @@ pub fn try_cached(key: String, plate: &Plate, make: impl FnOnce() -> Option<Vec<
     let began = std::time::Instant::now();
     let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
     let p = image(w, h, make()?);
-    if std::env::var("IRIS_TRACE").is_ok() {
+    if crate::trace_enabled() {
         eprintln!("print ms={:.2} {key}", began.elapsed().as_secs_f64() * 1000.0);
     }
     cache_insert(key, p.clone(), bytes);
@@ -553,11 +632,12 @@ fn blend_down(raw: &[u8], src: u32, n: u32) -> Vec<u8> {
         (a.floor() as u32..(b.ceil() as u32).min(src)).map(|s| (s, (b.min(s as f32 + 1.0) - a.max(s as f32)).max(0.0))).collect()
     };
     let mut out = vec![0u8; (n * n * 4) as usize];
+    let xs: Vec<Vec<(u32, f32)>> = (0..n).map(&span).collect();
     for y in 0..n {
         let ys = span(y);
         for x in 0..n {
             let mut acc = [0f32; 4];
-            for &(sx, wx) in &span(x) {
+            for &(sx, wx) in &xs[x as usize] {
                 for &(sy, wy) in &ys {
                     let i = ((sy * src + sx) * 4) as usize;
                     let a = raw[i + 3] as f32 / 255.0 * wx * wy;
@@ -596,12 +676,13 @@ pub fn grain_tile(scale: f32, opacity: f32) -> Img {
 }
 
 /// Full-bleed paper grain that fills whatever bounds its parent lays out, tiling `grain_tile`
-/// cleanly at paint time so live window resizing stays instant and cache-friendly.
+/// cleanly at paint time so live window resizing and unroll zoom stay instant and cache-friendly.
 pub fn grain_layer(scale: f32, opacity: f32) -> gpui::AnyElement {
     use gpui::{Bounds, ContentMask, IntoElement, Styled, canvas, point, px, size};
+    let k = crate::parts::zoom();
     canvas(|_, _, _| (), move |bounds, _, window, _| {
         let img = grain_tile(scale, opacity);
-        let step = 256.0f32;
+        let step = (256.0f32 * k).max(16.0);
         let w = f32::from(bounds.size.width);
         let h = f32::from(bounds.size.height);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -627,32 +708,41 @@ pub fn grain_layer(scale: f32, opacity: f32) -> gpui::AnyElement {
     .into_any_element()
 }
 
+/// Cached 128×128 grain noise LUT (64 pt period, seed 42) shared across all grain renders.
+pub fn grain_noise_lut() -> &'static [u8; 128 * 128] {
+    static LUT: std::sync::OnceLock<[u8; 128 * 128]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut rng = Rng::new(42);
+        let mut arr = [0u8; 128 * 128];
+        for slot in &mut arr {
+            let v = rng.next();
+            *slot = ((v - 0.35) * 170.0).clamp(0.0, 255.0) as u8;
+        }
+        arr
+    })
+}
+
 /// The grain's straight-alpha RGBA, `w`×`h` points at `scale`.
 pub fn grain_rgba(w: f32, h: f32, scale: f32, opacity: f32) -> Vec<u8> {
     let plate = Plate { w, h, scale };
     let size = 128usize;
-    let mut rng = Rng::new(42);
-    let tile: Vec<u8> = (0..size * size)
-        .map(|_| {
-            let v = rng.next();
-            ((v - 0.35) * 170.0).clamp(0.0, 255.0) as u8
-        })
-        .collect();
+    let tile = grain_noise_lut();
     let dot = multiply((26, 20, 16), ink::PAPER);
     let (pw, ph) = plate.px();
     // The tile is 64 pt: two of its pixels a point.
     let per_px = 2.0 / scale;
     let mut out = vec![0u8; (pw * ph * 4) as usize];
     for y in 0..ph {
-        let ty = ((y as f32 * per_px) as usize) % size;
+        let ty = ((y as f32 * per_px) as usize) & (size - 1);
+        let row = ty * size;
         for x in 0..pw {
-            let tx = ((x as f32 * per_px) as usize) % size;
-            let a = tile[ty * size + tx] as f32 / 255.0 * opacity;
+            let tx = ((x as f32 * per_px) as usize) & (size - 1);
+            let a = tile[row + tx] as f32 * opacity;
             let i = ((y * pw + x) * 4) as usize;
             out[i] = dot.0;
             out[i + 1] = dot.1;
             out[i + 2] = dot.2;
-            out[i + 3] = (a * 255.0).round() as u8;
+            out[i + 3] = a.round() as u8;
         }
     }
     out
@@ -723,9 +813,11 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> tiny_skia::Path {
     b.finish().unwrap()
 }
 
-/// `RisoIcon.apps`: four tiles, one pink, printed at 44 pixels (crema shade, pink, espresso ink).
-pub fn apps_icon() -> (Vec<u8>, u32) {
-    {
+/// `RisoIcon.apps`: four tiles, one pink, printed at 44 pixels (crema shade, pink, espresso ink),
+/// baked once per process.
+pub fn apps_icon_cached() -> &'static (Vec<u8>, u32) {
+    static CACHED: std::sync::OnceLock<(Vec<u8>, u32)> = std::sync::OnceLock::new();
+    CACHED.get_or_init(|| {
         let origins = [(12.0, 12.0), (44.0, 12.0), (12.0, 44.0), (44.0, 44.0)];
         let shade = |pm: &mut Pixmap, t: Transform| {
             for (x, y) in origins {
@@ -745,7 +837,13 @@ pub fn apps_icon() -> (Vec<u8>, u32) {
             }
         };
         (print_icon(44, str_seed("apps", 11), &[(ink::CREMA, 2, 2, &shade), (ink::PINK, -1, -1, &pink), (ink::ESPRESSO, 0, 0, &inked)]), 44)
-    }
+    })
+}
+
+/// `RisoIcon.apps` as an owned copy (backed by the once-baked cache).
+#[allow(dead_code)]
+pub fn apps_icon() -> (Vec<u8>, u32) {
+    apps_icon_cached().clone()
 }
 
 /// A mask's alpha as a paint target: a pixmap filled opaque, for cutting gaps out of.

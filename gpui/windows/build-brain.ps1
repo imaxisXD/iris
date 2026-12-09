@@ -36,7 +36,7 @@ function Get-BrainManifest([string]$libDir) {
     '                .define("IRIS_GGML_DL", to: "1"),',
     '                .define("IRIS_GGML_DELAYLOAD", to: "1"),',
     '                .define("_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"),',
-    '                .unsafeFlags(["-std=c++17"]),',
+    '                .unsafeFlags(["-std=c++17", "-O3"]),',
     '            ],',
     '            linkerSettings: [',
     ('                .unsafeFlags(["-L' + $lib + '", "-Xlinker", "/DELAYLOAD:llama.dll", "-Xlinker", "/DELAYLOAD:ggml.dll", "-Xlinker", "/DELAYLOAD:ggml-base.dll"]),'),

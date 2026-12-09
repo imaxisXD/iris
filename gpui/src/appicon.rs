@@ -49,22 +49,53 @@ pub fn of_app(_path: &str, _n: u32) -> Option<Vec<u8>> {
     None
 }
 
-/// Where the app with this bundle ID is installed.
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+static PATH_CACHE: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Default::default);
+static NAME_CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+/// Where the app with this bundle ID is installed (cached per bundle ID so renders never hit IPC/COM).
 #[cfg(target_os = "macos")]
 pub fn path_of(bundle: &str) -> Option<String> {
+    if let Ok(map) = PATH_CACHE.lock()
+        && let Some(hit) = map.get(bundle)
+    {
+        return hit.clone();
+    }
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::NSString;
-    autoreleasepool(|_| {
+    let found = autoreleasepool(|_| {
         let url = NSWorkspace::sharedWorkspace().URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle))?;
         url.path().map(|p| p.to_string())
-    })
+    });
+    if let Ok(mut map) = PATH_CACHE.lock() {
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(bundle.to_string(), found.clone());
+    }
+    found
 }
 
-/// Windows: the program, by its file name ("notepad.exe"), from the apps Iris lists.
+/// Windows: the program, by its file name ("notepad.exe"), from the apps Iris lists (cached).
 #[cfg(windows)]
 pub fn path_of(bundle: &str) -> Option<String> {
-    crate::apps_win::path_of(bundle)
+    if let Ok(map) = PATH_CACHE.lock()
+        && let Some(hit) = map.get(bundle)
+    {
+        return hit.clone();
+    }
+    let found = crate::apps_win::path_of(bundle);
+    if let Ok(mut map) = PATH_CACHE.lock() {
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(bundle.to_string(), found.clone());
+    }
+    found
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -82,18 +113,86 @@ pub fn display_name(path: &str) -> String {
 }
 
 /// The name of the app with this bundle ID, as Finder shows it, or the ID when it isn't on
-/// this Mac (`AppIconView.name(for:)`).
+/// this Mac (`AppIconView.name(for:)`). Cached per bundle ID so UI renders do zero IPC/COM.
 pub fn name_of(bundle: &str) -> String {
-    path_of(bundle).map(|p| display_name(&p)).unwrap_or_else(|| bundle.to_string())
+    if let Ok(map) = NAME_CACHE.lock()
+        && let Some(hit) = map.get(bundle)
+    {
+        return hit.clone();
+    }
+    let name = path_of(bundle).map(|p| display_name(&p)).unwrap_or_else(|| bundle.to_string());
+    if let Ok(mut map) = NAME_CACHE.lock() {
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(bundle.to_string(), name.clone());
+    }
+    name
+}
+
+type InstalledEntry = (String, String, String);
+static INSTALLED_CACHE: LazyLock<Mutex<Option<(Instant, Vec<InstalledEntry>)>>> = LazyLock::new(Default::default);
+static INSTALLED_WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const INSTALLED_TTL: Duration = Duration::from_secs(60);
+
+/// Cached snapshot of installed apps if already scanned (non-blocking).
+pub fn installed_cached() -> Option<Vec<InstalledEntry>> {
+    let guard = INSTALLED_CACHE.lock().ok()?;
+    let (at, list) = guard.as_ref()?;
+    (at.elapsed() < INSTALLED_TTL).then(|| list.clone())
+}
+
+/// Pre-warms `installed()` off the UI thread (idempotent & coalesced); runs `on_done` once ready.
+pub fn warm_installed_async(on_done: Option<Box<dyn FnOnce(Vec<InstalledEntry>) + Send>>) {
+    if let Some(list) = installed_cached() {
+        if let Some(cb) = on_done {
+            cb(list);
+        }
+        return;
+    }
+    if on_done.is_none()
+        && INSTALLED_WARMING
+            .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("iris-apps-scan".into()).spawn(move || {
+        let list = installed();
+        INSTALLED_WARMING.store(false, std::sync::atomic::Ordering::Release);
+        if let Some(cb) = on_done {
+            cb(list);
+        }
+    });
 }
 
 /// Every app in the Applications folders, open or not, by name (`InstalledApps.all`): (bundle
-/// ID, name, path). Iris itself is left out.
-pub fn installed() -> Vec<(String, String, String)> {
+/// ID, name, path). Iris itself is left out. Cached for 60 s across calls.
+pub fn installed() -> Vec<InstalledEntry> {
+    if let Some(hit) = installed_cached() {
+        return hit;
+    }
     #[cfg(windows)]
-    return crate::apps_win::installed();
+    let list = crate::apps_win::installed();
     #[cfg(not(windows))]
-    installed_mac()
+    let list = installed_mac();
+    if let Ok(mut guard) = INSTALLED_CACHE.lock() {
+        *guard = Some((Instant::now(), list.clone()));
+    }
+    // Seed path & name caches from the scan so row renders hit memory directly.
+    if let Ok(mut paths) = PATH_CACHE.lock()
+        && let Ok(mut names) = NAME_CACHE.lock()
+    {
+        for (id, name, path) in &list {
+            if paths.len() < 256 {
+                paths.insert(id.clone(), Some(path.clone()));
+            }
+            if names.len() < 256 {
+                names.insert(id.clone(), name.clone());
+            }
+        }
+    }
+    list
 }
 
 #[cfg(not(windows))]
@@ -192,17 +291,17 @@ pub fn choose_app() -> Option<(String, String)> {
     None
 }
 
-const IRIS_ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+const IRIS_ICON_PNG: &[u8] = include_bytes!("../assets/icon_96.png");
 
-/// Iris's real warm-paper/white app icon (`assets/icon.png`), resized crisply for `side` points at
-/// `scale`. Used wherever Iris shows its own app icon (e.g. Setup's Accessibility row) — never a
-/// dark/black tile, since Iris is light-only.
+/// Iris's real warm-paper/white app icon (pre-downscaled 96×96 from `assets/icon.png`), resized
+/// crisply for `side` points at `scale`. Used wherever Iris shows its own app icon (e.g. Setup's
+/// Accessibility row) — never a dark/black tile, since Iris is light-only.
 pub fn iris_icon_img(side: f32, scale: f32) -> crate::riso::Img {
     let plate = crate::riso::Plate { w: side, h: side, scale };
     let (pw, ph) = plate.px();
     crate::riso::cached(format!("iris-app-icon-{pw}x{ph}"), &plate, || {
         let src = image::load_from_memory(IRIS_ICON_PNG)
-            .expect("embedded assets/icon.png must decode")
+            .expect("embedded gpui/assets/icon_96.png must decode")
             .to_rgba8();
         image::imageops::resize(&src, pw, ph, image::imageops::FilterType::Lanczos3).into_raw()
     })

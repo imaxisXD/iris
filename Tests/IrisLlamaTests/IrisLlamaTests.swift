@@ -582,8 +582,12 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         let budget = LlamaBudget.forMachine(memoryGB: 16, lightMode: false)
         let gemma = LlamaContextPlan.make(budget: budget, family: LlamaModel.best.family)
         let qwen = LlamaContextPlan.make(budget: budget, family: LlamaModel.fast.family)
-        #expect(gemma.nUBatch == 64)
+        #expect(gemma.nUBatch == 128)
         #expect(qwen.nUBatch == 256)
+        #expect(gemma.kvType == .q8_0)
+        #expect(qwen.kvType == .q8_0)
+        #expect(gemma.initialNCtx == 2048)
+        #expect(qwen.initialNCtx == 2048)
         #expect(gemma.rollback == .attention)
         #expect(qwen.rollback == .checkpointReplay)
         for plan in [gemma, qwen] {
@@ -823,7 +827,7 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
 @Suite struct CIrisLlamaShimTests {
     @Test func abiVersionIsTheHeadersOne() {
         #expect(iris_abi_version() == IRIS_LLAMA_ABI)
-        #expect(IRIS_LLAMA_ABI == 3)
+        #expect(IRIS_LLAMA_ABI == 4)
     }
 
     @Test func gpuInfoIsNullSafeAndBreadcrumbTracksGPUCrashPerPin() {
@@ -862,8 +866,53 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
             #expect(m.kvEstimateBytes(for: .f16) > 0)
             #expect(m.kvEstimateBytes(for: .q8_0) > 0)
             #expect(m.kvEstimateBytes(for: .q8_0) <= m.kvEstimateBytes(for: .f16))
+            #expect(m.kvEstimateBytes(for: .q8_0, nCtx: 2048) < m.kvEstimateBytes(for: .q8_0, nCtx: 6144))
             #expect(m.perSlotBytes > 0)
+            #expect(m.perSlotBytes(for: .q8_0) <= m.perSlotBytes(for: .f16))
         }
+
+        // Weak-CPU recommendation propagates into `LlamaModel.starting(...)`.
+        #expect(LlamaModel.starting(onDisk: { _ in false }, memoryGB: 8, logicalCores: 2, hasAVX2: true) == .tiny)
+        #expect(LlamaModel.starting(onDisk: { _ in false }, memoryGB: 16, logicalCores: 8, hasAVX2: false) == .tiny)
+        #expect(LlamaModel.starting(onDisk: { _ in false }, memoryGB: 8, logicalCores: 4, hasAVX2: true) == .fast)
+        // Existing model on disk is preserved even when hardware recommends Tiny.
+        #expect(LlamaModel.starting(onDisk: { $0 == .fast }, memoryGB: 8, logicalCores: 2, hasAVX2: false) == .fast)
+
+        // Slot snapshot C entry points are null-safe in both stub and real builds.
+        #expect(iris_session_slot_snapshot_size(nil, 1) == 0)
+        var written = 99
+        var buf = [UInt8](repeating: 0, count: 8)
+        let st = buf.withUnsafeMutableBytes { raw in
+            iris_session_slot_snapshot(nil, 1, raw.bindMemory(to: UInt8.self).baseAddress, 8, &written)
+        }
+        #expect(st != IRIS_OK)
+        #expect(written == 0)
+    }
+
+    @Test func warmupCachePersistsAndInvalidatesPerBackendHash() throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = WarmupCache(modelsDirectory: dir)
+        let k1 = WarmupCache.backendHash(
+            backend: "haswell: AVX2 | Vulkan0 (RTX 4060)", usingGPU: true, gpuLayers: 43,
+            kvType: .q8_0, repack: false)
+        let k2 = WarmupCache.backendHash(
+            backend: "haswell: AVX2 | Vulkan0 (RTX 4060)", usingGPU: true, gpuLayers: 43,
+            kvType: .f16, repack: false)
+        #expect(k1 != k2)
+        #expect(cache.load(modelSHA256: LlamaModel.best.sha256, backendKey: k1) == nil)
+
+        let entry = WarmupCache.Entry(prefillTokPerSec: 1240.5, decodeTokPerSec: 88.2, maxDraft: 24)
+        cache.save(modelSHA256: LlamaModel.best.sha256, backendKey: k1, entry: entry)
+        let loaded = try #require(cache.load(modelSHA256: LlamaModel.best.sha256, backendKey: k1))
+        #expect(abs(loaded.prefillTokPerSec - entry.prefillTokPerSec) < 0.05)
+        #expect(abs(loaded.decodeTokPerSec - entry.decodeTokPerSec) < 0.05)
+        #expect(loaded.maxDraft == 24)
+        // Different KV type or backend hash misses cleanly.
+        #expect(cache.load(modelSHA256: LlamaModel.best.sha256, backendKey: k2) == nil)
+        // Corrupt file is rejected cleanly.
+        try Data("garbage\n".utf8).write(to: cache.url(modelSHA256: LlamaModel.best.sha256, backendKey: k1))
+        #expect(cache.load(modelSHA256: LlamaModel.best.sha256, backendKey: k1) == nil)
     }
 
     @Test func sha256MatchesIrisCoresForEveryLength() {
@@ -1157,7 +1206,7 @@ struct EndToEndTests {
         var sp = iris_session_params(
             n_ctx: 2048, n_ubatch: 256, n_outputs_max: 16, n_threads: 0, n_threads_batch: 0,
             kv_type: LlamaKVType.f16.rawValue, n_rs_seq: 0, n_prefix_slots: 2,
-            offload_kqv: false, keep_logits: false)
+            offload_kqv: false, swa_full: false, keep_logits: false)
         var created: OpaquePointer?
         #expect(iris_session_new(rawModel, &sp, &created) == IRIS_OK)
         let rawSession = try #require(created)

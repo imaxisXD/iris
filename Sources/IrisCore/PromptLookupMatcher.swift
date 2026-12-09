@@ -28,6 +28,12 @@ public struct PromptLookupProposal: Equatable, Sendable {
 /// 3. `propose`: nil means take a single step (then `recordSingleStep`).
 /// 4. After a verify, `recordVerifyResult`.
 public struct PromptLookupMatcher: Sendable {
+    private struct TrigramKey: Hashable, Sendable {
+        let a: Int32
+        let b: Int32
+        let c: Int32
+    }
+
     /// The draft's tokens, as they appear in the prompt.
     public let sourceTokens: [Int32]
     /// Most tokens ever guessed at once.
@@ -35,6 +41,19 @@ public struct PromptLookupMatcher: Sendable {
     /// A first token that needs one plain step before any guess: the `§` section mark, whose
     /// chunk number the model has to choose before `§k` can be matched.
     public let skipFirstTokenId: Int32?
+    /// Optional chunk boundary marker (`§`) on marked Hybrid Edit Fix prompts. When set:
+    /// - emitting `§` clears `lookupCooldown` so jumping to the next chunk doesn't stall;
+    /// - unique `§k` headers immediately jump straight to that chunk's body;
+    /// - proposed draft spans stop before the next `§` so verify never overshoots a chunk end.
+    /// Defaults to `nil` (exact MLX lookup parity).
+    public let chunkDelimiterTokenId: Int32?
+
+    /// Pre-built O(1) index of 3-gram end positions (`3 ... sourceTokens.count`, ascending)
+    /// for drafts `>= 32` tokens, replacing O(N) linear scans with O(log k) binary search while
+    /// preserving the exact lowest-position match semantics.
+    private let trigramIndex: [TrigramKey: [Int]]
+    /// Sorted indices `i` where `sourceTokens[i] == chunkDelimiterTokenId`.
+    private let chunkDelimiterPositions: [Int]
 
     /// The last four tokens written, oldest first.
     public private(set) var emittedHistory: [Int32] = []
@@ -46,10 +65,36 @@ public struct PromptLookupMatcher: Sendable {
     public private(set) var lookupCooldown = 0
     public private(set) var lookupLastAccepted = 0
 
-    public init(sourceTokens: [Int32], maxDraft: Int = 31, skipFirstTokenId: Int32? = nil) {
+    public init(
+        sourceTokens: [Int32],
+        maxDraft: Int = 31,
+        skipFirstTokenId: Int32? = nil,
+        chunkDelimiterTokenId: Int32? = nil
+    ) {
         self.sourceTokens = sourceTokens
         self.maxDraft = max(0, maxDraft)
         self.skipFirstTokenId = skipFirstTokenId
+        self.chunkDelimiterTokenId = chunkDelimiterTokenId
+        if sourceTokens.count >= 32 {
+            var index: [TrigramKey: [Int]] = [:]
+            index.reserveCapacity(sourceTokens.count)
+            for pos in 3 ... sourceTokens.count {
+                let key = TrigramKey(a: sourceTokens[pos - 3], b: sourceTokens[pos - 2], c: sourceTokens[pos - 1])
+                index[key, default: []].append(pos)
+            }
+            self.trigramIndex = index
+        } else {
+            self.trigramIndex = [:]
+        }
+        if let delim = chunkDelimiterTokenId {
+            var positions: [Int] = []
+            for i in 0 ..< sourceTokens.count where sourceTokens[i] == delim {
+                positions.append(i)
+            }
+            self.chunkDelimiterPositions = positions
+        } else {
+            self.chunkDelimiterPositions = []
+        }
         emittedHistory.reserveCapacity(4)
     }
 
@@ -60,6 +105,9 @@ public struct PromptLookupMatcher: Sendable {
             emittedHistory.removeFirst()
         }
         emittedHistory.append(token)
+        if let delim = chunkDelimiterTokenId, token == delim {
+            lookupCooldown = 0
+        }
     }
 
     /// After a round where the guess mostly missed, the next two rounds are plain steps. Returns
@@ -81,6 +129,33 @@ public struct PromptLookupMatcher: Sendable {
             return nil
         }
 
+        /// Upper bound (`<= srcCount`) for a proposed span starting at `start`, clamping right
+        /// before the next `§` chunk delimiter when `chunkDelimiterTokenId` is active.
+        func spanEnd(from start: Int) -> (end: Int, hitsChunkOrDraftEnd: Bool) {
+            let naturalEnd = min(srcCount, start + maxCount)
+            guard !chunkDelimiterPositions.isEmpty else {
+                return (naturalEnd, naturalEnd == srcCount)
+            }
+            // Binary search for the first delimiter index >= start.
+            var lo = 0
+            var hi = chunkDelimiterPositions.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if chunkDelimiterPositions[mid] < start {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo < chunkDelimiterPositions.count {
+                let delimIdx = chunkDelimiterPositions[lo]
+                if delimIdx <= naturalEnd {
+                    return (delimIdx, true)
+                }
+            }
+            return (naturalEnd, naturalEnd == srcCount)
+        }
+
         // First round right after prefill: if token 0 matches near the start of the draft,
         // verify the following verbatim span immediately — unless token 0 is a chunk prefix
         // (`§`) where step 1 needs the chunk index digit before jumping straight to `§k`.
@@ -92,16 +167,79 @@ public struct PromptLookupMatcher: Sendable {
             let searchEnd = srcCount < 25 ? 1 : min(6, srcCount - 1)
             for i in 0 ..< searchEnd where src[i] == t0 {
                 let start = i + 1
-                let count = min(maxCount, srcCount - start)
-                if count >= 2 {
-                    return PromptLookupProposal(drafts: Array(src[start ..< (start + count)]), matchEnd: start)
+                let (end, _) = spanEnd(from: start)
+                if end - start >= 2 {
+                    return PromptLookupProposal(drafts: Array(src[start ..< end]), matchEnd: start)
                 }
             }
             return nil
         }
 
+        // Chunk-header anchor match for marked Fix: once the model emits a unique `§k` (or `§kk`)
+        // header, jump straight to that chunk's body without waiting for a 3-gram inside the text.
+        if let delim = chunkDelimiterTokenId, !chunkDelimiterPositions.isEmpty {
+            for headerLen in [3, 2] where histCount >= headerLen && emittedHistory[histCount - headerLen] == delim {
+                let baseHist = histCount - headerLen
+                var uniqueEnd: Int?
+                var matches = 0
+                for idx in chunkDelimiterPositions {
+                    guard idx + headerLen < srcCount else { continue }
+                    var ok = true
+                    var k = 1
+                    while k < headerLen {
+                        if src[idx + k] != emittedHistory[baseHist + k] {
+                            ok = false
+                            break
+                        }
+                        k += 1
+                    }
+                    if ok {
+                        matches += 1
+                        if matches > 1 { break }
+                        uniqueEnd = idx + headerLen
+                    }
+                }
+                if matches == 1, let pos = uniqueEnd {
+                    let (end, _) = spanEnd(from: pos)
+                    if end - pos >= 2 {
+                        return PromptLookupProposal(drafts: Array(src[pos ..< end]), matchEnd: pos)
+                    }
+                }
+            }
+        }
+
         func findMatch(n: Int, from lo: Int, to hi: Int) -> Int? {
             guard lo < hi else { return nil }
+            if n >= 3 && !trigramIndex.isEmpty {
+                let key = TrigramKey(
+                    a: emittedHistory[histCount - 3],
+                    b: emittedHistory[histCount - 2],
+                    c: emittedHistory[histCount - 1])
+                guard let positions = trigramIndex[key] else { return nil }
+                var l = 0
+                var r = positions.count
+                while l < r {
+                    let mid = (l + r) >> 1
+                    if positions[mid] < lo {
+                        l = mid + 1
+                    } else {
+                        r = mid
+                    }
+                }
+                if n == 3 {
+                    return (l < positions.count && positions[l] < hi) ? positions[l] : nil
+                }
+                // n == 4: verify the 4th-from-last token on candidate trigram matches in [lo, hi).
+                let tok0 = emittedHistory[histCount - 4]
+                var idx = l
+                while idx < positions.count {
+                    let pos = positions[idx]
+                    if pos >= hi { break }
+                    if src[pos - 4] == tok0 { return pos }
+                    idx += 1
+                }
+                return nil
+            }
             let lastTok = emittedHistory[histCount - 1]
             let baseHist = histCount - n
             var pos = lo
@@ -139,9 +277,10 @@ public struct PromptLookupMatcher: Sendable {
                     ?? findMatch(n: n, from: localLo, to: forwardLo)
                     ?? (n >= 3 ? findMatch(n: n, from: n, to: srcCount) : nil)
                 if let pos = matchPos {
-                    let avail = min(maxCount, srcCount - pos)
-                    if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {
-                        return PromptLookupProposal(drafts: Array(src[pos ..< (pos + avail)]), matchEnd: pos)
+                    let (end, hitsEnd) = spanEnd(from: pos)
+                    let avail = end - pos
+                    if avail >= minAvail || (avail >= 2 && hitsEnd) {
+                        return PromptLookupProposal(drafts: Array(src[pos ..< end]), matchEnd: pos)
                     }
                 }
             }
@@ -156,9 +295,10 @@ public struct PromptLookupMatcher: Sendable {
             let searchLo = max(1, lookupCursor - 2)
             let searchHi = min(srcCount, lookupCursor + 4)
             for pos in searchLo ..< searchHi where src[pos - 1] == lastTok {
-                let avail = min(maxCount, srcCount - pos)
-                if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {
-                    return PromptLookupProposal(drafts: Array(src[pos ..< (pos + avail)]), matchEnd: pos)
+                let (end, hitsEnd) = spanEnd(from: pos)
+                let avail = end - pos
+                if avail >= minAvail || (avail >= 2 && hitsEnd) {
+                    return PromptLookupProposal(drafts: Array(src[pos ..< end]), matchEnd: pos)
                 }
             }
         }

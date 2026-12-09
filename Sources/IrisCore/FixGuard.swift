@@ -24,10 +24,13 @@ public enum FixGuard {
     /// Judges a corrected text the model's wrappers are already off (`clean`).
     public static func evaluate(original: String, corrected: String) -> Verdict {
         let corrected = preservingOuterWhitespace(of: original, in: corrected)
+        if corrected == original {
+            return Verdict(kind: .unchanged, text: corrected, segments: original.isEmpty ? [] : [.same(original)])
+        }
         let segments = WordDiff.diff(original, corrected)
         let total = max(wordCount(original), 1)
         let kind: Verdict.Kind
-        if corrected == original || segments.allSatisfy({ if case .same = $0 { return true } else { return false } }) {
+        if segments.allSatisfy({ if case .same = $0 { return true } else { return false } }) {
             kind = .unchanged
         } else if total >= minWordsToJudge, Double(changedWords(in: segments)) / Double(total) > heavyEditRatio {
             kind = .heavy
@@ -163,15 +166,26 @@ public enum FixGuard {
         return regex
     }
 
+    private static let preambles = [
+        "corrected message:", "corrected text:", "corrected:", "here is the corrected message:",
+        "here's the corrected message:", "output:", "rewritten message:",
+    ]
+
     /// Drops the tone's name the model sometimes puts before its answer ("Professional:",
     /// "Professional tone:", "**Friendly:**"), though the prompt asks for no labels. Kept when
     /// the draft itself starts that way: then it's the writer's word, not a label.
     public static func removingLabel(_ text: String, label: String, keeping original: String) -> String {
         guard !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return text }
-        guard text.contains(":") || text.contains("：") else { return text }
+        // A tone label is always anchored at the very start of the string, so inspect only the
+        // leading window instead of scanning multi-kilobyte drafts for `:` or regex matches.
+        let maxProbeUTF16 = min(text.utf16.count, label.utf16.count + 64)
+        let probeEnd = text.utf16.index(text.utf16.startIndex, offsetBy: maxProbeUTF16)
+        let leading = text[..<probeEnd]
+        guard leading.contains(":") || leading.contains("：") else { return text }
         guard let regex = labelRegex(for: label) else { return text }
         func labelled(_ s: String) -> NSRange? {
-            regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))?.range
+            let cap = min(s.utf16.count, label.utf16.count + 64)
+            return regex.firstMatch(in: s, range: NSRange(location: 0, length: cap))?.range
         }
         guard labelled(original) == nil, let match = labelled(text), let range = Range(match, in: text) else { return text }
         return String(text[range.upperBound...])
@@ -182,11 +196,12 @@ public enum FixGuard {
     /// on their own draft stay.
     public static func clean(_ text: String, keeping input: String) -> String {
         var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let preambles = ["corrected message:", "corrected text:", "corrected:", "here is the corrected message:",
-                         "here's the corrected message:", "output:", "rewritten message:"]
         let draft = input.trimmingCharacters(in: .whitespacesAndNewlines)
         // A draft that starts "Output: …" is the writer's word, not the model's wrapper.
-        for p in preambles where t.lowercased().hasPrefix(p) && !draft.lowercased().hasPrefix(p) {
+        for p in preambles
+        where t.range(of: p, options: [.anchored, .caseInsensitive]) != nil
+            && draft.range(of: p, options: [.anchored, .caseInsensitive]) == nil
+        {
             t = String(t.dropFirst(p.count)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let tags = Prompts.messageTags
@@ -211,7 +226,89 @@ public enum FixGuard {
         return leading + inner + trailing
     }
 
+    /// Zero-allocation word counter matching `WordDiff.tokenize` + `contains(isLetter || isNumber)`.
     public static func wordCount(_ s: String) -> Int {
-        WordDiff.tokenize(s).filter { token in token.contains(where: { $0.isLetter || $0.isNumber }) }.count
+        let scalars = s.unicodeScalars
+        let end = scalars.endIndex
+        var i = scalars.startIndex
+        var count = 0
+
+        @inline(__always)
+        func classify(_ scalar: UnicodeScalar) -> (word: Bool, alnum: Bool) {
+            let v = scalar.value
+            if v < 0x80 {
+                if (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39) {
+                    return (true, true)
+                }
+                return (v == 0x5F, false)  // '_'
+            }
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+                .decimalNumber, .letterNumber, .otherNumber:
+                return (true, true)
+            case .nonspacingMark, .spacingMark, .enclosingMark:
+                return (true, false)
+            default:
+                return (false, false)
+            }
+        }
+
+        while i < end {
+            let c = classify(scalars[i])
+            if c.word {
+                var hasAlnum = c.alnum
+                i = scalars.index(after: i)
+                while i < end {
+                    let sCur = scalars[i]
+                    let nextClass = classify(sCur)
+                    if nextClass.word {
+                        if nextClass.alnum { hasAlnum = true }
+                        i = scalars.index(after: i)
+                    } else if sCur.value == 0x27 || sCur.value == 0x2019 {
+                        let afterApos = scalars.index(after: i)
+                        if afterApos < end {
+                            let afterClass = classify(scalars[afterApos])
+                            if afterClass.word {
+                                if afterClass.alnum { hasAlnum = true }
+                                i = scalars.index(after: afterApos)
+                                continue
+                            }
+                        }
+                        break
+                    } else {
+                        break
+                    }
+                }
+                if hasAlnum { count += 1 }
+                continue
+            }
+
+            // Placeholder `{{\d+}}` counts as a single word token (contains decimal digits).
+            if scalars[i].value == 0x7B {
+                let i1 = scalars.index(after: i)
+                if i1 < end && scalars[i1].value == 0x7B {
+                    var j = scalars.index(after: i1)
+                    let digitStart = j
+                    while j < end {
+                        let v = scalars[j].value
+                        if (v >= 0x30 && v <= 0x39) || (v >= 0x80 && scalars[j].properties.generalCategory == .decimalNumber) {
+                            j = scalars.index(after: j)
+                        } else {
+                            break
+                        }
+                    }
+                    if j > digitStart && j < end && scalars[j].value == 0x7D {
+                        let close2 = scalars.index(after: j)
+                        if close2 < end && scalars[close2].value == 0x7D {
+                            count += 1
+                            i = scalars.index(after: close2)
+                            continue
+                        }
+                    }
+                }
+            }
+            i = scalars.index(after: i)
+        }
+        return count
     }
 }

@@ -46,7 +46,7 @@
 extern "C" {
 #endif
 
-#define IRIS_LLAMA_ABI 3u
+#define IRIS_LLAMA_ABI 4u
 
 typedef int32_t iris_status;
 #define IRIS_OK              0
@@ -217,6 +217,8 @@ typedef struct {
                                   / recurrent memory alongside active sequence 0. 0 = single-seq
                                   mode (no extra memory). Max 16. */
     bool     offload_kqv;      /* offload KQV ops and KV cache to GPU when the model uses GPU */
+    bool     swa_full;         /* allocate full-size SWA cache (true enables zero-copy multi-slot
+                                  prefix sharing on SWA models like Gemma 4) */
     bool     keep_logits;      /* test hook: keep every biased logits row of the last
                                   prefill/step/verify for iris_session_last_logits (costs
                                   rows x n_vocab floats per decode); false in production */
@@ -249,6 +251,11 @@ iris_status iris_session_slot_save(iris_session * s, int32_t slot);
 iris_status iris_session_slot_load(iris_session * s, int32_t slot, int32_t n_past);
 /* Evicts resident slot `slot` (1 .. n_prefix_slots), freeing its cells without touching seq 0. */
 iris_status iris_session_slot_clear(iris_session * s, int32_t slot);
+/* Serializes resident slot `slot` (1 .. n_prefix_slots) directly to caller-owned bytes without
+ * touching active sequence 0, allowing disk persistence to be deferred until after generation. */
+size_t      iris_session_slot_snapshot_size(iris_session * s, int32_t slot);   /* 0 on error */
+iris_status iris_session_slot_snapshot(iris_session * s, int32_t slot, uint8_t * dst, size_t cap,
+                                       size_t * written);
 
 /* ANY THREAD while `s` is alive (lock-free, one atomic store): every decode on `s`, in flight or
  * later, aborts within one graph node and returns IRIS_CANCELLED. Permanent; for unload. */

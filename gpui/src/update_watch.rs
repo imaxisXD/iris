@@ -133,7 +133,7 @@ pub fn state_checking(cx: &App) -> bool {
 
 impl WatchState {
     fn recompute(&mut self, cx: &App) {
-        let s = crate::app::settings();
+        let auto_check_enabled = crate::app::with_settings(|s| s.auto_check_updates);
         let local = LocalUpdateState::load();
         let setup_complete = crate::live_setup::progress(cx).is_complete();
         let is_release = update_feed::is_release_build() || self.test_override.is_some();
@@ -145,7 +145,7 @@ impl WatchState {
 
         self.posture = update_policy::decide_posture(&PostureInput {
             verdict: &self.verdict,
-            auto_check_enabled: s.auto_check_updates,
+            auto_check_enabled,
             setup_complete,
             is_release_build: is_release,
             can_replace,
@@ -247,7 +247,7 @@ pub fn init(cx: &mut App) -> StartupReport {
         return report;
     }
 
-    install_wake_observer();
+    install_wake_observer(cx.to_async());
 
     // Startup delay: 0 s right after an update or crash loop, else 20..45 s jitter so launch stays snappy.
     let initial_delay = if report.just_updated || report.crash_loop || update_feed::local_feed_url().is_some() {
@@ -262,13 +262,24 @@ pub fn init(cx: &mut App) -> StartupReport {
         }
         let _ = cx.update(|cx| maybe_check_if_due(true, cx));
 
-        // Heartbeat every minute against wall-clock `SystemTime` (timers pause during sleep on
-        // macOS and Windows), plus macOS `NSWorkspaceDidWakeNotification` for immediate wakeups.
+        // Sleep until the actual next scheduled update check instead of polling every 60 s forever.
+        // On macOS `NSWorkspaceDidWakeNotification` triggers `maybe_check_if_due(true, cx)` directly
+        // on lid-open; on Windows we cap the sleep at 30 min as a coarse sleep/wake fallback.
         let mut last_tick_wall = update_feed::now_epoch();
         loop {
-            cx.background_executor().timer(Duration::from_secs(60)).await;
+            let local = LocalUpdateState::load();
+            let now = update_feed::now_epoch();
+            let delay_secs = update_policy::next_check_delay(
+                local.last_check_epoch,
+                now,
+                local.consecutive_failures,
+                fastrand::f64(),
+            );
+            let max_sleep = if cfg!(target_os = "macos") { 6 * 3600 } else { 30 * 60 };
+            let sleep_secs = delay_secs.clamp(60, max_sleep);
+            cx.background_executor().timer(Duration::from_secs(sleep_secs)).await;
             let now_wall = update_feed::now_epoch();
-            let wall_woke = update_policy::sleep_wake_detected(last_tick_wall, now_wall);
+            let wall_woke = update_policy::sleep_wake_detected(last_tick_wall.saturating_add(sleep_secs), now_wall);
             last_tick_wall = now_wall;
             let woke = WOKE_FROM_SLEEP.swap(false, Ordering::SeqCst) || wall_woke;
             let _ = cx.update(|cx| maybe_check_if_due(woke, cx));
@@ -282,7 +293,7 @@ pub fn init(cx: &mut App) -> StartupReport {
 /// Checks the policy feed if wall-clock schedule says it's due (or on launch/wake after the short
 /// ETag cooldown so newly pushed hard updates don't wait 4–6 hours).
 fn maybe_check_if_due(allow_immediate_boot: bool, cx: &mut App) {
-    if !crate::app::settings().auto_check_updates {
+    if !crate::app::with_settings(|s| s.auto_check_updates) {
         return;
     }
     let st = state(cx);
@@ -749,7 +760,9 @@ fn is_locked_or_asleep() -> bool {
 }
 
 /// Subscribes to macOS `NSWorkspaceDidWakeNotification` so a laptop waking after days checks soon.
-fn install_wake_observer() {
+fn install_wake_observer(acx: gpui::AsyncApp) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = acx;
     #[cfg(target_os = "macos")]
     unsafe {
         use objc2::msg_send;
@@ -765,15 +778,26 @@ fn install_wake_observer() {
             return;
         }
         let name = NSString::from_str("NSWorkspaceDidWakeNotification");
-        let block = block2::RcBlock::new(|_note: *mut AnyObject| {
+        let block = block2::RcBlock::new(move |_note: *mut AnyObject| {
             WOKE_FROM_SLEEP.store(true, Ordering::SeqCst);
+            let acx = acx.clone();
+            acx.foreground_executor()
+                .spawn({
+                    let acx = acx.clone();
+                    async move {
+                        let _ = acx.update(|cx| maybe_check_if_due(true, cx));
+                    }
+                })
+                .detach();
         });
         let null_obj: *mut AnyObject = std::ptr::null_mut();
+        let main_queue: *mut AnyObject = AnyClass::get(c"NSOperationQueue")
+            .map_or(null_obj, |cls| msg_send![cls, mainQueue]);
         let _token: *mut AnyObject = msg_send![
             nc,
             addObserverForName: &*name,
             object: null_obj,
-            queue: null_obj,
+            queue: main_queue,
             usingBlock: &*block
         ];
         // Intentionally retained for the lifetime of the process.

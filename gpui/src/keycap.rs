@@ -100,13 +100,13 @@ fn rim_letter(label: Label) -> Option<String> {
 /// The giant letter, cropped to the base: printed at `alpha`, or nothing when the font has no
 /// outline for it.
 fn rim_art(letter: &str, base: &Pen, w: f32, h: f32, rgb: Rgb8, seed: i64, scale: f32) -> Option<gpui::AnyElement> {
-    let size = h * 1.5;
-    let path = martian_path(letter, size, 800.0, 100.0, 0.0, -size * 0.18, h * 1.12)?;
     let plate = Plate { w, h, scale };
-    let img = riso::cached(format!("keycap-rim-{letter}-{seed}-{rgb:?}"), &plate, || {
+    let img = riso::try_cached(format!("keycap-rim-{letter}-{seed}-{rgb:?}"), &plate, || {
+        let size = h * 1.5;
+        let path = martian_path(letter, size, 800.0, 100.0, 0.0, -size * 0.18, h * 1.12)?;
         let m = riso::intersect(&plate.fill(&path), &shape_mask(&plate, base));
-        riso::print(&plate, rgb, seed + 2, &m, 0.85)
-    });
+        Some(riso::print(&plate, rgb, seed + 2, &m, 0.85))
+    })?;
     Some(printed(w, h, &img))
 }
 
@@ -158,12 +158,80 @@ pub fn keycap(label: Label, w: f32, h: f32, face: Face, down: f32, seed: i64, sc
     let (l, t_, rr, b) = rim(h);
     let (fw, fh) = (w - l - rr, h - t_ - b);
     let sink = travel(h) * down;
+    let chip = h < 24.0;
+    let letter = if chip { None } else { rim_letter(label) };
+    let dy = if chip { 1.0 } else { 1.5 };
+
+    // Fast path for static keys (`down == 0.0` or `down == 1.0`): bake drop shadow + riso base +
+    // rim letter + paper/pink cap + ink outline into ONE cached BGRA plate so footer chips and
+    // shortcut caps emit 0 vector paths and 1 GPU quad instead of 3 Slug paths + 1–2 images.
+    if down <= 0.001 || down >= 0.999 {
+        let pressed_down = down >= 0.999;
+        let pad = 2.0f32;
+        let pad_b = dy + 2.0;
+        let plate = Plate { w: w + 2.0 * pad, h: h + pad + pad_b, scale };
+        let letter_key = letter.as_deref().unwrap_or("");
+        let pressed_tag = u8::from(pressed_down);
+        let img = riso::cached_bgra(
+            format!("keycap-whole-{face:?}-{pressed_tag}-{seed}-{w}-{h}-{letter_key}"),
+            &plate,
+            || {
+                let mut sheet = crate::raster::Sheet::new(Plate { w: plate.w, h: plate.h, scale }, 0.0, 0.0, 0.0);
+                sheet.turn = sheet.turn.pre_translate(pad, pad);
+                let drop_p = rounded(seed + 9, w, h, r).translated(0.0, dy);
+                if let Some(sp) = drop_p.skia() {
+                    sheet.fill(&sp, (8, 6, 5), 0.2);
+                }
+                let base = rounded(seed, w, h, r);
+                let cap = rounded(seed + 3, fw, fh, r * 0.8);
+                let base_skia = base.skia().expect("a closed key outline");
+                let cap_skia = cap.skia().expect("a closed key outline");
+                let cap_y = t_ + sink;
+                if face == Face::Bare {
+                    sheet.fill(&base_skia, ink::PAPER, 1.0);
+                    let m = |a: u8, b: u8| (a as f32 * 0.35 + b as f32 * 0.65).round() as u8;
+                    let faint = (m(hue::I12.0, ink::PAPER.0), m(hue::I12.1, ink::PAPER.1), m(hue::I12.2, ink::PAPER.2));
+                    let cap_t = cap.translated(l, cap_y).skia().expect("a closed key outline");
+                    sheet.stroke(&cap_t, 0.8, faint);
+                } else {
+                    let pink = face == Face::Chosen || pressed_down;
+                    let base_plate = Plate { w, h, scale };
+                    let base_mask = shape_mask(&base_plate, &base);
+                    let base_rgb = if pink { ink::ROSE } else { ink::CREMA };
+                    let base_rgba = riso::print(&base_plate, base_rgb, seed + 1, &base_mask, 1.0);
+                    sheet.picture(&base_rgba, w, h, 0.0, 0.0);
+                    if let Some(s) = letter.as_deref() {
+                        let size = h * 1.5;
+                        if let Some(path) = martian_path(s, size, 800.0, 100.0, 0.0, -size * 0.18, h * 1.12) {
+                            let m = riso::intersect(&base_plate.fill(&path), &base_mask);
+                            let rim_rgb = if pink { ink::PINK_TEXT } else { hue::I9 };
+                            let rim_rgba = riso::print(&base_plate, rim_rgb, seed + 2, &m, 0.85);
+                            sheet.picture(&rim_rgba, w, h, 0.0, 0.0);
+                        }
+                    }
+                    if pink {
+                        let cap_plate = Plate { w: fw, h: fh, scale };
+                        let cap_rgba = riso::print(&cap_plate, ink::PINK, seed + 3, &shape_mask(&cap_plate, &cap), 1.0);
+                        sheet.picture(&cap_rgba, fw, fh, l, cap_y);
+                    } else {
+                        let cap_t = cap.translated(l, cap_y).skia().expect("a closed key outline");
+                        sheet.fill(&cap_t, ink::PAPER, 1.0);
+                    }
+                }
+                sheet.stroke(&base_skia, 1.0, hue::I12);
+                let _ = cap_skia;
+                sheet.into_bgra()
+            },
+        );
+        return sized(w, h)
+            .child(at(printed(plate.w, plate.h, &img), -pad, -pad))
+            .child(at(writing(label, fw, fh, h, hue::I12), l, t_ + sink));
+    }
+
     let base = rounded(seed, w, h, r);
     let cap = rounded(seed + 3, fw, fh, r * 0.8);
     let id = format!("{seed}-{w}-{h}");
-    let chip = h < 24.0;
-    let letter = if chip { None } else { rim_letter(label) };
-    let mut d = sized(w, h).child(at(drawn(w, h, rounded(seed + 9, w, h, r), None, drop(0.2)), 0.0, if chip { 1.0 } else { 1.5 }));
+    let mut d = sized(w, h).child(at(drawn(w, h, rounded(seed + 9, w, h, r), None, drop(0.2)), 0.0, dy));
 
     if face == Face::Bare {
         // Nothing printed: paper, the cap's edge in a faint pen, the key's in ink.

@@ -49,6 +49,39 @@ pub const SAMPLE_KEYS: [&[Cap]; 4] = [
 
 /// The clip's length in seconds (the live stage loops on it).
 pub const LENGTH: f64 = 4.4;
+
+/// Whether `NoteDemo` has any property actively changing at moment `t` (`0..LENGTH`).
+/// Lets Settings › General pause VSync RAF during static holds (~55% of the 4.4 s cycle).
+pub fn is_moving(note: Note, t: f64) -> bool {
+    let t = t.rem_euclid(LENGTH);
+    if t < 0.44 {
+        return false;
+    }
+    if t >= 3.88 {
+        return true;
+    }
+    match note {
+        Note::Checking => t <= 3.18,
+        Note::UndoKeys => t <= 1.92 || (2.08..=2.64).contains(&t),
+        Note::Replaced | Note::Clean | Note::Excluded => t <= 1.92,
+    }
+}
+
+/// Milliseconds until the next active motion beat in `NoteDemo` when `!is_moving(note, t)`.
+pub fn next_motion_ms(note: Note, t: f64) -> u64 {
+    let t = t.rem_euclid(LENGTH);
+    let target = if t < 0.44 {
+        0.44
+    } else if note == Note::UndoKeys && t < 2.08 {
+        2.08
+    } else if t < 3.88 {
+        3.88
+    } else {
+        LENGTH
+    };
+    (((target - t).max(0.016)) * 1000.0).ceil() as u64
+}
+
 /// A moment when the message is on the box, for Reduce Motion.
 pub fn landed(note: Note) -> f64 {
     if note == Note::Checking { 2.2 } else { 2.8 }

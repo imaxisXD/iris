@@ -398,10 +398,8 @@ fn icon_for(light_bar: bool) -> Option<tray_icon::Icon> {
     let dpi = unsafe { GetDpiForSystem() }.max(96) as f32;
     let px = (16.0 * dpi / 96.0).round();
     let dark = !light_bar;
-    let png = crate::menubar::png(dark, px / 18.0);
-    let rgba = image::load_from_memory(&png).ok()?.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    tray_icon::Icon::from_rgba(rgba.into_raw(), w, h).ok()
+    let (w, h, rgba) = crate::menubar::rgba(dark, px / 18.0);
+    tray_icon::Icon::from_rgba(rgba, w, h).ok()
 }
 
 fn light_taskbar() -> bool {

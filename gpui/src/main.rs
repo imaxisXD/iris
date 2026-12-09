@@ -97,7 +97,7 @@ pub fn trace_enabled() -> bool {
 }
 
 fn fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
-    vec![parts::MONO_430.into(), parts::MONO_450.into(), parts::MONO_560.into(), parts::CAVEAT.into(), letters::RUBIK.into()]
+    vec![parts::MONO_430.into(), parts::MONO_450.into(), parts::MONO_560.into(), parts::CAVEAT.into()]
 }
 
 // MARK: - App icons
@@ -105,6 +105,26 @@ fn fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
 /// The app icons found so far, by bundle ID (shared, so a background thread can find one early).
 static ICONS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Option<(Vec<u8>, u32)>>>> =
     std::sync::LazyLock::new(Default::default);
+
+/// Non-blocking background warmup of `ICONS` for `bundle_id` on macOS (no-op on Windows).
+/// Called during `textbridge::capture` so the panel's first frame hits memory instead of IPC.
+#[cfg(target_os = "macos")]
+pub fn warm_app_icon(bundle_id: String) {
+    if bundle_id.is_empty() {
+        return;
+    }
+    if let Ok(cache) = ICONS.lock()
+        && cache.contains_key(&bundle_id)
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("iris-icon-warm".into()).spawn(move || {
+        let _ = app_icon(&bundle_id);
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn warm_app_icon(_bundle_id: String) {}
 
 /// The app's real icon, 44 pixels square (RGBA), found by its bundle ID.
 pub fn app_icon(bundle: &str) -> Option<(Vec<u8>, u32)> {
@@ -258,19 +278,49 @@ pub fn refuse_keys() {
 #[cfg(not(target_os = "macos"))]
 pub fn refuse_keys() {}
 
-/// Starts the app the way every live mode does: no Dock icon and the fonts loaded before any window needs them.
+/// Starts the app the way every live mode does: no Dock icon and the fonts registered before any
+/// window needs them. System/secondary font resolution is deferred lazily until first window open
+/// so cold startup doesn't pay CoreText/DirectWrite lookups before hotkeys are armed.
 pub fn start(cx: &mut App) {
     cx.set_activation_policy(ActivationPolicy::Accessory);
     always_light();
     cx.text_system().add_fonts(fonts()).unwrap();
     parts::set_text_system(cx.text_system().clone());
-    for family in ["Iris Mono 430", "Iris Mono 450", "Iris Mono 560", "Caveat Brush", "Rubik Doodle Shadow", "Menlo", ".SystemUIFont"] {
-        let _ = cx.text_system().resolve_font(&font(family));
-    }
-    cx.on_window_closed(|_, id| {
+    cx.on_window_closed(|cx, id| {
         riso::forget_window(id);
         confirm::forget_window(id);
         menu_panel::forget_window(id);
+        schedule_idle_cache_trim(cx, id);
+    })
+    .detach();
+}
+
+static IDLE_TRIM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// When the last Iris window closes, waits 20 s of idle quiet and trims heavy Setup/Settings
+/// plates (`setup-*`, `meadow-*`, `sky-*`, `menu-icon-*`, `about-*`) and caps `riso::PRINTS`
+/// at 6 MiB so Iris sits light in RAM while idle in the menu bar / tray.
+fn schedule_idle_cache_trim(cx: &mut App, closing_id: WindowId) {
+    let any_other_open = cx.windows().iter().any(|w| w.window_id() != closing_id);
+    if any_other_open {
+        return;
+    }
+    let epoch = IDLE_TRIM_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
+        if IDLE_TRIM_GEN.load(std::sync::atomic::Ordering::Acquire) != epoch {
+            return;
+        }
+        let _ = cx.update(|cx| {
+            if !cx.windows().is_empty() {
+                return;
+            }
+            riso::evict_prefixes(&["setup-", "meadow-", "sky-", "menu-icon-", "about-"]);
+            riso::trim_to(6 * 1024 * 1024);
+            if let Ok(mut icons) = ICONS.lock() {
+                icons.clear();
+            }
+        });
     })
     .detach();
 }
@@ -452,8 +502,20 @@ pub fn open_opening_with(origin: Point<Pixels>, cx: &mut App, make: impl FnOnce(
 /// The moment's window, taking the keyboard or not (the flower wilting after a Replace never
 /// does: the paste's keys must reach the app).
 pub fn open_opening_keys(origin: Point<Pixels>, keys: bool, cx: &mut App, make: impl FnOnce(&mut Context<live::OpeningView>) -> live::OpeningView + 'static) -> Option<WindowHandle<live::OpeningView>> {
+    open_opening_sized(origin, opening::SCENE.1, keys, cx, make)
+}
+
+/// The moment's window pre-sized to `height` (so `flow.rs` can size from `paper_guess` up front
+/// without an extra frame-1 resize), taking the keyboard or not.
+pub fn open_opening_sized(
+    origin: Point<Pixels>,
+    height: f32,
+    keys: bool,
+    cx: &mut App,
+    make: impl FnOnce(&mut Context<live::OpeningView>) -> live::OpeningView + 'static,
+) -> Option<WindowHandle<live::OpeningView>> {
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size: size(px(opening::SCENE.0), px(opening::SCENE.1)) })),
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size: size(px(opening::SCENE.0), px(height)) })),
         titlebar: None,
         focus: keys,
         show: true,

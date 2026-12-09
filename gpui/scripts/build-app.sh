@@ -29,9 +29,9 @@ echo "→ Building the brain…"
 "$GPUI/brain/build.sh"
 BRAIN="$GPUI/brain/.build/xcode/Build/Products/Release"
 echo "→ Building (release)…"
-RUSTFLAGS_EXTRA=""
+RUSTFLAGS_EXTRA="-C panic=abort"
 # A release names no folder on the Mac that built it.
-if [[ -n "${IRIS_RELEASE:-}" ]]; then RUSTFLAGS_EXTRA="--remap-path-prefix=$ROOT=/iris --remap-path-prefix=$HOME=/home"; fi
+if [[ -n "${IRIS_RELEASE:-}" ]]; then RUSTFLAGS_EXTRA="$RUSTFLAGS_EXTRA --remap-path-prefix=$ROOT=/iris --remap-path-prefix=$HOME=/home"; fi
 # A release builds outside the checkout: GPUI's Metal compiler records where it ran.
 TARGET="$GPUI/target/app"
 [[ -n "${IRIS_RELEASE:-}" ]] && TARGET="/tmp/iris-release-target"

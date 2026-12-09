@@ -50,8 +50,8 @@ impl Pen {
 
     /// `Path.catmullRom`: smooth through every point.
     pub fn catmull_rom(p: &[[f32; 2]], closed: bool) -> Pen {
-        let mut path = Pen::new();
-        let Some(first) = p.first() else { return path };
+        let Some(first) = p.first() else { return Pen::new() };
+        let mut path = Pen(Vec::with_capacity(p.len() + usize::from(closed)));
         path.m(first[0], first[1]);
         for i in 0..p.len().saturating_sub(1) {
             let a = if i > 0 { p[i - 1] } else { p[i] };
@@ -149,9 +149,9 @@ pub fn hand_rect(seed: i64, wobble: f32, overshoot: f32, closed: bool, x: f32, y
         d -= w;
         ([x, y + h - d], [-1.0, 0.0])
     };
-    let mut points = Vec::new();
     let start = -1.0 - rng.f() * 1.5;
     let end = per + if closed { 0.0 } else { overshoot };
+    let mut points = Vec::with_capacity((((end - start) / 5.0).max(0.0) as usize) + 2);
     let mut d = start;
     while d <= end {
         let (p, n) = at(d);
@@ -169,9 +169,9 @@ pub fn hand_line(seed: i64, wobble: f32, x: f32, mid_y: f32, length: f32) -> Pen
     let p2 = rng.f() * 6.3;
     let f1 = 0.015 + rng.f() * 0.015;
     let f2 = 0.06 + rng.f() * 0.04;
-    let mut points = Vec::new();
     let mut d = x + rng.f() * 2.0;
     let end = x + length - rng.f() * 2.0;
+    let mut points = Vec::with_capacity((((end - d) / 6.0).max(0.0) as usize) + 2);
     while d <= end {
         let offset = wobble * ((d * f1 + p1).sin() * 0.6 + (d * f2 + p2).sin() * 0.4);
         points.push([d, mid_y + offset]);
@@ -187,9 +187,9 @@ pub fn hand_line_vertical(seed: i64, wobble: f32, mid_x: f32, y: f32, length: f3
     let p2 = rng.f() * 6.3;
     let f1 = 0.015 + rng.f() * 0.015;
     let f2 = 0.06 + rng.f() * 0.04;
-    let mut points = Vec::new();
     let mut d = y + rng.f() * 2.0;
     let end = y + length - rng.f() * 2.0;
+    let mut points = Vec::with_capacity((((end - d) / 6.0).max(0.0) as usize) + 2);
     while d <= end {
         let offset = wobble * ((d * f1 + p1).sin() * 0.6 + (d * f2 + p2).sin() * 0.4);
         points.push([mid_x + offset, d]);
@@ -296,7 +296,7 @@ pub fn hand_ellipse(seed: i64, wobble: f32, w: f32, h: f32) -> Pen {
     let start = -2.5 + rng.f() * 0.3;
     let sweep = 2.0 * PI + 0.55;
     let phase = rng.f() * 6.3;
-    let mut points = Vec::new();
+    let mut points = Vec::with_capacity(42);
     let mut t = 0.0f32;
     while t <= 1.0 {
         let a = start + sweep * t;

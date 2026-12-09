@@ -117,6 +117,7 @@ pub fn rig_active(t: f64, script: &Script) -> bool {
 
 /// Whether the panel is waiting to unroll or mid-unroll spring (0.75 s covers the spring cleanly,
 /// including its slight overshoot past 1.0).
+#[allow(dead_code)]
 pub fn is_unrolling(t: f64, script: &Script) -> bool {
     !script.replace.is_finite() && t < unfold_at(script) + 0.75
 }
@@ -128,9 +129,16 @@ pub fn rig_box(paper_h: f32) -> (f32, f32, f32, f32) {
 }
 
 /// The rig drawn for `t`, `scale` pixels a point, as straight RGBA.
+#[allow(dead_code)]
 pub fn rig_rgba(t: f64, script: &Script, scale: f32) -> (u32, u32, Vec<u8>) {
     let (pw, ph) = ((180.0 * K * scale).ceil() as u32, (200.0 * K * scale).ceil() as u32);
     (pw, ph, rig::draw_rig_at(&rig_clock(t, script), SIZE, scale, pw, ph, 0.0, 0.0))
+}
+
+/// The rig drawn for `t`, `scale` pixels a point, as straight BGRA directly for GPUI `RenderImage`.
+pub fn rig_bgra(t: f64, script: &Script, scale: f32) -> (u32, u32, Vec<u8>) {
+    let (pw, ph) = ((180.0 * K * scale).ceil() as u32, (200.0 * K * scale).ceil() as u32);
+    (pw, ph, rig::draw_rig_bgra_at(&rig_clock(t, script), SIZE, scale, pw, ph, 0.0, 0.0))
 }
 
 /// `PanelLayout.place` in the scene: the panel's left `x`, the paper's top, the flower's foot
@@ -177,6 +185,11 @@ thread_local! {
 /// stays on screen with `Replace` reachable).
 pub fn set_show_flower(show: bool) {
     SHOW_FLOWER.set(show);
+}
+
+/// Whether the flower is currently shown beside the paper.
+pub fn show_flower() -> bool {
+    SHOW_FLOWER.get()
 }
 
 /// How much a live panel's window has grown past the scene (above the box when the paper is

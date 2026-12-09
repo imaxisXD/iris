@@ -12,6 +12,20 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.12 · Light on its feet
+date: 2026-12-10
+
+## Faster answers on Mac and Windows
+Iris now opens, reads your text, and delivers fixes and tone switches noticeably faster on both Mac and Windows, including in browsers, chat apps, and longer drafts.
+
+## Smoother panel, Settings, and menu bar
+Opening the panel, switching tones, scrolling long drafts with smart quotes or other languages, and browsing Settings now stay smooth while using far less memory and battery in the background.
+
+- Quick Fix finishes right away on clean or short messages without flashing an extra checking message.
+- Pressing Return or Tab works as soon as a ready answer begins opening.
+- First-time checks after launch and switching between tones stay quick on both Mac and Windows.
+- Opening the app list in Settings and visiting About now open right away without pausing.
+
 # 0.9.11 · All at once
 date: 2026-12-09
 

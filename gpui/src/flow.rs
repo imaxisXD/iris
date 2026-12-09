@@ -67,9 +67,23 @@ pub fn open_panel(target: Option<i32>, cx: &mut App) {
     open_panel_unchecked(target, cx);
 }
 
+fn resolve_target_fast(target: Option<i32>) -> (Option<i32>, Option<String>) {
+    let pid = match target {
+        Some(p) => Some(p),
+        None if textbridge::under_test() => None,
+        None => textbridge::focused_app_fast(),
+    };
+    #[cfg(any(target_os = "macos", windows))]
+    let bundle = pid.and_then(textbridge::bundle_id_of);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let bundle: Option<String> = None;
+    (pid, bundle)
+}
+
 fn open_panel_unchecked(target: Option<i32>, cx: &mut App) {
-    prewarm(target, false, cx);
-    capture(target, cx, |captured, cx| show(captured, cx));
+    let (pid, bundle) = resolve_target_fast(target);
+    prewarm_for(bundle.as_deref(), false, cx);
+    capture_resolved(target, pid, bundle, cx, |captured, cx| show(captured, cx));
 }
 
 /// The Quick Fix shortcut: Fix, pasted in place when that's certainly what you meant
@@ -105,7 +119,8 @@ pub fn quick_fix(target: Option<i32>, cx: &mut App) {
 }
 
 fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
-    prewarm(target, true, cx);
+    let (pid, bundle) = resolve_target_fast(target);
+    prewarm_for(bundle.as_deref(), true, cx);
     if QUICK_FIXING.with(|q| q.replace(true)) {
         return;
     }
@@ -117,12 +132,16 @@ fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
     }
     let pressed = Instant::now();
     let panel_before = live::open_panel().map(|h| h.window_id());
-    capture(target, cx, move |captured, cx| {
-        notes_live::show(Message::checking(), Some("checking"), captured.field_frame, cx);
+    capture_resolved(target, pid, bundle, cx, move |captured, cx| {
         let c = captured.clone();
+        let frame_for_toast = captured.field_frame;
+        let finished = std::rc::Rc::new(Cell::new(false));
+        let finished_cb = finished.clone();
+        // Dispatch inference FIRST so LLM prefill runs ahead of any toast window creation.
         brain::check(&captured.text, &Mode::fix(), false, move |event, cx| match event {
             Event::Partial(_) => {}
             Event::Finished(answer, changed) => {
+                finished_cb.set(true);
                 if panel_took_over(panel_before) {
                     QUICK_FIXING.with(|q| q.set(false));
                     notes_live::dismiss(cx);
@@ -181,6 +200,7 @@ fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
                 }
             }
             Event::Failed(problem) => {
+                finished_cb.set(true);
                 QUICK_FIXING.with(|q| q.set(false));
                 if panel_took_over(panel_before) {
                     notes_live::dismiss(cx);
@@ -199,6 +219,20 @@ fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
                 }
             }
         });
+        // Defer the "checking…" popup by 120 ms so instant clean (`✓`) or fast fixes finish
+        // without ever creating a popup window or Metal/D3D11 swapchain.
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+            if finished.get() {
+                return;
+            }
+            let _ = cx.update(|cx| {
+                if !finished.get() && !panel_took_over(panel_before) && QUICK_FIXING.with(|q| q.get()) {
+                    notes_live::show(Message::checking(), Some("checking"), frame_for_toast, cx);
+                }
+            });
+        })
+        .detach();
     });
 }
 
@@ -243,21 +277,16 @@ fn replace_and_say_then(
 }
 
 /// The model woken (never downloaded) and the tone the panel starts on made ready while the
-/// box is read (`AppDelegate.prewarm`), so the answer comes sooner; not for an app Iris is
-/// turned off in, where nothing will be checked.
-fn prewarm(target: Option<i32>, quick: bool, cx: &mut App) {
-    let pid = target.or_else(|| if textbridge::under_test() { None } else { textbridge::focused_app() });
-    #[cfg(any(target_os = "macos", windows))]
-    let bundle = pid.and_then(|p| textbridge::app_info(p).1);
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let bundle: Option<String> = { let _ = pid; None };
-    if crate::app::with_settings(|s| s.is_excluded(bundle.as_deref())) {
+/// box is read (`AppDelegate.prewarm`), using the already-resolved `bundle` so we never repeat
+/// `focused_app` / `app_info` or PE disk reads on the main thread.
+fn prewarm_for(bundle: Option<&str>, quick: bool, cx: &mut App) {
+    if crate::app::with_settings(|s| s.is_excluded(bundle)) {
         return;
     }
     let mode = if quick {
         Mode::fix()
     } else {
-        let start_id = crate::app::with_settings(|s| crate::tones::ToneList::from_settings(s).starting_for(bundle.as_deref()));
+        let start_id = crate::app::with_settings(|s| crate::tones::ToneList::from_settings(s).starting_for(bundle));
         live::current_modes(cx).into_iter().find(|m| m.id == start_id).unwrap_or_else(Mode::fix)
     };
     brain::prewarm(&mode);
@@ -271,9 +300,16 @@ fn panel_took_over(before: Option<gpui::WindowId>) -> bool {
     (now.is_some() && now != before) || CAPTURING.with(|c| c.get())
 }
 
-/// Reads the text box off the main thread (Accessibility calls block on the other app), then
-/// hands what it read to `then` on the main thread; a problem is said by the text instead.
-fn capture(target: Option<i32>, cx: &mut App, then: impl FnOnce(Captured, &mut App) + 'static) {
+/// Reads the text box off the main thread (Accessibility / UIA calls block on the other app),
+/// reusing the already-resolved `(pid, bundle)` from `resolve_target_fast`, then hands what it
+/// read to `then` on the main thread; a problem is said by the text instead.
+fn capture_resolved(
+    target: Option<i32>,
+    pid: Option<i32>,
+    bundle_id: Option<String>,
+    cx: &mut App,
+    then: impl FnOnce(Captured, &mut App) + 'static,
+) {
     if CAPTURING.with(|c| c.replace(true)) {
         return;
     }
@@ -282,12 +318,6 @@ fn capture(target: Option<i32>, cx: &mut App, then: impl FnOnce(Captured, &mut A
         CAPTURING.with(|c| c.set(false));
         return then(captured, cx);
     }
-    // Under test: only the app the test named, never whatever has focus on someone's screen.
-    let pid = match target {
-        Some(p) => Some(p),
-        None if textbridge::under_test() => None,
-        None => textbridge::focused_app(),
-    };
     let Some(pid) = pid else {
         CAPTURING.with(|c| c.set(false));
         QUICK_FIXING.with(|q| q.set(false));
@@ -295,23 +325,28 @@ fn capture(target: Option<i32>, cx: &mut App, then: impl FnOnce(Captured, &mut A
         return;
     };
     // Refuse excluded apps (password managers, etc.) before touching their AX tree or clipboard,
-    // matching Swift's `AppDelegate.captureOrExplain`. Keep the post-capture check below as a
-    // second guard in case `read.owner` switches the pid mid-capture. Windows: the program's
-    // file name, as its "off" list keeps them.
+    // matching Swift's `AppDelegate.captureOrExplain`. We only need `bundle_id` here (zero PE
+    // version-info disk read on Windows!); `app_name` is resolved lazily only if actually excluded.
+    // The background capture also receives `excluded` so a non-activating overlay (e.g. 1Password
+    // Quick Access on macOS) or `read.owner` switch is refused before reading any text.
     #[cfg(any(target_os = "macos", windows))]
-    {
+    if crate::app::with_settings(|s| s.is_excluded(bundle_id.as_deref())) {
+        CAPTURING.with(|c| c.set(false));
+        QUICK_FIXING.with(|q| q.set(false));
         let (app_name, bundle_id) = textbridge::app_info(pid);
-        if crate::app::with_settings(|s| s.is_excluded(bundle_id.as_deref())) {
-            CAPTURING.with(|c| c.set(false));
-            QUICK_FIXING.with(|q| q.set(false));
-            crate::host_level::set_host(pid);
-            let icon = excluded_icon(bundle_id.as_deref());
-            notes_live::show(Message::turned_off(app_name.as_deref(), icon), Some("excluded"), None, cx);
-            return;
-        }
+        show_excluded(pid, app_name.as_deref(), bundle_id.as_deref(), None, cx);
+        return;
     }
+    let _ = bundle_id;
+    let explicit_target = target.is_some();
+    let excluded: Vec<String> = crate::app::with_settings(|s| {
+        s.excluded_apps.iter().map(|a| a.bundle_id.clone()).collect()
+    });
     cx.spawn(async move |cx| {
-        let read = cx.background_executor().spawn(async move { textbridge::capture(pid) }).await;
+        let read = cx
+            .background_executor()
+            .spawn(async move { textbridge::capture_checked(pid, explicit_target, &excluded) })
+            .await;
         let _ = cx.update(|cx| {
             CAPTURING.with(|c| c.set(false));
             match read {
@@ -325,8 +360,13 @@ fn capture(target: Option<i32>, cx: &mut App, then: impl FnOnce(Captured, &mut A
                     }
                     if crate::app::with_settings(|s| s.is_excluded(captured.bundle_id.as_deref())) {
                         QUICK_FIXING.with(|q| q.set(false));
-                        let icon = excluded_icon(captured.bundle_id.as_deref());
-                        notes_live::show(Message::turned_off(captured.app_name.as_deref(), icon), Some("excluded"), captured.field_frame, cx);
+                        show_excluded(
+                            captured.pid,
+                            captured.app_name.as_deref(),
+                            captured.bundle_id.as_deref(),
+                            captured.field_frame,
+                            cx,
+                        );
                         return;
                     }
                     then(captured, cx)
@@ -339,6 +379,12 @@ fn capture(target: Option<i32>, cx: &mut App, then: impl FnOnce(Captured, &mut A
         });
     })
     .detach();
+}
+
+fn show_excluded(pid: i32, app_name: Option<&str>, bundle_id: Option<&str>, frame: Option<[f64; 4]>, cx: &mut App) {
+    crate::host_level::set_host(pid);
+    let icon = excluded_icon(bundle_id);
+    notes_live::show(Message::turned_off(app_name, icon), Some("excluded"), frame, cx);
 }
 
 /// Cached excluded-app toast icon (reused through `riso::PRINTS` instead of allocating a fresh
@@ -362,10 +408,14 @@ fn explain(e: CaptureError, cx: &mut App) {
         CaptureError::NothingToCheck => {
             notes_live::show(Message::nothing_to_read_trigger(crate::app::with_settings(|s| s.open_shortcut)), None, None, cx)
         }
+        CaptureError::Excluded { pid, app_name, bundle_id } => {
+            show_excluded(pid, app_name.as_deref(), bundle_id.as_deref(), None, cx);
+        }
     }
 }
 
-/// The panel for `captured`, on the tone it starts on.
+/// The panel for `captured`, on the tone it starts on. Dispatches `brain::check_early` BEFORE
+/// screen geometry and OS window / swapchain creation so LLM prefill overlaps panel startup.
 fn show(captured: Captured, cx: &mut App) {
     let modes = live::current_modes(cx);
     let start_id = if crate::mock::on() {
@@ -374,11 +424,20 @@ fn show(captured: Captured, cx: &mut App) {
         crate::app::with_settings(|s| crate::tones::ToneList::from_settings(s).starting_for(captured.bundle_id.as_deref()))
     };
     let starting = modes.iter().position(|m| m.id == start_id).unwrap_or(0);
+    let mode = modes.get(starting).cloned().unwrap_or_else(Mode::fix);
+    let early = (brain::get(cx).is_some() && !live::has_cached_answer(&captured.text, &mode, cx))
+        .then(|| brain::check_early(&captured.text, &mode, false));
     let frame = captured.field_frame;
-    show_with(captured, frame, move |captured, cx| OpeningView::for_captured(captured, starting, cx), cx);
+    show_with(
+        captured,
+        frame,
+        move |captured, cx| OpeningView::for_captured_with_early(captured, starting, early, cx),
+        cx,
+    );
 }
 
-/// Opens the panel window with its text box's corner where the scene's box is.
+/// Opens the panel window with its text box's corner where the scene's box is, pre-sized from
+/// `paper_guess` so long drafts never trigger a frame-1 resize.
 fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Captured, &mut Context<OpeningView>) -> OpeningView + 'static, cx: &mut App) {
     // Under test nothing opens on someone's screen: a box off the test display (or none, which
     // would mean the pointer) becomes the test display's own spot for the panel.
@@ -401,8 +460,9 @@ fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Capt
     let visible = crate::visible_frame_at(at.0, at.1);
     crate::panel::set_width(crate::panel::width_for_screen(visible[2] as f32));
     crate::opening::set_show_flower(visible[2] >= 740.0);
+    let paper_guess = crate::panel::paper_guess(&captured.text, visible[3] as f32);
     let ((x, y), below) = crate::opening::screen_place(frame, placement == crate::store::Placement::BelowField,
-        placement == crate::store::Placement::NearPointer, pointer, visible, crate::panel::paper_guess(&captured.text, visible[3] as f32) as f64);
+        placement == crate::store::Placement::NearPointer, pointer, visible, paper_guess as f64);
     if below {
         news("panel below the box");
     }
@@ -414,11 +474,22 @@ fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Capt
     let nx = if vw >= sw { x.clamp(vx, vx + vw - sw) } else { vx };
     let ny = if vh >= sh { y.clamp(vy, vy + vh - sh) } else { vy };
     let shift = ((x - nx) as f32, (y - ny) as f32);
-    let origin = point(px(nx as f32), px(ny as f32));
+    // Pre-size window height up front for long drafts (matching `OpeningView::room` geometry).
+    let (up, down) = crate::opening::more_room(paper_guess, shift.1, 0.0)
+        .map(|(u, d)| {
+            (
+                (u as f64).min((ny - vy).max(0.0)),
+                (d as f64).min((vy + vh - ny - sh).max(0.0)),
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+    let init_y = ny - up;
+    let init_h = (sh + up + down) as f32;
+    let origin = point(px(nx as f32), px(init_y as f32));
     news(&format!("panel open: {} chars from {}", captured.text.chars().count(), captured.app_name.clone().unwrap_or_else(|| "an app".into())));
     // Over the window that holds the box, when that stands above Iris's own level.
     let host = (!captured.own).then_some(captured.pid);
-    let h = crate::open_opening_with(origin, cx, move |cx| OpeningView { shift, ..make(captured, cx) });
+    let h = crate::open_opening_sized(origin, init_h, crate::takes_keys(), cx, move |cx| OpeningView { shift, ..make(captured, cx) });
     if let (Some(h), Some(pid)) = (&h, host) {
         let _ = h.update(cx, |_, window, _| crate::host_level::raise(window, Some(pid), frame));
     }

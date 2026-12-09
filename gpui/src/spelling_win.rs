@@ -64,10 +64,92 @@ impl Dictionaries {
     }
 
     /// Whether either dictionary knows the word.
+    #[allow(dead_code)]
     pub fn knows(&self, word: &str) -> bool {
         let checkers: Vec<&ISpellChecker> = [&self.american, &self.british].into_iter().flatten().collect();
         checkers.is_empty() || checkers.iter().any(|c| Self::flags(c, word).is_empty())
     }
+
+    /// Counts how many word occurrences in `words` are unknown to BOTH `en-US` and `en-GB`,
+    /// batching all unique words into at most ONE `ISpellChecker::Check` COM call per dictionary
+    /// instead of `2 × N` per-word COM round-trips.
+    pub fn unknown_occurrences(&self, words: &[String]) -> usize {
+        if !self.available() || words.is_empty() {
+            return 0;
+        }
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(words.len());
+        let mut unique: Vec<&str> = Vec::with_capacity(words.len());
+        for w in words {
+            let entry = counts.entry(w.as_str()).or_insert_with(|| {
+                unique.push(w.as_str());
+                0
+            });
+            *entry += 1;
+        }
+        let flagged_in = |checker: &ISpellChecker, list: &[&str]| -> Vec<bool> {
+            let (joined, spans) = join_with_utf16_spans(list);
+            let errs = Self::flags(checker, &joined);
+            mark_flagged_words(&spans, &errs)
+        };
+        let mut unknown_words: Vec<&str> = match &self.american {
+            Some(us) => {
+                let flags = flagged_in(us, &unique);
+                unique.iter().zip(flags).filter_map(|(&w, bad)| bad.then_some(w)).collect()
+            }
+            None => unique,
+        };
+        if !unknown_words.is_empty()
+            && let Some(gb) = &self.british
+        {
+            let flags = flagged_in(gb, &unknown_words);
+            unknown_words = unknown_words.into_iter().zip(flags).filter_map(|(w, bad)| bad.then_some(w)).collect();
+        }
+        unknown_words.into_iter().map(|w| counts.get(w).copied().unwrap_or(0)).sum()
+    }
+}
+
+/// Joins `words` with single spaces and returns `(joined, utf16_spans)` where each span is
+/// `(start_utf16, len_utf16)` matching `ISpellChecker::Check`'s `StartIndex`/`Length` units.
+fn join_with_utf16_spans(words: &[&str]) -> (String, Vec<(usize, usize)>) {
+    let cap: usize = words.iter().map(|w| w.len() + 1).sum();
+    let mut joined = String::with_capacity(cap);
+    let mut spans = Vec::with_capacity(words.len());
+    let mut utf16_pos = 0usize;
+    for (i, &w) in words.iter().enumerate() {
+        if i > 0 {
+            joined.push(' ');
+            utf16_pos += 1;
+        }
+        let len16 = w.encode_utf16().count();
+        spans.push((utf16_pos, len16));
+        joined.push_str(w);
+        utf16_pos += len16;
+    }
+    (joined, spans)
+}
+
+/// Marks each word span as flagged if any error `(start, len)` overlaps `[word_start, word_end)`.
+fn mark_flagged_words(spans: &[(usize, usize)], errors: &[(usize, usize)]) -> Vec<bool> {
+    let mut out = vec![false; spans.len()];
+    if spans.is_empty() || errors.is_empty() {
+        return out;
+    }
+    for &(es, el) in errors {
+        let ee = es.saturating_add(el.max(1));
+        // Binary search for the first word whose end > es.
+        let mut lo = spans.partition_point(|&(ws, wl)| ws.saturating_add(wl) <= es);
+        while lo < spans.len() {
+            let (ws, wl) = spans[lo];
+            if ws >= ee {
+                break;
+            }
+            if ws.saturating_add(wl) > es {
+                out[lo] = true;
+            }
+            lo += 1;
+        }
+    }
+    out
 }
 
 /// Fast non-COM pre-check for `looks_foreign`: returns `Ok(true)` for non-Latin scripts,
@@ -105,17 +187,51 @@ fn finish_foreign(words: &[String], hinglish: f64, dict: &Dictionaries) -> bool 
     if !dict.available() {
         return false;
     }
-    // Deduplicate COM dictionary queries on repeated words while counting all word occurrences.
-    let mut cache = std::collections::HashMap::<&str, bool>::with_capacity(words.len());
-    let unknown = words.iter().filter(|w| {
-        let known = *cache.entry(w.as_str()).or_insert_with(|| dict.knows(w));
-        !known
-    }).count() as f64 / words.len() as f64;
+    let unknown = dict.unknown_occurrences(words) as f64 / words.len() as f64;
     // Tuned on 3,214 drafts against the Mac's own answers: 99.7% the same. Of the 11 others, six
     // are the Mac's misses (Hinglish it took for English, "fyi im wfh tmrw" taken for Hindi);
     // five are Windows', mostly English with a Hinglish word or two ("accha, so the demo is at
     // 3 tomorrow na?").
     (hinglish >= 0.2 && unknown >= 0.25) || (hinglish >= 0.08 && unknown >= 0.5)
+}
+
+/// Fast pure-Rust pre-check: returns `Some(bool)` for plain English, short drafts, and non-Latin
+/// scripts (<0.05 ms, zero COM), or `None` only when Hinglish density >= 0.08 requires COM
+/// `ISpellChecker` lookup.
+pub fn precheck_foreign_fast(text: &str) -> Option<bool> {
+    precheck_foreign(text).ok()
+}
+
+/// Runs the COM `ISpellChecker` foreign-language check on a dedicated MTA worker thread
+/// (`iris-spell`), never calling `CoInitializeEx(COINIT_MULTITHREADED)` on GPUI's STA main thread.
+pub fn check_foreign_mta(text: String) -> bool {
+    let (words, hinglish) = match precheck_foreign(&text) {
+        Ok(result) => return result,
+        Err(pair) => pair,
+    };
+    type SpellJob = Box<dyn FnOnce(&Dictionaries) + Send>;
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<SpellJob>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<SpellJob>();
+        let _ = std::thread::Builder::new().name("iris-spell".into()).spawn(move || {
+            let dict = Dictionaries::open();
+            while let Ok(job) = rx.recv() {
+                job(&dict);
+            }
+            drop(dict);
+        });
+        tx
+    });
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+    if tx
+        .send(Box::new(move |dict| {
+            let _ = reply_tx.send(finish_foreign(&words, hinglish, dict));
+        }))
+        .is_err()
+    {
+        return false;
+    }
+    reply_rx.recv().unwrap_or(false)
 }
 
 /// `LanguageCheck.looksNonEnglish` for Windows, without the Mac's language recognizer: a
@@ -126,18 +242,6 @@ pub fn looks_foreign(text: &str, dict: &Dictionaries) -> bool {
     match precheck_foreign(text) {
         Ok(result) => result,
         Err((words, hinglish)) => finish_foreign(&words, hinglish, dict),
-    }
-}
-
-/// Like `looks_foreign`, but invokes `with_dict` only when Hinglish density is >= 0.08 so plain
-/// English and non-Latin drafts never pay COM / `ISpellChecker` initialization or lookup costs.
-pub fn looks_foreign_lazy<F>(text: &str, with_dict: F) -> bool
-where
-    F: FnOnce(&dyn Fn(&Dictionaries) -> bool) -> bool,
-{
-    match precheck_foreign(text) {
-        Ok(result) => result,
-        Err((words, hinglish)) => with_dict(&|dict| finish_foreign(&words, hinglish, dict)),
     }
 }
 
@@ -194,5 +298,23 @@ mod tests {
         assert!(words.iter().any(|w| w == "isn't"));
         // HINGLISH must stay sorted for binary_search.
         assert!(HINGLISH.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn batched_utf16_spans_and_error_overlap_mapping() {
+        let words = ["hello", "didn't", "🚀x", "yaar", "bhai"];
+        let (joined, spans) = join_with_utf16_spans(&words);
+        assert_eq!(joined, "hello didn't 🚀x yaar bhai");
+        // UTF-16 lengths: "hello"=5 (0..5), "didn't"=6 (6..12), "🚀x"=3 (13..16),
+        // "yaar"=4 (17..21), "bhai"=4 (22..26).
+        assert_eq!(spans, vec![(0, 5), (6, 12 - 6), (13, 3), (17, 4), (22, 4)]);
+
+        // Flag "yaar" (17, 4) and a multi-word span covering "didn't 🚀x" (6, 10).
+        let flagged = mark_flagged_words(&spans, &[(6, 10), (17, 4)]);
+        assert_eq!(flagged, vec![false, true, true, true, false]);
+
+        // Error on only the separating space (5, 1) must not flag either neighbor.
+        assert_eq!(mark_flagged_words(&spans, &[(5, 1)]), vec![false; 5]);
+        assert_eq!(mark_flagged_words(&spans, &[]), vec![false; 5]);
     }
 }

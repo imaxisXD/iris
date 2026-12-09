@@ -29,8 +29,14 @@ public enum WordDiff {
         if old == new {
             return old.isEmpty ? [] : [.same(old)]
         }
-        let a = tokenize(old)
-        let b = tokenize(new)
+
+        // Fast token-boundary-safe pre-trim before ICU regex tokenization so long documents with
+        // local edits (e.g. Hybrid Edit-only Fix changing 1–2 sentences) never tokenize unchanged prose.
+        let (preOld, sufOld, preNew, sufNew) = commonTokenSafeBounds(old, new)
+        let unchangedPrefix = preOld > old.startIndex ? String(old[..<preOld]) : ""
+        let unchangedSuffix = sufOld < old.endIndex ? String(old[sufOld...]) : ""
+        let a = preOld < sufOld ? tokenize(String(old[preOld..<sufOld])) : []
+        let b = preNew < sufNew ? tokenize(String(new[preNew..<sufNew])) : []
 
         // Strip common prefix and suffix before running DP so minor edits on long drafts
         // avoid allocating and scanning an O(N*M) table over unchanged text.
@@ -49,8 +55,11 @@ public enum WordDiff {
         let aMidCount = a.count - prefixLen - suffixLen
         let bMidCount = b.count - prefixLen - suffixLen
         var raw: [Segment] = []
-        raw.reserveCapacity(a.count + b.count)
+        raw.reserveCapacity(a.count + b.count + 2)
 
+        if !unchangedPrefix.isEmpty {
+            raw.append(.same(unchangedPrefix))
+        }
         for k in 0 ..< prefixLen {
             raw.append(.same(a[k]))
         }
@@ -113,8 +122,80 @@ public enum WordDiff {
         for k in (a.count - suffixLen) ..< a.count {
             raw.append(.same(a[k]))
         }
+        if !unchangedSuffix.isEmpty {
+            raw.append(.same(unchangedSuffix))
+        }
 
         return merge(absorbingSpaces(raw))
+    }
+
+    /// Finds common prefix and suffix boundaries guaranteed to fall cleanly between `tokenRegex`
+    /// tokens in both strings (specifically between an ASCII space/tab/LF whitespace run and a
+    /// non-whitespace printable ASCII byte, so `\s+`, words, placeholders, CRLF, and combining
+    /// marks are never split across the boundary).
+    private static func commonTokenSafeBounds(
+        _ old: String, _ new: String
+    ) -> (preOld: String.Index, sufOld: String.Index, preNew: String.Index, sufNew: String.Index) {
+        let u1 = old.utf8
+        let u2 = new.utf8
+        @inline(__always)
+        func isASCIIWS(_ b: UInt8) -> Bool { b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D }
+        @inline(__always)
+        func isSafeNonWSASCII(_ b: UInt8) -> Bool { b >= 0x21 && b <= 0x7E }
+
+        var i1 = u1.startIndex
+        var i2 = u2.startIndex
+        var safePre1 = i1
+        var safePre2 = i2
+        var prevWasWS = false
+        while i1 < u1.endIndex && i2 < u2.endIndex {
+            let b1 = u1[i1]
+            let b2 = u2[i2]
+            if prevWasWS && isSafeNonWSASCII(b1) && isSafeNonWSASCII(b2) {
+                safePre1 = i1
+                safePre2 = i2
+            }
+            if b1 != b2 { break }
+            prevWasWS = isASCIIWS(b1)
+            i1 = u1.index(after: i1)
+            i2 = u2.index(after: i2)
+        }
+        if prevWasWS {
+            let ok1 = i1 == u1.endIndex || isSafeNonWSASCII(u1[i1])
+            let ok2 = i2 == u2.endIndex || isSafeNonWSASCII(u2[i2])
+            if ok1 && ok2 {
+                safePre1 = i1
+                safePre2 = i2
+            }
+        }
+
+        var e1 = u1.endIndex
+        var e2 = u2.endIndex
+        var safeSuf1 = e1
+        var safeSuf2 = e2
+        while e1 > safePre1 && e2 > safePre2 {
+            let p1 = u1.index(before: e1)
+            let p2 = u2.index(before: e2)
+            let b1 = u1[p1]
+            let b2 = u2[p2]
+            if b1 != b2 { break }
+            if b1 == 0x20 || b1 == 0x09 || b1 == 0x0A {
+                if p1 > safePre1 && p2 > safePre2 {
+                    let before1 = u1[u1.index(before: p1)]
+                    let before2 = u2[u2.index(before: p2)]
+                    if isSafeNonWSASCII(before1) && isSafeNonWSASCII(before2) {
+                        safeSuf1 = p1
+                        safeSuf2 = p2
+                    }
+                } else if p1 == safePre1 && p2 == safePre2 {
+                    safeSuf1 = p1
+                    safeSuf2 = p2
+                }
+            }
+            e1 = p1
+            e2 = p2
+        }
+        return (safePre1, safeSuf1, safePre2, safeSuf2)
     }
 
     /// A lone unchanged space between two changes reads better as part of the change:

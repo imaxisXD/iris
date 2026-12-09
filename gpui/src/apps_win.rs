@@ -14,20 +14,22 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowT
 use windows::core::BOOL;
 
 /// (program file name, name, path), by name. Iris itself and uninstallers are left out. Read
-/// again at most every 30 seconds (resolving the Start menu's shortcuts takes a moment).
+/// again at most every 30 seconds (resolving the Start menu's shortcuts takes a moment). Shared
+/// across threads so background warmups (`appicon::warm_installed_async`) populate `path_of` too.
 pub fn installed() -> Vec<(String, String, String)> {
-    thread_local! {
-        static CACHE: std::cell::RefCell<Option<(std::time::Instant, Vec<(String, String, String)>)>> = const { std::cell::RefCell::new(None) };
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<(String, String, String)>)>> =
+        std::sync::Mutex::new(None);
+    if let Ok(guard) = CACHE.lock()
+        && let Some((at, list)) = guard.as_ref()
+        && at.elapsed().as_secs() < 30
+    {
+        return list.clone();
     }
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if let Some((at, list)) = c.as_ref() && at.elapsed().as_secs() < 30 {
-            return list.clone();
-        }
-        let list = read();
-        *c = Some((std::time::Instant::now(), list.clone()));
-        list
-    })
+    let list = read();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((std::time::Instant::now(), list.clone()));
+    }
+    list
 }
 
 /// Where the program `id` ("notepad.exe") is, if it's one of `installed`.

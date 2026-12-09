@@ -7,7 +7,7 @@
 //! answers go to the callback that asked for them.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -205,6 +205,12 @@ thread_local! {
     static LAUNCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The last settings handed to the brain (`configure`), handed again to one started afresh.
     static LAST_CONFIGURE: RefCell<Option<Value>> = const { RefCell::new(None) };
+    /// Check IDs whose buffered `EarlyCheck` events are waiting for a `cx.defer` replay turn.
+    static PENDING_REPLAY: RefCell<HashSet<i64>> = RefCell::new(HashSet::new());
+    /// Model ID currently reported `Engine::Ready`, plus hashed `(mode, glossary, style_rules)`
+    /// keys already prewarmed for it so per-hotkey `prewarm` skips redundant IPCs when warm.
+    static READY_MODEL: RefCell<Option<String>> = const { RefCell::new(None) };
+    static WARMED_KEYS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
 // MARK: - Starting again after the brain stops
@@ -370,17 +376,54 @@ fn path() -> Option<PathBuf> {
     None
 }
 
-/// Sends a request; returns false if the brain isn't running or the pipe broke.
+/// Sends a request in a single buffered write syscall; returns false if the brain isn't running
+/// or the pipe broke.
 fn send(v: Value) -> bool {
+    let Ok(mut buf) = serde_json::to_vec(&v) else { return false };
+    buf.push(b'\n');
     STDIN.with(|s| {
         let mut slot = s.borrow_mut();
         let Some(stdin) = slot.as_mut() else { return false };
-        if writeln!(stdin, "{v}").is_err() || stdin.flush().is_err() {
+        if stdin.write_all(&buf).is_err() || stdin.flush().is_err() {
             *slot = None;
             return false;
         }
         true
     })
+}
+
+/// Drops superseded `"partial"` events for the same check `id` within a drained batch while
+/// preserving relative order of all remaining events (so burst partials never trigger redundant
+/// main-thread notifications or `RevealGate` passes).
+fn coalesce_news(mut news: Vec<Value>) -> Vec<Value> {
+    if news.len() <= 1 {
+        return news;
+    }
+    let mut keep = vec![true; news.len()];
+    let mut seen_for_id: HashSet<i64> = HashSet::new();
+    for i in (0..news.len()).rev() {
+        let ev = news[i]["event"].as_str().unwrap_or("");
+        if let Some(id) = news[i]["id"].as_i64() {
+            match ev {
+                "partial" => {
+                    if !seen_for_id.insert(id) {
+                        keep[i] = false;
+                    }
+                }
+                "finished" | "failed" => {
+                    seen_for_id.insert(id);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut idx = 0;
+    news.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+    news
 }
 
 /// Starts the brain and listens to it. The `Brain` entity goes in a global.
@@ -482,6 +525,7 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
                 news.push(v);
             }
             if !news.is_empty() {
+                let news = coalesce_news(news);
                 let mut gone = false;
                 let mut stale = false;
                 let _ = cx.update(|cx| {
@@ -503,9 +547,9 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
         }
     })
     .detach();
-    send(json!({"op": "hello"}));
-    // Started again: the model, when to free memory, setup and light mode as it last had them
-    // (the model itself loads when it's next needed, as after resting).
+    // `configure` immediately replies with `hello`, so sending a separate `hello` beforehand
+    // would only double-scan model files on disk and fire `watch_brain_boot` before `configure`
+    // applies the user's chosen model and settings.
     match LAST_CONFIGURE.with(|c| c.borrow().clone()) {
         Some(last) if again => {
             send(last);
@@ -541,6 +585,8 @@ fn stopped(generation: u64, brain: &Entity<Brain>, cx: &mut App) {
 /// hears so at once, and `RespawnPolicy` says whether and when it's started again.
 fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
     PREWARM_PENDING.with(|p| p.set(false));
+    READY_MODEL.with(|m| *m.borrow_mut() = None);
+    WARMED_KEYS.with(|w| w.borrow_mut().clear());
     // Decided before the checks hear: the stop that trips the limit says to reopen Iris, not to
     // try again.
     let decision = RESPAWN.with(|p| p.borrow_mut().crashed(Instant::now()));
@@ -611,29 +657,48 @@ thread_local! {
     static PREWARM_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+fn prewarm_key(mode: &Mode, glossary: &[String], style_rules: &[String]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        h ^= 0xFF;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    };
+    feed(mode.id.as_bytes());
+    feed(mode.instruction.as_bytes());
+    for g in glossary {
+        feed(g.as_bytes());
+    }
+    feed(b"\x01");
+    for r in style_rules {
+        feed(r.as_bytes());
+    }
+    h
+}
+
 fn prewarm_shown_tones() {
+    WARMED_KEYS.with(|w| w.borrow_mut().clear());
     let s = crate::app::settings();
     let list = crate::tones::ToneList::from_settings(&s);
     let tones = list.shown();
     let starting = list.starting_for(None);
     let first = tones.iter().find(|m| m.id == starting).cloned().unwrap_or_else(Mode::fix);
-    prewarm(&first);
-    // Prewarm the remaining shown tones in the background (real checks preempt background
-    // prewarms within one graph node on both MLX and in-process llama.cpp) so switching tones
-    // with Tab hits a resident prefix slot instead of cold-prefilling the system prompt.
-    // Under light mode on Windows, hydrate only the top secondary tone so 8 GB PCs keep Fix +
-    // primary tone hot in their 2 resident RAM/iGPU slots without extra background work.
+    // Prewarm secondary tones FIRST and `first` (Fix / starting tone) LAST so `first` is always
+    // the most-recently-used resident prefix slot and is never LRU-evicted by later tones.
+    // Under light mode on Windows, hydrate only the top secondary tone + `first` (2 slots).
     if !s.light_mode_active() {
-        for m in &tones {
-            if m.id != first.id {
-                prewarm(m);
-            }
+        for m in tones.iter().filter(|m| m.id != first.id).take(5) {
+            prewarm(m);
         }
     } else if cfg!(windows) {
         if let Some(second) = tones.iter().find(|m| m.id != first.id) {
             prewarm(second);
         }
     }
+    prewarm(&first);
 }
 
 fn flush_pending_prewarms(cx: &App) {
@@ -674,8 +739,19 @@ fn handle(v: Value, brain: &Entity<Brain>, cx: &mut App) -> bool {
             // Swift app does, so the first check doesn't pay for it. If a cold check is already
             // generating, defer until it finishes so Engine.prewarm doesn't bail on activeGenerations > 0.
             let became_ready = matches!(engine, Engine::Ready(_)) && !matches!(brain.read(cx).engine, Engine::Ready(_));
-            if !matches!(engine, Engine::Ready(_)) {
-                PREWARM_PENDING.with(|p| p.set(false));
+            match &engine {
+                Engine::Ready(m) => {
+                    let changed_model = READY_MODEL.with(|r| r.borrow().as_deref() != Some(m.as_str()));
+                    if changed_model {
+                        READY_MODEL.with(|r| *r.borrow_mut() = Some(m.clone()));
+                        WARMED_KEYS.with(|w| w.borrow_mut().clear());
+                    }
+                }
+                _ => {
+                    PREWARM_PENDING.with(|p| p.set(false));
+                    READY_MODEL.with(|r| *r.borrow_mut() = None);
+                    WARMED_KEYS.with(|w| w.borrow_mut().clear());
+                }
             }
             brain.update(cx, |b, cx| {
                 b.engine = engine;
@@ -722,7 +798,7 @@ fn handle(v: Value, brain: &Entity<Brain>, cx: &mut App) -> bool {
 
 /// Someone is still listening for check `id` (it hasn't finished or been cancelled).
 pub fn waiting(id: i64) -> bool {
-    CHECKS.with(|c| c.borrow().contains_key(&id))
+    CHECKS.with(|c| c.borrow().contains_key(&id)) || PENDING_REPLAY.with(|p| p.borrow().contains(&id))
 }
 
 /// Hands check `id`'s news to whoever asked (nobody, once it's finished or cancelled).
@@ -780,6 +856,7 @@ fn problem(p: &Value) -> Problem {
 
 /// Hands the settings the brain needs to it: the model, when to free memory, and light mode.
 pub fn configure(_cx: &mut App) {
+    WARMED_KEYS.with(|w| w.borrow_mut().clear());
     let s = crate::app::settings();
     let request = json!({"op": "configure", "model": s.model, "idleMinutes": s.idle_minutes, "onboarded": s.onboarded, "lightMode": s.light_mode_active()});
     // Kept whether or not it's heard now: a brain started again (`launch`) is handed the last
@@ -841,6 +918,100 @@ pub fn unload() {
     send(json!({"op": "unload"}));
 }
 
+struct EarlyState {
+    events: Vec<Event>,
+}
+
+/// An in-flight check dispatched BEFORE `cx.open_window` so LLM prefill overlaps OS window &
+/// swapchain creation. Buffers any events arriving before `attach`, replays them strictly in
+/// order via `cx.defer` (respecting `cancel`), and automatically cancels on `Drop` if never
+/// attached.
+pub struct EarlyCheck {
+    id: Option<i64>,
+    state: std::rc::Rc<RefCell<EarlyState>>,
+}
+
+impl EarlyCheck {
+    /// Attaches the mounted view's callback to this in-flight check and replays any buffered
+    /// early events on the next turn (safe to call inside `cx.new` before the entity is mounted).
+    pub fn attach(mut self, on: impl FnMut(Event, &mut App) + 'static, cx: &mut App) -> i64 {
+        let id = self.id.take().expect("EarlyCheck already attached");
+        let has_buffered = !self.state.borrow().events.is_empty();
+        if !has_buffered {
+            CHECKS.with(|c| {
+                c.borrow_mut().insert(id, Box::new(on));
+            });
+            return id;
+        }
+        // Keep the buffering closure in `CHECKS[id]` until the deferred replay runs so any live
+        // event arriving between `attach()` and `cx.defer()` appends in strict order instead of
+        // overtaking the buffered events.
+        PENDING_REPLAY.with(|p| p.borrow_mut().insert(id));
+        let state = self.state.clone();
+        cx.defer(move |cx| {
+            if !PENDING_REPLAY.with(|p| p.borrow_mut().remove(&id)) {
+                return;
+            }
+            CHECKS.with(|c| {
+                c.borrow_mut().insert(id, Box::new(on));
+            });
+            let buffered = std::mem::take(&mut state.borrow_mut().events);
+            for ev in buffered {
+                deliver(id, ev, cx);
+            }
+        });
+        id
+    }
+}
+
+impl Drop for EarlyCheck {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            cancel(id);
+        }
+    }
+}
+
+fn push_early_event(events: &mut Vec<Event>, event: Event) {
+    match event {
+        Event::Partial(_) => {
+            if matches!(events.last(), Some(Event::Partial(_))) {
+                *events.last_mut().unwrap() = event;
+            } else {
+                events.push(event);
+            }
+        }
+        Event::Finished(..) | Event::Failed(_) => {
+            // Terminal event supersedes any buffered partial that was never rendered yet.
+            events.retain(|e| !matches!(e, Event::Partial(_)));
+            events.push(event);
+        }
+    }
+}
+
+/// Starts a check immediately and returns an `EarlyCheck` handle to attach once the panel mounts.
+pub fn check_early(text: &str, mode: &Mode, retry: bool) -> EarlyCheck {
+    let state = std::rc::Rc::new(RefCell::new(EarlyState { events: Vec::new() }));
+    let state_cb = state.clone();
+    let id = check(text, mode, retry, move |event, _cx| {
+        push_early_event(&mut state_cb.borrow_mut().events, event);
+    });
+    EarlyCheck { id: Some(id), state }
+}
+
+fn fail_check_async(id: i64) {
+    if let Some(acx) = APP.with(|a| a.borrow().clone()) {
+        let acx_inner = acx.clone();
+        acx.foreground_executor()
+            .spawn(async move {
+                let _ = acx_inner.update(|cx| deliver(id, Event::Failed(brain_gone_problem()), cx));
+            })
+            .detach();
+    } else {
+        CHECKS.with(|c| c.borrow_mut().remove(&id));
+    }
+}
+
 /// Checks `text` in `mode`; `on` hears its answers as they stream, then the end. Returns its
 /// number, for `cancel`.
 pub fn check(text: &str, mode: &Mode, retry: bool, on: impl FnMut(Event, &mut App) + 'static) -> i64 {
@@ -854,43 +1025,71 @@ pub fn check(text: &str, mode: &Mode, retry: bool, on: impl FnMut(Event, &mut Ap
         crate::mock::answer_later(id, text, mode);
         return id;
     }
+    #[cfg(windows)]
+    const PARTIAL_INTERVAL_MS: u64 = 90;
+    #[cfg(not(windows))]
+    const PARTIAL_INTERVAL_MS: u64 = 16;
+
     let s = crate::app::settings();
     #[allow(unused_mut)]
-    let mut req = json!({"op": "check", "id": id, "text": text, "mode": mode.json(), "retry": retry,
-                "glossary": s.glossary, "styleRules": s.style_rules});
-    // Windows: the language check is worked out here (the Mac's brain asks the Mac's own; on
-    // Windows the brain has no OS spell checker). Trained Windows models never consume spelling
-    // hints, so skip `ISpellChecker::Suggest` and only open COM dictionaries when Hinglish
-    // density actually requires them.
+    let mut req = json!({
+        "op": "check",
+        "id": id,
+        "text": text,
+        "mode": mode.json(),
+        "retry": retry,
+        "glossary": s.glossary,
+        "styleRules": s.style_rules,
+        "partialIntervalMs": PARTIAL_INTERVAL_MS,
+    });
+    // Windows: run fast pure-Rust pre-check (<0.05 ms) first; never block GPUI's STA main thread
+    // with COM `ISpellChecker`. Tone requests never wait on COM; Hinglish Fix drafts run COM
+    // asynchronously on the dedicated `iris-spell` MTA thread before sending `req`.
     #[cfg(windows)]
-    windows_language(&mut req, text);
-    if !send(req) {
-        if let Some(acx) = APP.with(|a| a.borrow().clone()) {
-            let acx_inner = acx.clone();
-            acx.foreground_executor()
-                .spawn(async move {
-                    let _ = acx_inner.update(|cx| deliver(id, Event::Failed(brain_gone_problem()), cx));
-                })
-                .detach();
-        } else {
-            CHECKS.with(|c| c.borrow_mut().remove(&id));
+    {
+        match crate::spelling_win::precheck_foreign_fast(text) {
+            Some(foreign) => {
+                req["looksForeign"] = json!(foreign);
+            }
+            None if mode.id != "fix" => {
+                // Tone writes English either way; never block Tone TTFT or main thread on COM.
+            }
+            None => {
+                let text_owned = text.to_string();
+                if let Some(acx) = APP.with(|a| a.borrow().clone()) {
+                    let acx_inner = acx.clone();
+                    acx.foreground_executor()
+                        .spawn(async move {
+                            let foreign = acx_inner
+                                .background_executor()
+                                .spawn(async move { crate::spelling_win::check_foreign_mta(text_owned) })
+                                .await;
+                            let _ = acx_inner.update(|_cx| {
+                                if !waiting(id) {
+                                    return;
+                                }
+                                req["looksForeign"] = json!(foreign);
+                                if !send(req) {
+                                    fail_check_async(id);
+                                }
+                            });
+                        })
+                        .detach();
+                    return id;
+                }
+            }
         }
     }
-    id
-}
-
-#[cfg(windows)]
-fn windows_language(req: &mut Value, text: &str) {
-    thread_local! {
-        static DICT: crate::spelling_win::Dictionaries = crate::spelling_win::Dictionaries::open();
+    if !send(req) {
+        fail_check_async(id);
     }
-    let foreign = crate::spelling_win::looks_foreign_lazy(text, |check| DICT.with(|d| check(d)));
-    req["looksForeign"] = json!(foreign);
+    id
 }
 
 /// Stops a check; its callback hears nothing more.
 pub fn cancel(id: i64) {
     CHECKS.with(|c| c.borrow_mut().remove(&id));
+    PENDING_REPLAY.with(|p| p.borrow_mut().remove(&id));
     DELIVERING.with(|d| {
         if let Some((cur, cancelled)) = d.borrow_mut().as_mut()
             && *cur == id
@@ -911,10 +1110,31 @@ pub fn cancel(id: i64) {
     }
 }
 
-/// Fills in the fixed part of the prompt for `mode` ahead of time.
+/// Fills in the fixed part of the prompt for `mode` ahead of time. Skips redundant IPCs when
+/// the engine is already `Ready` and this exact `(mode, glossary, style_rules)` is already warm.
 pub fn prewarm(mode: &Mode) {
-    let s = crate::app::settings();
-    send(json!({"op": "prewarm", "mode": mode.json(), "glossary": s.glossary, "styleRules": s.style_rules}));
+    let (ready, key, req) = crate::app::with_settings(|s| {
+        let ready = READY_MODEL.with(|r| r.borrow().is_some());
+        let key = prewarm_key(mode, &s.glossary, &s.style_rules);
+        if ready && WARMED_KEYS.with(|w| w.borrow().contains(&key)) {
+            return (ready, key, None);
+        }
+        (
+            ready,
+            key,
+            Some(json!({"op": "prewarm", "mode": mode.json(), "glossary": s.glossary, "styleRules": s.style_rules})),
+        )
+    });
+    let Some(req) = req else { return };
+    if send(req) && ready {
+        WARMED_KEYS.with(|w| {
+            let mut w = w.borrow_mut();
+            if w.len() >= 64 {
+                w.clear();
+            }
+            w.insert(key);
+        });
+    }
 }
 
 /// The brain, if it's running.
@@ -976,7 +1196,12 @@ mod windows_job {
 #[cfg(test)]
 mod tests {
     // Named one by one: `super::*` would bring in GPUI's own `test` attribute over the standard one.
-    use super::{Engine, RESPAWN_BACKOFF, RESPAWN_WINDOW, RespawnDecision, RespawnPolicy, gone_problem, keeps_stopping_failure};
+    use super::{
+        Engine, Event, Mode, RESPAWN_BACKOFF, RESPAWN_WINDOW, RespawnDecision, RespawnPolicy,
+        coalesce_news, gone_problem, keeps_stopping_failure, prewarm_key, push_early_event,
+    };
+    use crate::model::Answer;
+    use serde_json::json;
     use std::time::{Duration, Instant};
 
     const S: Duration = Duration::from_secs(1);
@@ -1184,5 +1409,66 @@ mod tests {
                 assert!(!lower.contains(word), "{text:?} says {word:?}");
             }
         }
+    }
+
+    #[test]
+    fn coalesce_news_drops_superseded_partials_and_preserves_order() {
+        let batch = vec![
+            json!({"event": "partial", "id": 1, "text": "a"}),
+            json!({"event": "state", "state": "ready", "model": "fast"}),
+            json!({"event": "partial", "id": 2, "text": "x"}),
+            json!({"event": "partial", "id": 1, "text": "ab"}),
+            json!({"event": "partial", "id": 2, "text": "xy"}),
+            json!({"event": "finished", "id": 2, "result": {"text": "xyz"}}),
+            json!({"event": "partial", "id": 1, "text": "abc"}),
+        ];
+        let out = coalesce_news(batch);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["event"], "state");
+        assert_eq!(out[1]["event"], "finished");
+        assert_eq!(out[1]["id"], 2);
+        assert_eq!(out[2]["event"], "partial");
+        assert_eq!(out[2]["id"], 1);
+        assert_eq!(out[2]["text"], "abc");
+
+        // A failed event also supersedes earlier partials for the same check id.
+        let batch2 = vec![
+            json!({"event": "partial", "id": 5, "text": "half"}),
+            json!({"event": "failed", "id": 5, "problem": {"note": "oops"}}),
+        ];
+        let out2 = coalesce_news(batch2);
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0]["event"], "failed");
+    }
+
+    #[test]
+    fn prewarm_key_changes_when_mode_glossary_or_style_rules_change() {
+        let fix = Mode::fix();
+        let warm = Mode { id: "warm".into(), label: "Warm".into(), instruction: "Be warm".into() };
+        let warm2 = Mode { id: "warm".into(), label: "Warm".into(), instruction: "Be warmer".into() };
+        let k_base = prewarm_key(&fix, &[], &[]);
+        assert_ne!(k_base, prewarm_key(&warm, &[], &[]));
+        assert_ne!(prewarm_key(&warm, &[], &[]), prewarm_key(&warm2, &[], &[]));
+        assert_ne!(k_base, prewarm_key(&fix, &["Iris".into()], &[]));
+        assert_ne!(k_base, prewarm_key(&fix, &[], &["short sentences".into()]));
+        // Glossary vs style_rules separation prevents accidental boundary collision.
+        assert_ne!(
+            prewarm_key(&fix, &["foo".into()], &[]),
+            prewarm_key(&fix, &[], &["foo".into()])
+        );
+    }
+
+    #[test]
+    fn push_early_event_coalesces_partials_and_drops_partial_before_finished() {
+        let mut buf = Vec::new();
+        push_early_event(&mut buf, Event::Partial("a".into()));
+        push_early_event(&mut buf, Event::Partial("ab".into()));
+        assert_eq!(buf.len(), 1);
+        assert!(matches!(&buf[0], Event::Partial(s) if s == "ab"));
+
+        let ans = Answer { fix: true, text: "abc".into(), segments: vec![], verdict: None, translated: false, keep: vec![] };
+        push_early_event(&mut buf, Event::Finished(ans, 1));
+        assert_eq!(buf.len(), 1);
+        assert!(matches!(&buf[0], Event::Finished(a, 1) if a.text == "abc"));
     }
 }

@@ -58,7 +58,7 @@ pub fn raise(window: &gpui::Window, owner: Option<i32>, near: Option<[f64; 4]>) 
     {
         let Some(owner) = owner.or_else(|| HOST.with(|h| h.get())) else { return };
         let point = near.map_or_else(crate::menubar::pointer, |[x, y, w, h]| (x + w / 2.0, y + h / 2.0));
-        let Some(level) = level(owner, point, &on_screen()) else { return };
+        let Some(level) = level(owner, point, &raised_windows_for(owner)) else { return };
         crate::live::news(&format!("raised to level {level}, over the box's window"));
         set_level(window, level);
     }
@@ -66,8 +66,53 @@ pub fn raise(window: &gpui::Window, owner: Option<i32>, near: Option<[f64; 4]>) 
     let _ = (window, owner, near);
 }
 
+/// Fast path for `raise`: filters by `target_owner`, `layer >= POP_UP`, `layer < CEILING`, and
+/// `alpha > 0` BEFORE decoding `CGRect::from_dict_representation`. Since WindowServer lists
+/// windows front-to-back (highest layer first), ordinary apps (`layer < POP_UP`) skip 100% of
+/// bounds dictionary decoding.
+#[cfg(target_os = "macos")]
+fn raised_windows_for(target_owner: i32) -> Vec<HostWindow> {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    use core_graphics::geometry::CGRect;
+    use core_graphics::window::{
+        copy_window_info, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
+        kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly, kCGWindowOwnerPID,
+    };
+    let Some(list) = copy_window_info(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID) else {
+        return vec![];
+    };
+    let key = |k| unsafe { CFString::wrap_under_get_rule(k) };
+    let (owner_k, layer_k, bounds_k, alpha_k) =
+        unsafe { (key(kCGWindowOwnerPID), key(kCGWindowLayer), key(kCGWindowBounds), key(kCGWindowAlpha)) };
+    let mut out = Vec::new();
+    for item in list.iter() {
+        let d: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_get_rule(*item as _) };
+        let num = |k: &CFString| d.find(k).and_then(|v| v.downcast::<CFNumber>());
+        let Some(owner) = num(&owner_k).and_then(|n| n.to_i64()).map(|n| n as i32) else { continue };
+        if owner != target_owner {
+            continue;
+        }
+        let Some(layer) = num(&layer_k).and_then(|n| n.to_i64()).map(|n| n as isize) else { continue };
+        if !(POP_UP..CEILING).contains(&layer) {
+            continue;
+        }
+        let alpha = num(&alpha_k).and_then(|n| n.to_f64()).unwrap_or(1.0);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let Some(bounds) = d.find(&bounds_k).and_then(|v| v.downcast::<CFDictionary>()) else { continue };
+        let Some(r) = CGRect::from_dict_representation(&bounds) else { continue };
+        out.push(HostWindow { owner, layer, bounds: [r.origin.x, r.origin.y, r.size.width, r.size.height], alpha });
+    }
+    out
+}
+
 /// Visible windows, front to back. Their level, frame and owner need no Screen Recording.
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub fn on_screen() -> Vec<HostWindow> {
     use core_foundation::base::{CFType, TCFType};
     use core_foundation::dictionary::CFDictionary;

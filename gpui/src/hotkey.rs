@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, AsyncApp};
 
-use crate::store::{KeyCombo, SingleKey, Trigger, carbon};
+#[cfg(target_os = "macos")]
+use crate::store::carbon;
+use crate::store::{KeyCombo, SingleKey, Trigger};
 
 /// Which shortcut was pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

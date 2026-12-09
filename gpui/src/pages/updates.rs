@@ -83,13 +83,30 @@ fn facts() -> Option<crate::updater::Status> {
 pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let s = cx.scale;
     let check = v.update_check.unwrap_or_else(Check::from_env);
-    let sample = std::env::var("IRIS_SAMPLE_CHANGELOG").is_ok_and(|v| v == "1");
+    let sample = if crate::textbridge::under_test() {
+        std::env::var("IRIS_SAMPLE_CHANGELOG").is_ok_and(|v| v == "1")
+    } else {
+        static SAMPLE_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SAMPLE_FLAG.get_or_init(|| std::env::var("IRIS_SAMPLE_CHANGELOG").is_ok_and(|v| v == "1"))
+    };
     // Read once: the live page draws every frame it scrolls.
     static SAMPLE_ISSUES: std::sync::OnceLock<Vec<Issue>> = std::sync::OnceLock::new();
     let changelog: &[Issue] = if sample { SAMPLE_ISSUES.get_or_init(|| parse(SAMPLE)) } else { shipped_issues() };
-    let installed = std::env::var("IRIS_UPDATES_INSTALLED").unwrap_or_else(|_| installed());
+    let installed = if crate::textbridge::under_test() {
+        std::env::var("IRIS_UPDATES_INSTALLED").unwrap_or_else(|_| installed())
+    } else {
+        static INSTALLED_VER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        INSTALLED_VER.get_or_init(|| std::env::var("IRIS_UPDATES_INSTALLED").unwrap_or_else(|_| installed())).clone()
+    };
     // The version picked from the shelf, live; else the one the snapshot asks for.
-    let start = crate::live_settings::MOMENT.with(|m| m.borrow().picked_version.clone()).or_else(|| std::env::var("IRIS_UPDATES_START").ok());
+    let start = crate::live_settings::MOMENT.with(|m| m.borrow().picked_version.clone()).or_else(|| {
+        if crate::textbridge::under_test() {
+            std::env::var("IRIS_UPDATES_START").ok()
+        } else {
+            static START_VER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            START_VER.get_or_init(|| std::env::var("IRIS_UPDATES_START").ok()).clone()
+        }
+    });
     // Both sections in one stack: the page puts 30 between what it's given, Updates has 34.
     vec![column().w(z(w)).gap(z(34.0))
         .child(section(Some(1), "Your copy", None, None, Some(your_copy(v, &check, w, s)), w, s))

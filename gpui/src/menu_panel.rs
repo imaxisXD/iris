@@ -8,7 +8,7 @@
 //! `confirm::layer`), and cleans up via `forget_window(id)` when closed.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -142,7 +142,7 @@ pub fn step_index(current: Option<usize>, count: usize, down: bool) -> Option<us
 struct Shown {
     trigger_id: String,
     live: Live,
-    items: Vec<Item>,
+    items: Rc<Vec<Item>>,
     chosen: Option<usize>,
     highlighted: Option<usize>,
     anchor: Bounds<Pixels>,
@@ -200,7 +200,7 @@ pub fn open(
     let shown = Shown {
         trigger_id: trigger_id.to_string(),
         live: l.clone(),
-        items,
+        items: Rc::new(items),
         chosen,
         highlighted,
         anchor,
@@ -518,9 +518,26 @@ fn menu_list_interactive(
     let has_icons = items.iter().any(|it| !matches!(it.picture, Picture::None));
     let track_w = width - INSET * 2.0;
     let row_w = if scrollable { (track_w - 8.0).max(40.0) } else { track_w };
+    let inner_h = (height - INSET * 2.0).max(ROW_H);
+    let pitch = ROW_H + ROW_GAP;
+    let total_rows_h = if items.is_empty() {
+        0.0
+    } else {
+        items.len() as f32 * ROW_H + (items.len() - 1) as f32 * ROW_GAP
+    };
+    let (first, last) = match scroll {
+        Some(handle) if scrollable && items.len() > 15 => {
+            let y = (-f32::from(handle.offset().y)).max(0.0);
+            let f = ((y / pitch).floor() as isize - 3).max(0) as usize;
+            let l = (((y + inner_h) / pitch).ceil() as isize + 3).clamp(0, items.len() as isize) as usize;
+            let f = f.min(items.len());
+            (f, l.max(f))
+        }
+        _ => (0, items.len()),
+    };
 
     let mut rows_col = column().w(z(row_w)).gap(z(ROW_GAP));
-    for (i, item) in items.iter().enumerate() {
+    for (i, item) in items[first..last].iter().enumerate().map(|(k, it)| (first + k, it)) {
         let is_chosen = chosen == Some(i);
         let is_hi = highlighted == Some(i);
         let seed = item.title.chars().count() as i64 * 7 + (i as i64) * 3 + 5;
@@ -579,14 +596,18 @@ fn menu_list_interactive(
         rows_col = rows_col.child(row_el);
     }
 
-    let inner_h = (height - INSET * 2.0).max(ROW_H);
+    let rows_box: AnyElement = if first > 0 || last < items.len() {
+        sized(row_w, total_rows_h).child(at(rows_col, 0.0, first as f32 * pitch)).into_any_element()
+    } else {
+        rows_col.into_any_element()
+    };
     let content: AnyElement = if scrollable {
         let mut sc = div()
             .id("menu-list-scroll")
             .w(z(row_w))
             .h(z(inner_h))
             .overflow_y_scroll()
-            .child(rows_col);
+            .child(rows_box);
         if let Some(handle) = scroll {
             sc = sc.track_scroll(handle);
         }
@@ -607,7 +628,7 @@ fn menu_list_interactive(
         }
         wrap.into_any_element()
     } else {
-        rows_col.into_any_element()
+        rows_box
     };
 
     // A paper card like the rest of Iris: paper on the hand-drawn drop every key and card has,
@@ -636,8 +657,26 @@ fn row_icon(pic: &Picture, scale: f32) -> AnyElement {
             printed(18.0, 18.0, &img)
         }
         Picture::App(path) => {
-            let img = riso::cached(format!("menu-icon-app-{path}-{side}"), &plate, || {
-                crate::appicon::of_app(path, side).unwrap_or_else(|| {
+            thread_local! {
+                static MISSING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+            }
+            let cached_app = if MISSING.with(|m| m.borrow().contains(path)) {
+                None
+            } else {
+                let res = riso::try_cached(format!("menu-icon-app-{path}-{side}"), &plate, || crate::appicon::of_app(path, side));
+                if res.is_none() {
+                    MISSING.with(|m| {
+                        let mut m = m.borrow_mut();
+                        if m.len() >= 256 {
+                            m.clear();
+                        }
+                        m.insert(path.clone());
+                    });
+                }
+                res
+            };
+            let img = cached_app.unwrap_or_else(|| {
+                riso::cached(format!("menu-icon-fallback-{side}"), &plate, || {
                     let mut rgba = crate::pages::apps::faded_apps_icon(side);
                     for a in rgba.iter_mut().skip(3).step_by(4) {
                         *a = (*a as f32 * 0.45).round() as u8;

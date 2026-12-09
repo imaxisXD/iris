@@ -389,6 +389,112 @@ public struct GenerateParameters: Sendable {
     }
 }
 
+/// Optional model capability exposing its final logit softcap (e.g. Gemma 4's 30.0).
+/// Allows greedy decoding with sparse `TokenLogitBias` to keep `skipLogitSoftcap = true`
+/// and apply FP32 `cap * tanh(z / cap)` only to the `<= |B| + 1` candidate scalars.
+public protocol LogitSoftcappingModel {
+    var finalLogitSoftcapping: Float? { get }
+}
+
+/// Iris: optional CPU-known Int32 token IDs passed on prefill and PLD verify so disk-backed
+/// embedding tables (e.g. `Gemma4WordTableOnDisk`) bypass a synchronous GPU→CPU `eval(flat)`.
+public let gemma4KnownTokenIdsKey = LMOutput.Key<[Int32]>("iris.gemma4KnownTokenIds")
+
+/// Mathematically bit-exact greedy argmax under monotonic softcap `cap * tanh(z / cap)`
+/// plus sparse additive biases `entries` (`|B| <= 12`).
+///
+/// Since `f(z) = cap * tanh(z / cap)` is strictly monotonically increasing on `(-inf, +inf)`,
+/// the winner of `argmax_i (f(z_i) + b_i)` is guaranteed to be either `u = argmax_{i ∉ B} z_i`
+/// or one of the biased indices `B`. Evaluating `f(z)` in FP32 only on `[u] ∪ B` avoids
+/// promoting `[S, 262144]` logits to FP32 and computing millions of `tanh` ops.
+public struct SparseLogitBiasSoftcap: @unchecked Sendable {
+    private let sortedEntries: [(id: Int, bias: Float)]
+    private let broadcastIndices: MLXArray
+    private let broadcastDeltas: MLXArray
+
+    public init?(entries: [(Int, Float)]) {
+        let valid = entries
+            .filter { $0.0 >= 0 && $0.0 <= Int(Int32.max) && $0.1.isFinite && $0.1 != 0 }
+            .sorted { $0.0 < $1.0 }
+        guard !valid.isEmpty else { return nil }
+        var merged: [(id: Int, bias: Float)] = []
+        merged.reserveCapacity(valid.count)
+        for (id, bias) in valid {
+            if let last = merged.last, last.id == id {
+                merged[merged.count - 1].bias += bias
+            } else {
+                merged.append((id, bias))
+            }
+        }
+        merged.removeAll { !$0.bias.isFinite || $0.bias == 0 }
+        guard !merged.isEmpty else { return nil }
+        self.sortedEntries = merged
+        self.broadcastIndices = MLXArray(merged.map { UInt32($0.id) })[.newAxis, 0...]
+        self.broadcastDeltas = MLXArray(merged.map { $0.bias })[.newAxis, 0...]
+    }
+
+    /// Exact greedy argmax of `applyBias(softcap(logits))` (or `applyBias(logits)` when `softcap == nil`)
+    /// on `[S, V]` logits, preserving `-inf` suppression and smallest-ID tie breaking.
+    public func argMax(logits: MLXArray, softcap: Float?) -> MLXArray {
+        let vocabSize = logits.dim(-1)
+        let batch = logits.dim(0)
+
+        let idx: MLXArray
+        let deltaF32: MLXArray
+        if sortedEntries.last!.id < vocabSize {
+            let k = sortedEntries.count
+            idx = batch == 1 ? broadcastIndices : broadcast(broadcastIndices, to: [batch, k])
+            deltaF32 = batch == 1 ? broadcastDeltas : broadcast(broadcastDeltas, to: [batch, k])
+        } else {
+            let inRange = sortedEntries.prefix { $0.id < vocabSize }
+            guard !inRange.isEmpty else {
+                return MLX.argMax(logits, axis: -1)
+            }
+            let k = inRange.count
+            let idx1 = MLXArray(inRange.map { UInt32($0.id) })[.newAxis, 0...]
+            idx = batch == 1 ? idx1 : broadcast(idx1, to: [batch, k])
+            let d1 = MLXArray(inRange.map { $0.bias })[.newAxis, 0...]
+            deltaF32 = batch == 1 ? d1 : broadcast(d1, to: [batch, k])
+        }
+
+        // Gather raw logits at the `k` biased token IDs (`[S, k]`) and mask them out of raw BF16 logits.
+        let biasedRaw = takeAlong(logits, idx, axis: -1)
+        let negInf = MLXArray(-Float.infinity).asType(logits.dtype)
+        let masked = putAlong(logits, idx, values: negInf, axis: -1)
+        let unbiasedId = MLX.argMax(masked, axis: -1, keepDims: true)  // [S, 1] UInt32
+        let unbiasedRaw = takeAlong(logits, unbiasedId, axis: -1)  // [S, 1]
+
+        // Apply FP32 softcap ONLY to the `<= k + 1` candidate scalars, preserving `-inf` suppression.
+        let negInfF32 = MLXArray(-Float.infinity)
+        let unbiasedF32 = unbiasedRaw.asType(.float32)
+        let biasedF32 = biasedRaw.asType(.float32)
+
+        let unbiasedScore: MLXArray
+        let biasedScores: MLXArray
+        if let cap = softcap, cap > 0 {
+            let scale = MLXArray(cap)
+            let capU = tanh(unbiasedF32 / scale) * scale
+            unbiasedScore = MLX.where(unbiasedF32 .== negInfF32, negInfF32, capU)
+            let capB = tanh(biasedF32 / scale) * scale
+            let cappedB = MLX.where(biasedF32 .== negInfF32, negInfF32, capB)
+            biasedScores = cappedB + deltaF32
+        } else {
+            unbiasedScore = unbiasedF32
+            biasedScores = biasedF32 + deltaF32
+        }
+
+        // `sortedEntries` is strictly ascending by token ID, so `argMax(biasedScores)` already
+        // breaks ties among biased tokens by smallest token ID.
+        let bestBiasedPos = MLX.argMax(biasedScores, axis: -1, keepDims: true)  // [S, 1]
+        let bestBiasedScore = takeAlong(biasedScores, bestBiasedPos, axis: -1)  // [S, 1]
+        let bestBiasedId = takeAlong(idx, bestBiasedPos, axis: -1)  // [S, 1] UInt32
+        let pickBiased =
+            (bestBiasedScore .> unbiasedScore)
+            | ((bestBiasedScore .== unbiasedScore) & (bestBiasedId .< unbiasedId))
+        return MLX.where(pickBiased, bestBiasedId, unbiasedId).squeezed(axis: -1)
+    }
+}
+
 /// Sampler that uses `argMax` (most likely) to sample the logits.
 public struct ArgMaxSampler: LogitSampler {
     public init() {}
@@ -442,6 +548,39 @@ public struct TopPSampler: LogitSampler {
 
     fileprivate func sample(logProbabilities: MLXArray) -> MLXArray {
         withRandomState(randomState) {
+            // Fast path when `topK` is active and smaller than vocab size:
+            // `top_p -> min_p -> top_k` is mathematically identical to partitioning the top-K
+            // log-probabilities first (O(V) linear partition, zero full-vocab argSort), then
+            // sorting & applying top_p / min_p / categorical strictly over those K candidates.
+            if let topK, topK < logProbabilities.dim(-1) {
+                let topKIndices = argPartition(-logProbabilities, kth: topK - 1, axis: -1)[
+                    .ellipsis, ..<topK
+                ]
+                var topKLogprobs = takeAlong(logProbabilities, topKIndices, axis: -1)
+                let candidateIndices: MLXArray
+                if topP != nil || minP != nil {
+                    let order = argSort(-topKLogprobs, axis: -1)
+                    topKLogprobs = takeAlong(topKLogprobs, order, axis: -1)
+                    candidateIndices = takeAlong(topKIndices, order, axis: -1)
+                    if let topP {
+                        let probs = exp(topKLogprobs)
+                        let prefixBefore = cumsum(probs, axis: -1) - probs
+                        topKLogprobs = MLX.where(prefixBefore .< topP, topKLogprobs, negInf)
+                    }
+                    if let minP {
+                        let maxLogprob = topKLogprobs[.ellipsis, 0 ..< 1]
+                        let threshold = maxLogprob + log(minP)
+                        topKLogprobs = MLX.where(topKLogprobs .>= threshold, topKLogprobs, negInf)
+                    }
+                } else {
+                    candidateIndices = topKIndices
+                }
+                let localPick = categorical(topKLogprobs * (1 / temp))
+                return takeAlong(
+                    candidateIndices, localPick.expandedDimensions(axis: -1), axis: -1
+                ).squeezed(axis: -1)
+            }
+
             var logprobs = logProbabilities
 
             // Apply filters in Python mlx-lm order: top_p → min_p → top_k.

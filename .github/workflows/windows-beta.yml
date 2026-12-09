@@ -32,6 +32,10 @@ on:
         description: "Also build the full Iris-Setup-x64 installer (up to 120 min)"
         type: boolean
         default: false
+      build_llama_no_omp:
+        description: "Build llama.cpp from source with -NoOpenMP -Lto instead of prebuilt zip"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -317,11 +321,15 @@ jobs:
         run: |
           cargo build --release --no-default-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      # llama.cpp at scripts/llama/PIN: the 19 DLLs (4 core + 14 CPU + ggml-vulkan.dll).
+      # llama.cpp at scripts/llama/PIN: prebuilt 19 DLLs (default) or source-built -NoOpenMP -Lto.
       - name: llama.cpp
         shell: pwsh
         run: |
-          pwsh gpui/windows/fetch-llama.ps1 -Out "$env:RUNNER_TEMP\llama-sdk"
+          if ("${{ inputs.build_llama_no_omp }}" -eq "true") {
+            pwsh gpui/windows/build-llama.ps1 -Out "$env:RUNNER_TEMP\llama-sdk" -NoOpenMP -Lto
+          } else {
+            pwsh gpui/windows/fetch-llama.ps1 -Out "$env:RUNNER_TEMP\llama-sdk"
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: The brain
         shell: pwsh
@@ -339,7 +347,9 @@ jobs:
           if (Test-Path -LiteralPath "$bundle\llama") { throw "$bundle\llama exists: the bundle must be one flat folder" }
           $servers = @(Get-ChildItem -LiteralPath $bundle -Recurse -File -Filter llama-server.exe)
           if ($servers.Count -gt 0) { throw "llama-server.exe is in the bundle: $($servers.FullName -join ', ')" }
-          foreach ($need in 'iris.exe', 'iris-brain.exe', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-vulkan.dll', 'libomp.dll', 'LICENSE-llama.cpp.txt') {
+          $requiredBundle = @('iris.exe', 'iris-brain.exe', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-vulkan.dll', 'LICENSE-llama.cpp.txt')
+          if ("${{ inputs.build_llama_no_omp }}" -ne "true") { $requiredBundle += 'libomp.dll' }
+          foreach ($need in $requiredBundle) {
             if (-not (Test-Path -LiteralPath "$bundle\$need" -PathType Leaf)) { throw "the bundle has no $need" }
           }
           "the bundle is flat: no llama\ folder, no llama-server.exe"

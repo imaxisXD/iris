@@ -407,6 +407,7 @@ pub struct SetupLive {
     // Pointer gaze & Welcome flower burst:
     gaze: (f64, f64),
     gaze_target: (f64, f64),
+    last_gaze_notify: Instant,
     burst_at: Option<Instant>,
     // Welcome interactive tone demo:
     demo_tone: usize,
@@ -429,6 +430,8 @@ pub struct SetupLive {
     start: Instant,
     anim: Rc<RefCell<crate::interact::Anim>>,
     reduce_motion: bool,
+    raf_active: bool,
+    window_active: bool,
     _watch: Vec<Subscription>,
 }
 
@@ -444,26 +447,52 @@ impl SetupLive {
             }));
         }
         watch.push(cx.observe_window_activation(window, |v, window, cx| {
-            if window.is_window_active() {
+            v.window_active = window.is_window_active();
+            if v.window_active {
                 v.came_back(cx);
+            } else {
+                cx.notify();
             }
         }));
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(800)).await;
-                if this.update(cx, |v, cx| v.poll(cx)).is_err() {
-                    return;
+        // Poll macOS Accessibility trust at 800 ms ONLY while permission is not yet granted (exits
+        // immediately on Windows or once granted so Steps 2/3/Done do zero AXIsProcessTrusted IPC).
+        if cfg!(target_os = "macos") {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let need_poll = this
+                        .read_with(cx, |v, _| !v.is_trusted() || under_test())
+                        .unwrap_or(false);
+                    if !need_poll {
+                        return;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(800)).await;
+                    if this.update(cx, |v, cx| v.poll(cx)).is_err() {
+                        return;
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+        }
         let reduce_motion = crate::live_slip::reduce_motion();
         if !reduce_motion && !crate::driven::on() {
             cx.spawn(async move |this, cx| {
                 loop {
-                    let interval = crate::garden::frame_interval(crate::app::with_settings(|s| s.light_mode_active()));
+                    let light = crate::app::with_settings(|s| s.light_mode_active());
+                    // Pace ambient Setup loops (Allow spotlight, Done flock/breeze, Sky butterflies,
+                    // Download rain) at ~24–30 Hz (15 Hz in light mode), skipping redundant wakes
+                    // while 60 Hz transition RAF is active or when the window is unfocused & idle.
+                    let interval = crate::garden::frame_interval(light);
                     cx.background_executor().timer(interval).await;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    let ok = this.update(cx, |v, cx| {
+                        if v.raf_active {
+                            return;
+                        }
+                        let downloading = matches!(v.shown_station, Some(Station::Downloading));
+                        if v.window_active || downloading || under_test() {
+                            cx.notify();
+                        }
+                    });
+                    if ok.is_err() {
                         return;
                     }
                 }
@@ -510,6 +539,7 @@ impl SetupLive {
             act_changed_at: now,
             gaze: (0.0, 0.0),
             gaze_target: (0.0, 0.0),
+            last_gaze_notify: now,
             burst_at: None,
             demo_tone: 0,
             demo_at: now,
@@ -528,6 +558,8 @@ impl SetupLive {
             start: now,
             anim: Rc::new(RefCell::new(crate::interact::Anim::default())),
             reduce_motion,
+            raf_active: false,
+            window_active: true,
             _watch: watch,
         };
         v.preload_if_ready(cx);
@@ -966,7 +998,9 @@ impl Render for SetupLive {
             live.session_max_open = self.session_max_open;
         }
 
-        // Drive 60fps animation frames only during active storyboards / springs / bursts / swipes / peel / finale!
+        // Drive 60fps animation frames ONLY during short springs / act storyboards / peel / bursts /
+        // swipes / Done's opening arrival; continuous ambient loops (Allow spotlight, Done flock &
+        // breeze, sky butterflies) run cleanly on the 24 Hz timer so Setup never pegs 60–120 Hz forever.
         let act_story_live = !rest_pose && self.act_changed_at.elapsed() < Duration::from_millis(1450);
         let sky_transition_live = !rest_pose
             && self.prev_sky_station.is_some()
@@ -979,12 +1013,11 @@ impl Render for SetupLive {
         let burst_live = !rest_pose && self.burst_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(1180));
         let demo_swipe_live = !rest_pose && st == Station::Hello && self.demo_at.elapsed() < Duration::from_millis(750);
         let model_pick_live = !rest_pose && st == Station::Model && self.model_pick_at.elapsed() < Duration::from_millis(750);
-        let spotlight_live = !rest_pose && st == Station::Allow && !self.is_trusted() && !self.back_untrusted;
         let grant_live = !rest_pose && self.allow_granted_at.is_some();
-        // The Done flock (`setup_storyboard::FLOCK`) keeps circling the menu bar flower for as long
-        // as Done is open, so frames run the whole time (never under Reduce Motion: it rests still).
-        let finale_live = !rest_pose && st == Station::Done && self.finale_at.is_some();
-        if plate_anim
+        let finale_intro_live = !rest_pose
+            && st == Station::Done
+            && self.finale_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(3600));
+        let need_raf = plate_anim
             || act_story_live
             || sky_transition_live
             || fly_arrival_live
@@ -993,10 +1026,10 @@ impl Render for SetupLive {
             || burst_live
             || demo_swipe_live
             || model_pick_live
-            || spotlight_live
             || grant_live
-            || finale_live
-        {
+            || finale_intro_live;
+        self.raf_active = need_raf;
+        if need_raf {
             window.request_animation_frame();
         }
 
@@ -1021,10 +1054,16 @@ impl Render for SetupLive {
                 let (mx, my) = (f32::from(e.position.x), f32::from(e.position.y));
                 let gx = (((mx / viewport.0.max(1.0)) - 0.5) * 2.0).clamp(-1.0, 1.0) as f64;
                 let gy = (((my / viewport.1.max(1.0)) - 0.5) * 2.0).clamp(-1.0, 1.0) as f64;
+                let moved = (gx - v.gaze_target.0).abs() > 0.025 || (gy - v.gaze_target.1).abs() > 0.025;
                 v.gaze_target = (gx, gy);
                 // Pause Welcome tone demo auto-cycle while hovering the demo area
-                v.demo_hovered = my > crate::settings::TITLE_BAR + v.plate_current && mx < viewport.0 * 0.68;
-                cx.notify();
+                let now_hovered = my > crate::settings::TITLE_BAR + v.plate_current && mx < viewport.0 * 0.68;
+                let hover_changed = now_hovered != v.demo_hovered;
+                v.demo_hovered = now_hovered;
+                if hover_changed || (moved && v.last_gaze_notify.elapsed() >= Duration::from_millis(33)) {
+                    v.last_gaze_notify = Instant::now();
+                    cx.notify();
+                }
             }))
             .on_key_down(cx.listener(move |v, e: &KeyDownEvent, window, cx| {
                 if v.practice.read(cx).focus_handle().is_focused(window)

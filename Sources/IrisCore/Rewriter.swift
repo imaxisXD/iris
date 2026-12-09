@@ -137,17 +137,21 @@ public struct Rewriter: Checker {
     public let fixProtocol: FixProtocol
     /// Scales the per-attempt time limit. Tests shrink it; CPU engines raise it.
     public var timeLimitScale: Double = 1
+    /// Minimum milliseconds between streamed partial callbacks (coalesces burst tokens).
+    public var partialIntervalMs: Int = 16
 
     public init(generator: any TextGenerator, glossary: [String] = [], styleRules: [String] = [],
                 isForeign: (@Sendable (String) async -> Bool)? = nil,
                 fixProtocol: FixProtocol = .plain,
-                timeLimitScale: Double = 1) {
+                timeLimitScale: Double = 1,
+                partialIntervalMs: Int = 16) {
         self.generator = generator
         self.fixProtocol = fixProtocol
         self.protector = Protector(glossary: glossary)
         self.styleRules = styleRules
         self.isForeign = isForeign
         self.timeLimitScale = timeLimitScale
+        self.partialIntervalMs = max(0, partialIntervalMs)
     }
 
     public var usesModel: Bool { true }
@@ -195,7 +199,7 @@ public struct Rewriter: Checker {
     /// for Hybrid Edit-only Fix) plus a hash of every turn before the user's text, so editing a
     /// tone's instruction invalidates its cache, translations stay off verbatim Fix PLD, and
     /// v0.7.0 / v0.8.0 Fix slots never collide.
-    static func cacheKey(for turns: [PromptTurn], mode: Mode, translating: Bool = false, editFix: Bool = false) -> String {
+    public static func cacheKey(for turns: [PromptTurn], mode: Mode, translating: Bool = false, editFix: Bool = false) -> String {
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         for turn in turns.dropLast() {
             for byte in (turn.role.rawValue + "\u{1}" + turn.content).utf8 {
@@ -242,13 +246,14 @@ public struct Rewriter: Checker {
         let editCfg = mode.isFix ? fixProtocol.editConfig : nil
         let masked = protector.mask(text, maskEditMarkers: editCfg != nil)
         let body = masked.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // A tone writes English whatever it's given; Fix has to be told to translate. Overlap
-        // the language check with generation for tones so it adds zero latency to first token.
-        let toneForeignTask: Task<Bool, Never>? = mode.isFix
-            ? nil
-            : isForeign.map { check in Task { await check(body) } }
-        defer { toneForeignTask?.cancel() }
-        let fixForeign = mode.isFix ? (await isForeign?(body) ?? false) : false
+        // A tone writes English whatever it's given; Fix has to be told to translate.
+        // Overlap the language check with generation for tones, and overlap it with `ensureReady()`
+        // on Fix so `LanguageCheck` never serializes ahead of model load/warmup.
+        let readyTask: Task<Void, Error> = Task { try await generator.ensureReady() }
+        defer { readyTask.cancel() }
+        let foreignTask: Task<Bool, Never>? = isForeign.map { check in Task { await check(body) } }
+        defer { foreignTask?.cancel() }
+        let fixForeign = mode.isFix ? await (foreignTask?.value ?? false) : false
         let translating = mode.isFix && fixForeign
         let useEditFix = mode.isFix && !translating && editCfg != nil
         let baseTurns = translating
@@ -257,7 +262,7 @@ public struct Rewriter: Checker {
         let maxTokens = Prompts.maxTokens(for: body, mode: mode)
         let cacheKey = Self.cacheKey(for: baseTurns, mode: mode, translating: translating, editFix: useEditFix)
 
-        try await generator.ensureReady()
+        try await readyTask.value
         let started = Date()
 
         // Fix and trained tones start deterministic; a second attempt gets a little randomness so
@@ -289,6 +294,8 @@ public struct Rewriter: Checker {
                     suppressCheck: retry || isFallback || overMaxChunks,
                     suppressSection: !marked
                 )
+                let restorerLock = NSLock()
+                nonisolated(unsafe) var streamRestorer = Protector.StreamRestorer(masked: masked)
                 let outcome = try await generateEditFixWithDeadline(
                     attemptTurns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
                     logitBiases: biases, sectionTokenId: marked ? editCfg.sectionTokenId : nil,
@@ -299,7 +306,8 @@ public struct Rewriter: Checker {
                 ) { partialMerged in
                     let partialCleaned = Self.answer(in: partialMerged, mode: mode, draft: text)
                     if !partialCleaned.isEmpty && !FixEditStreamParser.containsProtocolMarker(partialCleaned) {
-                        onPartial(protector.restoringWhatsThere(partialCleaned, from: masked))
+                        let restoredPartial = restorerLock.withLock { streamRestorer.restore(partialCleaned) }
+                        onPartial(restoredPartial)
                     }
                 }
                 var cleaned: String
@@ -335,13 +343,17 @@ public struct Rewriter: Checker {
                 continue
             }
 
+            let restorerLock = NSLock()
+            nonisolated(unsafe) var streamRestorer = Protector.StreamRestorer(masked: masked)
             let output = try await generateWithDeadline(
                 baseTurns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
                 firstTokenTimeout: Self.deadline(maxTokens: maxTokens, mode: mode) * timeLimitScale,
                 stallTimeout: Self.stallTimeout(scale: timeLimitScale),
                 hardCap: Self.hardCap(maxTokens: maxTokens, mode: mode, scale: timeLimitScale)
             ) { partial in
-                onPartial(protector.restoringWhatsThere(Self.answer(in: partial, mode: mode, draft: text), from: masked))
+                let cleanedPartial = Self.answer(in: partial, mode: mode, draft: text)
+                let restoredPartial = restorerLock.withLock { streamRestorer.restore(cleanedPartial) }
+                onPartial(restoredPartial)
             }
             var cleaned = Self.answer(in: output, mode: mode, draft: text)
             guard !cleaned.isEmpty else { continue }
@@ -372,7 +384,7 @@ public struct Rewriter: Checker {
         let toned = FixGuard.preservingOuterWhitespace(
             of: text, in: FixGuard.replacingAddedDashes(
                 in: FixGuard.removingAddedEmoji(from: finalText, keeping: text), keeping: text))
-        let foreign = mode.isFix ? fixForeign : await (toneForeignTask?.value ?? false)
+        let foreign = mode.isFix ? fixForeign : await (foreignTask?.value ?? false)
         return RewriteResult(mode: mode, original: text, text: toned, segments: WordDiff.diff(text, toned),
                              verdict: nil, translated: foreign, latencyMs: latency)
     }
@@ -445,6 +457,7 @@ public struct Rewriter: Checker {
         onPartial: @escaping @Sendable (String) -> Void
     ) async throws -> String {
         let generator = self.generator
+        let minInterval: Duration = .milliseconds(self.partialIntervalMs)
         return try await runWithDeadline(firstTokenTimeout: firstTokenTimeout, stallTimeout: stallTimeout, hardCap: hardCap) { watch in
             var output = ""
             var lastEmit = ContinuousClock.Instant.now - .seconds(1)
@@ -458,8 +471,8 @@ public struct Rewriter: Checker {
                 watch.noteToken(at: now)
                 output += delta
                 // First delta fires immediately (TTFT); burst tokens within a single speculative
-                // round coalesce to ~60Hz so regex cleaning and JSON IPC don't run 16× per ms.
-                if now - lastEmit >= .milliseconds(16) {
+                // round coalesce so regex cleaning and JSON IPC don't run 16× per ms.
+                if now - lastEmit >= minInterval {
                     lastEmit = now
                     onPartial(output)
                 }
@@ -478,6 +491,7 @@ public struct Rewriter: Checker {
         onPartial: @escaping @Sendable (String) -> Void
     ) async throws -> FixEditStreamParser.Outcome {
         let generator = self.generator
+        let minInterval: Duration = .milliseconds(self.partialIntervalMs)
         return try await runWithDeadline(firstTokenTimeout: firstTokenTimeout, stallTimeout: stallTimeout, hardCap: hardCap) { watch in
             var parser = FixEditStreamParser(original: original, chunks: chunks, marked: marked)
             var wasTruncated = false
@@ -492,7 +506,7 @@ public struct Rewriter: Checker {
                     let now = ContinuousClock.Instant.now
                     watch.noteToken(at: now)
                     if let partial = parser.append(delta) {
-                        if marked || now - lastEmit >= .milliseconds(16) {
+                        if marked || now - lastEmit >= minInterval {
                             lastEmit = now
                             onPartial(partial)
                         }

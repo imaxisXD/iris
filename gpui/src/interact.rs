@@ -143,9 +143,39 @@ impl SpringTrack {
 /// State for a simultaneous in-place panel body cross-fade (`popLayout`).
 struct BodySwap {
     key: String,
-    current: crate::model::Panel,
-    outgoing: Option<crate::model::Panel>,
+    current: Rc<crate::model::Panel>,
+    outgoing: Option<Rc<crate::model::Panel>>,
     since: Instant,
+}
+
+fn panel_body_eq(a: &crate::model::Panel, b: &crate::model::Panel) -> bool {
+    if a.selected != b.selected || a.original != b.original {
+        return false;
+    }
+    match (&a.phase, &b.phase) {
+        (crate::model::Phase::Preparing, crate::model::Phase::Preparing) => true,
+        (crate::model::Phase::Generating(x), crate::model::Phase::Generating(y)) => x == y,
+        (crate::model::Phase::Done(x), crate::model::Phase::Done(y)) => {
+            x.fix == y.fix && x.text == y.text && x.verdict == y.verdict && x.segments == y.segments
+        }
+        (crate::model::Phase::Failed(x), crate::model::Phase::Failed(y)) => x.note == y.note,
+        _ => false,
+    }
+}
+
+/// Paced tick interval for subtle breathing pulses (`WaitingText`, `ink_dots`): 8 Hz on Windows
+/// and <=8-core machines (matching commit `9288837`'s waiting-flower budget), 30 Hz on >8-core
+/// Macs so a 1.4 s sine breath stays buttery smooth without spinning 120 Hz ProMotion RAF.
+pub fn pulse_tick_duration() -> std::time::Duration {
+    static DELAY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *DELAY.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        if cfg!(windows) || cores <= 8 {
+            std::time::Duration::from_millis(125)
+        } else {
+            std::time::Duration::from_millis(33)
+        }
+    })
 }
 
 /// The window's moving parts: what's under the pointer, what's held down, each tracked value,
@@ -173,8 +203,13 @@ pub struct Anim {
     frame_id: u64,
     pulse_frame: u64,
     pulse_since: Option<Instant>,
-    /// Something is still moving: draw another frame.
+    /// Something is still moving at display cadence (springs, fades): request an animation frame.
     pub moving: bool,
+    /// Only a slow breathing pulse (`WaitingText` / `ink_dots`) is active: drive via paced timer
+    /// instead of 60–144 Hz `request_animation_frame`.
+    pub pulsing: bool,
+    /// True while a coalesced pulse timer task is already in flight for this view.
+    pulse_timer: bool,
 }
 
 impl Anim {
@@ -429,7 +464,7 @@ impl Live {
             a.pulse_since = Some(self.now);
         }
         a.pulse_frame = frame;
-        a.moving = true;
+        a.pulsing = true;
         let since = a.pulse_since.unwrap_or(self.now);
         self.now.duration_since(since).as_secs_f32() / crate::parts::slow().max(1e-3)
     }
@@ -457,22 +492,22 @@ impl Live {
     /// Tracks the panel's displayed body keyed by `key`. When `key` changes, keeps the previous
     /// panel as an outgoing layer for `duration` scaled seconds so incoming and outgoing content
     /// cross-fade simultaneously (`popLayout`), marking the window as moving while active.
-    pub fn body_swap(&self, panel: &crate::model::Panel, key: String, duration: f32) -> Option<(crate::model::Panel, f32)> {
+    pub fn body_swap(&self, panel: &crate::model::Panel, key: String, duration: f32) -> Option<(Rc<crate::model::Panel>, f32)> {
         let mut a = self.anim.borrow_mut();
         let slow = crate::parts::slow().max(1e-3);
         match &mut a.body_swap {
             None => {
-                a.body_swap = Some(BodySwap { key, current: panel.clone(), outgoing: None, since: self.now });
+                a.body_swap = Some(BodySwap { key, current: Rc::new(panel.clone()), outgoing: None, since: self.now });
                 None
             }
             Some(s) => {
                 if s.key != key {
-                    let prev = std::mem::replace(&mut s.current, panel.clone());
+                    let prev = std::mem::replace(&mut s.current, Rc::new(panel.clone()));
                     s.key = key;
                     s.outgoing = Some(prev);
                     s.since = self.now;
-                } else {
-                    s.current = panel.clone();
+                } else if !panel_body_eq(&s.current, panel) {
+                    s.current = Rc::new(panel.clone());
                 }
                 let elapsed = self.now.duration_since(s.since).as_secs_f32() / slow;
                 if elapsed < duration {
@@ -771,11 +806,38 @@ pub fn build<V: 'static, R>(anim: &Rc<RefCell<Anim>>, reduce_motion: bool, windo
         let mut a = anim.borrow_mut();
         a.frame_id = a.frame_id.wrapping_add(1);
         a.moving = false;
+        a.pulsing = false;
     }
     let live = Live { anim: anim.clone(), view: Some(view), now: Instant::now(), reduce_motion, mouse: Some(window.mouse_position()), scale: window.scale_factor() };
     let out = with(live, f);
-    if anim.borrow().moving {
+    let (moving, pulsing) = {
+        let a = anim.borrow();
+        (a.moving, a.pulsing)
+    };
+    if moving {
         window.request_animation_frame();
+    } else if pulsing {
+        let arm = {
+            let mut a = anim.borrow_mut();
+            if !a.pulse_timer {
+                a.pulse_timer = true;
+                true
+            } else {
+                false
+            }
+        };
+        if arm {
+            let anim_weak = Rc::downgrade(anim);
+            let delay = pulse_tick_duration();
+            cx.spawn(async move |this: WeakEntity<V>, cx| {
+                cx.background_executor().timer(delay).await;
+                if let Some(a) = anim_weak.upgrade() {
+                    a.borrow_mut().pulse_timer = false;
+                }
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
     }
     out
 }

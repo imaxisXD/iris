@@ -14,22 +14,43 @@ import MLXLMCommon
 /// (the default) builds the stock model.
 public enum Gemma4TextOnly {
     @TaskLocal private static var scopedWordTableFile: URL?
+    @TaskLocal private static var scopedTextOnly: Bool = false
     private static let lock = NSLock()
     nonisolated(unsafe) private static var _wordTableFile: URL?
 
     /// The model's own `model.safetensors`, whose word table is read row by row.
-    /// Prefers the task-local binding from ``withWordTableFile(_:operation:)`` so overlapping
-    /// loads cannot clobber each other.
+    /// Prefers the task-local binding from ``withWordTableFile(_:operation:)`` or
+    /// ``withTextOnly(wordTableFile:operation:)`` so overlapping loads cannot clobber each other.
     public static var wordTableFile: URL? {
         get { scopedWordTableFile ?? lock.withLock { _wordTableFile } }
         set { lock.withLock { _wordTableFile = newValue } }
+    }
+
+    /// True when building Gemma 4 for text-only inference (vision encoder layers stripped),
+    /// whether `embed_tokens_per_layer` is streamed from disk (`wordTableFile != nil`) or kept
+    /// resident in unified memory (`wordTableFile == nil` on high-RAM Macs for zero GPU→CPU sync).
+    public static var isTextOnly: Bool {
+        scopedTextOnly || wordTableFile != nil
     }
 
     /// Runs `operation` with `file` bound to this task tree only.
     public static func withWordTableFile<T>(
         _ file: URL?, operation: () async throws -> T
     ) async rethrows -> T {
-        try await $scopedWordTableFile.withValue(file, operation: operation)
+        try await $scopedTextOnly.withValue(file != nil) {
+            try await $scopedWordTableFile.withValue(file, operation: operation)
+        }
+    }
+
+    /// Runs `operation` in text-only mode (vision encoder stripped). Pass `wordTableFile: nil`
+    /// on high-RAM Macs to keep `embed_tokens_per_layer` resident in unified memory for true
+    /// GPU-only drafter+verifier graph fusion, or pass `model.safetensors` to stream rows from disk.
+    public static func withTextOnly<T>(
+        wordTableFile file: URL?, operation: () async throws -> T
+    ) async rethrows -> T {
+        try await $scopedTextOnly.withValue(true) {
+            try await $scopedWordTableFile.withValue(file, operation: operation)
+        }
     }
 
     /// The vision configuration with no encoder layers, for a text-only build.
@@ -45,9 +66,10 @@ public enum Gemma4TextOnly {
     }
 }
 
-/// The per-layer word table, read from the model's safetensors file a row at a time, with a
-/// bounded in-memory cache of the quantized rows recently seen (~12 MB cap for 2,048 tokens)
-/// so repeated tokens avoid `pread` syscalls while keeping the 1.3–1.6 GB table off RAM.
+/// The per-layer word table, read from the model's safetensors file via `mmap` (`MADV_RANDOM`)
+/// with a Clock/LRU in-memory cache of recently seen quantized rows (~24 MB cap for 4,096 tokens),
+/// reusable scratch buffers, and a CPU-ID fast path that bypasses synchronous `eval(flat)` when
+/// token IDs are already known on CPU (prefill & PLD verify).
 final class Gemma4WordTableOnDisk: @unchecked Sendable {
     private struct Part {
         let offset: Int
@@ -57,16 +79,24 @@ final class Gemma4WordTableOnDisk: @unchecked Sendable {
     }
 
     private let fd: Int32
+    private let mappedBase: UnsafeRawPointer?
+    private let mappedSize: Int
+    private let rowCount: Int
     private let weight: Part, scales: Part, biases: Part
     private let groupSize: Int, bits: Int
     private let lock = NSLock()
     private let entryBytes: Int
-    private let cacheCapacity = 2048
+    private let cacheCapacity = 4096
     /// Token ID -> slot index in `cacheBuf`.
     private var cacheIndex: [Int32: Int] = [:]
     private var cacheSlots: [Int32] = []
+    private var cacheRef: [UInt8] = []
     private var cacheBuf: [UInt8] = []
-    private var nextSlot = 0
+    private var clockHand = 0
+    /// Reusable per-call gather buffers (guarded by `lock`), avoiding 3 heap `Data` allocs/forward.
+    private var scratchW: [UInt8] = []
+    private var scratchS: [UInt8] = []
+    private var scratchB: [UInt8] = []
 
     /// Nil when the file doesn't hold the table as expected (then the stock model is built).
     /// `rowWidth`: the table's unquantized row width, layers × per-layer input size.
@@ -92,6 +122,7 @@ final class Gemma4WordTableOnDisk: @unchecked Sendable {
             let entries = try? JSONSerialization.jsonObject(with: header) as? [String: Any]
         else { close(f); return nil }
         let dataStart = Int64(8) + Int64(headerLength)
+        var detectedRows = rowCount
         func part(_ name: String) -> Part? {
             guard let entry = entries["language_model.model.embed_tokens_per_layer." + name] as? [String: Any],
                 let shape = entry["shape"] as? [Int], shape.count == 2,
@@ -118,6 +149,9 @@ final class Gemma4WordTableOnDisk: @unchecked Sendable {
             guard !endOverflow, partEnd <= fileSize, Int64(offsets[1] - offsets[0]) >= tensorBytes else {
                 return nil
             }
+            if detectedRows == 0 || shape[0] < detectedRows {
+                detectedRows = shape[0]
+            }
             return Part(offset: Int(partOffset), rowBytes: rowBytes, columns: shape[1], dtype: dtype)
         }
         guard let weight = part("weight"), let scales = part("scales"), let biases = part("biases"),
@@ -130,74 +164,120 @@ final class Gemma4WordTableOnDisk: @unchecked Sendable {
         let (wsBytes, o1) = weight.rowBytes.addingReportingOverflow(scales.rowBytes)
         let (totalEntryBytes, o2) = wsBytes.addingReportingOverflow(biases.rowBytes)
         guard !o1, !o2, totalEntryBytes > 0 else { close(f); return nil }
-        self.fd = f
+
+        // Prefer mmap + MADV_RANDOM so cache misses copy directly from page cache with zero
+        // pread syscalls and zero speculative read-ahead bloat. Fall back to pread if mmap fails.
+        let mapSize = Int(fileSize)
+        let mapped = mmap(nil, mapSize, PROT_READ, MAP_PRIVATE, f, 0)
+        if mapped != MAP_FAILED, let ptr = mapped {
+            _ = madvise(ptr, mapSize, MADV_RANDOM)
+            close(f)
+            self.fd = -1
+            self.mappedBase = UnsafeRawPointer(ptr)
+            self.mappedSize = mapSize
+        } else {
+            self.fd = f
+            self.mappedBase = nil
+            self.mappedSize = 0
+        }
+
+        self.rowCount = detectedRows
         self.weight = weight
         self.scales = scales
         self.biases = biases
         self.groupSize = rowWidth / scales.columns
         self.bits = bits
         self.entryBytes = totalEntryBytes
+        self.cacheIndex.reserveCapacity(cacheCapacity)
+        self.cacheSlots.reserveCapacity(cacheCapacity)
+        self.cacheRef.reserveCapacity(cacheCapacity)
     }
 
-    deinit { close(fd) }
+    deinit {
+        if let mappedBase {
+            munmap(UnsafeMutableRawPointer(mutating: mappedBase), mappedSize)
+        }
+        if fd >= 0 {
+            close(fd)
+        }
+    }
 
     /// Reads one token's `(weight, scales, biases)` quantized bytes into `cacheBuf` if not cached,
-    /// returning its byte offset inside `cacheBuf`. Caller holds `lock`.
-    private func cachedOffset(for id: Int32) -> Int {
+    /// using second-chance Clock/LRU eviction so frequent words stay hot. Caller holds `lock`.
+    private func cachedOffset(for rawId: Int32) -> Int {
+        let id: Int32 = (rawId >= 0 && Int(rawId) < rowCount) ? rawId : 0
         if let slot = cacheIndex[id] {
+            cacheRef[slot] = 1
             return slot * entryBytes
         }
         let slot: Int
         if cacheSlots.count < cacheCapacity {
             slot = cacheSlots.count
             cacheSlots.append(id)
+            cacheRef.append(1)
             cacheBuf.append(contentsOf: repeatElement(UInt8(0), count: entryBytes))
         } else {
-            slot = nextSlot
-            nextSlot = (nextSlot + 1) % cacheCapacity
+            while cacheRef[clockHand] != 0 {
+                cacheRef[clockHand] = 0
+                clockHand += 1
+                if clockHand == cacheCapacity { clockHand = 0 }
+            }
+            slot = clockHand
+            clockHand += 1
+            if clockHand == cacheCapacity { clockHand = 0 }
             cacheIndex.removeValue(forKey: cacheSlots[slot])
             cacheSlots[slot] = id
+            cacheRef[slot] = 1
         }
         let base = slot * entryBytes
         let wOff = base
         let sOff = wOff + weight.rowBytes
         let bOff = sOff + scales.rowBytes
+        let idx = Int(id)
         cacheBuf.withUnsafeMutableBytes { buf in
             let ptr = buf.baseAddress!
-            let gw = pread(fd, ptr + wOff, weight.rowBytes, off_t(weight.offset + Int(id) * weight.rowBytes))
-            let gs = pread(fd, ptr + sOff, scales.rowBytes, off_t(scales.offset + Int(id) * scales.rowBytes))
-            let gb = pread(fd, ptr + bOff, biases.rowBytes, off_t(biases.offset + Int(id) * biases.rowBytes))
-            precondition(
-                gw == weight.rowBytes && gs == scales.rowBytes && gb == biases.rowBytes,
-                "the model's word table couldn't be read")
+            if let mappedBase {
+                memcpy(ptr + wOff, mappedBase + weight.offset + idx * weight.rowBytes, weight.rowBytes)
+                memcpy(ptr + sOff, mappedBase + scales.offset + idx * scales.rowBytes, scales.rowBytes)
+                memcpy(ptr + bOff, mappedBase + biases.offset + idx * biases.rowBytes, biases.rowBytes)
+            } else {
+                let gw = pread(fd, ptr + wOff, weight.rowBytes, off_t(weight.offset + idx * weight.rowBytes))
+                let gs = pread(fd, ptr + sOff, scales.rowBytes, off_t(scales.offset + idx * scales.rowBytes))
+                let gb = pread(fd, ptr + bOff, biases.rowBytes, off_t(biases.offset + idx * biases.rowBytes))
+                precondition(
+                    gw == weight.rowBytes && gs == scales.rowBytes && gb == biases.rowBytes,
+                    "the model's word table couldn't be read")
+            }
         }
         cacheIndex[id] = slot
         return base
     }
 
-    /// The table's rows for `tokens`, dequantized: shape `tokens.shape + [rowWidth]`.
-    func lookup(_ tokens: MLXArray) -> MLXArray {
-        let shape = tokens.shape
-        let flat = tokens.flattened().asType(.int32)
-        eval(flat)
-        let ids = flat.asArray(Int32.self)
+    /// Fast path when token IDs are already known on CPU (prefill, PLD verify): bypasses `eval(flat)`.
+    func lookup(ids: [Int32], shape: [Int]) -> MLXArray {
         let n = ids.count
         if n == 0 {
             let empty = MLXArray.zeros([0, weight.columns * 32 / bits], dtype: scales.dtype)
             return empty.reshaped(shape + [-1])
         }
-        var wData = Data(count: n * weight.rowBytes)
-        var sData = Data(count: n * scales.rowBytes)
-        var bData = Data(count: n * biases.rowBytes)
-        lock.lock()
         let wBytes = weight.rowBytes
         let sBytes = scales.rowBytes
         let bBytes = biases.rowBytes
-        // Copy each row out immediately after resolving its slot so a later miss in the same
-        // call cannot evict and overwrite an earlier hit's slot before memcpy reads it.
-        wData.withUnsafeMutableBytes { wDst in
-            sData.withUnsafeMutableBytes { sDst in
-                bData.withUnsafeMutableBytes { bDst in
+        let needW = n * wBytes
+        let needS = n * sBytes
+        let needB = n * bBytes
+
+        lock.lock()
+        if scratchW.count < needW { scratchW = [UInt8](repeating: 0, count: needW) }
+        if scratchS.count < needS { scratchS = [UInt8](repeating: 0, count: needS) }
+        if scratchB.count < needB { scratchB = [UInt8](repeating: 0, count: needB) }
+
+        let wArr: MLXArray
+        let sArr: MLXArray
+        let bArr: MLXArray
+        (wArr, sArr, bArr) = scratchW.withUnsafeMutableBytes { wDst in
+            scratchS.withUnsafeMutableBytes { sDst in
+                scratchB.withUnsafeMutableBytes { bDst in
                     let wp = wDst.baseAddress!
                     let sp = sDst.baseAddress!
                     let bp = bDst.baseAddress!
@@ -210,14 +290,31 @@ final class Gemma4WordTableOnDisk: @unchecked Sendable {
                             memcpy(bp + i * bBytes, srcBase + off + wBytes + sBytes, bBytes)
                         }
                     }
+                    // `MLXArray(Data, ...)` copies bytes into MLX storage synchronously inside init,
+                    // so `bytesNoCopy` views over the locked scratch buffers avoid 3 heap Data allocs.
+                    let wView = Data(bytesNoCopy: wp, count: needW, deallocator: .none)
+                    let sView = Data(bytesNoCopy: sp, count: needS, deallocator: .none)
+                    let bView = Data(bytesNoCopy: bp, count: needB, deallocator: .none)
+                    return (
+                        MLXArray(wView, [n, weight.columns], dtype: weight.dtype),
+                        MLXArray(sView, [n, scales.columns], dtype: scales.dtype),
+                        MLXArray(bView, [n, biases.columns], dtype: biases.dtype)
+                    )
                 }
             }
         }
         lock.unlock()
-        let wArr = MLXArray(wData, [n, weight.columns], dtype: weight.dtype)
-        let sArr = MLXArray(sData, [n, scales.columns], dtype: scales.dtype)
-        let bArr = MLXArray(bData, [n, biases.columns], dtype: biases.dtype)
+
         let rows = dequantized(wArr, scales: sArr, biases: bArr, groupSize: groupSize, bits: bits)
         return rows.reshaped(shape + [-1])
+    }
+
+    /// The table's rows for `tokens`, dequantized: shape `tokens.shape + [rowWidth]`.
+    func lookup(_ tokens: MLXArray) -> MLXArray {
+        let shape = tokens.shape
+        let flat = tokens.flattened().asType(.int32)
+        eval(flat)
+        let ids = flat.asArray(Int32.self)
+        return lookup(ids: ids, shape: shape)
     }
 }

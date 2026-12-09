@@ -177,7 +177,7 @@ struct MLXBrainEngine: BrainEngine {
 
     var stopsBeforeExit: Bool { false }
 
-    func looksForeign(_ text: String) async -> Bool { await LanguageCheck.looksNonEnglish(text) }
+    func looksForeign(_ text: String) async -> Bool { LanguageCheck.looksNonEnglish(text) }
 }
 #endif
 
@@ -255,7 +255,7 @@ struct LlamaBrainEngine: BrainEngine {
     // Windows' own language check comes with the app's request; without IrisSpelling, treat as English.
     func looksForeign(_ text: String) async -> Bool {
         #if canImport(IrisSpelling)
-        await LanguageCheck.looksNonEnglish(text)
+        LanguageCheck.looksNonEnglish(text)
         #else
         false
         #endif

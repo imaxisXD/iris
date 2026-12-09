@@ -303,11 +303,20 @@ final class Qwen35GatedDeltaNet: Module {
     /// forward passes never invoke it.
     @discardableResult
     func prepareFusedInputProjection() throws -> Bool {
+        var pending: [MLXArray] = []
+        let ok = try prepareFusedInputProjection(deferredEval: &pending)
+        if !pending.isEmpty { eval(pending) }
+        return ok
+    }
+
+    @discardableResult
+    func prepareFusedInputProjection(deferredEval: inout [MLXArray]) throws -> Bool {
         try fusedInputProjection.prepare(
             enabled: fusedInputProjectionEnabled,
             linears: [
                 inProjQKV, inProjZ, inProjB, inProjA,
-            ]
+            ],
+            deferredEval: &deferredEval
         ) { sourceViews in
             try update(
                 modules: ModuleChildren(values: [
@@ -1254,11 +1263,29 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         }
     }
 
+    /// Iris: prefill prompt tokens into `cache` without projecting the 248K-vocab `lm_head`
+    /// (used by `PrefixStore` prefix caching).
+    public func prefillOnly(_ tokens: MLXArray, cache: [any KVCache], stepSize: Int = 512) {
+        let y = tokens.ndim == 1 ? tokens.expandedDimensions(axis: 0) : tokens
+        let total = y.dim(1)
+        var pos = 0
+        while pos < total {
+            let end = Swift.min(pos + stepSize, total)
+            _ = model(y[0..., pos ..< end], cache: cache)
+            if end < total { asyncEval(cache) }
+            pos = end
+        }
+    }
+
     public func prepare() throws {
+        var pending: [MLXArray] = []
         for layer in model.layers {
             if let linearAttn = layer.linearAttn {
-                _ = try linearAttn.prepareFusedInputProjection()
+                _ = try linearAttn.prepareFusedInputProjection(deferredEval: &pending)
             }
+        }
+        if !pending.isEmpty {
+            eval(pending)
         }
     }
 
@@ -1382,6 +1409,11 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         try languageModel.newCache(parameters: parameters)
+    }
+
+    /// Iris: prefill prompt tokens into `cache` without projecting `lm_head`.
+    public func prefillOnly(_ tokens: MLXArray, cache: [any KVCache], stepSize: Int = 512) {
+        languageModel.prefillOnly(tokens, cache: cache, stepSize: stepSize)
     }
 
     public func prepare() throws {

@@ -70,6 +70,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
     var processor: LogitProcessor?
     let tokenLogitBias: TokenLogitBias?
+    let sparseLogitBias: SparseLogitBiasSoftcap?
+    let modelSoftcap: Float?
     let sampler: LogitSampler
 
     /// Sampler handed to ``MTPDrafterModel/draftBlock``: the base sampler,
@@ -93,6 +95,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     private let promptLookupTokens: [Int]
     private let promptLookupMaxDraft: Int
     private let skipFirstTokenId: Int?
+    private let trigramIndex: [UInt64: [Int]]
     private let maximumWindowBlockSize: Int
     private var emittedHistory = [Int]()
     private var emittedHistoryCount = 0
@@ -236,6 +239,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
         self.tokenLogitBias = TokenLogitBias(entries: parameters.tokenLogitBiases)
+        self.sparseLogitBias = SparseLogitBiasSoftcap(entries: parameters.tokenLogitBiases)
+        self.modelSoftcap = (mainModel as? any LogitSoftcappingModel)?.finalLogitSoftcapping
         // Draft proposals bypass the iterator's processor chain, so suppressed
         // ids have to be masked at the drafter's own sampler: a proposal the
         // verifier will always reject is a wasted speculation slot.
@@ -251,6 +256,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         self.promptLookupTokens = promptLookupTokens ?? []
         self.promptLookupMaxDraft = Swift.max(0, Swift.min(promptLookupMaxDraft, windowMaxBlock - 1))
         self.skipFirstTokenId = promptLookupSkipFirstTokenId
+        self.trigramIndex = Self.buildTrigramIndex(for: promptLookupTokens ?? [])
         // A round presents `blockSize` positions at once, and a sliding layer can only show a
         // query the `maxSize` entries before it. Past that the extra drafts still decode
         // correctly -- masks are position-relative and the staged view is clamped -- but the
@@ -336,14 +342,18 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let persistentState = persistentTargetState(from: mainState)
         var prefillState = persistentState ?? LMOutput.State()
         prefillState[mtpEmitFlagKey] = true
-        // Iris: finite additive `tokenLogitBias` does NOT commute with Gemma 4's nonlinear
-        // `softcap * tanh(logits / softcap)` (unlike pure argmax or `-inf` suppression), so keep
-        // softcap enabled whenever `tokenLogitBias != nil` while still running batched greedy verify.
+        // Iris (P0-3): keep `skipLogitSoftcap = true` on greedy stateless paths even when
+        // `tokenLogitBias != nil` by evaluating `SparseLogitBiasSoftcap` in FP32 only on the
+        // `<= |B| + 1` candidate scalars instead of upcasting all `[S, 262144]` logits.
+        let isStatelessProcessor = (processor == nil) || (processor is SuppressTokensProcessor)
+        let canUseSparseSoftcap =
+            (sampler is ArgMaxSampler) && isStatelessProcessor
+            && sparseLogitBias != nil && modelSoftcap != nil
         let canSkipSoftcap =
-            (sampler is ArgMaxSampler)
-            && (processor == nil || processor is SuppressTokensProcessor)
-            && (tokenLogitBias == nil)
+            (sampler is ArgMaxSampler) && isStatelessProcessor
+            && (tokenLogitBias == nil || canUseSparseSoftcap)
         prefillState[mtpSkipLogitSoftcapKey] = canSkipSoftcap
+        prefillState[gemma4KnownTokenIdsKey] = input.text.tokens.asArray(Int32.self)
         // Iris: always pass `prefillState` so targets like Gemma 4 emit drafter state directly
         // from prefill, eliminating a redundant 42-layer prime forward pass on every request.
         let incomingPrefillState: LMOutput.State? = prefillState
@@ -359,12 +369,18 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             y = tokens
             // Final prompt position not yet evaluated -- run one forward to
             // produce the bonus token AND prime drafter state.
+            prefillState[gemma4KnownTokenIdsKey] = y.tokens.asArray(Int32.self)
             let result = mainModel(y[text: .newAxis], cache: mainCache, state: prefillState)
             mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
             var logits = result.logits[0..., -1, 0...]
             logits = processor?.process(logits: logits) ?? logits
-            if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
-            let token = sampler.sample(logits: logits)
+            let token: MLXArray
+            if canUseSparseSoftcap, let sparseLogitBias {
+                token = sparseLogitBias.argMax(logits: logits, softcap: modelSoftcap)
+            } else {
+                if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
+                token = sampler.sample(logits: logits)
+            }
             processor?.didSample(token: token)
             y = .init(tokens: token)
             mainState = result.state
@@ -399,8 +415,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // override threads it.
             var logits = prefillResult.logits[0..., -1, 0...]
             logits = processor?.process(logits: logits) ?? logits
-            if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
-            let token = sampler.sample(logits: logits)
+            let token: MLXArray
+            if canUseSparseSoftcap, let sparseLogitBias {
+                token = sparseLogitBias.argMax(logits: logits, softcap: modelSoftcap)
+            } else {
+                if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
+                token = sampler.sample(logits: logits)
+            }
             processor?.didSample(token: token)
             y = .init(tokens: token)
             mainState = prefillResult.state
@@ -692,9 +713,22 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         var verifyState = state
         verifyState[mtpEmitFlagKey] = true
         let isStatelessProcessor = (processor == nil) || (processor is SuppressTokensProcessor)
+        let canUseSparseSoftcap =
+            (sampler is ArgMaxSampler) && isStatelessProcessor
+            && sparseLogitBias != nil && modelSoftcap != nil
         let canSkipSoftcap =
-            (sampler is ArgMaxSampler) && isStatelessProcessor && (tokenLogitBias == nil)
+            (sampler is ArgMaxSampler) && isStatelessProcessor
+            && (tokenLogitBias == nil || canUseSparseSoftcap)
         verifyState[mtpSkipLogitSoftcapKey] = canSkipSoftcap
+        if let list = pldDraftList, let lastEmitted = emittedHistory.last {
+            var known = [Int32]()
+            known.reserveCapacity(list.count + 1)
+            known.append(Int32(lastEmitted))
+            for tok in list { known.append(Int32(tok)) }
+            verifyState[gemma4KnownTokenIdsKey] = known
+        } else {
+            verifyState[gemma4KnownTokenIdsKey] = nil
+        }
         let verifyTokens = concatenated([bonusToken, flatDraftTokens])
         let verifyInput = LMInput.Text(tokens: verifyTokens)
         let verifyStart = verifyInput.tokens.dim(0) - (numDraft + 1)
@@ -708,19 +742,32 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         var accepted = 0
         var finalToken: MLXArray?
 
-        // Iris: batched greedy verification — compute all `numDraft + 1` argmax tokens on GPU
-        // in one op and settle with a single `eval()` instead of `numDraft + 1` serial GPU syncs.
-        if sampler is ArgMaxSampler, isStatelessProcessor {
+        // Iris: batched verification for ALL stateless-processor rounds (both greedy + sparse
+        // softcap AND non-greedy Retry/Attempt-2 TopP/TopK sampling) — settles all `numDraft + 1`
+        // positions in ONE `eval()` instead of `numDraft + 1` serial GPU syncs.
+        if isStatelessProcessor {
             var verifyLogits = mainLogits[
                 0..., verifyStart ..< (verifyStart + numDraft + 1), 0...
             ].reshaped([numDraft + 1, -1])
             if let suppressor = processor as? SuppressTokensProcessor {
                 verifyLogits = suppressor.process(logits: verifyLogits)
             }
-            if let tokenLogitBias {
-                verifyLogits = tokenLogitBias.apply(to: verifyLogits)
+            let sampledAll: MLXArray
+            if sampler is ArgMaxSampler {
+                if canUseSparseSoftcap, let sparseLogitBias {
+                    sampledAll = sparseLogitBias.argMax(logits: verifyLogits, softcap: modelSoftcap)
+                } else {
+                    if let tokenLogitBias {
+                        verifyLogits = tokenLogitBias.apply(to: verifyLogits)
+                    }
+                    sampledAll = argMax(verifyLogits, axis: -1)  // [numDraft + 1]
+                }
+            } else {
+                if let tokenLogitBias {
+                    verifyLogits = tokenLogitBias.apply(to: verifyLogits)
+                }
+                sampledAll = sampler.sample(logits: verifyLogits).flattened()  // [numDraft + 1]
             }
-            let sampledAll = argMax(verifyLogits, axis: -1)  // [numDraft + 1]
             let draftTokensList: [Int]
             if let list = pldDraftList {
                 eval(sampledAll)
@@ -895,15 +942,33 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         emittedHistory.append(token)
     }
 
+    private static func trigramKey(_ a: Int, _ b: Int, _ c: Int) -> UInt64 {
+        let ua = UInt64(UInt32(truncatingIfNeeded: a))
+        let ub = UInt64(UInt32(truncatingIfNeeded: b))
+        let uc = UInt64(UInt32(truncatingIfNeeded: c))
+        return (ua &* 0x9E37_79B9_7F4A_7C15) ^ (ub &* 0xBF58_476D_1CE4_E5B9) ^ (uc &* 0x94D0_49BB_1331_11EB)
+    }
+
+    private static func buildTrigramIndex(for src: [Int]) -> [UInt64: [Int]] {
+        guard src.count >= 64 else { return [:] }
+        var index: [UInt64: [Int]] = [:]
+        index.reserveCapacity(src.count)
+        for pos in 3 ... src.count {
+            let key = trigramKey(src[pos - 3], src[pos - 2], src[pos - 1])
+            index[key, default: []].append(pos)
+        }
+        return index
+    }
+
     /// Iris: Prompt-Lookup Drafting (PLD) matcher against the user's input tokens.
-    /// Searches locally near `lookupCursor` first so common phrases advance monotonically,
-    /// then falls back to scanning the full draft. Returns nil when no confident match exists
-    /// so the MTP drafter seamlessly takes over.
+    /// Searches ahead of `lookupCursor` first so repeated phrases advance monotonically,
+    /// then falls back to an O(1) 3-gram hash index for long drafts. Returns nil when no
+    /// confident match exists so the MTP drafter seamlessly takes over.
     private func proposeFromPrompt(maxCount: Int) -> (drafts: [Int], matchEnd: Int)? {
         let src = promptLookupTokens
         let srcCount = src.count
         let histCount = emittedHistory.count
-        guard srcCount >= 2, emittedHistoryCount >= 1, histCount >= 1, maxCount >= 1 else { return nil }
+        guard srcCount >= 2, emittedHistoryCount >= 1, histCount >= 1, maxCount >= 2 else { return nil }
 
         // First round right after prefill: if token 0 matches at the start of the draft,
         // propose the following span directly without running the drafter — unless token 0
@@ -948,37 +1013,67 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             return nil
         }
 
-        // Require a 3-gram match by default so typo clusters don't trigger costly PLD passes;
-        // allow 2-gram immediately after a high-acceptance (>= 8) PLD span to jump right over
-        // a single-word fix back into verbatim copy.
-        let minN = (lookupMissStreak == 0 && lookupLastAccepted >= 8) ? 2 : 3
+        // Fast O(1) indexed global search for n >= 3 on longer drafts.
+        func findIndexedGlobal(n: Int) -> Int? {
+            if trigramIndex.isEmpty {
+                return findMatch(n: n, from: n, to: srcCount)
+            }
+            let key = Self.trigramKey(
+                emittedHistory[histCount - 3],
+                emittedHistory[histCount - 2],
+                emittedHistory[histCount - 1]
+            )
+            guard let candidates = trigramIndex[key] else { return nil }
+            let baseHist = histCount - n
+            for pos in candidates where pos >= n && pos < srcCount {
+                var ok = true
+                var k = 0
+                while k < n {
+                    if src[pos - n + k] != emittedHistory[baseHist + k] {
+                        ok = false
+                        break
+                    }
+                    k += 1
+                }
+                if ok { return pos }
+            }
+            return nil
+        }
+
+        // Parity with PromptLookupTokenIterator (commit 9288837): scale strongHit & minAvail
+        // with `promptLookupMaxDraft`, search monotonically from `forwardLo`, and restrict
+        // 2-gram lookups to the local cursor window so unrelated bigrams never misfire.
+        let strongHit = Swift.max(4, Swift.min(6, promptLookupMaxDraft))
+        let minN = (lookupMissStreak == 0 && lookupLastAccepted >= strongHit) ? 2 : 3
         let maxN = Swift.min(4, histCount)
-        let minAvail = srcCount < 25 ? 12 : 6
+        let minAvail = Swift.max(2, Swift.min(5, promptLookupMaxDraft))
         if maxN >= minN {
             for n in stride(from: maxN, through: minN, by: -1) {
+                let forwardLo = Swift.max(n, Swift.min(lookupCursor, srcCount))
                 let localLo = Swift.max(n, lookupCursor - 8)
                 let localHi = Swift.min(srcCount, lookupCursor + 64)
                 let matchPos =
-                    findMatch(n: n, from: localLo, to: localHi)
-                    ?? findMatch(n: n, from: n, to: srcCount)
+                    findMatch(n: n, from: forwardLo, to: localHi)
+                    ?? findMatch(n: n, from: localLo, to: forwardLo)
+                    ?? (n >= 3 ? findIndexedGlobal(n: n) : nil)
                 if let pos = matchPos {
                     let avail = Swift.min(maxCount, srcCount - pos)
-                    if avail >= minAvail || (srcCount >= 25 && avail >= 2 && pos + avail == srcCount) {
+                    if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {
                         return (Array(src[pos ..< (pos + avail)]), pos)
                     }
                 }
             }
         }
 
-        // 1-gram continuation ONLY at the exact expected cursor right after a high-acceptance
-        // PLD span (>= 8 tokens) so a 1-token typo fix immediately resumes full-speed PLD.
-        if lookupMissStreak == 0, lookupLastAccepted >= 8, lookupCursor >= 1, lookupCursor < srcCount {
+        // 1-gram continuation ONLY at the exact expected cursor right after a strong PLD hit
+        // so a 1-token typo fix immediately resumes full-speed PLD.
+        if lookupMissStreak == 0, lookupLastAccepted >= strongHit, lookupCursor >= 1, lookupCursor < srcCount {
             let lastTok = emittedHistory[histCount - 1]
             let searchLo = Swift.max(1, lookupCursor - 2)
             let searchHi = Swift.min(srcCount, lookupCursor + 4)
             for pos in searchLo ..< searchHi where src[pos - 1] == lastTok {
                 let avail = Swift.min(maxCount, srcCount - pos)
-                if avail >= 6 || (avail >= 2 && pos + avail == srcCount) {
+                if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {
                     return (Array(src[pos ..< (pos + avail)]), pos)
                 }
             }
@@ -1003,6 +1098,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         discardSpeculativePromptCacheCheckpoints(mainCache)
         mainState?[mtpEmitFlagKey] = false
         mainState?[mtpSkipLogitSoftcapKey] = nil
+        mainState?[gemma4KnownTokenIdsKey] = nil
         mainState?[mtpCacheCheckpointIndexKey] = nil
         mainState?[mtpLastHiddenStatesKey] = nil
         mainState?[mtpSharedKVStatesKey] = nil
@@ -1021,21 +1117,30 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     ) -> Int? {
         if let maxTokens, tokenCount >= maxTokens { return nil }
 
-        var stepState = mainState
+        var stepState = mainState ?? LMOutput.State()
         if maintainingDrafterState {
-            stepState = stepState ?? LMOutput.State()
-            stepState?[mtpEmitFlagKey] = true
+            stepState[mtpEmitFlagKey] = true
         }
+        stepState[gemma4KnownTokenIdsKey] = nil
+        let isStateless = (processor == nil) || (processor is SuppressTokensProcessor)
+        let canUseSparse =
+            (sampler is ArgMaxSampler) && isStateless
+            && sparseLogitBias != nil && modelSoftcap != nil
         if tokenLogitBias != nil {
-            stepState?[mtpSkipLogitSoftcapKey] = false
+            stepState[mtpSkipLogitSoftcapKey] = canUseSparse
         }
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
         mainState = result.state
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
         var logits = result.logits[0..., -1, 0...]
         logits = processor?.process(logits: logits) ?? logits
-        if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
-        let token = sampler.sample(logits: logits)
+        let token: MLXArray
+        if canUseSparse, let sparseLogitBias {
+            token = sparseLogitBias.argMax(logits: logits, softcap: modelSoftcap)
+        } else {
+            if let tokenLogitBias { logits = tokenLogitBias.apply(to: logits) }
+            token = sampler.sample(logits: logits)
+        }
         processor?.didSample(token: token)
         eval(token)
         let tokenInt = token.item(Int.self)

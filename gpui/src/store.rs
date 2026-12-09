@@ -422,16 +422,109 @@ impl Settings {
         serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
     }
 
-    /// Saves them: written beside the file, then moved over it, so a crash never leaves half.
+    /// Saves them: written beside the file (PID-scoped `.tmp.<pid>`), then moved over it, so a
+    /// crash never leaves half.
     pub fn save(&self) -> std::io::Result<()> {
         let path = file();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(tmp, path)
+        let bytes = serde_json::to_vec_pretty(self)?;
+        write_atomic(&path, &bytes)
     }
+
+    /// Coalesced background save for interactive UI changes so toggles never stall the UI thread
+    /// on busy disks or Windows Defender scanning `%APPDATA%`. Under test, writes synchronously
+    /// so external verifiers see changes immediately.
+    pub fn save_async(&self) {
+        let path = file();
+        let Ok(bytes) = serde_json::to_vec_pretty(self) else { return };
+        if crate::textbridge::under_test() {
+            if let Err(e) = write_atomic(&path, &bytes) {
+                eprintln!("settings: couldn't save: {e}");
+            }
+            return;
+        }
+        SAVE_WRITER.enqueue(path, bytes);
+    }
+}
+
+fn write_atomic(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, path)
+}
+
+struct SaveQueue {
+    state: std::sync::Mutex<SaveState>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct SaveState {
+    pending: Option<(PathBuf, Vec<u8>)>,
+    writing: bool,
+    started: bool,
+}
+
+impl SaveQueue {
+    fn new() -> Self {
+        Self { state: std::sync::Mutex::new(SaveState::default()), cv: std::sync::Condvar::new() }
+    }
+
+    fn enqueue(&self, path: PathBuf, bytes: Vec<u8>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = Some((path, bytes));
+        if !guard.started {
+            guard.started = true;
+            let _ = std::thread::Builder::new().name("iris-settings-save".into()).spawn(|| {
+                SAVE_WRITER.worker_loop();
+            });
+        }
+        self.cv.notify_all();
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let item = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.pending.is_none() {
+                    guard.writing = false;
+                    self.cv.notify_all();
+                    guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                guard.writing = true;
+                guard.pending.take()
+            };
+            if let Some((path, bytes)) = item
+                && let Err(e) = write_atomic(&path, &bytes)
+            {
+                eprintln!("settings: couldn't save: {e}");
+            }
+        }
+    }
+
+    fn flush(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.started {
+            if let Some((path, bytes)) = guard.pending.take() {
+                drop(guard);
+                let _ = write_atomic(&path, &bytes);
+            }
+            return;
+        }
+        while guard.pending.is_some() || guard.writing {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+static SAVE_WRITER: std::sync::LazyLock<SaveQueue> = std::sync::LazyLock::new(SaveQueue::new);
+
+/// Blocks until any queued background `Settings::save_async` write has finished on disk.
+/// Called from `cx.on_app_quit` so rapid toggle+quit never drops a setting.
+pub fn flush_saves() {
+    SAVE_WRITER.flush();
 }
 
 /// The settings the Swift app kept in its preferences (`AppSettings`, domain `local.iris.app`),

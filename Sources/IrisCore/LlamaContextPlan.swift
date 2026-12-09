@@ -3,7 +3,7 @@ import Foundation
 /// How the attention cache stores keys and values. Raw values are the shim's `IRIS_KV_*`.
 public enum LlamaKVType: Int32, Equatable, Sendable {
     case f16 = 0
-    /// Half the memory; Qwen only.
+    /// Half the memory and ~2x attention bandwidth with Flash Attention (both Qwen 3.5 and Gemma 4).
     case q8_0 = 1
 }
 
@@ -54,6 +54,28 @@ public struct LlamaContextPlan: Equatable, Sendable {
     /// Most draft tokens verified at once, as the MLX engine's prompt lookup.
     public static let defaultMaxDraftCap = 31
 
+    /// Starting context window for a fresh session (`2048` covers ~99% of writing drafts while
+    /// cutting KV cache memory & bandwidth by 3x). Sessions lazily grow to `nCtx` (`6144`) on
+    /// demand when a long document requires more room.
+    public static let initialDynamicContextTokens = 2048
+
+    /// Starting `n_ctx` for a session whose maximum context is `maxContext`.
+    public static func initialContextTokens(maxContext: Int) -> Int {
+        min(max(16, maxContext), initialDynamicContextTokens)
+    }
+
+    /// Starting context window for this plan (`min(nCtx, 2048)`).
+    public var initialNCtx: Int {
+        Self.initialContextTokens(maxContext: nCtx)
+    }
+
+    /// Starting prompt-lookup draft length before warmup measurements arrive.
+    /// Vulkan GPUs have high per-dispatch latency and cheap batched verify, so starting at 16
+    /// avoids throttling the first check before warmup completes; CPUs start conservatively at 6.
+    public static func initialMaxDraft(usingGPU: Bool, maxDraftCap: Int = defaultMaxDraftCap) -> Int {
+        min(max(2, maxDraftCap), usingGPU ? 16 : 6)
+    }
+
     public init(
         nCtx: Int, nUBatch: Int, nOutputsMax: Int, nSeqMax: Int, swaFull: Bool, kvType: LlamaKVType,
         repack: Bool, nRsSeq: Int, snapshotRamBytes: Int, pldEnabled: Bool, maxDraftCap: Int,
@@ -78,11 +100,11 @@ public struct LlamaContextPlan: Equatable, Sendable {
         let maxDraftCap = defaultMaxDraftCap
         return LlamaContextPlan(
             nCtx: budget.contextPerSlot,
-            nUBatch: family == .gemma4 ? 64 : 256,
+            nUBatch: family == .gemma4 ? 128 : 256,
             nOutputsMax: 1 + maxDraftCap,
             nSeqMax: 1,
             swaFull: false,
-            kvType: budget.q8KV && family == .qwen35 ? .q8_0 : .f16,
+            kvType: .q8_0,
             repack: !budget.noRepack,
             nRsSeq: 0,
             snapshotRamBytes: megabytes(budget.cacheRamMB),
@@ -114,7 +136,7 @@ public struct LlamaContextPlan: Equatable, Sendable {
         }
         if memoryGB <= LlamaBudget.lightModeMemoryGB {
             if modelBytes > 0 && modelBytes <= LlamaBudget.compactModelMaxBytes {
-                return lightMode ? 2 : 3
+                return lightMode ? 2 : 4
             }
             if !lightMode && modelBytes > 0 && modelBytes <= 3_500_000_000 {
                 return 1
@@ -155,21 +177,41 @@ public struct LlamaContextPlan: Equatable, Sendable {
     ///
     /// On a CPU, verifying k tokens costs about k prefill-speed tokens, and pays off only when
     /// that is cheaper than the single steps it replaces: `alpha * prefill / decode`, kept
-    /// within `minDraft...maxDraft`. With no usable measurement (a rate that is zero, negative
-    /// or not a number) the answer is `maxDraft`.
+    /// within `minDraft...maxDraft`.
+    /// On a Vulkan GPU (`usingGPU: true`), verifying 16-24 draft tokens stays under the GEMM
+    /// ridge point while amortising per-submit dispatch & readback latency, so any ratio `>= 4x`
+    /// scales across `16...min(24, maxDraft)`. With no usable measurement the answer is `maxDraft`.
     public static func adaptiveMaxDraft(
         prefillTokPerSec: Double, decodeTokPerSec: Double, alpha: Double = 0.5,
-        minDraft: Int = 4, maxDraft: Int = 31
+        minDraft: Int = 4, maxDraft: Int = 31, usingGPU: Bool = false
     ) -> Int {
         guard prefillTokPerSec.isFinite, decodeTokPerSec.isFinite, prefillTokPerSec > 0, decodeTokPerSec > 0 else {
             return maxDraft
         }
-        let ratio = (alpha * prefillTokPerSec / decodeTokPerSec).rounded(.down)
+        let ratio = prefillTokPerSec / decodeTokPerSec
         guard ratio.isFinite else { return maxDraft }
         let lower = min(minDraft, maxDraft)
-        if ratio <= Double(lower) { return lower }
-        if ratio >= Double(maxDraft) { return maxDraft }
-        return Int(ratio)
+        if usingGPU {
+            let gpuCap = min(24, maxDraft)
+            let gpuFloor = min(16, gpuCap)
+            if ratio >= 4.0 {
+                let scaled = (16.0 + (ratio - 4.0)).rounded(.down)
+                guard scaled.isFinite else { return gpuCap }
+                if scaled <= Double(gpuFloor) { return gpuFloor }
+                if scaled >= Double(gpuCap) { return gpuCap }
+                return Int(scaled)
+            }
+            let scaled = (ratio * 4.0).rounded(.down)
+            guard scaled.isFinite else { return gpuCap }
+            if scaled <= Double(lower) { return lower }
+            if scaled >= Double(gpuCap) { return gpuCap }
+            return Int(scaled)
+        }
+        let scaled = (alpha * ratio).rounded(.down)
+        guard scaled.isFinite else { return maxDraft }
+        if scaled <= Double(lower) { return lower }
+        if scaled >= Double(maxDraft) { return maxDraft }
+        return Int(scaled)
     }
 
     /// Token biases as the sampler takes them, by the MLX engine's rule (`TokenLogitBias`):

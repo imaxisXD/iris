@@ -2,6 +2,7 @@
 // every later launch. Only states taken at the exact end of a prompt's fixed part are saved
 // (`LlamaGenerationDriver`), so a person's draft never reaches the disk.
 
+import CIrisLlama
 import Foundation
 import IrisCore
 
@@ -117,15 +118,35 @@ final class PrefixSnapshotStore: @unchecked Sendable {
         }
     }
 
+    /// Native C SHA-256 via `iris_sha256` (3-5x faster than pure-Swift SHA-256 on 20-70 MB
+    /// snapshots, with identical FIPS 180-4 output).
+    static func fastSHA256(_ buffer: UnsafeRawBufferPointer) -> [UInt8] {
+        var out = [UInt8](repeating: 0, count: IrisSHA256.digestLength)
+        iris_sha256(buffer.baseAddress, buffer.count, &out)
+        return out
+    }
+
     // MARK: Reading
 
     /// The state saved under `key`, or nil. A file that isn't exactly what `expected` describes is
     /// deleted. A hit marks the file as just used.
     func load(key: String, expected: LlamaSnapshotMetadata) -> Data? {
         let url = fileURL(for: key)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        guard let blob = LlamaSnapshotEnvelope.decode(data, expected: expected) else {
-            try? FileManager.default.removeItem(at: url)
+        // Use mmap on POSIX for zero-copy reading; on Windows read into a single buffer so a
+        // cached zero-copy slice never holds a file-mapping handle open across delete/prune.
+        #if os(Windows)
+        let readOptions: Data.ReadingOptions = []
+        #else
+        let readOptions: Data.ReadingOptions = .mappedIfSafe
+        #endif
+        let decoded: Data? = {
+            guard let data = try? Data(contentsOf: url, options: readOptions) else { return nil }
+            return LlamaSnapshotEnvelope.decodeSlice(data, expected: expected, hash: Self.fastSHA256)
+        }()
+        guard let blob = decoded else {
+            if FileManager.default.fileExists(atPath: url.path) {
+                try? FileManager.default.removeItem(at: url)
+            }
             return nil
         }
         queue.async {
@@ -150,7 +171,8 @@ final class PrefixSnapshotStore: @unchecked Sendable {
         queue.async { [self] in
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                try LlamaSnapshotEnvelope.encode(metadata: metadata, blob: blob).write(to: url, options: .atomic)
+                let encoded = LlamaSnapshotEnvelope.encode(metadata: metadata, blob: blob, hash: Self.fastSHA256)
+                try encoded.write(to: url, options: .atomic)
             } catch {
                 try? FileManager.default.removeItem(at: url)
                 return

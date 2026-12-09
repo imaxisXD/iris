@@ -138,9 +138,46 @@ public enum WordWatch {
         candidates.first { contains(text, word: $0.from) && !contains(text, word: $0.to) }
     }
 
+    /// Zero-regex scalar word-boundary check equivalent to `(?<![\p{L}\p{N}])word(?![\p{L}\p{N}])`.
     public static func contains(_ text: String, word: String) -> Bool {
         guard !word.isEmpty else { return false }
-        let pattern = "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: word) + "(?![\\p{L}\\p{N}])"
-        return text.range(of: pattern, options: .regularExpression) != nil
+
+        @inline(__always)
+        func isLetterOrNumber(_ s: UnicodeScalar) -> Bool {
+            let v = s.value
+            if v < 0x80 {
+                return (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39)
+            }
+            switch s.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+                .decimalNumber, .letterNumber, .otherNumber:
+                return true
+            default:
+                return false
+            }
+        }
+
+        let scalars = text.unicodeScalars
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+            let match = text.range(of: word, options: .literal, range: searchStart..<text.endIndex)
+        {
+            let beforeOK: Bool
+            if match.lowerBound == text.startIndex {
+                beforeOK = true
+            } else {
+                let prev = scalars.index(before: match.lowerBound)
+                beforeOK = !isLetterOrNumber(scalars[prev])
+            }
+            let afterOK: Bool
+            if match.upperBound == text.endIndex {
+                afterOK = true
+            } else {
+                afterOK = !isLetterOrNumber(scalars[match.upperBound])
+            }
+            if beforeOK && afterOK { return true }
+            searchStart = scalars.index(after: match.lowerBound)
+        }
+        return false
     }
 }

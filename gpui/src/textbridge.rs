@@ -27,6 +27,11 @@ pub enum CaptureError {
     NotTrusted,
     SecureField,
     NothingToCheck,
+    Excluded {
+        pid: i32,
+        app_name: Option<String>,
+        bundle_id: Option<String>,
+    },
 }
 
 /// Whether a test drives this Iris (see the module's comment).
@@ -41,6 +46,11 @@ static LATE_COPY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Iris's own transient clipboard entry.
 #[cfg(any(target_os = "macos", windows))]
 static REPLACE_BORROW: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+/// Tracks an in-flight asynchronous clipboard restore from `copy_selection_with` so a fast
+/// follow-up Replace or copy waits (~1–5 ms) instead of snapshotting the transient selection.
+#[cfg(any(target_os = "macos", windows))]
+static COPY_RESTORE: (std::sync::Mutex<usize>, std::sync::Condvar) =
     (std::sync::Mutex::new(0), std::sync::Condvar::new());
 
 /// Guards the clipboard while Replace owns it; dropping releases waiting `copy_selection`s.
@@ -58,10 +68,28 @@ impl Drop for ReplaceBorrow {
     }
 }
 
+#[cfg(any(target_os = "macos", windows))]
+fn wait_for_copy_restore() {
+    let (lock, cvar) = &COPY_RESTORE;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut count = lock.lock().unwrap();
+    while *count > 0 {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+        let (next, timeout) = cvar.wait_timeout(count, remaining).unwrap();
+        count = next;
+        if timeout.timed_out() {
+            break;
+        }
+    }
+}
+
 /// Cancels any pending late-copy watchdog and marks the clipboard as borrowed by Replace.
 pub fn begin_replace_borrow() -> ReplaceBorrow {
     #[cfg(any(target_os = "macos", windows))]
     {
+        // Let any async post-copy clipboard restore finish first so `Clipboard::take` saves
+        // the user's real original clipboard instead of our transient copied selection.
+        wait_for_copy_restore();
         LATE_COPY_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *REPLACE_BORROW.0.lock().unwrap() += 1;
     }
@@ -70,6 +98,7 @@ pub fn begin_replace_borrow() -> ReplaceBorrow {
 
 #[cfg(any(target_os = "macos", windows))]
 fn wait_for_replace_borrow() {
+    wait_for_copy_restore();
     let (lock, cvar) = &REPLACE_BORROW;
     // Covers `paste::start_replace`'s worst-case hold (focus wait, select-all, 450ms restore).
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
@@ -84,10 +113,51 @@ fn wait_for_replace_borrow() {
     }
 }
 
-/// Shared copy-selection fallback (⌘C on macOS, Ctrl+C on Windows): saves and restores the
-/// clipboard, polls `polls` × 20 ms for a change, and keeps watching for 1 s if the app answers late.
+/// Adaptive polling schedule for `copy_selection_with`: fast initial checks (4, 6, 10, 15 ms)
+/// catch typical 3–8 ms copy completions without burning a flat 20 ms minimum, then 20 ms up to
+/// `max_ms`.
 #[cfg(any(target_os = "macos", windows))]
-fn copy_selection_with(expected_pid: i32, polls: usize, clean: fn(String) -> String) -> Option<String> {
+fn copy_poll_schedule(max_ms: u64) -> Vec<u64> {
+    const FAST: [u64; 4] = [4, 6, 10, 15];
+    let mut out = Vec::with_capacity(24);
+    let mut elapsed = 0u64;
+    for d in FAST {
+        if elapsed >= max_ms {
+            break;
+        }
+        let step = (max_ms - elapsed).min(d);
+        out.push(step);
+        elapsed += step;
+    }
+    while elapsed < max_ms {
+        let step = (max_ms - elapsed).min(20);
+        out.push(step);
+        elapsed += step;
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", windows))]
+struct CopyRestoreGuard;
+
+#[cfg(any(target_os = "macos", windows))]
+impl Drop for CopyRestoreGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &COPY_RESTORE;
+        let mut c = lock.lock().unwrap();
+        *c = c.saturating_sub(1);
+        if *c == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Shared copy-selection fallback (⌘C on macOS, Ctrl+C on Windows): saves the clipboard,
+/// polls adaptively up to `max_ms` for a change, returns `copied` immediately while restoring
+/// the user's clipboard asynchronously off the critical path, and keeps watching for 1 s if the
+/// app answers late.
+#[cfg(any(target_os = "macos", windows))]
+fn copy_selection_with(expected_pid: i32, max_ms: u64, clean: fn(String) -> String) -> Option<String> {
     wait_for_replace_borrow();
     let generation = LATE_COPY_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     if !has_keyboard(expected_pid) {
@@ -96,13 +166,30 @@ fn copy_selection_with(expected_pid: i32, polls: usize, clean: fn(String) -> Str
     let saved = Clipboard::take();
     let before = clipboard_count();
     copy_shortcut();
-    for _ in 0..polls {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        if clipboard_count() != before {
+    // Check immediately once (0 ms) before sleeping so synchronous native `WM_COPY` completes
+    // without even the first 4 ms poll delay, then poll adaptively up to `max_ms`.
+    for delay_ms in std::iter::once(0u64).chain(copy_poll_schedule(max_ms)) {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        let now_count = clipboard_count();
+        if now_count != before {
             let copied = clipboard_string().map(clean);
-            saved.restore();
+            let still_focused = has_keyboard(expected_pid);
+            // Restore the user's clipboard off the capture -> brain::check critical path;
+            // `COPY_RESTORE` synchronizes with any immediate follow-up Replace or copy.
+            *COPY_RESTORE.0.lock().unwrap() += 1;
+            let guard = CopyRestoreGuard;
+            std::thread::spawn(move || {
+                let _guard = guard;
+                if LATE_COPY_GEN.load(std::sync::atomic::Ordering::Acquire) == generation
+                    && clipboard_count() == now_count
+                {
+                    saved.restore();
+                }
+            });
             // Abort if another app took focus during copy so we never misattribute its text.
-            return has_keyboard(expected_pid).then_some(copied).flatten();
+            return still_focused.then_some(copied).flatten();
         }
     }
     // An app answering copy after Iris stopped waiting would leave the selection on the
@@ -152,7 +239,10 @@ mod other {
     pub fn is_trusted() -> bool { false }
     pub fn request_trust() {}
     pub fn focused_app() -> Option<i32> { None }
+    pub fn focused_app_fast() -> Option<i32> { None }
+    pub fn bundle_id_of(_pid: i32) -> Option<String> { None }
     pub fn capture(_pid: i32) -> Result<Captured, CaptureError> { Err(CaptureError::NothingToCheck) }
+    pub fn capture_checked(_pid: i32, _explicit_target: bool, _excluded: &[String]) -> Result<Captured, CaptureError> { Err(CaptureError::NothingToCheck) }
     pub fn still_holds(_c: &Captured) -> bool { false }
     impl Captured {
         pub fn element_known(&self) -> bool { false }
@@ -216,6 +306,48 @@ mod mac {
             let key = CFString::new(name);
             let err = unsafe { AXUIElementCopyAttributeValue(self.0, key.as_concrete_TypeRef(), &mut value) };
             (err == kAXErrorSuccess && !value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) })
+        }
+        /// Fetches multiple attributes in ONE synchronous Mach AX IPC round-trip using
+        /// `AXUIElementCopyMultipleAttributeValues` (falling back to single calls only if the
+        /// target app rejects the multi-attribute request).
+        fn attrs_batch(&self, names: &[&str]) -> Vec<Option<CFType>> {
+            let cf_names: Vec<CFString> = names.iter().map(|n| CFString::new(n)).collect();
+            let arr = core_foundation::array::CFArray::from_CFTypes(&cf_names);
+            let mut values_ref: core_foundation::array::CFArrayRef = std::ptr::null();
+            let err = unsafe {
+                AXUIElementCopyMultipleAttributeValues(
+                    self.0,
+                    arr.as_concrete_TypeRef(),
+                    0, // Do NOT stop on missing/unsupported attribute; errors arrive as kAXValueTypeAXError.
+                    &mut values_ref,
+                )
+            };
+            if err != kAXErrorSuccess || values_ref.is_null() {
+                return names.iter().map(|n| self.attr(n)).collect();
+            }
+            let values: core_foundation::array::CFArray = unsafe { TCFType::wrap_under_create_rule(values_ref) };
+            if values.len() as usize != names.len() {
+                return names.iter().map(|n| self.attr(n)).collect();
+            }
+            let ax_val_tid = unsafe { AXValueGetTypeID() };
+            let null_tid = unsafe { core_foundation::base::CFNullGetTypeID() };
+            values
+                .iter()
+                .map(|ptr| {
+                    let r = *ptr as CFTypeRef;
+                    if r.is_null() {
+                        return None;
+                    }
+                    let tid = unsafe { core_foundation::base::CFGetTypeID(r) };
+                    if tid == null_tid {
+                        return None;
+                    }
+                    if tid == ax_val_tid && unsafe { AXValueGetType(r as AXValueRef) } == kAXValueTypeAXError {
+                        return None;
+                    }
+                    Some(unsafe { CFType::wrap_under_get_rule(r) })
+                })
+                .collect()
         }
         fn element(&self, name: &str) -> Option<Element> {
             let v = self.attr(name)?;
@@ -320,6 +452,11 @@ mod mac {
         })
     }
 
+    /// Bundle ID only for `pid` (lightweight lookup for prewarm/exclusion checks).
+    pub fn bundle_id_of(pid: i32) -> Option<String> {
+        autoreleasepool(|_| running(pid)?.bundleIdentifier().map(|b| b.to_string()))
+    }
+
     fn can_own_text_box(pid: i32) -> bool {
         let Some(app) = running(pid) else { return false };
         app.bundleIdentifier().map(|b| b.to_string()).as_deref() != Some("com.apple.loginwindow")
@@ -331,28 +468,57 @@ mod mac {
         Element::system_wide().element("AXFocusedApplication")?.pid()
     }
 
-    /// The app whose text box you're in: the one Accessibility says has the keyboard, else the
-    /// menu bar's owner, else the frontmost app; never loginwindow or a background helper.
-    pub fn focused_app() -> Option<i32> {
+    /// Fast main-thread app resolution with ZERO synchronous AX IPC (checks NSWorkspace only).
+    /// Non-activating overlays (e.g. 1Password Quick Access, Raycast) are still resolved off the
+    /// main thread inside `capture_checked` before touching any text or clipboard.
+    pub fn focused_app_fast() -> Option<i32> {
         autoreleasepool(|_| {
             let ws = NSWorkspace::sharedWorkspace();
-            [focused_application_pid(),
-             ws.menuBarOwningApplication().map(|a| a.processIdentifier()),
-             ws.frontmostApplication().map(|a| a.processIdentifier())]
-                .into_iter().flatten().find(|p| can_own_text_box(*p))
+            ws.frontmostApplication()
+                .map(|a| a.processIdentifier())
+                .filter(|p| can_own_text_box(*p))
+                .or_else(|| {
+                    ws.menuBarOwningApplication()
+                        .map(|a| a.processIdentifier())
+                        .filter(|p| can_own_text_box(*p))
+                })
         })
     }
 
-    /// Apps already asked to build their Electron tree.
+    /// The app whose text box you're in: the one Accessibility says has the keyboard, else the
+    /// menu bar's owner, else the frontmost app; never loginwindow or a background helper.
+    /// Evaluates lazily so `NSWorkspace` isn't queried when `AXFocusedApplication` already succeeds.
+    pub fn focused_app() -> Option<i32> {
+        autoreleasepool(|_| {
+            focused_application_pid()
+                .filter(|p| can_own_text_box(*p))
+                .or_else(|| {
+                    let ws = NSWorkspace::sharedWorkspace();
+                    ws.menuBarOwningApplication()
+                        .map(|a| a.processIdentifier())
+                        .filter(|p| can_own_text_box(*p))
+                        .or_else(|| {
+                            ws.frontmostApplication()
+                                .map(|a| a.processIdentifier())
+                                .filter(|p| can_own_text_box(*p))
+                        })
+                })
+        })
+    }
+
+    /// Apps already asked to build their Electron/Chromium tree.
     static ELECTRON: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    /// Cached result of `draws_pages_like_chrome` disk walk keyed by app bundle path.
+    static CHROME_LIKE_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
+        std::sync::LazyLock::new(Default::default);
 
     #[derive(Default)]
     struct Read {
         element: Option<Element>,
+        role: String,
         text: Option<String>,
         scope: Option<Scope>,
         frame: Option<[f64; 4]>,
-        selection: Option<[f64; 4]>,
         editable: bool,
         secure: bool,
         owner: Option<i32>,
@@ -360,13 +526,34 @@ mod mac {
 
     /// Reads the text box you're in, in the app `pid`. Accessibility calls are synchronous
     /// calls into the other app: call it off the main thread.
+    #[allow(dead_code)]
     pub fn capture(pid: i32) -> Result<Captured, CaptureError> {
-        autoreleasepool(|_| capture_inner(pid))
+        capture_checked(pid, true, &[])
     }
 
-    fn capture_inner(pid: i32) -> Result<Captured, CaptureError> {
+    /// Background capture entry point: resolves `AXFocusedApplication` off the main thread when
+    /// `!explicit_target`, refuses `excluded` bundle IDs before touching any text or clipboard,
+    /// and warms the app icon asynchronously.
+    pub fn capture_checked(pid: i32, explicit_target: bool, excluded: &[String]) -> Result<Captured, CaptureError> {
+        autoreleasepool(|_| capture_inner(pid, explicit_target, excluded))
+    }
+
+    fn capture_inner(mut pid: i32, explicit_target: bool, excluded: &[String]) -> Result<Captured, CaptureError> {
         if !is_trusted() {
             return Err(CaptureError::NotTrusted);
+        }
+        // Resolve non-activating focused overlays (e.g., 1Password Quick Access, Raycast) off the
+        // main thread and refuse excluded apps before reading any AX text or touching the clipboard.
+        if !explicit_target && !under_test() {
+            if let Some(ax_pid) = focused_application_pid().filter(|p| can_own_text_box(*p))
+                && ax_pid != pid
+            {
+                pid = ax_pid;
+                let (app_name, bundle_id) = app_info(pid);
+                if bundle_id.as_deref().is_some_and(|b| excluded.iter().any(|e| e == b)) {
+                    return Err(CaptureError::Excluded { pid, app_name, bundle_id });
+                }
+            }
         }
         let first = {
             let mut seen = ELECTRON.lock().unwrap();
@@ -385,7 +572,6 @@ mod mac {
             return Err(CaptureError::SecureField);
         }
         // The box itself says which app it lives in: the one a Replace must paste into.
-        let mut pid = pid;
         if let Some(owner) = read.owner.filter(|o| *o != pid) {
             if under_test() {
                 return Err(CaptureError::NothingToCheck);
@@ -394,9 +580,23 @@ mod mac {
                 pid = owner;
             }
         }
-        let frame = read.frame.or(read.selection);
         let (app_name, bundle_id) = app_info(pid);
+        if bundle_id.as_deref().is_some_and(|b| excluded.iter().any(|e| e == b)) {
+            return Err(CaptureError::Excluded { pid, app_name, bundle_id });
+        }
+        if let Some(ref b) = bundle_id {
+            crate::warm_app_icon(b.clone());
+        }
+        let resolve_frame = || {
+            read.frame.or_else(|| {
+                let el = read.element.as_ref()?;
+                selection_bounds(el)
+                    .or_else(|| web_area_containing(el).and_then(|w| selection_bounds(&w)))
+                    .or_else(|| web_areas_under(el).iter().find_map(selection_bounds))
+            })
+        };
         if let Some(text) = read.text {
+            let frame = resolve_frame();
             return Ok(Captured { pid, app_name, bundle_id, element: read.element, text, scope: read.scope.unwrap_or(Scope::WholeField), field_frame: frame, can_replace: read.editable, own: false });
         }
         // Copying borrows the clipboard and presses ⌘C: never under test.
@@ -404,42 +604,103 @@ mod mac {
             return Err(CaptureError::NothingToCheck);
         }
         if let Some(copied) = copy_selection(pid).filter(|c| !c.trim().is_empty()) {
+            let frame = resolve_frame();
             return Ok(Captured { pid, app_name, bundle_id, element: None, text: copied, scope: Scope::Selection, field_frame: frame, can_replace: read.editable, own: false });
         }
         Err(CaptureError::NothingToCheck)
     }
 
+    fn is_known_chromium_bundle(id: &str) -> bool {
+        const KNOWN: [&str; 7] = [
+            "com.google.Chrome",
+            "com.brave.Browser",
+            "com.microsoft.edgemac",
+            "company.thebrowser.Browser",
+            "com.vivaldi.Vivaldi",
+            "com.operasoftware.Opera",
+            "org.chromium.Chromium",
+        ];
+        KNOWN.iter().any(|k| id == *k || id.starts_with(&format!("{k}.")))
+    }
+
+    /// True when the AX tree has materialized a real non-root element (e.g. `AXWebArea`,
+    /// `AXGroup`, `AXStaticText`) rather than an uninitialized app/window stub.
+    fn is_settled_web_role(role: &str) -> bool {
+        !role.is_empty() && !matches!(role, "AXApplication" | "AXWindow" | "AXUnknown")
+    }
+
     fn read_focused(pid: i32, first_time: bool) -> (Read, bool) {
         let app = Element::app(pid);
         // Always try reading immediately first: native macOS apps (and Electron/Chromium apps
-        // whose tree is already built) answer in ~1ms, avoiding a 200ms sleep and disk walk.
+        // whose tree is already built) answer in ~1–5 ms via 1 batched AX IPC.
         let mut read = read_in(&app);
         let saw = read.text.is_some() || read.secure;
         if !first_time || saw {
             return (read, saw);
         }
         let mut enabled = false;
-        if app.set("AXManualAccessibility", &CFBoolean::true_value().as_CFType()) {
+        let known_chrome = bundle_id_of(pid).as_deref().is_some_and(is_known_chromium_bundle);
+        // Known Chromium browsers require `AXEnhancedUserInterface` (not `AXManualAccessibility`):
+        // skip the 200 ms Electron poll loop and enable the screen-reader tree immediately.
+        if !known_chrome && app.set("AXManualAccessibility", &CFBoolean::true_value().as_CFType()) {
             enabled = true;
-            // Electron builds its tree only when asked; poll briefly instead of sleeping a flat 200ms.
-            for _ in 0..8 {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                read = read_in(&app);
-                if read.text.is_some() || read.secure {
-                    return (read, true);
+            // Electron builds its tree only when asked; poll lightly (no frame/BFS during polls).
+            const ELECTRON_POLL_MS: [u64; 6] = [15, 20, 25, 30, 40, 50];
+            for delay_ms in ELECTRON_POLL_MS {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                let probe = probe_in(&app);
+                if probe.text.is_some() || probe.secure {
+                    let full = finalize_probe(probe);
+                    return (full, true);
                 }
+                read = probe;
             }
         }
         // Chromium builds a page's tree only for a screen reader: ask as VoiceOver does, once,
-        // only when nothing was read, and give the page up to 3 seconds (polled at 50ms).
-        if read.text.is_none() && !read.secure && draws_pages_like_chrome(pid) && ask_for_screen_reader_tree(&app) {
+        // only when nothing was read, with exponential backoff and early exit once the AX tree
+        // settles on a non-empty web role (e.g. canvas editors like Google Docs/Figma) instead of
+        // burning a flat 3,000 ms before falling back to ⌘C.
+        if read.text.is_none()
+            && !read.secure
+            && (known_chrome || draws_pages_like_chrome(pid))
+            && ask_for_screen_reader_tree(&app)
+        {
             enabled = true;
-            for _ in 0..60 {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                read = read_in(&app);
-                if read.text.is_some() || read.secure {
+            const CHROME_POLL_MS: [u64; 10] = [15, 25, 40, 60, 100, 150, 200, 200, 250, 250];
+            let mut elapsed_ms = 0u64;
+            let mut settled_streak = 0u8;
+            let mut last_role = String::new();
+            for delay_ms in CHROME_POLL_MS {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                elapsed_ms += delay_ms;
+                let probe = probe_in(&app);
+                if probe.text.is_some() || probe.secure {
+                    read = finalize_probe(probe);
                     break;
                 }
+                if is_settled_web_role(&probe.role) {
+                    if probe.role == last_role {
+                        settled_streak = settled_streak.saturating_add(1);
+                    } else {
+                        last_role = probe.role.clone();
+                        settled_streak = 1;
+                    }
+                    // After >=150 ms with 3 consecutive settled non-window/app roles and no text
+                    // (and not a text input still populating), the tree is materialized and holds
+                    // no AX text (e.g. canvas editor or plain selection): fall through to ⌘C.
+                    let is_input_role = matches!(probe.role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox");
+                    if elapsed_ms >= 150 && settled_streak >= 3 && !is_input_role {
+                        read = finalize_probe(probe);
+                        break;
+                    }
+                } else {
+                    settled_streak = 0;
+                    last_role.clear();
+                }
+                read = probe;
+            }
+            if read.text.is_none() && !read.secure && read.frame.is_none() && read.element.is_some() {
+                read = finalize_probe(read);
             }
         }
         let mark_seen = enabled || read.text.is_some() || read.secure;
@@ -455,19 +716,22 @@ mod mac {
         is_on() == Some(true)
     }
 
-    /// A Chromium browser, by its bundle ID or the page renderer it ships.
+    /// A Chromium browser or Electron renderer app, by its bundle ID or the page renderer it
+    /// ships (disk walk result cached per bundle path).
     fn draws_pages_like_chrome(pid: i32) -> bool {
         let Some(app) = running(pid) else { return false };
-        let known = ["com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac", "company.thebrowser.Browser",
-                     "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "org.chromium.Chromium"];
         if let Some(id) = app.bundleIdentifier().map(|b| b.to_string())
-            && known.iter().any(|k| id == *k || id.starts_with(&format!("{k}.")))
+            && is_known_chromium_bundle(&id)
         {
             return true;
         }
         let Some(url) = app.bundleURL() else { return false };
         let Some(path) = url.path() else { return false };
-        let frameworks = std::path::Path::new(&path.to_string()).join("Contents/Frameworks");
+        let path_str = path.to_string();
+        if let Some(&hit) = CHROME_LIKE_CACHE.lock().unwrap().get(&path_str) {
+            return hit;
+        }
+        let frameworks = std::path::Path::new(&path_str).join("Contents/Frameworks");
         fn walk(dir: &std::path::Path, depth: usize) -> bool {
             let Ok(entries) = std::fs::read_dir(dir) else { return false };
             for e in entries.flatten() {
@@ -481,7 +745,13 @@ mod mac {
             }
             false
         }
-        walk(&frameworks, 0)
+        let result = walk(&frameworks, 0);
+        let mut cache = CHROME_LIKE_CACHE.lock().unwrap();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(path_str, result);
+        result
     }
 
     /// Editors keep private markers in their text (Slack starts each bullet line with U+E506);
@@ -494,35 +764,99 @@ mod mac {
         }).collect()
     }
 
+    fn cf_str(v: &Option<CFType>) -> Option<String> {
+        v.as_ref()?.downcast::<CFString>().map(|s| s.to_string())
+    }
+
+    fn frame_from_attrs(pos: &Option<CFType>, size: &Option<CFType>) -> Option<[f64; 4]> {
+        let p: Pt = value_of(pos.as_ref()?, kAXValueTypeCGPoint)?;
+        let s: Pt = value_of(size.as_ref()?, kAXValueTypeCGSize)?;
+        (s.0 > 0.0 && s.1 > 0.0).then_some([p.0, p.1, s.0, s.1])
+    }
+
+    /// Lightweight poll-only read: fetches only role/subrole/text in 1 batched Mach AX IPC,
+    /// skipping frame, editable, and expensive `web_areas_under` BFS until text is actually found.
+    fn probe_in(app: &Element) -> Read {
+        let mut read = Read::default();
+        let Some(element) = focused_element(app) else { return read };
+        unsafe { AXUIElementSetMessagingTimeout(element.0, AX_TIMEOUT) };
+        read.owner = element.pid();
+        let attrs = element.attrs_batch(&[
+            "AXRole",
+            "AXSubrole",
+            "AXSelectedText",
+            "AXValue",
+            "AXPlaceholderValue",
+        ]);
+        let role = cf_str(&attrs[0]).unwrap_or_default();
+        let subrole = cf_str(&attrs[1]);
+        read.role = role.clone();
+        if role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField") {
+            read.secure = true;
+            read.element = Some(element);
+            return read;
+        }
+        if let Some(sel) = cf_str(&attrs[2]).map(clean).filter(|s| !s.trim().is_empty()) {
+            read.text = Some(sel);
+            read.scope = Some(Scope::Selection);
+        } else if let Some(value) = cf_str(&attrs[3]).map(clean).filter(|v| !v.trim().is_empty())
+            && Some(&value) != cf_str(&attrs[4]).map(clean).as_ref()
+        {
+            read.text = Some(value);
+            read.scope = Some(Scope::WholeField);
+        }
+        read.element = Some(element);
+        read
+    }
+
+    /// Completes frame + editability on a `Read` produced by `probe_in` using 1 batched AX IPC.
+    fn finalize_probe(mut read: Read) -> Read {
+        if read.secure {
+            return read;
+        }
+        let Some(element) = read.element.as_ref() else { return read };
+        let attrs = element.attrs_batch(&["AXPosition", "AXSize", "AXEditableAncestor"]);
+        read.frame = frame_from_attrs(&attrs[0], &attrs[1]);
+        read.editable = is_editable_from(element, &read.role, attrs[2].is_some());
+        read
+    }
+
+    /// Full read using ONE batched `AXUIElementCopyMultipleAttributeValues` IPC (replacing 9–12
+    /// sequential Mach IPCs). Selection/web-area bounds lookup is deferred until text is captured.
     fn read_in(app: &Element) -> Read {
         let mut read = Read::default();
         let Some(element) = focused_element(app) else { return read };
         unsafe { AXUIElementSetMessagingTimeout(element.0, AX_TIMEOUT) };
         read.owner = element.pid();
-        if is_secure(&element) {
+        let attrs = element.attrs_batch(&[
+            "AXRole",
+            "AXSubrole",
+            "AXPosition",
+            "AXSize",
+            "AXSelectedText",
+            "AXValue",
+            "AXPlaceholderValue",
+            "AXEditableAncestor",
+        ]);
+        let role = cf_str(&attrs[0]).unwrap_or_default();
+        let subrole = cf_str(&attrs[1]);
+        read.role = role.clone();
+        if role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField") {
             read.secure = true;
             read.element = Some(element);
             return read;
         }
-        read.frame = frame(&element);
-        // `capture` only uses `read.selection` when `read.frame` is None; skipping the
-        // selection/web-area walk when the element already gave its frame avoids up to 400+ AX IPCs.
-        if read.frame.is_none() {
-            read.selection = selection_bounds(&element)
-                .or_else(|| web_area_containing(&element).and_then(|w| selection_bounds(&w)))
-                .or_else(|| web_areas_under(&element).iter().find_map(selection_bounds));
-        }
-        read.editable = is_editable(&element);
-        let cleaned = |attr: &str| element.string(attr).map(clean);
-        if let Some(sel) = cleaned("AXSelectedText").filter(|s| !s.trim().is_empty()) {
+        if let Some(sel) = cf_str(&attrs[4]).map(clean).filter(|s| !s.trim().is_empty()) {
             read.text = Some(sel);
             read.scope = Some(Scope::Selection);
-        } else if let Some(value) = cleaned("AXValue").filter(|v| !v.trim().is_empty())
-            && Some(&value) != cleaned("AXPlaceholderValue").as_ref()
+        } else if let Some(value) = cf_str(&attrs[5]).map(clean).filter(|v| !v.trim().is_empty())
+            && Some(&value) != cf_str(&attrs[6]).map(clean).as_ref()
         {
             read.text = Some(value);
             read.scope = Some(Scope::WholeField);
         }
+        read.frame = frame_from_attrs(&attrs[2], &attrs[3]);
+        read.editable = is_editable_from(&element, &role, attrs[7].is_some());
         read.element = Some(element);
         read
     }
@@ -536,11 +870,6 @@ mod mac {
             return None;
         }
         Element::system_wide().element("AXFocusedUIElement")
-    }
-
-    fn is_secure(e: &Element) -> bool {
-        let secure = "AXSecureTextField";
-        e.role() == secure || e.string("AXSubrole").as_deref() == Some(secure)
     }
 
     fn value_of<T: Default>(v: &CFType, kind: u32) -> Option<T> {
@@ -558,19 +887,19 @@ mod mac {
     #[repr(C)]
     struct Rect(f64, f64, f64, f64);
 
-    fn frame(e: &Element) -> Option<[f64; 4]> {
-        let p: Pt = value_of(&e.attr("AXPosition")?, kAXValueTypeCGPoint)?;
-        let s: Pt = value_of(&e.attr("AXSize")?, kAXValueTypeCGSize)?;
-        (s.0 > 0.0 && s.1 > 0.0).then_some([p.0, p.1, s.0, s.1])
-    }
-
-    /// Whether a paste here would land; only no when it's sure.
-    fn is_editable(e: &Element) -> bool {
-        let role = e.role();
-        if ["AXTextField", "AXTextArea", "AXComboBox"].contains(&role.as_str()) || e.settable("AXValue") || e.attr("AXEditableAncestor").is_some() {
+    /// Whether a paste here would land; only no when it's sure. Uses the already-fetched `AXRole`
+    /// and `AXEditableAncestor` to avoid redundant IPCs.
+    fn is_editable_from(e: &Element, role: &str, has_editable_ancestor: bool) -> bool {
+        if matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox")
+            || has_editable_ancestor
+            || e.settable("AXValue")
+        {
             return true;
         }
-        !["AXWebArea", "AXStaticText", "AXGroup", "AXScrollArea", "AXList", "AXRow", "AXCell"].contains(&role.as_str())
+        !matches!(
+            role,
+            "AXWebArea" | "AXStaticText" | "AXGroup" | "AXScrollArea" | "AXList" | "AXRow" | "AXCell"
+        )
     }
 
     fn web_area_containing(e: &Element) -> Option<Element> {
@@ -587,8 +916,10 @@ mod mac {
     fn web_areas_under(e: &Element) -> Vec<Element> {
         let mut queue = std::collections::VecDeque::from([e.clone()]);
         let (mut found, mut seen) = (vec![], 0);
+        // Bounded BFS cap (40 nodes instead of 400) so a missing frame never triggers hundreds of
+        // synchronous AX IPCs on complex Electron/browser trees.
         while let Some(current) = queue.pop_front() {
-            if seen >= 400 || found.len() >= 4 {
+            if seen >= 40 || found.len() >= 2 {
                 break;
             }
             seen += 1;
@@ -623,7 +954,7 @@ mod mac {
     }
 
     /// Whether the box Iris read still holds the same text (a Quick Fix that finished late
-    /// must never paste over something else). Lightweight check: skips frame/selection/editable IPCs.
+    /// must never paste over something else). Lightweight check: 1 batched multi-attr AX IPC.
     pub fn still_holds(c: &Captured) -> bool {
         let Some(element) = &c.element else { return false };
         let app = Element::app(c.pid);
@@ -632,13 +963,15 @@ mod mac {
             return false;
         }
         unsafe { AXUIElementSetMessagingTimeout(now.0, AX_TIMEOUT) };
-        let cleaned = |attr: &str| now.string(attr).map(clean);
-        let text = cleaned("AXSelectedText")
+        let attrs = now.attrs_batch(&["AXSelectedText", "AXValue", "AXPlaceholderValue"]);
+        let text = cf_str(&attrs[0])
+            .map(clean)
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
-                cleaned("AXValue")
+                cf_str(&attrs[1])
+                    .map(clean)
                     .filter(|v| !v.trim().is_empty())
-                    .filter(|v| Some(v) != cleaned("AXPlaceholderValue").as_ref())
+                    .filter(|v| Some(v) != cf_str(&attrs[2]).map(clean).as_ref())
             });
         text.as_deref() == Some(c.text.as_str())
     }
@@ -756,11 +1089,11 @@ mod mac {
     }
 
     /// ⌘A (for the whole box) then ⌘V, to the app in front — re-checking keyboard ownership
-    /// before ⌘V so a focus switch during the 60 ms gap never pastes into another app.
+    /// before ⌘V so a focus switch during the 35 ms gap never pastes into another app.
     pub fn select_all_and_paste(pid: i32, whole: bool) -> bool {
         if whole {
             post_shortcut(0x00); // A
-            std::thread::sleep(std::time::Duration::from_millis(60));
+            std::thread::sleep(std::time::Duration::from_millis(35));
         }
         if !has_keyboard(pid) {
             return false;
@@ -774,15 +1107,16 @@ mod mac {
         post_shortcut(0x08); // C
     }
 
-    /// Copies the selection with ⌘C, the clipboard put back as it was. Waits up to 0.3 s, and
-    /// keeps watching for a further second if the app answers late (Swift's `lateCopy`).
+    /// Copies the selection with ⌘C, restoring the clipboard asynchronously. Waits up to 300 ms
+    /// adaptively, and keeps watching for a further second if the app answers late.
     fn copy_selection(expected_pid: i32) -> Option<String> {
-        copy_selection_with(expected_pid, 15, clean)
+        copy_selection_with(expected_pid, 300, clean)
     }
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    use super::copy_poll_schedule;
     use super::mac::clean;
 
     #[test]
@@ -794,5 +1128,20 @@ mod tests {
         assert_eq!(clean("see \u{FFFC} above".into()), "see  above");
         let real = "Ship it \u{F8FF} 🚀 — नमस्ते, “done” • item";
         assert_eq!(clean(real.into()), real);
+    }
+
+    #[test]
+    fn copy_poll_schedule_starts_fast_and_caps_at_max_ms() {
+        let mac_sched = copy_poll_schedule(300);
+        assert_eq!(&mac_sched[..4], &[4, 6, 10, 15]);
+        assert_eq!(mac_sched.iter().sum::<u64>(), 300);
+        assert!(mac_sched.iter().all(|&d| d <= 20));
+
+        let win_sched = copy_poll_schedule(400);
+        assert_eq!(&win_sched[..4], &[4, 6, 10, 15]);
+        assert_eq!(win_sched.iter().sum::<u64>(), 400);
+
+        let tiny = copy_poll_schedule(10);
+        assert_eq!(tiny, vec![4, 6]);
     }
 }

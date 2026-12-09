@@ -217,6 +217,9 @@ pub struct SlipView {
     /// macOS: global click monitor that dismisses the slip on an outside click; stopped in `Drop`.
     #[cfg(target_os = "macos")]
     monitor_id: Option<u64>,
+    /// Periodic garden/progress timer (strictly `None` when static under Reduce Motion or light mode).
+    tick_task: Option<Task<()>>,
+    tick_interval_ms: u64,
 }
 
 thread_local! {
@@ -368,33 +371,48 @@ impl SlipView {
             _watch_active: None,
             #[cfg(target_os = "macos")]
             monitor_id: None,
+            tick_task: None,
+            tick_interval_ms: 0,
         };
         v.sync(cx);
-        // Pace the slip's garden gently instead of spinning at 60–120 Hz; while downloading,
-        // loading or updating, keep it alive at 15 fps even in light mode or Reduce Motion so
-        // progress bars stay live. Under `--on-display`, idle gardens stay static for snapshot
-        // diffs while active update progress still advances live.
+        v
+    }
+
+    /// Arms the Slip's periodic garden/progress timer strictly when the garden or an update/model
+    /// progress bar is actually animating; drops it completely (0 wakeups) when static.
+    fn sync_tick(&mut self, cx: &mut Context<Self>) {
         let driven = crate::driven::on();
-        cx.spawn(async move |this, cx| {
-            loop {
-                let light = crate::app::with_settings(|s| s.light_mode_active());
-                let interval = if driven { Duration::from_millis(200) } else { crate::garden::frame_interval(light) };
-                cx.background_executor().timer(interval).await;
-                let ok = this.update(cx, |v, cx| {
-                    let updating = matches!(v.update, crate::updater::Phase::Updating(_))
-                        || v.install_phase.is_user_visible_progress();
-                    let active = updating || (!driven && matches!(v.engine, Engine::Downloading(_) | Engine::Loading));
-                    if active || (!driven && !v.reduce_motion && !light) {
-                        cx.notify();
-                    }
-                });
-                if ok.is_err() {
+        let light = crate::app::with_settings(|s| s.light_mode_active());
+        let updating = matches!(self.update, crate::updater::Phase::Updating(_))
+            || self.install_phase.is_user_visible_progress();
+        let active = updating || (!driven && matches!(self.engine, Engine::Downloading(_) | Engine::Loading));
+        let want_ms = if active || (!driven && !self.reduce_motion && !light) {
+            let dur = if driven { Duration::from_millis(200) } else { crate::garden::frame_interval(light) };
+            Some(dur.as_millis() as u64)
+        } else {
+            None
+        };
+        match want_ms {
+            None => {
+                self.tick_task = None;
+                self.tick_interval_ms = 0;
+            }
+            Some(ms) => {
+                if self.tick_task.is_some() && self.tick_interval_ms == ms {
                     return;
                 }
+                self.tick_interval_ms = ms;
+                let interval = Duration::from_millis(ms.max(16));
+                self.tick_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(interval).await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            return;
+                        }
+                    }
+                }));
             }
-        })
-        .detach();
-        v
+        }
     }
 
     /// The model's state from the brain, when it's running (the made-up one otherwise).
@@ -748,13 +766,15 @@ impl Render for SlipView {
             }
         };
         let acts = slip::Acts { hover: &hover, press: &press };
+        self.sync_tick(cx);
         // Opens from the tail: a small grow out of the flower (0.94 → 1 on SwiftUI's
         // `.spring(duration: 0.28, bounce: 0.18)`), fading in over `DS.Motion.fast.enter`.
         let since = self.opened.elapsed().as_secs_f32() / crate::parts::slow();
         let (k, alpha) = if self.reduce_motion { (1.0, crate::parts::ds_curve(since / 0.15)) } else {
             (0.94 + 0.06 * crate::parts::swift_spring(since, 0.28, 0.18), crate::parts::ds_curve(since / 0.15))
         };
-        if since < 0.6 || self.opened.elapsed().as_secs_f32() < 0.6 * crate::parts::slow() {
+        let anim_end = if self.reduce_motion { 0.18 } else { 0.6 };
+        if since < anim_end {
             window.request_animation_frame();
         }
         let shown = self.shown();
@@ -832,7 +852,16 @@ impl Render for SlipView {
             }
             #[cfg(not(windows))]
             let _ = cx;
-            let natural_h = f32::from(b.size.height);
+            // Keep one steady window size across the short opening spring (matching Windows's `/ k`
+            // normalization) so macOS doesn't call `NSWindow setFrame:` and reallocate CAMetalLayer
+            // 36–72 times during a single slip open.
+            let pad_v = pad_t + pad_b;
+            let springing = (k - 1.0).abs() > 0.002;
+            let natural_h = if springing {
+                ((f32::from(b.size.height) - pad_v) / k + pad_v).ceil() + 4.0
+            } else {
+                f32::from(b.size.height).ceil()
+            };
             content_h_cell.set(natural_h);
             let now_scroll = max_h.is_some_and(|cap| natural_h > cap + 0.5);
             if needs_scroll_cell.get() != now_scroll {
@@ -843,9 +872,11 @@ impl Render for SlipView {
                 Some(cap) => natural_h.min(cap),
                 None => natural_h,
             };
-            let want = size(b.size.width, px(clamped_h));
-            if (window.bounds().size.height - want.height).abs() > px(0.5)
-                || (window.bounds().size.width - want.width).abs() > px(0.5)
+            let want_w = if springing { px((slip_w + 36.0).ceil()) } else { px(f32::from(b.size.width).ceil()) };
+            let want = size(want_w, px(clamped_h));
+            let tol = if springing { px(3.0) } else { px(0.5) };
+            if (window.bounds().size.height - want.height).abs() > tol
+                || (window.bounds().size.width - want.width).abs() > tol
             {
                 window.resize(want);
             }
@@ -999,10 +1030,34 @@ fn apply_physical_anchor_hwnd(raw: isize, scale: f32, anchor: PhysicalAnchor, ta
 }
 
 /// Whether Reduce Motion is on (`IRIS_REDUCE_MOTION=1` says so for tests).
+/// Cached with a 1 s TTL so hot `render()` paths avoid per-frame env + ObjC/Win32 syscalls.
 pub fn reduce_motion() -> bool {
-    if let Ok(v) = std::env::var("IRIS_REDUCE_MOTION") {
-        return v == "1";
+    if crate::textbridge::under_test() {
+        if let Ok(v) = std::env::var("IRIS_REDUCE_MOTION") {
+            return v == "1";
+        }
+    } else {
+        static ENV_OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if let Some(ov) = *ENV_OVERRIDE.get_or_init(|| std::env::var("IRIS_REDUCE_MOTION").ok().map(|v| v == "1")) {
+            return ov;
+        }
     }
+    static OS_CACHE: std::sync::LazyLock<std::sync::Mutex<Option<(Instant, bool)>>> =
+        std::sync::LazyLock::new(Default::default);
+    if let Ok(guard) = OS_CACHE.lock()
+        && let Some((at, val)) = *guard
+        && at.elapsed() < Duration::from_secs(1)
+    {
+        return val;
+    }
+    let val = query_os_reduce_motion();
+    if let Ok(mut guard) = OS_CACHE.lock() {
+        *guard = Some((Instant::now(), val));
+    }
+    val
+}
+
+fn query_os_reduce_motion() -> bool {
     #[cfg(target_os = "macos")]
     unsafe {
         use objc2::runtime::{AnyClass, AnyObject, Bool};

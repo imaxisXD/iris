@@ -146,13 +146,37 @@ pub fn phase(cx: &App) -> InstallPhase {
     cx.try_global::<Handle>().map_or(InstallPhase::Idle, |h| h.0.read(cx).phase.clone())
 }
 
+static STAGED_DISK_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<PathBuf>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn invalidate_staged_cache() {
+    if let Ok(mut map) = STAGED_DISK_CACHE.lock() {
+        map.clear();
+    }
+}
+
 /// Returns `true` when `target` already has a verified staged artifact on disk in memory or cache.
 pub fn is_staged_for(target: &SemVer, cx: &App) -> bool {
     let want = target.to_string();
-    if matches!(phase(cx), InstallPhase::Staged { ref target, ref artifact } if target == &want && artifact.exists()) {
+    if matches!(phase(cx), InstallPhase::Staged { ref target, .. } if target == &want) {
         return true;
     }
-    staged_artifact_on_disk(&want).is_some()
+    if !under_test()
+        && let Ok(map) = STAGED_DISK_CACHE.lock()
+        && let Some(hit) = map.get(&want)
+    {
+        return hit.is_some();
+    }
+    let found = staged_artifact_on_disk(&want);
+    if !under_test()
+        && let Ok(mut map) = STAGED_DISK_CACHE.lock()
+    {
+        if map.len() >= 16 {
+            map.clear();
+        }
+        map.insert(want, found.clone());
+    }
+    found.is_some()
 }
 
 /// Checks disk for a previously verified staged artifact for `version`.
@@ -194,8 +218,10 @@ pub fn is_app_translocated() -> bool {
     }
 }
 
-/// Whether this copy can replace itself where it stands.
-pub fn can_self_update() -> bool {
+/// Cached result of `can_self_update`: `0 = unset`, `1 = false`, `2 = true`.
+static CAN_SELF_UPDATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn compute_can_self_update() -> bool {
     if is_app_translocated() {
         return false;
     }
@@ -206,6 +232,35 @@ pub fn can_self_update() -> bool {
         }
     }
     crate::updater::can_replace_current()
+}
+
+/// Whether this copy can replace itself where it stands (cached so renders never probe disk).
+pub fn can_self_update() -> bool {
+    match CAN_SELF_UPDATE.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    can_self_update_fresh()
+}
+
+/// Re-probes install-folder writability live (called only when the user actually initiates an
+/// update/install, never inside UI `render()`).
+pub fn can_self_update_fresh() -> bool {
+    let ok = compute_can_self_update();
+    CAN_SELF_UPDATE.store(if ok { 2 } else { 1 }, Ordering::Release);
+    ok
+}
+
+/// Fast boot check: true when persisted early-boot strikes already reached crash-loop threshold
+/// (`>= 2` on the current version), without touching update cache directories or spawning tools.
+pub fn looks_like_crash_loop() -> bool {
+    if !update_feed::is_release_build() || under_test() && update_feed::local_feed_url().is_none() {
+        return false;
+    }
+    let state = LocalUpdateState::load();
+    let current = crate::updater::version();
+    state.boot_version.as_deref() == Some(current.as_str()) && state.boot_strikes >= 2
 }
 
 // MARK: - Safe-to-quit gate
@@ -259,8 +314,12 @@ pub fn reconcile_on_startup() -> StartupReport {
     let current = crate::updater::version();
     let mut report = StartupReport::default();
 
-    // Clean up stale staging dirs (keep any previous-backup until boot health confirms).
-    clean_stale_cache_dirs(&current);
+    // Clean up stale staging dirs on a background thread so cold startup never blocks on disk I/O.
+    invalidate_staged_cache();
+    let current_for_clean = current.clone();
+    let _ = std::thread::Builder::new().name("iris-update-clean".into()).spawn(move || {
+        clean_stale_cache_dirs(&current_for_clean);
+    });
 
     if let Some(pending) = state.pending_update.take() {
         let result: Option<LastUpdateResult> = std::fs::read(update_feed::result_path())
@@ -465,6 +524,8 @@ pub fn stage_quietly(target: SemVer, url: String, manual_url: String, cx: &mut A
 /// User clicked **Update & reopen**: downloads (or reuses staged artifact), verifies, waits for
 /// `safe_to_quit`, launches the swap/installer, and quits Iris.
 pub fn install(target: SemVer, url: String, manual_url: String, cx: &mut App) {
+    let _ = can_self_update_fresh();
+    invalidate_staged_cache();
     start_flow(target, url, manual_url, false, cx);
 }
 
@@ -648,6 +709,7 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
                 } else {
                     match &fetched {
                         Ok(artifact) => {
+                            invalidate_staged_cache();
                             s.phase = InstallPhase::Staged { target: target_s.clone(), artifact: artifact.clone() };
                         }
                         Err(msg) => {

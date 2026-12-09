@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::*;
@@ -31,17 +31,80 @@ struct Drawn {
     draw_secs: f64,
 }
 
-struct Job {
+struct PoolJob {
     seq: u64,
     t: f64,
     script: Script,
     scale: f32,
+    done: Arc<Mutex<Option<Drawn>>>,
+    in_flight: Arc<AtomicUsize>,
+    wake: Arc<crate::brain::WakeSignal>,
 }
 
-/// Draws the flower on a background worker thread, a single frame ahead of the screen, and wakes
-/// the view the moment a picture lands so waiting and bloom frames never sit in the buffer.
+/// One persistent background worker shared by every `OpeningView` open, keeping `rig.rs`'s
+/// reusable `Canvas` and dot-screen tiles warm with zero OS thread spawns per `⌃G`.
+fn rig_pool() -> &'static Sender<PoolJob> {
+    static POOL: OnceLock<Sender<PoolJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = channel::<PoolJob>();
+        let trace = crate::trace_enabled();
+        std::thread::Builder::new()
+            .name("iris-rig".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let began = Instant::now();
+                    let (w, h, bgra) = opening::rig_bgra(job.t, &job.script, job.scale);
+                    let img = crate::riso::image_bgra(w, h, bgra);
+                    let draw_secs = began.elapsed().as_secs_f64();
+                    if trace {
+                        eprintln!("rig draw_ms={:.2}", draw_secs * 1000.0);
+                    }
+                    let mut d = job.done.lock().unwrap();
+                    if d.as_ref().is_none_or(|old| old.seq < job.seq) {
+                        *d = Some(Drawn { seq: job.seq, t: job.t, img, draw_secs });
+                    }
+                    drop(d);
+                    job.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    job.wake.notify();
+                }
+            })
+            .expect("spawn iris-rig worker");
+        tx
+    })
+}
+
+/// Cached `t = 0.0` initial BGRA frames keyed by `(full, bloomed_at_zero, scale_bits)` so warm
+/// panel opens never block the main thread rasterizing Frame 0 synchronously.
+fn initial_rig_bgra(script: &Script, scale: f32) -> (u32, u32, Vec<u8>) {
+    static CACHE: OnceLock<Mutex<HashMap<(bool, bool, u32), (u32, u32, Vec<u8>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (script.full, script.bloom <= 0.0, scale.to_bits());
+    if let Ok(guard) = cache.lock()
+        && let Some((w, h, bytes)) = guard.get(&key)
+    {
+        return (*w, *h, bytes.clone());
+    }
+    let zero_script = Script {
+        full: script.full,
+        bloom: if script.bloom <= 0.0 { 0.0 } else { f64::INFINITY },
+        readable: f64::INFINITY,
+        replace: f64::INFINITY,
+        replaced: false,
+        backdrop: false,
+    };
+    let (w, h, bytes) = opening::rig_bgra(0.0, &zero_script, scale);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(key, (w, h, bytes.clone()));
+    }
+    (w, h, bytes)
+}
+
+/// Draws the flower on a persistent background worker thread, a single frame ahead of the screen,
+/// and wakes the view the moment a picture lands so waiting and bloom frames never sit in the buffer.
 pub struct RigFeed {
-    jobs: Sender<Job>,
     done: Arc<Mutex<Option<Drawn>>>,
     in_flight: Arc<AtomicUsize>,
     wake: Arc<crate::brain::WakeSignal>,
@@ -63,31 +126,16 @@ impl Drop for RigFeed {
 
 impl RigFeed {
     pub fn new() -> RigFeed {
-        let (jobs, rx) = channel::<Job>();
-        let done = Arc::new(Mutex::new(None::<Drawn>));
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let wake = Arc::new(crate::brain::WakeSignal::new());
-        let trace = crate::trace_enabled();
-        let (done_w, in_flight_w, wake_w) = (done.clone(), in_flight.clone(), wake.clone());
-        std::thread::Builder::new().name("iris-rig-0".into()).spawn(move || {
-            while let Ok(job) = rx.recv() {
-                let began = Instant::now();
-                let (w, h, rgba) = opening::rig_rgba(job.t, &job.script, job.scale);
-                let img = crate::riso::image(w, h, rgba);
-                let draw_secs = began.elapsed().as_secs_f64();
-                if trace {
-                    eprintln!("rig draw_ms={:.2}", draw_secs * 1000.0);
-                }
-                let mut d = done_w.lock().unwrap();
-                if d.as_ref().is_none_or(|old| old.seq < job.seq) {
-                    *d = Some(Drawn { seq: job.seq, t: job.t, img, draw_secs });
-                }
-                drop(d);
-                in_flight_w.fetch_sub(1, Ordering::SeqCst);
-                wake_w.notify();
-            }
-        }).unwrap();
-        RigFeed { jobs, done, in_flight, wake, seq: 0, shown: None, lead: 0.015, was_active: true }
+        let _ = rig_pool();
+        RigFeed {
+            done: Arc::new(Mutex::new(None)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            wake: Arc::new(crate::brain::WakeSignal::new()),
+            seq: 0,
+            shown: None,
+            lead: 0.015,
+            was_active: true,
+        }
     }
 
     fn wake_signal(&self) -> Arc<crate::brain::WakeSignal> {
@@ -97,14 +145,21 @@ impl RigFeed {
     fn ask(&mut self, t: f64, script: &Script, scale: f32) {
         self.seq += 1;
         self.in_flight.fetch_add(1, Ordering::SeqCst);
-        let _ = self.jobs.send(Job { seq: self.seq, t, script: *script, scale });
+        let _ = rig_pool().send(PoolJob {
+            seq: self.seq,
+            t,
+            script: *script,
+            scale,
+            done: self.done.clone(),
+            in_flight: self.in_flight.clone(),
+            wake: self.wake.clone(),
+        });
     }
 
     /// The picture to show at `t`. Fast transitions (arriving, blooming, leaving) dispatch one
-    /// worker frame at a time at display rate; while waiting/streaming after arrival, paces to
-    /// ~30 fps on normal machines (keeping the continuous pose smooth while the rig's pen boil
-    /// stays 8 Hz) or 8 Hz on <=4-core machines, and holds the settled bud still when `quiet` or
-    /// `!waiting_active`.
+    /// worker frame at a time; while waiting/streaming after arrival, paces to ~30 fps on fast
+    /// machines (keeping the continuous pose smooth while the rig's pen boil stays 8 Hz) or 8 Hz
+    /// on Windows / <=8-core machines, and holds the settled bud still when `quiet` or `!waiting_active`.
     fn at(&mut self, t: f64, script: &Script, scale: f32, window: &mut Window, waiting_active: bool, quiet: bool) -> Option<Img> {
         if let Some(d) = self.done.lock().unwrap().take()
             && self.shown.as_ref().is_none_or(|s| s.seq < d.seq)
@@ -118,15 +173,23 @@ impl RigFeed {
             }
         }
         if self.shown.is_none() {
-            // The first picture is drawn here, so the window never opens without its flower.
-            let began = Instant::now();
-            let (w, h, rgba) = opening::rig_rgba(t, script, scale);
-            let draw_secs = began.elapsed().as_secs_f64();
-            if draw_secs < 0.1 {
-                self.lead = draw_secs.clamp(0.004, 0.050);
-            }
+            // The first picture is shown immediately so the window never opens without its flower.
+            // On warm opens (`t <= 0.025`, not yet wilting), reuse the cached `t = 0.0` BGRA bytes
+            // for a 0 ms main-thread Frame 0 instead of blocking 8–25 ms on synchronous CPU raster.
+            let (w, h, bgra, draw_secs) = if t <= 0.025 && !script.replace.is_finite() && (!script.bloom.is_finite() || script.bloom <= 0.0) {
+                let (w, h, bgra) = initial_rig_bgra(script, scale);
+                (w, h, bgra, self.lead)
+            } else {
+                let began = Instant::now();
+                let (w, h, bgra) = opening::rig_bgra(t, script, scale);
+                let draw_secs = began.elapsed().as_secs_f64();
+                if draw_secs < 0.1 {
+                    self.lead = draw_secs.clamp(0.004, 0.050);
+                }
+                (w, h, bgra, draw_secs)
+            };
             self.seq += 1;
-            self.shown = Some(Drawn { seq: self.seq, t, img: crate::riso::image(w, h, rgba), draw_secs });
+            self.shown = Some(Drawn { seq: self.seq, t, img: crate::riso::image_bgra(w, h, bgra), draw_secs });
         }
         let active = opening::rig_active(t, script);
         if active {
@@ -424,6 +487,11 @@ pub struct OpeningView {
     pub asked_h: f32,
     /// Whether an 8 Hz waiting tick is already scheduled (prevents 60 FPS spin while streaming).
     pub tick_scheduled: bool,
+    /// Target `t` for a one-shot wake timer while the panel is folded waiting for `unfold_at`.
+    pub(crate) unfold_timer_target: Option<f64>,
+    /// Coalescing timestamp & flag so high-rate macOS streaming partials stay capped at <=60 Hz.
+    pub(crate) last_partial_notify: Option<Instant>,
+    pub(crate) partial_flush_scheduled: bool,
     /// Bloom-first hold & clause-burst reveal gate for Windows streaming.
     pub(crate) reveal: RevealGate,
     /// Cached `(window.bounds(), origin, visible_frame)` so `room()` avoids 60fps `NSScreen` queries.
@@ -490,6 +558,23 @@ pub fn clear_memo() {
     MEMO.with(|m| m.borrow_mut().clear());
 }
 
+/// True when `(text, mode)` is already cached in `MEMO` under current settings and model,
+/// letting `flow::show` skip dispatching a speculative `brain::check_early`.
+pub fn has_cached_answer(text: &str, mode: &crate::brain::Mode, cx: &App) -> bool {
+    let (policy, glossary, style_rules, s_model) = crate::app::with_settings(|s| {
+        (s.answer_cache, s.glossary.clone(), s.style_rules.clone(), s.model.clone())
+    });
+    if policy != AnswerCache::Recent {
+        return false;
+    }
+    let model_id = crate::brain::get(cx)
+        .and_then(|b| b.read(cx).chosen.clone())
+        .or(s_model)
+        .unwrap_or_default();
+    let key = memo_key(text, mode, &glossary, &style_rules, &model_id);
+    MEMO.with(|m| m.borrow().entries.contains_key(&key))
+}
+
 thread_local! {
     /// When the open or Quick Fix shortcut was last pressed (`pressed`).
     static PRESSED: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -510,10 +595,14 @@ pub fn next_arrival() -> bool {
     }
     let today = local_midnight();
     let first_today = last_day != Some(today);
-    crate::app::change(|s| {
-        s.bud_arrivals = Some(count.saturating_add(1));
-        s.bud_last_day = Some(today);
-    });
+    // Avoid writing settings.json synchronously on every ⌃G press once the first-5 full arrivals
+    // and today's first-of-day mark are already recorded (only `roll == 0` varies after that).
+    if count < opening::ARRIVAL_FIRST_FULL || first_today {
+        crate::app::change(|s| {
+            s.bud_arrivals = Some(count.saturating_add(1));
+            s.bud_last_day = Some(today);
+        });
+    }
     opening::arrival_is_full(count, first_today, fastrand::u32(0..opening::ARRIVAL_NOW_AND_THEN))
 }
 
@@ -575,10 +664,21 @@ impl OpeningView {
     fn new_blank(cx: &mut Context<Self>) -> OpeningView {
         let feed = RigFeed::new();
         let wake = feed.wake_signal();
-        cx.spawn(async move |this, cx| loop {
-            wake.wait().await;
-            if this.update(cx, |_, cx| cx.notify()).is_err() {
-                break;
+        cx.spawn(async move |this, cx| {
+            let mut last = Instant::now() - Duration::from_secs(1);
+            loop {
+                wake.wait().await;
+                // Cap rig-driven wakes to <=60 Hz so tiny early bud frames on fast CPUs never
+                // wake at 200+ Hz, while slow frames (>16 ms) wake immediately with zero lag.
+                let min_gap = Duration::from_millis(16);
+                let elapsed = last.elapsed();
+                if elapsed < min_gap {
+                    cx.background_executor().timer(min_gap - elapsed).await;
+                }
+                last = Instant::now();
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -603,6 +703,9 @@ impl OpeningView {
             readable: None,
             asked_h: 0.0,
             tick_scheduled: false,
+            unfold_timer_target: None,
+            last_partial_notify: None,
+            partial_flush_scheduled: false,
             reveal: RevealGate::new(cfg!(windows) && !crate::mock::on()),
             cached_screen: None,
             _watch_updates: {
@@ -617,8 +720,8 @@ impl OpeningView {
                 cx.observe(&b, |v, brain, cx| {
                     if matches!(v.panel.phase, Phase::Preparing) {
                         let b = brain.read(cx);
-                        let s = crate::app::settings();
-                        let model_id = b.chosen.as_deref().or(s.model.as_deref()).unwrap_or("");
+                        let s_model = crate::app::with_settings(|s| s.model.clone());
+                        let model_id = b.chosen.as_deref().or(s_model.as_deref()).unwrap_or("");
                         let ready = matches!(&b.engine, crate::brain::Engine::Ready(m) if model_id.is_empty() || m == model_id);
                         if ready {
                             v.panel.phase = Phase::Generating(String::new());
@@ -632,6 +735,17 @@ impl OpeningView {
 
     /// The panel for a text box that was read: its words, its app, the tone it starts on.
     pub fn for_captured(captured: crate::textbridge::Captured, starting: usize, cx: &mut Context<Self>) -> OpeningView {
+        Self::for_captured_with_early(captured, starting, None, cx)
+    }
+
+    /// Same as `for_captured`, attaching an in-flight `EarlyCheck` dispatched before OS window
+    /// creation so LLM prefill overlaps GPUI window/swapchain startup.
+    pub fn for_captured_with_early(
+        captured: crate::textbridge::Captured,
+        starting: usize,
+        early: Option<crate::brain::EarlyCheck>,
+        cx: &mut Context<Self>,
+    ) -> OpeningView {
         let mut v = OpeningView::new_blank(cx);
         let modes = current_modes(cx);
         let starting = starting.min(modes.len().saturating_sub(1));
@@ -644,7 +758,7 @@ impl OpeningView {
         v.panel.selected = starting;
         v.captured = Some(captured);
         v.full = next_arrival();
-        v.ask(starting, false, cx);
+        v.ask_with_early(starting, false, early, cx);
         v
     }
 
@@ -659,15 +773,17 @@ impl OpeningView {
         v.panel.app_bundle = captured.bundle_id.clone();
         v.panel.can_replace = captured.can_replace;
         v.panel.selected = 0;
-        let s = crate::app::settings();
-        if s.answer_cache != AnswerCache::Off {
+        let (policy, s_model, glossary, style_rules) = crate::app::with_settings(|s| {
+            (s.answer_cache, s.model.clone(), s.glossary.clone(), s.style_rules.clone())
+        });
+        if policy != AnswerCache::Off {
             v.results.insert("fix".into(), answer.clone());
-            if s.answer_cache == AnswerCache::Recent {
+            if policy == AnswerCache::Recent {
                 let model_id = crate::brain::get(cx)
                     .and_then(|b| b.read(cx).chosen.clone())
-                    .or_else(|| s.model.clone())
+                    .or(s_model)
                     .unwrap_or_default();
-                let key = memo_key(&captured.text, &crate::brain::Mode::fix(), &s.glossary, &s.style_rules, &model_id);
+                let key = memo_key(&captured.text, &crate::brain::Mode::fix(), &glossary, &style_rules, &model_id);
                 MEMO.with(|m| m.borrow_mut().put(key, answer.clone()));
             }
         }
@@ -700,6 +816,10 @@ impl OpeningView {
     /// Asks the brain for tone `tone` on the draft; uses the per-panel or recent memory cache
     /// when enabled (bypassed on `retry` / ⌘R), otherwise waits while the answer streams in.
     fn ask(&mut self, tone: usize, retry: bool, cx: &mut Context<Self>) {
+        self.ask_with_early(tone, retry, None, cx);
+    }
+
+    fn ask_with_early(&mut self, tone: usize, retry: bool, early: Option<crate::brain::EarlyCheck>, cx: &mut Context<Self>) {
         // A new answer coming: "copied" was about the last one (`clearCopiedFlash`).
         self.panel.copied = false;
         self.panel.retry_note = None;
@@ -722,12 +842,17 @@ impl OpeningView {
         if let Some(old) = self.check.take() {
             crate::brain::cancel(old);
         }
-        let b = brain.read(cx);
         let mode = self.modes.get(tone).cloned().unwrap_or_else(crate::brain::Mode::fix);
-        let s = crate::app::settings();
-        let model_id = b.chosen.as_deref().or(s.model.as_deref()).unwrap_or("");
-        let key = memo_key(&self.panel.original, &mode, &s.glossary, &s.style_rules, model_id);
-        let policy = s.answer_cache;
+        let (policy, s_model, glossary, style_rules) = crate::app::with_settings(|s| {
+            (s.answer_cache, s.model.clone(), s.glossary.clone(), s.style_rules.clone())
+        });
+        let (model_id, ready_for_chosen) = {
+            let b = brain.read(cx);
+            let model_id = b.chosen.clone().or(s_model).unwrap_or_default();
+            let ready = matches!(&b.engine, crate::brain::Engine::Ready(m) if model_id.is_empty() || m == &model_id);
+            (model_id, ready)
+        };
+        let key = memo_key(&self.panel.original, &mode, &glossary, &style_rules, &model_id);
         if retry {
             self.results.remove(&mode.id);
             MEMO.with(|m| m.borrow_mut().remove(&key));
@@ -748,8 +873,9 @@ impl OpeningView {
                 return;
             }
         }
-        let ready_for_chosen = matches!(&b.engine, crate::brain::Engine::Ready(m) if model_id.is_empty() || m == model_id);
         self.reveal.reset(self.t());
+        self.last_partial_notify = None;
+        self.partial_flush_scheduled = false;
         self.panel.phase = if ready_for_chosen { Phase::Generating(String::new()) } else { Phase::Preparing };
         if matches!(self.panel.phase, Phase::Preparing) {
             // The model is waking up: unroll at once (even on first-of-day full arrival) so the
@@ -758,7 +884,7 @@ impl OpeningView {
         }
         let mode_id = mode.id.clone();
         let this = cx.entity().downgrade();
-        let id = crate::brain::check(&self.panel.original, &mode, retry, move |event, cx| {
+        let on_event = move |event: crate::brain::Event, cx: &mut App| {
             let _ = this.update(cx, |v, cx| {
                 let mut notify = true;
                 match event {
@@ -795,12 +921,45 @@ impl OpeningView {
                                 }
                             }
                             RevealAction::Update(text) => {
+                                let was_readable = v.readable.is_some();
                                 if !text.is_empty() && v.bloomed.is_none() {
                                     // First revealed clause (or immediate on macOS/mock): open the
                                     // panel after `bud_moment` instead of waiting to UNFOLD_ANYWAY.
                                     v.read_now();
                                 }
                                 v.panel.phase = Phase::Generating(text);
+                                let folded = v.went.is_none() && opening::unroll(now, &v.script()).0 <= 0.0;
+                                if folded {
+                                    // Panel is still folded: only notify once when `readable` first
+                                    // flips so `render` arms the earlier unfold timer; subsequent
+                                    // tokens accumulate silently until the paper unrolls.
+                                    notify = !was_readable && v.readable.is_some();
+                                } else if !v.reveal.enabled {
+                                    // Coalesce high-rate macOS streaming tokens to <=60 Hz (16 ms).
+                                    let gap = Duration::from_millis(16);
+                                    if let Some(last) = v.last_partial_notify
+                                        && last.elapsed() < gap
+                                    {
+                                        notify = false;
+                                        if !v.partial_flush_scheduled {
+                                            v.partial_flush_scheduled = true;
+                                            let wait = gap - last.elapsed();
+                                            cx.spawn(async move |this, cx| {
+                                                cx.background_executor().timer(wait).await;
+                                                let _ = this.update(cx, |v, cx| {
+                                                    v.partial_flush_scheduled = false;
+                                                    v.last_partial_notify = Some(Instant::now());
+                                                    if matches!(v.panel.phase, Phase::Generating(_)) && v.went.is_none() {
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
+                                        }
+                                    } else {
+                                        v.last_partial_notify = Some(Instant::now());
+                                    }
+                                }
                             }
                             RevealAction::NoChange => {
                                 notify = false;
@@ -840,7 +999,11 @@ impl OpeningView {
                     cx.notify();
                 }
             });
-        });
+        };
+        let id = match early {
+            Some(e) => e.attach(on_event, cx),
+            None => crate::brain::check(&self.panel.original, &mode, retry, on_event),
+        };
         self.check = Some(id);
     }
 
@@ -878,7 +1041,7 @@ impl OpeningView {
 
     fn open(&self) -> bool {
         let (u, _) = opening::unroll(self.t(), &self.script());
-        self.went.is_none() && u > 0.5
+        self.went.is_none() && (u > 0.5 || (matches!(self.panel.phase, Phase::Done(_)) && u > 0.05))
     }
 
     fn pick(&mut self, tone: usize, cx: &mut Context<Self>) {
@@ -951,7 +1114,15 @@ impl OpeningView {
         if replaced {
             crate::give_up_keys(window);
         }
-        let wait = if replaced { 1.6 } else { 0.8 };
+        let wait = if !opening::show_flower() {
+            if replaced { 0.05 } else { 0.25 }
+        } else if replaced {
+            if self.full { 1.25 } else { 0.55 }
+        } else if self.full {
+            0.65
+        } else {
+            0.52
+        };
         cx.spawn_in(window, async move |_, cx| {
             cx.background_executor().timer(Duration::from_secs_f64(wait)).await;
             let _ = cx.update(|window, _| window.remove_window());
@@ -1065,13 +1236,21 @@ impl Render for OpeningView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame_began = Instant::now();
         crate::riso::let_go_of_last_frame(window);
+        // Set `show_flower`, paper width, max body, and room BEFORE consulting `RigFeed` so narrow
+        // displays (< 740 pt) never rasterize an invisible flower.
+        self.room(window, cx);
         let t = self.t();
         let script = self.script();
         let scale = window.scale_factor();
         let reduce = crate::live_slip::reduce_motion();
         let quiet = reduce || crate::app::with_settings(|s| s.light_mode_active());
         let working = matches!(self.panel.phase, Phase::Preparing | Phase::Generating(_));
-        let rig = self.feed.at(t, &script, scale, window, working && self.went.is_none(), quiet);
+        let show_flower = opening::show_flower();
+        let rig = if show_flower {
+            self.feed.at(t, &script, scale, window, working && self.went.is_none(), quiet)
+        } else {
+            None
+        };
         if self.went.is_none() && opening::unroll(t, &script).0 > 0.0
             && let Some(at) = self.pressed.take()
         {
@@ -1101,25 +1280,38 @@ impl Render for OpeningView {
             (lead, action_label, on_click)
         });
         let look = crate::panel::Look { scale, icon: &crate::app_icon, pick: Some(&pick_fn), act: Some(act), update_strip };
-        self.room(window, cx);
-        let anim = self.anim.clone();
-        let (panel, paper_h) = (self.panel.clone(), self.paper_h.clone());
-        let body = crate::interact::build(&anim, reduce, window, cx, || opening::scene(t, &script, &panel, &look, paper_h.get(), paper_h.clone(), rig.as_ref()));
+        let body = crate::interact::build(&self.anim, reduce, window, cx, || {
+            opening::scene(t, &script, &self.panel, &look, self.paper_h.get(), self.paper_h.clone(), rig.as_ref())
+        });
 
-        // Drive fast transitions (arrival, unroll, bloom, going) at full frame rate. Once the
-        // panel is open and waiting/streaming, never spin at 60 FPS: pace waiting motion to 8 Hz
-        // (matching the riso line boil) on normal machines, or stay event-driven (0 Hz idle) under
-        // Reduce Motion / "Go easy on this Mac / PC" so incoming tokens and height springs still
-        // animate smoothly without starving local inference.
-        let rig_active = opening::rig_active(t, &script);
-        let unrolling = opening::is_unrolling(t, &script);
-        let waiting_still_flower = !rig_active && script.bloom.is_finite()
-            && self.feed.shown.as_ref().is_none_or(|s| s.t < script.bloom + 2.15);
-        let waiting_still_bud = !rig_active && !script.bloom.is_finite() && (quiet || !working)
-            && self.feed.shown.as_ref().is_none_or(|s| s.t < opening::arrival_done(script.full));
-        if rig_active || unrolling || self.went.is_some() || waiting_still_flower || waiting_still_bud {
+        // Drive only genuine panel spring transitions (`actively_unrolling`, fold-away) at display
+        // refresh rate. Flower frames are wake-driven by `RigFeed` (capped <=60 Hz during active
+        // transitions and 8/30 Hz while waiting), and still-frame completion wakes once via `RigFeed`
+        // — never spinning 120 Hz RAF waiting for a background worker or while folded.
+        let unfold_t = opening::unfold_at(&script);
+        let folded_waiting = !script.replace.is_finite() && t < unfold_t;
+        let actively_unrolling = !script.replace.is_finite() && t >= unfold_t && t < unfold_t + 0.75;
+        let folding_away = self.went.is_some_and(|(at, replaced)| !replaced && t < at + 0.25);
+        if actively_unrolling || folding_away {
             window.request_animation_frame();
-        } else if working && !quiet && !self.tick_scheduled {
+        } else if folded_waiting {
+            let need_timer = self.unfold_timer_target.is_none_or(|prev| unfold_t + 1e-3 < prev);
+            if need_timer {
+                self.unfold_timer_target = Some(unfold_t);
+                let wait = Duration::from_secs_f64((unfold_t - t + 0.002).max(0.005));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |v, cx| {
+                        v.unfold_timer_target = None;
+                        if v.went.is_none() {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        if !actively_unrolling && !folding_away && show_flower && working && !quiet && self.went.is_none() && !opening::rig_active(t, &script) && !self.tick_scheduled {
             self.tick_scheduled = true;
             let tick = waiting_tick_duration();
             cx.spawn(async move |this, cx| {
@@ -1197,7 +1389,13 @@ impl OpeningView {
         }
         let chrome = self.anim.borrow().panel_chrome_h.unwrap_or(crate::panel::CHROME);
         let paper = chrome + crate::panel::body_height(&self.panel);
-        let Some((up, down)) = opening::more_room(paper, sy, grown) else { return };
+        if opening::more_room(paper, sy, grown).is_none() {
+            return;
+        }
+        // Once a streamed answer outgrows the initial window, grow directly to the screen-capped
+        // maximum paper height in ONE OS window resize instead of resizing every 2 lines.
+        let max_paper = chrome + crate::panel::max_body(vh);
+        let Some((up, down)) = opening::more_room(max_paper.max(paper), sy, grown) else { return };
         let up = up.min((oy - vy).max(0.0));
         let down = down.min((vy + vh - oy - h).max(0.0));
         let want = h + up + down;

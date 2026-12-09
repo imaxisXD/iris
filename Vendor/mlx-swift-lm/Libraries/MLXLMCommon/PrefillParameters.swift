@@ -153,14 +153,20 @@ public struct PrefillParameters: Sendable {
         }
         let slack = min(reserving, 1)
         var processed = 0
+        var chunksRun = 0
         while total - processed > reserving {
             try Task.checkCancellation()
             autoreleasepool {
                 let n = min(chunkLength, total - processed - slack)
                 body(processed ..< processed + n)
                 processed += n
+                chunksRun += 1
                 progress?(processed, total)
-                Memory.clearCache()
+                // Only flush MLX's buffer cache when multiple chunks actually run; clearing on a
+                // single chunk discards reusable Metal allocations right before the final forward.
+                if chunksRun > 1 || total - processed > reserving {
+                    Memory.clearCache()
+                }
             }
         }
         return processed

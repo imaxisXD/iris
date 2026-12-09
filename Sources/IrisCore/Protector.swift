@@ -10,6 +10,26 @@ public struct Protector: Sendable {
     public struct Masked: Sendable, Equatable {
         public let text: String
         public let originals: [String]  // index 0 is placeholder {{1}}
+        /// Precomputed set of 1-based placeholder indices actually shown in `text`.
+        let shownIndices: Set<Int>
+
+        public init(text: String, originals: [String]) {
+            self.text = text
+            self.originals = originals
+            self.shownIndices = originals.isEmpty
+                ? []
+                : Protector.placeholderIndices(in: text, maxIndex: originals.count)
+        }
+
+        init(text: String, originals: [String], shownIndices: Set<Int>) {
+            self.text = text
+            self.originals = originals
+            self.shownIndices = shownIndices
+        }
+
+        public static func == (lhs: Masked, rhs: Masked) -> Bool {
+            lhs.text == rhs.text && lhs.originals == rhs.originals
+        }
     }
 
     public enum RestoreError: Error, Equatable {
@@ -47,34 +67,104 @@ public struct Protector: Sendable {
         pattern: "(?:[✓✔✅]\u{FE0F}?|§)+", options: []
     )
 
+    private static let glossaryRegexLock = NSLock()
+    private static let glossaryRegexCacheLimit = 64
+    private nonisolated(unsafe) static var glossaryRegexCache: [[String]: NSRegularExpression] = [:]
+
+    /// Single cached longest-first alternation regex for a glossary, avoiding per-call regex compilation.
+    private static func glossaryRegex(for glossary: [String]) -> NSRegularExpression? {
+        var seen = Set<String>()
+        var terms: [String] = []
+        terms.reserveCapacity(glossary.count)
+        for raw in glossary {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                terms.append(trimmed)
+            }
+        }
+        guard !terms.isEmpty else { return nil }
+        terms.sort { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return lhs < rhs
+        }
+
+        glossaryRegexLock.lock()
+        if let cached = glossaryRegexCache[terms] {
+            glossaryRegexLock.unlock()
+            return cached
+        }
+        glossaryRegexLock.unlock()
+
+        let alternation = terms.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let pattern = "(?<!\\w)(?:" + alternation + ")(?!\\w)"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+            assertionFailure("Protector pattern \(pattern) doesn't compile")
+            return nil
+        }
+
+        glossaryRegexLock.lock()
+        if glossaryRegexCache.count >= glossaryRegexCacheLimit {
+            glossaryRegexCache.removeAll(keepingCapacity: true)
+        }
+        glossaryRegexCache[terms] = regex
+        glossaryRegexLock.unlock()
+        return regex
+    }
+
+    /// Cheap byte/scalar prefilter so plain prose skips ICU regex + NSString bridging completely.
+    private static func mightMatchBuiltIn(passIndex: Int, in text: String) -> Bool {
+        let utf8 = text.utf8
+        switch passIndex {
+        case 0: return containsTwoBytes(utf8, 0x7B, 0x7B)  // "{{"
+        case 1: return containsThreeBytes(utf8, 0x60, 0x60, 0x60)  // "```"
+        case 2: return utf8.contains(0x60)  // "`"
+        case 3: return utf8.contains(0x3C)  // "<"
+        case 4: return containsThreeBytes(utf8, 0x3A, 0x2F, 0x2F)  // "://"
+        case 5, 6: return utf8.contains(0x40)  // "@"
+        case 7: return utf8.contains(0x23)  // "#"
+        case 8: return utf8.contains(0x3A)  // ":"
+        default: return true
+        }
+    }
+
+    private static func containsTwoBytes(_ utf8: String.UTF8View, _ a: UInt8, _ b: UInt8) -> Bool {
+        var prev: UInt8 = 0
+        for byte in utf8 {
+            if prev == a && byte == b { return true }
+            prev = byte
+        }
+        return false
+    }
+
+    private static func containsThreeBytes(_ utf8: String.UTF8View, _ a: UInt8, _ b: UInt8, _ c: UInt8) -> Bool {
+        var p2: UInt8 = 0
+        var p1: UInt8 = 0
+        for byte in utf8 {
+            if p2 == a && p1 == b && byte == c { return true }
+            p2 = p1
+            p1 = byte
+        }
+        return false
+    }
+
+    private static func containsEditMarker(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if v == 0x2713 || v == 0x2714 || v == 0x2705 || v == 0x00A7 {
+                return true
+            }
+        }
+        return false
+    }
+
     public func mask(_ input: String, maskEditMarkers: Bool = false) -> Masked {
         var text = input
         var originals: [String] = []
 
-        var regexes = Self.builtInRegexes
-        // Longest glossary terms first so "Opentaps CRM" wins over "Opentaps".
-        // Glossary runs before edit-marker masking so glossary terms containing `§` or `✓` stay whole.
-        if !glossary.isEmpty {
-            for term in glossary.map({ $0.trimmingCharacters(in: .whitespaces) })
-                .filter({ !$0.isEmpty })
-                .sorted(by: { $0.count > $1.count })
-            {
-                let pattern = "(?<!\\w)" + NSRegularExpression.escapedPattern(for: term) + "(?!\\w)"
-                if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
-                    regexes.append(regex)
-                } else {
-                    assertionFailure("Protector pattern \(pattern) doesn't compile")
-                }
-            }
-        }
-        if maskEditMarkers {
-            regexes.append(Self.editMarkerRegex)
-        }
-
-        for (passIndex, regex) in regexes.enumerated() {
+        func applyPass(_ regex: NSRegularExpression, passIndex: Int, isGlossaryOrLater: Bool) {
             let ns = text as NSString
             let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-            guard !matches.isEmpty else { continue }
+            guard !matches.isEmpty else { return }
 
             // Placeholders from earlier passes stay as they are; one a later built-in pattern
             // swallows whole (inside code, say) is expanded back to its true original text before
@@ -82,11 +172,11 @@ public struct Protector: Sendable {
             // never needs recursive multi-pass substitution. Glossary and edit-marker passes never
             // match inside or across an existing placeholder token (e.g. glossary term "1" or "{").
             let before = originals.count
-            let isGlossaryOrLater = passIndex >= Self.builtInRegexes.count
             let protectedRanges: [NSRange] = before > 0
                 ? Self.placeholderRanges(in: text, maxIndex: before)
                 : []
             var rebuilt = ""
+            rebuilt.reserveCapacity(text.utf8.count)
             var cursor = 0
             for match in matches {
                 let range = match.range
@@ -111,23 +201,57 @@ public struct Protector: Sendable {
                 rebuilt += Self.placeholder(originals.count)
                 cursor = range.location + range.length
             }
+            if cursor == 0 { return }
             rebuilt += ns.substring(from: cursor)
             text = rebuilt
         }
-        return Masked(text: text, originals: originals)
+
+        for (passIndex, regex) in Self.builtInRegexes.enumerated() {
+            guard Self.mightMatchBuiltIn(passIndex: passIndex, in: text) else { continue }
+            applyPass(regex, passIndex: passIndex, isGlossaryOrLater: false)
+        }
+        // Glossary runs before edit-marker masking so glossary terms containing `§` or `✓` stay whole.
+        if !glossary.isEmpty, let combined = Self.glossaryRegex(for: glossary) {
+            applyPass(combined, passIndex: Self.builtInRegexes.count, isGlossaryOrLater: true)
+        }
+        if maskEditMarkers, Self.containsEditMarker(text) {
+            applyPass(Self.editMarkerRegex, passIndex: Self.builtInRegexes.count + 1, isGlossaryOrLater: true)
+        }
+
+        let shown: Set<Int> = originals.isEmpty
+            ? []
+            : Self.placeholderIndices(in: text, maxIndex: originals.count)
+        return Masked(text: text, originals: originals, shownIndices: shown)
     }
 
     public func restore(_ output: String, from masked: Masked) throws -> String {
         guard !masked.originals.isEmpty else { return output }
 
+        let maxIndex = masked.originals.count
+        let shown = masked.shownIndices
+        // Single zero-regex UTF-8 pass: counts placeholders and substitutes in lockstep so
+        // zero-padded forms like "{{01}}" cannot bypass verification and duplicate an original.
+        var counts: [Int: Int] = [:]
+        counts.reserveCapacity(shown.count)
+        var rebuilt = ""
+        rebuilt.reserveCapacity(output.utf8.count)
+        let utf8 = output.utf8
+        var copyStart = utf8.startIndex
+        var didSubstitute = false
+
+        Self.forEachPlaceholderUTF8(in: output, maxIndex: maxIndex) { startIdx, endIdx, n in
+            counts[n, default: 0] += 1
+            if shown.contains(n) {
+                rebuilt += output[copyStart ..< startIdx]
+                rebuilt += masked.originals[n - 1]
+                copyStart = endIdx
+                didSubstitute = true
+            }
+        }
+
         var missing: [Int] = []
         var duplicated: [Int] = []
-        // Count via the exact same `placeholderRegex` that `substitute` uses so zero-padded
-        // forms like "{{01}}" cannot bypass verification and duplicate an original.
-        let counts = Self.placeholderCounts(in: output, maxIndex: masked.originals.count)
-        let shown = Self.placeholderIndices(in: masked.text, maxIndex: masked.originals.count)
-        // Only the placeholders the model was shown: one inside another piece comes back with it.
-        for index in 1...masked.originals.count where shown.contains(index) {
+        for index in 1...maxIndex where shown.contains(index) {
             let count = counts[index, default: 0]
             if count == 0 { missing.append(index) }
             if count > 1 { duplicated.append(index) }
@@ -135,7 +259,9 @@ public struct Protector: Sendable {
         guard missing.isEmpty, duplicated.isEmpty else {
             throw RestoreError.placeholdersChanged(missing: missing, duplicated: duplicated)
         }
-        return restoringWhatsThere(output, from: masked)
+        if !didSubstitute { return output }
+        rebuilt += output[copyStart...]
+        return rebuilt
     }
 
     /// Puts back every placeholder that's in `output`, whole, and leaves the rest: for text
@@ -145,8 +271,128 @@ public struct Protector: Sendable {
         // Single left-to-right pass over only the placeholders actually shown in `masked.text`,
         // so restored text containing literal `{{k}}` is never re-scanned and swallowed indices
         // cannot be hallucinated back in.
-        let shown = Self.placeholderIndices(in: masked.text, maxIndex: masked.originals.count)
-        return Self.substitute(output, originals: masked.originals, maxIndex: masked.originals.count, allowed: shown)
+        return Self.substitute(output, originals: masked.originals, maxIndex: masked.originals.count, allowed: masked.shownIndices)
+    }
+
+    /// Incremental streaming restorer that avoids rescanning already-committed prefix bytes on
+    /// every partial tick when the streamed text grows monotonically.
+    public struct StreamRestorer: Sendable {
+        private let masked: Masked
+        private var lastSource = ""
+        private var committedUTF8Count = 0
+        private var committedRestored = ""
+
+        public init(masked: Masked) {
+            self.masked = masked
+        }
+
+        public mutating func restore(_ current: String) -> String {
+            guard !masked.originals.isEmpty else { return current }
+            if !Protector.containsTwoBytes(current.utf8, 0x7B, 0x7B) {
+                // Hold back a single trailing `{` so a placeholder split as `{` + `{1}}`
+                // across chunks is never prematurely committed into `committedRestored`.
+                let count = current.utf8.count
+                let safeLen = current.utf8.last == 0x7B ? max(0, count - 1) : count
+                lastSource = current
+                committedUTF8Count = safeLen
+                if safeLen == count {
+                    committedRestored = current
+                } else {
+                    committedRestored = String(current[..<current.utf8.index(current.utf8.startIndex, offsetBy: safeLen)])
+                }
+                return current
+            }
+            // Fast path: `current` extends `lastSource` monotonically past the committed cursor.
+            if committedUTF8Count > 0, current.utf8.count >= committedUTF8Count,
+                Self.utf8PrefixMatches(current, lastSource, count: committedUTF8Count)
+            {
+                let utf8 = current.utf8
+                let tailStart = utf8.index(utf8.startIndex, offsetBy: committedUTF8Count)
+                let tail = String(current[tailStart...])
+                let (safeLen, restoredTail) = Self.restoreIncrementalTail(tail, masked: masked)
+                if safeLen == tail.utf8.count {
+                    committedRestored += restoredTail
+                    committedUTF8Count = utf8.count
+                    lastSource = current
+                    return committedRestored
+                }
+                let result = committedRestored + restoredTail
+                if safeLen > 0 {
+                    let safeTail = String(tail[..<tail.utf8.index(tail.utf8.startIndex, offsetBy: safeLen)])
+                    committedRestored += Protector.substitute(
+                        safeTail, originals: masked.originals,
+                        maxIndex: masked.originals.count, allowed: masked.shownIndices)
+                    committedUTF8Count += safeLen
+                    lastSource = current
+                }
+                return result
+            }
+
+            // Prefix changed (e.g. preamble stripped or closing tag removed): rebuild cursor cleanly.
+            let (safeLen, restoredAll) = Self.restoreIncrementalTail(current, masked: masked)
+            if safeLen == current.utf8.count {
+                committedRestored = restoredAll
+                committedUTF8Count = safeLen
+            } else {
+                let safePrefix = String(current[..<current.utf8.index(current.utf8.startIndex, offsetBy: safeLen)])
+                committedRestored = Protector.substitute(
+                    safePrefix, originals: masked.originals,
+                    maxIndex: masked.originals.count, allowed: masked.shownIndices)
+                committedUTF8Count = safeLen
+            }
+            lastSource = current
+            return restoredAll
+        }
+
+        private static func utf8PrefixMatches(_ a: String, _ b: String, count: Int) -> Bool {
+            let ua = a.utf8
+            let ub = b.utf8
+            guard ua.count >= count, ub.count >= count else { return false }
+            var ia = ua.startIndex
+            var ib = ub.startIndex
+            var remaining = count
+            while remaining > 0 {
+                if ua[ia] != ub[ib] { return false }
+                ia = ua.index(after: ia)
+                ib = ub.index(after: ib)
+                remaining -= 1
+            }
+            return true
+        }
+
+        /// Returns `(safeCommitUTF8Length, restoredString)` where `safeCommitUTF8Length` stops
+        /// before any trailing incomplete `{{...` sequence so a split placeholder across chunks
+        /// is still restored once the closing `}}` arrives.
+        private static func restoreIncrementalTail(_ tail: String, masked: Masked) -> (Int, String) {
+            let utf8 = tail.utf8
+            let count = utf8.count
+            var safeLen = count
+            // Hold back a trailing partial placeholder ("{", "{{", "{{1", "{{12}") so next chunk can complete it.
+            var scan = utf8.endIndex
+            var steps = 0
+            while scan > utf8.startIndex && steps < 16 {
+                let prev = utf8.index(before: scan)
+                let b = utf8[prev]
+                if b == 0x7B {  // '{'
+                    var open = prev
+                    if open > utf8.startIndex {
+                        let beforeOpen = utf8.index(before: open)
+                        if utf8[beforeOpen] == 0x7B { open = beforeOpen }
+                    }
+                    safeLen = utf8.distance(from: utf8.startIndex, to: open)
+                    break
+                }
+                if !((b >= 0x30 && b <= 0x39) || b == 0x7D) {
+                    break
+                }
+                scan = prev
+                steps += 1
+            }
+            let restored = Protector.substitute(
+                tail, originals: masked.originals,
+                maxIndex: masked.originals.count, allowed: masked.shownIndices)
+            return (safeLen, restored)
+        }
     }
 
     /// What the model sees in place of the `n`th protected piece (counting from 1).
@@ -154,37 +400,73 @@ public struct Protector: Sendable {
     /// Matches any placeholder, for code that must treat one as a single word.
     public static let placeholderPattern = #"\{\{\d+\}\}"#
 
-    private static let placeholderRegex = try! NSRegularExpression(pattern: #"\{\{(\d+)\}\}"#)
+    /// Fast zero-regex UTF-8 scanner matching `\{\{(\d+)\}\}` where `1 <= Int(digits) <= maxIndex`.
+    private static func forEachPlaceholderUTF8(
+        in text: String, maxIndex: Int,
+        body: (_ start: String.Index, _ end: String.Index, _ index: Int) -> Void
+    ) {
+        let utf8 = text.utf8
+        let end = utf8.endIndex
+        var i = utf8.startIndex
+        while i < end {
+            if utf8[i] == 0x7B {
+                let i1 = utf8.index(after: i)
+                if i1 < end && utf8[i1] == 0x7B {
+                    var j = utf8.index(after: i1)
+                    let digitStart = j
+                    var value = 0
+                    var overflow = false
+                    while j < end {
+                        let b = utf8[j]
+                        if b >= 0x30 && b <= 0x39 {
+                            if !overflow {
+                                let (mul, mOv) = value.multipliedReportingOverflow(by: 10)
+                                let (sum, sOv) = mul.addingReportingOverflow(Int(b - 0x30))
+                                if mOv || sOv { overflow = true } else { value = sum }
+                            }
+                            j = utf8.index(after: j)
+                        } else {
+                            break
+                        }
+                    }
+                    if j > digitStart && j < end && utf8[j] == 0x7D {
+                        let close2 = utf8.index(after: j)
+                        if close2 < end && utf8[close2] == 0x7D {
+                            let matchEnd = utf8.index(after: close2)
+                            if !overflow && value >= 1 && value <= maxIndex {
+                                body(i, matchEnd, value)
+                            }
+                            i = matchEnd
+                            continue
+                        }
+                    }
+                }
+            }
+            i = utf8.index(after: i)
+        }
+    }
 
     private static func placeholderRanges(in text: String, maxIndex: Int) -> [NSRange] {
-        let ns = text as NSString
+        guard containsTwoBytes(text.utf8, 0x7B, 0x7B) else { return [] }
         var out: [NSRange] = []
-        for match in placeholderRegex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-            if let n = Int(ns.substring(with: match.range(at: 1))), n >= 1, n <= maxIndex {
-                out.append(match.range)
-            }
+        let utf16 = text.utf16
+        var lastIdx = text.startIndex
+        var lastUTF16Offset = 0
+        forEachPlaceholderUTF8(in: text, maxIndex: maxIndex) { startIdx, endIdx, _ in
+            let startOff = lastUTF16Offset + utf16.distance(from: lastIdx, to: startIdx)
+            let len = utf16.distance(from: startIdx, to: endIdx)
+            out.append(NSRange(location: startOff, length: len))
+            lastIdx = endIdx
+            lastUTF16Offset = startOff + len
         }
         return out
     }
 
-    private static func placeholderCounts(in text: String, maxIndex: Int) -> [Int: Int] {
-        let ns = text as NSString
-        var counts: [Int: Int] = [:]
-        for match in placeholderRegex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-            if let n = Int(ns.substring(with: match.range(at: 1))), n >= 1, n <= maxIndex {
-                counts[n, default: 0] += 1
-            }
-        }
-        return counts
-    }
-
     private static func placeholderIndices(in text: String, maxIndex: Int) -> Set<Int> {
-        let ns = text as NSString
+        guard containsTwoBytes(text.utf8, 0x7B, 0x7B) else { return [] }
         var out: Set<Int> = []
-        for match in placeholderRegex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-            if let n = Int(ns.substring(with: match.range(at: 1))), n >= 1, n <= maxIndex {
-                out.insert(n)
-            }
+        forEachPlaceholderUTF8(in: text, maxIndex: maxIndex) { _, _, n in
+            out.insert(n)
         }
         return out
     }
@@ -192,23 +474,22 @@ public struct Protector: Sendable {
     private static func substitute(
         _ input: String, originals: [String], maxIndex: Int, allowed: Set<Int>?
     ) -> String {
-        let ns = input as NSString
-        let matches = placeholderRegex.matches(in: input, range: NSRange(location: 0, length: ns.length))
-        guard !matches.isEmpty else { return input }
+        guard containsTwoBytes(input.utf8, 0x7B, 0x7B) else { return input }
         var rebuilt = ""
-        var cursor = 0
-        for match in matches {
-            let range = match.range
-            guard let n = Int(ns.substring(with: match.range(at: 1))),
-                n >= 1, n <= maxIndex,
-                allowed == nil || allowed!.contains(n)
-            else { continue }
-            rebuilt += ns.substring(with: NSRange(location: cursor, length: range.location - cursor))
+        var copyStart = input.startIndex
+        var didSubstitute = false
+        forEachPlaceholderUTF8(in: input, maxIndex: maxIndex) { startIdx, endIdx, n in
+            guard allowed == nil || allowed!.contains(n) else { return }
+            if !didSubstitute {
+                rebuilt.reserveCapacity(input.utf8.count)
+                didSubstitute = true
+            }
+            rebuilt += input[copyStart ..< startIdx]
             rebuilt += originals[n - 1]
-            cursor = range.location + range.length
+            copyStart = endIdx
         }
-        if cursor == 0 { return input }
-        rebuilt += ns.substring(from: cursor)
+        if !didSubstitute { return input }
+        rebuilt += input[copyStart...]
         return rebuilt
     }
 

@@ -143,8 +143,8 @@ mod win {
 }
 
 /// Whether Iris opens at login now. Asking macOS takes about 13 ms, so the answer is kept:
-/// asked again after the switch is flipped, or `forget` (a window coming to the front: it may
-/// have been changed in System Settings meanwhile).
+/// asked again after the switch is flipped, or `forget` / `refresh_async` (a window coming to
+/// the front: it may have been changed in System Settings meanwhile).
 pub fn enabled() -> bool {
     if let Some(on) = KNOWN.get() {
         return on;
@@ -154,19 +154,44 @@ pub fn enabled() -> bool {
     on
 }
 
-/// Asks macOS again next time (`enabled`), clearing any stale approval warning once enabled.
+/// Refreshes the cached login-item status synchronously (1 IPC instead of 2) and clears any stale
+/// approval warning once enabled.
 pub fn forget() {
-    KNOWN.set(None);
-    if status() == Status::Enabled {
+    let on = status() == Status::Enabled;
+    KNOWN.set(Some(on));
+    if on {
         PROBLEM.with(|p| *p.borrow_mut() = None);
     }
+}
+
+/// Refreshes the cached login-item status on a background thread so Settings focus never stalls
+/// the UI thread on macOS `SMAppService.status` (~13–20 ms), then invokes `on_done` on the caller
+/// thread when the status actually changed or cleared a warning.
+pub fn refresh_async(cx: &mut gpui::App, on_done: impl FnOnce(&mut gpui::App) + 'static) {
+    cx.spawn(async move |cx| {
+        let st = cx.background_executor().spawn(async { status() }).await;
+        let _ = cx.update(|cx| {
+            let on = st == Status::Enabled;
+            let changed = KNOWN.get() != Some(on);
+            KNOWN.set(Some(on));
+            let cleared = if on {
+                PROBLEM.with(|p| p.borrow_mut().take().is_some())
+            } else {
+                false
+            };
+            if changed || cleared {
+                on_done(cx);
+            }
+        });
+    })
+    .detach();
 }
 
 thread_local! {
     static KNOWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Turns it on or off, and remembers what macOS still needs, if anything.
+/// Turns it on or off, and remembers what macOS still needs, if anything (single `status()` IPC).
 pub fn set(on: bool) {
     #[cfg(target_os = "macos")]
     let result = mac::set(on);
@@ -174,8 +199,9 @@ pub fn set(on: bool) {
     let result = win::set(on);
     #[cfg(not(any(target_os = "macos", windows)))]
     let result: Result<(), String> = Err("not on this system".into());
+    let st = status();
     let problem = match result {
-        Ok(()) if on && status() == Status::RequiresApproval => Some("Approve Iris in System Settings → General → Login Items.".to_string()),
+        Ok(()) if on && st == Status::RequiresApproval => Some("Approve Iris in System Settings → General → Login Items.".to_string()),
         Ok(()) => None,
         Err(e) => {
             eprintln!("login item: {e}");
@@ -186,8 +212,8 @@ pub fn set(on: bool) {
             }.to_string())
         }
     };
-    PROBLEM.with(|p| *p.borrow_mut() = problem);
-    forget();
+    KNOWN.set(Some(st == Status::Enabled));
+    PROBLEM.with(|p| *p.borrow_mut() = if st == Status::Enabled { None } else { problem });
 }
 
 pub fn problem() -> Option<String> {

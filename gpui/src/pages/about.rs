@@ -82,18 +82,16 @@ pub fn problem_report_url() -> String {
 
 /// The OS version as people know it ("26.1" on macOS, "11 25H2 (build 26300)" on Windows).
 pub fn mac_os() -> &'static str {
-    // Windows: "11 25H2 (build 26300)" from the registry (its ProductName says 10 on 11 too).
+    // Windows: "11 25H2 (build 26300)" directly from HKLM via RegGetValueW (zero `reg.exe` spawn).
     #[cfg(windows)]
     {
         static V: OnceLock<String> = OnceLock::new();
         V.get_or_init(|| {
-            let key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-            let read = |name: &str| std::process::Command::new("reg").args(["query", key, "/v", name]).output().ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .and_then(|s| s.lines().find(|l| l.contains(name)).and_then(|l| l.split_whitespace().last().map(str::to_string)));
-            let build = read("CurrentBuild").unwrap_or_default();
+            let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+            let build = crate::update_feed::read_hklm_reg_sz(key, "CurrentBuild").unwrap_or_default();
+            let display = crate::update_feed::read_hklm_reg_sz(key, "DisplayVersion").unwrap_or_default();
             let major = if build.parse::<u32>().unwrap_or(0) >= 22000 { "11" } else { "10" };
-            format!("{major} {} (build {build})", read("DisplayVersion").unwrap_or_default())
+            format!("{major} {display} (build {build})")
         })
     }
     #[cfg(not(windows))]
@@ -1027,6 +1025,7 @@ fn blades() -> Vec<Blade> {
 }
 
 fn draw_grass(pm: &mut Pixmap, tf: Transform, all: &[Blade], behind: bool, t: f64) {
+    const STEPS: usize = 6;
     let cam = cam(t);
     for (i, b) in all.iter().enumerate() {
         if (b.root.1 < IRIS_BASE.1 - 4.0) != behind {
@@ -1034,29 +1033,31 @@ fn draw_grass(pm: &mut Pixmap, tf: Transform, all: &[Blade], behind: bool, t: f6
         }
         let slide = cam * (DRIFT_FAR + (DRIFT_NEAR - DRIFT_FAR) * b.near);
         let sway = 0.45 + 0.75 * b.near as f64;
-        let steps = 6;
-        let mut spine = vec![(b.root.0 + slide, b.root.1)];
-        for k in 1..=steps {
-            let f = k as f64 / steps as f64;
+        let mut spine = [(0.0f32, 0.0f32); STEPS + 1];
+        spine[0] = (b.root.0 + slide, b.root.1);
+        for k in 1..=STEPS {
+            let f = k as f64 / STEPS as f64;
             let w = wind(b.root.0, t - 0.35 * f).to_radians();
             let angle = b.bend as f64 + (w * 1.4 * sway + b.kink as f64 * 0.6) * f.powf(1.5);
-            let seg = b.length / steps as f32;
-            let last = spine[spine.len() - 1];
-            spine.push((last.0 + angle.sin() as f32 * seg, last.1 - angle.cos() as f32 * seg));
+            let seg = b.length / STEPS as f32;
+            let last = spine[k - 1];
+            spine[k] = (last.0 + angle.sin() as f32 * seg, last.1 - angle.cos() as f32 * seg);
         }
-        let (mut left, mut right) = (vec![], vec![]);
-        for (k, q) in spine.iter().enumerate() {
-            let half = b.width / 2.0 * (1.0 - k as f32 / steps as f32) + 0.15;
-            left.push((q.0 - half, q.1));
-            right.push((q.0 + half, q.1));
+        let mut left = [(0.0f32, 0.0f32); STEPS + 1];
+        let mut right = [(0.0f32, 0.0f32); STEPS + 1];
+        for k in 0..=STEPS {
+            let q = spine[k];
+            let half = b.width / 2.0 * (1.0 - k as f32 / STEPS as f32) + 0.15;
+            left[k] = (q.0 - half, q.1);
+            right[k] = (q.0 + half, q.1);
         }
         let mut p = PathBuilder::new();
         p.move_to(left[0].0, left[0].1);
-        for k in 1..left.len() {
+        for k in 1..=STEPS {
             p.quad_to(left[k - 1].0, left[k - 1].1, (left[k - 1].0 + left[k].0) / 2.0, (left[k - 1].1 + left[k].1) / 2.0);
         }
-        p.line_to(spine[steps].0, spine[steps].1);
-        for k in (1..right.len()).rev() {
+        p.line_to(spine[STEPS].0, spine[STEPS].1);
+        for k in (1..=STEPS).rev() {
             p.quad_to(right[k].0, right[k].1, (right[k - 1].0 + right[k].0) / 2.0, (right[k - 1].1 + right[k].1) / 2.0);
         }
         p.line_to(right[0].0, right[0].1);
@@ -1071,7 +1072,7 @@ fn draw_grass(pm: &mut Pixmap, tf: Transform, all: &[Blade], behind: bool, t: f6
             pm.fill_path(&path, &paint_f(mix(base, HAZE, 0.62 * far * far), 1.0), FillRule::Winding, tf, None);
         }
         if let Some(kind) = b.bloom {
-            draw_bloom(pm, tf, kind, spine[steps], i as f64, 0.45 + 0.9 * b.near, t);
+            draw_bloom(pm, tf, kind, spine[STEPS], i as f64, 0.45 + 0.9 * b.near, t);
         }
     }
 }
@@ -1364,6 +1365,8 @@ const SLIDE_ROOM: f32 = 6.0;
 struct Painter {
     s: f32,
     sky: Pixmap,
+    /// Reused per-frame working surface (avoids cloning 2+ MB sky every frame).
+    canvas: Pixmap,
     blades: Vec<Blade>,
     sun: Pixmap,
     /// The butterflies, orange, rose and pale (`wing_set`), and the close one's rose.
@@ -1427,9 +1430,12 @@ impl Painter {
             (drift, Slide { pm, at: (-shift as i32, 0) })
         }).collect();
         let grain = riso::grain_rgba(W, H, s, 0.45).chunks_exact(4).map(|p| p[3]).collect();
+        let sky = sky_plate(s);
+        let canvas = Pixmap::new(sky.width(), sky.height()).unwrap();
         Painter {
             s,
-            sky: sky_plate(s),
+            sky,
+            canvas,
             blades: blades(),
             sun: pixmap_from(&crate::garden::sun_rgba(), 44, 44),
             wings: wing_set(true),
@@ -1451,17 +1457,18 @@ impl Painter {
         let base = Transform::from_scale(s, s);
         let cam = cam(t);
         let px = |x: f32| (x * s).round() as i32;
-        let mut pm = self.sky.clone();
+        self.canvas.data_mut().copy_from_slice(self.sky.data());
+        let pm = &mut self.canvas;
         let sky_tf = base.pre_translate(cam * DRIFT_SKY, 0.0);
-        draw_rings(&mut pm, sky_tf, t);
-        sprite_pm(&mut pm, sky_tf, &self.sun, 44, SUN, (46.0, 46.0), (t * 3.0) as f32, false, 1.0);
+        draw_rings(pm, sky_tf, t);
+        sprite_pm(pm, sky_tf, &self.sun, 44, SUN, (46.0, 46.0), (t * 3.0) as f32, false, 1.0);
         for (i, (cx, c)) in self.clouds.iter().enumerate() {
-            over_at(&mut pm, &c.pm, c.at.0 + px(cloud_x(i, *cx, t) - cx + cam * DRIFT_SKY), c.at.1);
+            over_at(pm, &c.pm, c.at.0 + px(cloud_x(i, *cx, t) - cx + cam * DRIFT_SKY), c.at.1);
         }
         for (drift, l) in &self.lands {
-            over_at(&mut pm, &l.pm, l.at.0 + px(cam * drift), l.at.1);
+            over_at(pm, &l.pm, l.at.0 + px(cam * drift), l.at.1);
         }
-        draw_grass(&mut pm, base, &self.blades, true, t);
+        draw_grass(pm, base, &self.blades, true, t);
         // The iris: the wind leans it, a beat behind the grass at its foot.
         let k = IRIS_SIZE / 92.0;
         let sway = ((wind(IRIS_BASE.0, t - 0.4) - 3.0) / 5.0 * 1.6 + (t * 0.8).sin() * 0.6) as f32;
@@ -1471,16 +1478,16 @@ impl Painter {
         let (fw, fh) = self.iris_pt;
         let iris_tf = base.pre_concat(at_).pre_scale(fw / self.iris_px.0, fh / self.iris_px.1).pre_translate(self.iris_crop.0, self.iris_crop.1);
         pm.draw_pixmap(0, 0, self.iris.as_ref(), &PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() }, iris_tf, None);
-        draw_grass(&mut pm, base, &self.blades, false, t);
-        draw_petals(&mut pm, base, t);
-        draw_butterflies(&mut pm, base, t, &self.wings);
-        draw_beams(&mut pm, base, t);
-        draw_dust(&mut pm, base, t);
+        draw_grass(pm, base, &self.blades, false, t);
+        draw_petals(pm, base, t);
+        draw_butterflies(pm, base, t, &self.wings);
+        draw_beams(pm, base, t);
+        draw_dust(pm, base, t);
         // Right in front of the lens, out of focus (`.blur(radius: 6)`): drawn coarse, blurred,
         // smoothed back up.
         let near = cam * DRIFT_NEAR * 1.6;
         let q = (s / 4.0).max(0.5);
-        soft(&mut pm, s, q, 6.0, Rect::from_xywh(-24.0, -24.0, W + 48.0, H + 48.0).unwrap(), |l, tf| draw_leaves(l, tf.pre_translate(near, 0.0), t));
+        soft(pm, s, q, 6.0, Rect::from_xywh(-24.0, -24.0, W + 48.0, H + 48.0).unwrap(), |l, tf| draw_leaves(l, tf.pre_translate(near, 0.0), t));
         // One butterfly close to the lens, drifting slowly across (off the left edge at the
         // still moment, so the still meadow has none).
         let span = W as f64 + 120.0;
@@ -1491,11 +1498,11 @@ impl Painter {
         if bx > -40.0 && bx < W + 40.0 {
             // Rose and out of focus (`.hueRotation(-48°)`, `.blur(radius: 3)`).
             let turn = ((t * 0.9).sin() * 14.0) as f32;
-            soft(&mut pm, s, (s / 2.0).max(0.5), 3.0, Rect::from_xywh(bx - 34.0, by - 34.0, 68.0, 68.0).unwrap(), |l, tf| {
+            soft(pm, s, (s / 2.0).max(0.5), 3.0, Rect::from_xywh(bx - 34.0, by - 34.0, 68.0, 68.0).unwrap(), |l, tf| {
                 sprite_pm(l, tf, &self.wings[1], 36, (bx, by), (40.0 * flap, 40.0), turn, false, 1.0);
             });
         }
-        finish(&pm, &self.grain, self.grain_ink, &self.cut)
+        finish(pm, &self.grain, self.grain_ink, &self.cut)
     }
 }
 
@@ -1557,11 +1564,11 @@ struct Feed {
 }
 
 impl Feed {
-    fn new(scale: f32) -> Feed {
+    fn new(scale: f32, wake: Option<std::sync::mpsc::SyncSender<()>>) -> Feed {
         let (jobs, rx) = std::sync::mpsc::channel::<f64>();
         let done = std::sync::Arc::new(std::sync::Mutex::new(None));
         let out = done.clone();
-        let trace = std::env::var("IRIS_TRACE").is_ok();
+        let trace = crate::trace_enabled();
         std::thread::Builder::new().name("iris-meadow".into()).spawn(move || {
             let mut painter = Painter::new(scale);
             while let Ok(mut t) = rx.recv() {
@@ -1575,6 +1582,9 @@ impl Feed {
                     eprintln!("meadow draw_ms={:.2} t={t:.3}", began.elapsed().as_secs_f64() * 1000.0);
                 }
                 *out.lock().unwrap() = Some((t, img));
+                if let Some(ref w) = wake {
+                    let _ = w.try_send(());
+                }
             }
         }).expect("the meadow's thread");
         Feed { scale, jobs, done, shown: None, asked: -1.0 }
@@ -1601,6 +1611,18 @@ thread_local! {
     static RETIRED: std::cell::RefCell<Vec<Pixels>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Stopped by the pause button, at this moment of Swift's clock (the phrases stop too).
     static PAUSED: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    /// Waker channel installed by `live_settings` so the background meadow thread notifies Settings on frame arrival.
+    static WAKE: std::cell::RefCell<Option<std::sync::mpsc::SyncSender<()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Installs the waker channel notified by `iris-meadow` when a rendered frame finishes (0 ms UI-thread wait).
+pub fn set_waker(wake: Option<std::sync::mpsc::SyncSender<()>>) {
+    WAKE.with(|w| *w.borrow_mut() = wake);
+}
+
+/// Whether the meadow should advance on the 30 FPS cadence (`live_settings` timer).
+pub fn is_meadow_animating() -> bool {
+    held().is_none()
 }
 
 /// Whether the meadow and the phrases are stopped (the pause button).
@@ -1636,9 +1658,9 @@ pub fn shutdown() {
     RETIRED.with(|r| r.borrow_mut().clear());
 }
 
-/// The live meadow's picture for now, asking for the next frame. Waits for the very first
-/// (about 20 ms, once) so About never opens on an empty frame; none if it hasn't come in
-/// 400 ms (a busy Mac: the still meadow shows meanwhile).
+/// The live meadow's picture for now, asking for the next frame asynchronously. Never blocks
+/// the UI thread with a spin-wait: shows the cached static frame 0 until `iris-meadow` delivers
+/// its first frame and invokes `WAKE`.
 fn live_meadow(s: f32) -> Option<Pixels> {
     FEED.with(|f| {
         let mut f = f.borrow_mut();
@@ -1648,7 +1670,8 @@ fn live_meadow(s: f32) -> Option<Pixels> {
             {
                 RETIRED.with(|r| r.borrow_mut().push(img));
             }
-            *f = Some(Feed::new(s));
+            let wake = WAKE.with(|w| w.borrow().clone());
+            *f = Some(Feed::new(s, wake));
         }
         let feed = f.as_mut().unwrap();
         feed.collect();
@@ -1666,11 +1689,6 @@ fn live_meadow(s: f32) -> Option<Pixels> {
                 }
             }
         }
-        let began = std::time::Instant::now();
-        while feed.shown.is_none() && began.elapsed() < std::time::Duration::from_millis(400) {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            feed.collect();
-        }
         feed.shown.as_ref().map(|s| s.1.clone())
     })
 }
@@ -1678,7 +1696,7 @@ fn live_meadow(s: f32) -> Option<Pixels> {
 /// The live dispatcher, when this is a live window that moves (none in a snapshot, none under
 /// Reduce Motion: the still meadow then).
 fn moving_live() -> Option<crate::interact::Live> {
-    crate::interact::get().filter(|l| l.view.is_some() && !l.reduce_motion && !crate::app::settings().light_mode_active())
+    crate::interact::get().filter(|l| l.view.is_some() && !l.reduce_motion && !crate::app::with_settings(|s| s.light_mode_active()))
 }
 
 /// The moment the meadow holds at: where the pause button stopped it, or, sealed on the test
@@ -1689,11 +1707,9 @@ fn held() -> Option<f64> {
 }
 
 /// The meadow, live: the newest frame, and the pause button at its bottom right.
+/// Paced at 30 FPS by `live_settings` + `Feed` waker instead of pinning 60–120 Hz RAF.
 fn meadow_live(live: &crate::interact::Live, s: f32) -> Div {
     let img = live_meadow(s);
-    if held().is_none() || img.is_none() {
-        live.anim.borrow_mut().moving = true;
-    }
     let picture = match img {
         Some(img) => sized(W, H).child(at(printed(W, H, &img), 0.0, 0.0))
             .id("settings-meadow").role(Role::Image).aria_label("The iris in a meadow, swaying in a breeze."),

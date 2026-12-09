@@ -86,12 +86,53 @@ pub fn raw(key: &str, pixels: u32, make: impl FnOnce() -> Vec<u8>) -> Raw {
     r
 }
 
-fn sprite_raw(key: &str, pixels: u32, seed: i64, colour: Rgb8, shade: fn(&mut Draw), pink: fn(&mut Draw), inked: fn(&mut Draw)) -> Raw {
-    raw(&format!("sprite-{key}"), pixels, || raw_sprite(pixels, seed, colour, shade, pink, inked))
+/// Premultiplied `Pixmap` cache keyed by `Raw` allocation address so animated `garden_rgba` frames
+/// blit sprites directly without allocating + premultiplying 4–12 `Pixmap`s every frame.
+fn raw_pixmap(r: &Raw) -> Rc<Pixmap> {
+    thread_local! {
+        static PMS: RefCell<HashMap<usize, (std::rc::Weak<(u32, Vec<u8>)>, Rc<Pixmap>)>> = RefCell::new(HashMap::new());
+    }
+    let ptr = Rc::as_ptr(r) as usize;
+    if let Some(pm) = PMS.with(|m| {
+        let m = m.borrow();
+        let (weak, pm) = m.get(&ptr)?;
+        (weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Rc::as_ptr(r))).then(|| pm.clone())
+    }) {
+        return pm;
+    }
+    let n = r.0.max(1);
+    let mut pm = Pixmap::new(n, n).unwrap();
+    for (o, i) in pm.pixels_mut().iter_mut().zip(r.1.chunks_exact(4)) {
+        *o = tiny_skia::ColorU8::from_rgba(i[0], i[1], i[2], i[3]).premultiply();
+    }
+    let pm = Rc::new(pm);
+    PMS.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= RAW_MAX_ENTRIES {
+            m.retain(|_, (w, _)| w.strong_count() > 0);
+            if m.len() >= RAW_MAX_ENTRIES {
+                m.clear();
+            }
+        }
+        m.insert(ptr, (Rc::downgrade(r), pm.clone()));
+    });
+    pm
 }
 
 fn raw_sprite(pixels: u32, seed: i64, colour: Rgb8, shade: fn(&mut Draw), pink: fn(&mut Draw), inked: fn(&mut Draw)) -> Vec<u8> {
     icons::print(pixels, seed, &[(ink::CREMA, 1, 1, shade), (colour, -1, -1, pink), (ink::ESPRESSO, 0, 0, inked)])
+}
+
+fn sprite_raw(
+    key: &str,
+    pixels: u32,
+    seed: i64,
+    colour: Rgb8,
+    shade: fn(&mut Draw),
+    pink: fn(&mut Draw),
+    inked: fn(&mut Draw),
+) -> Raw {
+    raw(&format!("sprite-{key}"), pixels, || raw_sprite(pixels, seed, colour, shade, pink, inked))
 }
 
 fn wing(points: &[(f32, f32); 5], mirror: bool) -> Path {
@@ -240,10 +281,26 @@ fn copy(src: &Pixmap) -> impl Fn(&mut Pixmap, Transform) + '_ {
     move |pm: &mut Pixmap, _| pm.draw_pixmap(0, 0, src.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None)
 }
 
+/// Fill-only cloud plate without morphological erosion or pen outlining (reused for the shadow
+/// plate in `cloud()`).
+fn cloud_fill(kind: CloudShape, pixels: u32, fill_gray: u8) -> Pixmap {
+    let s = pixels as f32 / 80.0;
+    let t = Transform::from_scale(s, s);
+    let mut fill = Pixmap::new(pixels, pixels).unwrap();
+    fill.fill(tiny_skia::Color::WHITE);
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(fill_gray, fill_gray, fill_gray, 255);
+    paint.anti_alias = true;
+    for p in cloud_parts(kind) {
+        fill.fill_path(&p, &paint, FillRule::Winding, t, None);
+    }
+    fill
+}
+
 /// The download's cloud: puffy, crema with an ink edge.
 pub fn cloud() -> Raw {
     raw("sprite-cloud", 44, || {
-        let (shade, _) = cloud_plates(CloudShape::Puffy, 44, 150, 3.4);
+        let shade = cloud_fill(CloudShape::Puffy, 44, 150);
         let (pink, line) = cloud_plates(CloudShape::Puffy, 44, 215, 3.4);
         let (a, b, c) = (copy(&shade), copy(&pink), copy(&line));
         print_icon(44, 23, &[(ink::CREMA, 1, 1, &a), (ink::PINK, -1, -1, &b), (ink::ESPRESSO, 0, 0, &c)])
@@ -314,13 +371,11 @@ pub const PAD: f32 = 24.0;
 /// A raw picture shown `w`×`h` points centred on (x, y), turned `degrees` about its middle.
 fn put(sh: &mut Sheet, base: Transform, r: &Raw, x: f64, y: f64, w: f64, h: f64, degrees: f32, opacity: f32) {
     let local = base.pre_translate(x as f32, y as f32).pre_rotate(degrees).pre_translate(-(w as f32) / 2.0, -(h as f32) / 2.0);
-    sh.sprite_at(&r.1, r.0, r.0, w as f32, h as f32, local, opacity);
+    let pm = raw_pixmap(r);
+    sh.pixmap_at(&pm, w as f32, h as f32, local, opacity, tiny_skia::FilterQuality::Nearest);
 }
 
-/// The garden at moment `t`: `stage`, `progress` (how hard it rains), `growth` (an update building),
-/// printed `zoom` times its size, `PAD` round it (in garden points). Straight RGBA and its size
-/// in pixels.
-pub fn garden_rgba(stage: Stage, progress: f64, growth: Option<f64>, t: f64, zoom: f32, scale: f32) -> (u32, u32, Vec<u8>) {
+fn garden_sheet(stage: Stage, progress: f64, growth: Option<f64>, t: f64, zoom: f32, scale: f32) -> (u32, u32, Sheet) {
     let side = (SIZE + 2.0 * PAD) * zoom;
     let plate = Plate { w: side, h: side, scale };
     let mut sh = Sheet::new(plate, 0.0, 0.0, 0.0);
@@ -342,11 +397,12 @@ pub fn garden_rgba(stage: Stage, progress: f64, growth: Option<f64>, t: f64, zoo
     }
     let sway = (t * 1.3).sin() * 2.2;
     let art = flower_raw(open, scale * zoom);
+    let art_pm = raw_pixmap(&art);
     // The 128-point box centred on (95, 124): swayed about its foot, grown about (0.5, 0.92).
     let local = base.pre_translate(31.0, 60.0)
         .pre_concat(Transform::from_rotate_at(sway as f32, 64.0, 128.0))
         .pre_translate(64.0, 117.76).pre_scale(size as f32, size as f32).pre_translate(-64.0, -117.76);
-    sh.picture_at(&art.1, art.0, art.0, 128.0, 128.0, local, 1.0);
+    sh.pixmap_at(&art_pm, 128.0, 128.0, local, 1.0, tiny_skia::FilterQuality::Bilinear);
 
     // Watering: a cloud (or an update's rainy sky) and its rain.
     if stage == Stage::Watering {
@@ -390,31 +446,39 @@ pub fn garden_rgba(stage: Stage, progress: f64, growth: Option<f64>, t: f64, zoo
         }
     }
     let (pw, ph) = plate.px();
+    (pw, ph, sh)
+}
+
+/// The garden at moment `t`: `stage`, `progress` (how hard it rains), `growth` (an update building),
+/// printed `zoom` times its size, `PAD` round it (in garden points). Straight RGBA and its size
+/// in pixels.
+pub fn garden_rgba(stage: Stage, progress: f64, growth: Option<f64>, t: f64, zoom: f32, scale: f32) -> (u32, u32, Vec<u8>) {
+    let (pw, ph, sh) = garden_sheet(stage, progress, growth, t, zoom, scale);
     (pw, ph, sh.rgba())
 }
 
 /// The garden as a picture (`side` points square, `PAD` round it at `zoom`). A static garden
 /// held at one moment (snapshots, or reduced motion when idle) is printed once and kept; dynamic
-/// download/update progress frames use `frame_image` so progress ticks never fill the cache.
+/// download/update progress frames use `frame_image_bgra` so progress ticks never fill the cache.
 pub fn garden(stage: Stage, progress: f64, growth: Option<f64>, t: f64, zoom: f32, scale: f32) -> (Pixels, f32) {
     let side = (SIZE + 2.0 * PAD) * zoom;
     let dynamic = progress > 0.0 || growth.is_some();
-    let (pw, ph, rgba) = if t == 1000.0 && !dynamic {
+    if t == 1000.0 && !dynamic {
         let key = format!("garden-{stage:?}-{zoom}");
         let plate = Plate { w: side, h: side, scale };
         return (riso::cached(key, &plate, || garden_rgba(stage, progress, growth, t, zoom, scale).2), side);
-    } else {
-        garden_rgba(stage, progress, growth, t, zoom, scale)
-    };
-    (riso::frame_image(pw, ph, rgba), side)
+    }
+    let (pw, ph, sh) = garden_sheet(stage, progress, growth, t, zoom, scale);
+    (riso::frame_image_bgra(pw, ph, sh.into_bgra()), side)
 }
 
 /// A butterfly `s` points, flapping (squeezed across), turned to its heading, centred on `at`.
 fn wing_sprite(sh: &mut Sheet, base: Transform, s: f32, flap: f64, heading: f64, at: (f64, f64)) {
     let b = butterfly_raw();
+    let pm = raw_pixmap(&b);
     let local = base.pre_translate(at.0 as f32, at.1 as f32).pre_rotate(heading.to_degrees() as f32)
         .pre_translate(-s / 2.0, -s / 2.0).pre_translate(s * (1.0 - flap as f32) / 2.0, 0.0);
-    sh.sprite_at(&b.1, b.0, b.0, s * flap as f32, s, local, 1.0);
+    sh.pixmap_at(&pm, s * flap as f32, s, local, 1.0, tiny_skia::FilterQuality::Nearest);
 }
 
 #[derive(Clone, Copy)]

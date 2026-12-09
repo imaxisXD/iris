@@ -16,6 +16,7 @@ if [[ -n "${IRIS_RELEASE:-}" ]]; then
 fi
 xcodebuild -scheme IrisBrain -configuration Release -destination 'platform=macOS,arch=arm64' \
   -derivedDataPath .build/xcode -skipMacroValidation -skipPackagePluginValidation \
+  GCC_OPTIMIZATION_LEVEL=3 SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=wholemodule \
   CLANG_COVERAGE_MAPPING=NO CLANG_ENABLE_CODE_COVERAGE=NO ${PREFIX_FLAGS[@]+"${PREFIX_FLAGS[@]}"} build > .build/build.log 2>&1 || {
     grep -E "error:" .build/build.log | head -20
     echo "Build failed. Full log: gpui/brain/.build/build.log"; exit 1; }

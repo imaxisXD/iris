@@ -3,7 +3,6 @@
 //! `127.0.0.1` and `IRIS_UPDATE_POLICY` for sealed snapshots and `/verify`).
 
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -80,13 +79,29 @@ pub struct LocalUpdateState {
     pub just_updated: bool,
 }
 
+static STATE_CACHE: std::sync::LazyLock<std::sync::Mutex<Option<(PathBuf, LocalUpdateState)>>> =
+    std::sync::LazyLock::new(Default::default);
+
 impl LocalUpdateState {
     pub fn load() -> Self {
         let path = state_path();
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Self::default();
-        };
-        serde_json::from_slice(&bytes).unwrap_or_default()
+        if !under_test()
+            && let Ok(guard) = STATE_CACHE.lock()
+            && let Some((cached_path, cached)) = guard.as_ref()
+            && *cached_path == path
+        {
+            return cached.clone();
+        }
+        let loaded: Self = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        if !under_test()
+            && let Ok(mut guard) = STATE_CACHE.lock()
+        {
+            *guard = Some((path, loaded.clone()));
+        }
+        loaded
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -96,7 +111,13 @@ impl LocalUpdateState {
         }
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(tmp, path)
+        std::fs::rename(tmp, &path)?;
+        if !under_test()
+            && let Ok(mut guard) = STATE_CACHE.lock()
+        {
+            *guard = Some((path, self.clone()));
+        }
+        Ok(())
     }
 
     /// Re-verifies and returns the last cached signed policy payload, if still valid.
@@ -186,30 +207,58 @@ pub fn is_release_build() -> bool {
     }
 }
 
+/// Reads a `REG_SZ` string from `HKEY_LOCAL_MACHINE\<subkey>\<value>` directly via Win32
+/// `RegGetValueW` (in-process, zero `reg.exe` subprocess spawn or console flash).
+#[cfg(windows)]
+pub(crate) fn read_hklm_reg_sz(subkey: &str, value: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::PCWSTR;
+    let sub: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
+    let val: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    let mut buf = [0u16; 256];
+    let mut bytes = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut bytes),
+        )
+    };
+    if ok.is_err() || bytes < 2 {
+        return None;
+    }
+    let len = ((bytes as usize) / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]);
+    let trimmed = s.trim_end_matches('\0').trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Current numeric OS version for `min_os` checks (`"15.4"` / `"26.1"` on Mac, `"10.0.26100"` on Windows).
 pub fn current_os_version() -> &'static str {
     static OS: OnceLock<String> = OnceLock::new();
     OS.get_or_init(|| {
         #[cfg(windows)]
         {
-            let key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-            let out = Command::new("reg").args(["query", key, "/v", "CurrentBuild"]).output().ok();
-            let build = out
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .and_then(|s| s.lines().find(|l| l.contains("CurrentBuild")).and_then(|l| l.split_whitespace().last().map(str::to_string)))
+            let build = read_hklm_reg_sz(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild")
                 .unwrap_or_else(|| "17763".into());
             format!("10.0.{build}")
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
-            Command::new("/usr/bin/sw_vers")
-                .arg("-productVersion")
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "15.0".into())
+            let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+            if v.patchVersion > 0 {
+                format!("{}.{}.{}", v.majorVersion, v.minorVersion, v.patchVersion)
+            } else {
+                format!("{}.{}", v.majorVersion, v.minorVersion)
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            "15.0".into()
         }
     })
 }

@@ -3,9 +3,6 @@
 //! the lot set a few degrees off straight, so printed whole), and the apps that start in a tone
 //! of their own (none yet: the empty state).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use gpui::{Div, InteractiveElement, ParentElement, Role, StatefulInteractiveElement, Styled};
 
 use crate::controls::{self as c, Button};
@@ -104,18 +101,9 @@ fn app_items_unassigned() -> Vec<Item> {
     items
 }
 
-/// The apps the menu listed, read once a window (the folders don't change while it's open).
+/// The apps the menu listed, read from `appicon`'s cached scan (warmed off-thread when Apps opens).
 fn installed_apps() -> std::rc::Rc<Vec<(String, String, String)>> {
-    thread_local! { static APPS: RefCell<Option<(std::time::Instant, std::rc::Rc<Vec<(String, String, String)>>)>> = const { RefCell::new(None) }; }
-    APPS.with(|a| {
-        let mut a = a.borrow_mut();
-        if let Some((at, list)) = a.as_ref() && at.elapsed().as_secs() < 30 {
-            return list.clone();
-        }
-        let list = std::rc::Rc::new(crate::appicon::installed());
-        *a = Some((std::time::Instant::now(), list.clone()));
-        list
-    })
+    std::rc::Rc::new(crate::appicon::installed())
 }
 
 /// Applies the `i`th item in the filtered app menu; the last row opens the OS file dialog outside
@@ -177,10 +165,22 @@ fn per_app_row(v: &Values, i: usize, n: usize, bundle: &str, tone: &str, w: f32,
 }
 
 /// `AppIconView` at 18 points: the app's own icon, or Iris's apps icon faded when it isn't on
-/// this Mac.
+/// this Mac. On Windows (`of_app` is always `None`), shares ONE cached fallback texture across rows.
 fn small_icon(bundle: &str, scale: f32) -> gpui::AnyElement {
     let side = (18.0 * scale).round() as u32;
     let plate = Plate { w: 18.0, h: 18.0, scale };
+    #[cfg(not(target_os = "macos"))]
+    let img = {
+        let _ = bundle;
+        riso::cached(format!("settings-apps-small-fallback-{side}"), &plate, || {
+            let mut rgba = faded_apps_icon(side);
+            for a in rgba.iter_mut().skip(3).step_by(4) {
+                *a = (*a as f32 * 0.45).round() as u8;
+            }
+            rgba
+        })
+    };
+    #[cfg(target_os = "macos")]
     let img = riso::cached(format!("settings-apps-small-{bundle}-{side}"), &plate, || {
         crate::appicon::path_of(bundle).and_then(|p| crate::appicon::of_app(&p, side)).unwrap_or_else(|| {
             let mut rgba = faded_apps_icon(side);
@@ -199,10 +199,10 @@ fn turned_off(i: usize, bundle: &str, name: &str, w: f32, scale: f32) -> gpui::S
     let seed = i as i64 * 5 + 2;
     let degrees = if i % 2 == 0 { -4.0 } else { 3.0 };
     let side = (46.0 * scale).round() as u32;
-    let icon = app_icon(bundle, side);
     let crossed = turned(format!("settings-apps-crossed-{bundle}-{seed}"), 56.0, 56.0, 6.0, degrees, scale, |sh| {
-        match &icon {
-            Some(rgba) => sh.picture(rgba, 46.0, 46.0, 5.0, 5.0),
+        // Look up the app icon strictly INSIDE `turned(...)` so `riso::cached` hits do zero IPC/clone.
+        match app_icon(bundle, side) {
+            Some(rgba) => sh.picture(&rgba, 46.0, 46.0, 5.0, 5.0),
             // An app that isn't on this Mac: Iris's own apps icon, faded.
             None => {
                 let mut rgba = faded_apps_icon(side);
@@ -242,15 +242,14 @@ pub(crate) fn faded_apps_icon(side: u32) -> Vec<u8> {
     out
 }
 
-/// The real icon of an app on this Mac (`AppIconView`), `side` pixels square, found once.
+/// The real icon of an app on this Mac (`AppIconView`), `side` pixels square.
+/// On Windows, `of_app` is always `None` so skip `path_of` completely.
+#[cfg(target_os = "macos")]
 fn app_icon(bundle: &str, side: u32) -> Option<Vec<u8>> {
-    thread_local! { static ICONS: RefCell<HashMap<String, Option<Vec<u8>>>> = RefCell::new(HashMap::new()); }
-    let key = format!("{bundle}@{side}");
-    if let Some(hit) = ICONS.with(|m| m.borrow().get(&key).cloned()) {
-        return hit;
-    }
-    // As the Mac draws it (`NSWorkspace.icon(forFile:)`, what Swift shows).
-    let found = crate::appicon::path_of(bundle).and_then(|p| crate::appicon::of_app(&p, side));
-    ICONS.with(|m| m.borrow_mut().insert(key, found.clone()));
-    found
+    crate::appicon::path_of(bundle).and_then(|p| crate::appicon::of_app(&p, side))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn app_icon(_bundle: &str, _side: u32) -> Option<Vec<u8>> {
+    None
 }

@@ -893,7 +893,6 @@ pub(crate) fn status_band_view_with(spec: &StatusBandSpec, word: &str, w: f32, t
         let clip = plate.fill(&pen::hand_rect(21, 0.5, 0.0, true, 0.0, 0.0, w, band_h).skia().unwrap());
         riso::print_with(&plate, (120, 162, 220), 13, 1.0, 1.0, &clip, 1.0, |c| c)
     });
-    let font = FontRef::new(LONDRINA).unwrap();
     let word_w = shape(&word, size).1;
     if word_w <= 0.0 {
         return sized(w, band_h).child(at(printed(w, band_h, &sky), 0.0, 0.0));
@@ -903,6 +902,7 @@ pub(crate) fn status_band_view_with(spec: &StatusBandSpec, word: &str, w: f32, t
     let tile_w = cycle + pad * 2.0;
     let tile_plate = Plate { w: tile_w, h: band_h, scale };
     let tile = riso::cached(format!("{}-ticker-{word}", spec.tag), &tile_plate, || {
+        let font = FontRef::new(LONDRINA).unwrap();
         let m = font.metrics(Size::new(size), LocationRef::default());
         let baseline = band_h + spec.ghost_drop + m.descent + spec.ghost_lower;
         let mut glyphs = Mask::new(tile_plate.px().0, tile_plate.px().1).unwrap();
@@ -946,7 +946,6 @@ fn status_band_static(spec: &StatusBandSpec, word: &str, w: f32, t: f64, scale: 
     let band_h = spec.band_h;
     let size = spec.font_size;
     let plate = Plate { w, h: band_h, scale };
-    let font = FontRef::new(LONDRINA).unwrap();
     let word_w = if word.is_empty() { 0.0 } else { shape(&word, size).1 };
     let key = if spec.static_scroll && !word.is_empty() && word_w > w - 8.0 {
         format!("{}-band-{word}-{w}-{t:.3}", spec.tag)
@@ -960,6 +959,7 @@ fn status_band_static(spec: &StatusBandSpec, word: &str, w: f32, t: f64, scale: 
         if word.is_empty() || word_w <= 0.0 {
             return out;
         }
+        let font = FontRef::new(LONDRINA).unwrap();
         let m = font.metrics(Size::new(size), LocationRef::default());
         let baseline = band_h + spec.ghost_drop + m.descent + spec.ghost_lower;
         let mut glyphs = Mask::new(plate.px().0, plate.px().1).unwrap();
@@ -1002,7 +1002,16 @@ fn status_band_static(spec: &StatusBandSpec, word: &str, w: f32, t: f64, scale: 
 }
 
 /// `s` shaped as Core Text sets it (kerning included): each glyph and where it starts, and the width.
+/// Cached per `(string, size)` so animated status bands never re-parse `rustybuzz::Face` every frame.
 fn shape(s: &str, size: f32) -> (Vec<(u32, f32, f32)>, f32) {
+    thread_local! {
+        static SHAPED: std::cell::RefCell<std::collections::HashMap<(String, u32), (Vec<(u32, f32, f32)>, f32)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key = (s.to_string(), size.to_bits());
+    if let Some(hit) = SHAPED.with(|m| m.borrow().get(&key).cloned()) {
+        return hit;
+    }
     let face = rustybuzz::Face::from_slice(LONDRINA, 0).unwrap();
     let k = size / face.units_per_em() as f32;
     let mut buf = rustybuzz::UnicodeBuffer::new();
@@ -1014,7 +1023,15 @@ fn shape(s: &str, size: f32) -> (Vec<(u32, f32, f32)>, f32) {
         glyphs.push((info.glyph_id, x + pos.x_offset as f32 * k, pos.y_offset as f32 * k));
         x += pos.x_advance as f32 * k;
     }
-    (glyphs, x)
+    let res = (glyphs, x);
+    SHAPED.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(key, res.clone());
+    });
+    res
 }
 
 fn draw_text(font: &FontRef, s: &str, size: f32, pen: &mut crate::raster::GlyphOutline) {
@@ -1105,13 +1122,57 @@ pub(crate) fn note_shape_seeded(w: f32, h: f32, tail: Tail, draw_tail: bool, see
     Pen::catmull_rom(&pts, true)
 }
 
-/// Gaussian blur of a mask, `sigma` in pixels: three box blurs each way, which come within a
-/// percent or two of a Gaussian at a fraction of the cost (the exact separable blur took 77 ms
-/// for the slip's shadow; this takes a few).
+/// Gaussian blur of a mask, `sigma` in pixels: three box blurs each way (Kovesi's method).
+/// For wide soft drop shadows (`sigma >= 8.0` on plates `>= 64×64`), runs at 0.5× resolution and
+/// bilinearly upsamples (4× fewer pixels & RAM, visually indistinguishable on soft shadows).
+/// Vertical passes run on transposed row-major strips for L1 cache locality and SIMD vectorization.
 pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     if w == 0 || h == 0 || src.len() < w.saturating_mul(h) || !sigma.is_finite() || sigma <= 0.0 {
         return src.to_vec();
     }
+    if sigma >= 8.0 && w >= 64 && h >= 64 {
+        let hw = w.div_ceil(2);
+        let hh = h.div_ceil(2);
+        let mut half = vec![0.0f32; hw * hh];
+        for hy in 0..hh {
+            let y0 = hy * 2;
+            let y1 = (y0 + 1).min(h - 1);
+            let r0 = &src[y0 * w..(y0 + 1) * w];
+            let r1 = &src[y1 * w..(y1 + 1) * w];
+            let dst = &mut half[hy * hw..(hy + 1) * hw];
+            for hx in 0..hw {
+                let x0 = hx * 2;
+                let x1 = (x0 + 1).min(w - 1);
+                dst[hx] = 0.25 * (r0[x0] + r0[x1] + r1[x0] + r1[x1]);
+            }
+        }
+        let blurred = blur_exact(&half, hw, hh, sigma * 0.5);
+        // Bilinear upsample back to full `(w, h)` aligning pixel centers `(x + 0.5) * 0.5 - 0.5`.
+        let mut out = vec![0.0f32; w * h];
+        for y in 0..h {
+            let fy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (hh - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(hh - 1);
+            let ty = fy - y0 as f32;
+            let row0 = &blurred[y0 * hw..(y0 + 1) * hw];
+            let row1 = &blurred[y1 * hw..(y1 + 1) * hw];
+            let dst = &mut out[y * w..(y + 1) * w];
+            for x in 0..w {
+                let fx = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (hw - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(hw - 1);
+                let tx = fx - x0 as f32;
+                let top = row0[x0] + (row0[x1] - row0[x0]) * tx;
+                let bot = row1[x0] + (row1[x1] - row1[x0]) * tx;
+                dst[x] = top + (bot - top) * ty;
+            }
+        }
+        return out;
+    }
+    blur_exact(src, w, h, sigma)
+}
+
+fn blur_exact(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     // Box widths whose three passes give this sigma (Kovesi's method).
     let n = 3.0f32;
     let ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
@@ -1123,33 +1184,36 @@ pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     let m = ((12.0 * sigma * sigma - n * (wl * wl) as f32 - 4.0 * n * wl as f32 - 3.0 * n) / (-4.0 * wl as f32 - 4.0)).round() as i32;
     let mut a = src.to_vec();
     let mut b = vec![0.0f32; w * h];
+    let mut c = vec![0.0f32; w * h];
     for pass in 0..3 {
         let r = (((if pass < m { wl } else { wu }) - 1) / 2).max(0);
-        box_pass(&a, &mut b, w, h, r, true);
-        box_pass(&b, &mut a, w, h, r, false);
+        // Horizontal rows -> transposed into `b` (`h` columns × `w` rows) so vertical pass is sequential.
+        box_pass_rows_transpose(&a, &mut b, w, h, r);
+        box_pass_rows_transpose(&b, &mut c, h, w, r);
+        std::mem::swap(&mut a, &mut c);
     }
     a
 }
 
-/// One running-sum box blur of radius `r` along rows (or columns), zero past the edges.
-fn box_pass(src: &[f32], out: &mut [f32], w: usize, h: usize, r: i32, rows: bool) {
-    let (lines, len) = if rows { (h, w) } else { (w, h) };
-    let at = |line: usize, i: usize| if rows { line * w + i } else { i * w + line };
+/// One running-sum box blur of radius `r` along rows of a `w × h` buffer, writing transposed into
+/// `out` (`h × w`) so the subsequent vertical pass also runs sequentially along contiguous rows.
+fn box_pass_rows_transpose(src: &[f32], out: &mut [f32], w: usize, h: usize, r: i32) {
     let k = 1.0 / (2 * r + 1) as f32;
-    for line in 0..lines {
+    let ru = r as usize;
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
         let mut sum = 0.0f32;
-        for i in 0..=(r as usize).min(len - 1) {
-            sum += src[at(line, i)];
+        for &v in &row[..=ru.min(w - 1)] {
+            sum += v;
         }
-        for i in 0..len {
-            out[at(line, i)] = sum * k;
-            let add = i as i32 + r + 1;
-            if (add as usize) < len {
-                sum += src[at(line, add as usize)];
+        for x in 0..w {
+            out[x * h + y] = sum * k;
+            let add = x + ru + 1;
+            if add < w {
+                sum += row[add];
             }
-            let sub = i as i32 - r;
-            if sub >= 0 {
-                sum -= src[at(line, sub as usize)];
+            if x >= ru {
+                sum -= row[x - ru];
             }
         }
     }

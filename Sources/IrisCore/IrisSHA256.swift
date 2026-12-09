@@ -78,16 +78,18 @@ public struct IrisSHA256: Sendable {
         return digest
     }
 
-    public static func hash(_ bytes: [UInt8]) -> [UInt8] {
+    public static func hash(_ buffer: UnsafeRawBufferPointer) -> [UInt8] {
         var hasher = IrisSHA256()
-        hasher.update(bytes)
+        hasher.update(buffer)
         return hasher.finalize()
     }
 
+    public static func hash(_ bytes: [UInt8]) -> [UInt8] {
+        bytes.withUnsafeBytes { hash($0) }
+    }
+
     public static func hash(_ data: Data) -> [UInt8] {
-        var hasher = IrisSHA256()
-        hasher.update(data)
-        return hasher.finalize()
+        data.withUnsafeBytes { hash($0) }
     }
 
     /// Lowercase hex, two characters per byte.
@@ -120,26 +122,25 @@ public struct IrisSHA256: Sendable {
 
     /// Folds `blocks` whole 64-byte blocks of `input` into `state`.
     private static func compress(_ state: inout [UInt32], _ input: UnsafeRawBufferPointer, blocks: Int) {
+        guard blocks > 0, let raw = input.baseAddress else { return }
         var h0 = state[0], h1 = state[1], h2 = state[2], h3 = state[3]
         var h4 = state[4], h5 = state[5], h6 = state[6], h7 = state[7]
-        withUnsafeTemporaryAllocation(of: UInt32.self, capacity: 64) { w in
-            roundConstants.withUnsafeBufferPointer { k in
+        withUnsafeTemporaryAllocation(of: UInt32.self, capacity: 64) { wBuf in
+            guard let w = wBuf.baseAddress else { return }
+            roundConstants.withUnsafeBufferPointer { kBuf in
+                guard let k = kBuf.baseAddress else { return }
                 for block in 0 ..< blocks {
-                    let base = block * 64
+                    let base = block &* 64
                     for i in 0 ..< 16 {
-                        let j = base + i * 4
-                        let b0 = UInt32(input[j]) << 24
-                        let b1 = UInt32(input[j + 1]) << 16
-                        let b2 = UInt32(input[j + 2]) << 8
-                        let b3 = UInt32(input[j + 3])
-                        w[i] = b0 | b1 | b2 | b3
+                        let word = raw.loadUnaligned(fromByteOffset: base &+ (i &* 4), as: UInt32.self)
+                        w[i] = UInt32(bigEndian: word)
                     }
                     for i in 16 ..< 64 {
-                        let x = w[i - 15]
-                        let y = w[i - 2]
+                        let x = w[i &- 15]
+                        let y = w[i &- 2]
                         let s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
                         let s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10)
-                        w[i] = w[i - 16] &+ s0 &+ w[i - 7] &+ s1
+                        w[i] = w[i &- 16] &+ s0 &+ w[i &- 7] &+ s1
                     }
                     var a = h0, b = h1, c = h2, d = h3
                     var e = h4, f = h5, g = h6, h = h7

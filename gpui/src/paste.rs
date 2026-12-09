@@ -57,63 +57,79 @@ pub fn replace_then(captured: Captured, text: String, cx: &mut App, then: impl F
     start_replace(captured, text, cx, then);
 }
 
+/// Adaptive polling steps while waiting for the target app to regain keyboard focus (~600 ms max).
+const FOCUS_POLL_MS: [u64; 27] = [
+    5, 5, 10, 15, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+];
+
 fn start_replace(captured: Captured, text: String, cx: &mut App, then: impl FnOnce(bool, &mut App) + 'static) {
+    let pid = captured.pid;
+    let whole = captured.scope == Scope::WholeField;
     cx.spawn(async move |cx| {
-        let _borrow = textbridge::begin_replace_borrow();
-        let saved = Clipboard::take();
-        let Some(ours) = textbridge::put_on_clipboard(&text, true) else {
-            news("paste: clipboard write failed; aborting replace");
-            drop(_borrow);
-            let _ = cx.update(|cx| {
-                then(false, cx);
-                finish_replace(cx);
-            });
-            return;
+        // Run ALL blocking clipboard, activation, focus polling, and synthetic paste work off
+        // the GPUI main thread so promised/rich clipboard formats, Windows `OpenClipboard` waits,
+        // and macOS `AXFocusedApplication` checks never stall the UI thread or wilting animation.
+        let prep = cx
+            .background_executor()
+            .spawn(async move {
+                let borrow = textbridge::begin_replace_borrow();
+                let saved = Clipboard::take();
+                let Some(ours) = textbridge::put_on_clipboard(&text, true) else {
+                    return Err((borrow, false, "paste: clipboard write failed; aborting replace"));
+                };
+                // Check focus IMMEDIATELY before calling `activate` or sleeping: Quick Fix never
+                // stole focus and macOS `give_up_keys` returns focus synchronously, avoiding an
+                // unnecessary 20 ms wait on every fast Replace/Quick Fix.
+                let mut has = textbridge::has_keyboard(pid);
+                if !has {
+                    textbridge::activate(pid);
+                    for delay_ms in FOCUS_POLL_MS {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        if textbridge::has_keyboard(pid) {
+                            has = true;
+                            break;
+                        }
+                    }
+                }
+                if !has {
+                    // Not transient any more: it's the person's to paste now.
+                    textbridge::put_on_clipboard(&text, false);
+                    return Err((borrow, false, "paste: target app never regained keyboard"));
+                }
+                if !textbridge::select_all_and_paste(pid, whole) {
+                    textbridge::put_on_clipboard(&text, false);
+                    return Err((borrow, true, "paste: focus lost before paste"));
+                }
+                Ok((borrow, saved, ours))
+            })
+            .await;
+
+        let (borrow, saved, ours) = match prep {
+            Ok(ok) => {
+                news(&format!("paste: {pid} has the keyboard: true"));
+                ok
+            }
+            Err((borrow, had_focus, msg)) => {
+                news(&format!("paste: {pid} has the keyboard: {had_focus} ({msg})"));
+                drop(borrow);
+                let _ = cx.update(|cx| {
+                    then(false, cx);
+                    finish_replace(cx);
+                });
+                return;
+            }
         };
-        textbridge::activate(captured.pid);
-        // Iris is a non-activating panel, so the target app usually already has focus once the
-        // panel gives up keys; yield briefly instead of sleeping a flat 120ms, polling up to ~600ms.
-        cx.background_executor().timer(Duration::from_millis(20)).await;
-        let mut has = false;
-        for attempt in 0..25 {
-            if textbridge::has_keyboard(captured.pid) {
-                has = true;
-                break;
-            }
-            if attempt < 24 {
-                cx.background_executor().timer(Duration::from_millis(25)).await;
-            }
-        }
-        news(&format!("paste: {} has the keyboard: {has}", captured.pid));
-        if !has {
-            // Not transient any more: it's the person's to paste now.
-            textbridge::put_on_clipboard(&text, false);
-            drop(_borrow);
-            let _ = cx.update(|cx| {
-                then(false, cx);
-                finish_replace(cx);
-            });
-            return;
-        }
-        let pid = captured.pid;
-        let whole = captured.scope == Scope::WholeField;
-        let pasted = cx.background_executor().spawn(async move { textbridge::select_all_and_paste(pid, whole) }).await;
-        if !pasted {
-            textbridge::put_on_clipboard(&text, false);
-            drop(_borrow);
-            let _ = cx.update(|cx| {
-                then(false, cx);
-                finish_replace(cx);
-            });
-            return;
-        }
         let _ = cx.update(|cx| then(true, cx));
-        // Give the app time to read the clipboard before putting the person's back.
+        // Give the app time to read the clipboard before putting the person's back (off main thread).
         cx.background_executor().timer(Duration::from_millis(450)).await;
-        if textbridge::clipboard_count() == ours {
-            saved.restore();
-        }
-        drop(_borrow);
+        cx.background_executor()
+            .spawn(async move {
+                if textbridge::clipboard_count() == ours {
+                    saved.restore();
+                }
+                drop(borrow);
+            })
+            .await;
         let _ = cx.update(finish_replace);
     })
     .detach();

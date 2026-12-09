@@ -176,22 +176,47 @@ private func gemma4PrepareTextOnly(
     let y = gemma4TextOnlyPromptTokens(input).expandedDimensions(axis: 0)
     let convertedCache = cache.map { $0 }
     let totalPositions = y.dim(1)
-
-    let processed = try prefill.forEachChunk(total: totalPositions) { range in
-        _ = languageModel.model(y[0..., range], cache: convertedCache.map { $0 as KVCache? })
-        asyncEval(cache)
-    }
-    if processed > 0 { eval(cache) }
-    // Iris: emit drafter state directly from prefill when requested (eliminates a redundant
-    // 42-layer prime forward pass on every request) and project lm_head only for the final token.
+    let stepSize = prefill.resolvedStepSize()
     let emit = state?[mtpEmitFlagKey] ?? false
     let skipSoftcap = state?[mtpSkipLogitSoftcapKey] ?? false
+    let knownIds: [Int32]? = {
+        if let provided = state?[gemma4KnownTokenIdsKey], provided.count == totalPositions {
+            return provided
+        }
+        return nil
+    }()
+
+    // Iris (P0-1): when the prompt fits in a single `stepSize` (95%+ of warm requests after prefix
+    // reuse), skip `forEachChunk` and run ONE single 42-layer forward pass — avoiding a redundant
+    // second full-weight sweep, mid-prefill `Memory.clearCache()`, and mid-prefill `eval(cache)`.
+    // For prompts exceeding `stepSize`, reserve a balanced final chunk `<= stepSize` for the
+    // logit + drafter-state pass instead of reserving only 1 token.
+    let processed: Int
+    if totalPositions <= stepSize || prefill.chunking == .unchunked {
+        processed = 0
+    } else {
+        let numChunks = (totalPositions + stepSize - 1) / stepSize
+        let reserving = Swift.max(1, Swift.min(stepSize, totalPositions / numChunks))
+        processed = try prefill.forEachChunk(total: totalPositions, reserving: reserving) { range in
+            let chunkKnown = knownIds.map { Array($0[range]) }
+            _ = languageModel.model(
+                y[0..., range],
+                cache: convertedCache.map { $0 as KVCache? },
+                knownTokenIds: chunkKnown
+            )
+            asyncEval(cache)
+        }
+        if processed > 0 { eval(cache) }
+    }
+    let tailInput = processed == 0 ? y : y[0..., processed...]
+    let tailKnown = knownIds.map { processed == 0 ? $0 : Array($0[processed...]) }
     let result = languageModel(
-        y[0..., processed...],
+        tailInput,
         cache: convertedCache,
         emitDrafterState: emit,
         lastTokenLogitsOnly: true,
-        skipLogitSoftcap: skipSoftcap
+        skipLogitSoftcap: skipSoftcap,
+        knownTokenIds: tailKnown
     )
     prefill.progress?(totalPositions, totalPositions)
     return .logits(result)
@@ -554,11 +579,21 @@ final class Gemma4TextMLP: Module, UnaryLayer {
 
     @discardableResult
     func prepareFusedGateUp() -> Linear? {
+        var pending: [MLXArray] = []
+        let fused = prepareFusedGateUp(deferredEval: &pending)
+        if !pending.isEmpty { eval(pending) }
+        return fused
+    }
+
+    @discardableResult
+    func prepareFusedGateUp(deferredEval: inout [MLXArray]) -> Linear? {
         if let fused = fusedGateUp.fused { return fused }
         if let dense = fusedDenseGateUp { return dense }
         guard !fusionChecked, !training else { return nil }
         fusionChecked = true
-        if (try? fusedGateUp.prepare(enabled: true, linears: [gateProj, upProj]) { views in
+        if (try? fusedGateUp.prepare(
+            enabled: true, linears: [gateProj, upProj], deferredEval: &deferredEval
+        ) { views in
             try self.update(
                 modules: ModuleChildren(values: [
                     "gate_proj": .value(views[0]),
@@ -577,7 +612,7 @@ final class Gemma4TextMLP: Module, UnaryLayer {
             gateProj.weight.dtype == upProj.weight.dtype
         {
             let w = concatenated([gateProj.weight, upProj.weight], axis: 0)
-            eval(w)
+            deferredEval.append(w)
             let fused = Linear(weight: w, bias: nil)
             fused.freeze()
             let gView = Linear(weight: w[..<gateDim], bias: nil)
@@ -602,6 +637,18 @@ final class Gemma4TextMLP: Module, UnaryLayer {
             return downProj(gemma4GeluMul(parts[0], parts[1]))
         }
         return downProj(gemma4GeluMul(gateProj(x), upProj(x)))
+    }
+
+    /// Shapeless-compile-safe MLP forward (uses `take` instead of `split` because MLX 0.33
+    /// `Split` cannot infer output shapes inside `compile(shapeless: true)`).
+    func forwardShapeless(_ x: MLXArray, seqLen: Int, gateIdx: MLXArray, upIdx: MLXArray) -> MLXArray {
+        if let fused = prepareFusedGateUp() {
+            let gu = fused(x).reshaped(1, seqLen, 2, gateDim)
+            let gate = take(gu, gateIdx, axis: 2)
+            let up = take(gu, upIdx, axis: 2)
+            return downProj(geluApproximate(gate) * up)
+        }
+        return downProj(geluApproximate(gateProj(x)) * upProj(x))
     }
 }
 
@@ -726,6 +773,21 @@ final class Gemma4TextAttention: Module {
     private var qkvFusionChecked = false
     private let qDim: Int
     private let kvDim: Int
+    // Iris (P1-5): precomputed Gather-based proportional RoPE tables for `compile(shapeless: true)`
+    // (MLX 0.33 `Split`/`Slice` cannot infer output shapes inside a shapeless compiled trace).
+    private struct ShapelessProportionalRoPEParams {
+        let rotatedDims: Int
+        let freqs: MLXArray
+        let rotGatherIdx: MLXArray
+        let passLeftIdx: MLXArray
+        let passRightIdx: MLXArray
+        let rotFirstHalfIdx: MLXArray
+        let rotSecondHalfIdx: MLXArray
+        var arrays: [MLXArray] {
+            [freqs, rotGatherIdx, passLeftIdx, passRightIdx, rotFirstHalfIdx, rotSecondHalfIdx]
+        }
+    }
+    private let shapelessPropRoPE: ShapelessProportionalRoPEParams?
 
     init(config: Gemma4TextConfiguration, layerIdx: Int, kvSharedOnly: Bool = false) {
         self.config = config
@@ -778,6 +840,33 @@ final class Gemma4TextAttention: Module {
             scalingConfig: ropeConfig,
             maxPositionEmbeddings: config.maxPositionEmbeddings
         )
+        if self._rope.wrappedValue is ProportionalRoPE {
+            let factor = ropeConfig?["factor"]?.asFloat() ?? 1.0
+            let partial = ropeConfig?["partial_rotary_factor"]?.asFloat() ?? 1.0
+            let ropeAngles = Int(partial * Float(headDim) / 2.0)
+            let rotDims = 2 * ropeAngles
+            if rotDims > 0 && rotDims < headDim {
+                let half = headDim / 2
+                let rotHalf = rotDims / 2
+                let exponents =
+                    MLXArray(stride(from: 0, to: rotDims, by: 2)).asType(.float32) / Float(headDim)
+                let freqs = factor * MLX.pow(ropeTheta, exponents)
+                let rotGather = MLXArray(
+                    (Array(0 ..< rotHalf) + Array(half ..< (half + rotHalf))).map(Int32.init))
+                let passLeft = MLXArray(Array(rotHalf ..< half).map(Int32.init))
+                let passRight = MLXArray(Array((half + rotHalf) ..< headDim).map(Int32.init))
+                let rotFirst = MLXArray(Array(0 ..< rotHalf).map(Int32.init))
+                let rotSecond = MLXArray(Array(rotHalf ..< rotDims).map(Int32.init))
+                self.shapelessPropRoPE = ShapelessProportionalRoPEParams(
+                    rotatedDims: rotDims, freqs: freqs, rotGatherIdx: rotGather,
+                    passLeftIdx: passLeft, passRightIdx: passRight,
+                    rotFirstHalfIdx: rotFirst, rotSecondHalfIdx: rotSecond)
+            } else {
+                self.shapelessPropRoPE = nil
+            }
+        } else {
+            self.shapelessPropRoPE = nil
+        }
 
         super.init()
     }
@@ -803,11 +892,21 @@ final class Gemma4TextAttention: Module {
 
     @discardableResult
     func prepareFusedQKV() -> QuantizedLinear? {
+        var pending: [MLXArray] = []
+        let fused = prepareFusedQKV(deferredEval: &pending)
+        if !pending.isEmpty { eval(pending) }
+        return fused
+    }
+
+    @discardableResult
+    func prepareFusedQKV(deferredEval: inout [MLXArray]) -> QuantizedLinear? {
         if let fused = fusedQKV.fused { return fused }
         guard !qkvFusionChecked, !training, let kProj else { return nil }
         qkvFusionChecked = true
         if useKEqV {
-            _ = try? fusedQKV.prepare(enabled: true, linears: [qProj, kProj]) { views in
+            _ = try? fusedQKV.prepare(
+                enabled: true, linears: [qProj, kProj], deferredEval: &deferredEval
+            ) { views in
                 try self.update(
                     modules: ModuleChildren(values: [
                         "q_proj": .value(views[0]),
@@ -815,7 +914,9 @@ final class Gemma4TextAttention: Module {
                     ]), verify: [])
             }
         } else if let vProj {
-            _ = try? fusedQKV.prepare(enabled: true, linears: [qProj, kProj, vProj]) { views in
+            _ = try? fusedQKV.prepare(
+                enabled: true, linears: [qProj, kProj, vProj], deferredEval: &deferredEval
+            ) { views in
                 try self.update(
                     modules: ModuleChildren(values: [
                         "q_proj": .value(views[0]),
@@ -948,6 +1049,48 @@ final class Gemma4TextAttention: Module {
             currentOffset
         )
     }
+
+    var supportsShapelessTail: Bool {
+        if shapelessPropRoPE != nil { return true }
+        return !(rope is ProportionalRoPE) && (rope is any ArrayOffsetLayer)
+    }
+
+    var shapelessTailExtraState: [MLXArray] {
+        shapelessPropRoPE?.arrays ?? []
+    }
+
+    /// Shapeless-compile-safe shared-KV attention forward for fixed `seqLen` and dynamic `kvLen`
+    /// (zero `Split`/`Slice` ops so MLX 0.33 traces once per `seqLen` across all KV cache lengths).
+    func forwardSharedTailShapeless(
+        _ x: MLXArray,
+        seqLen: Int,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        sharedKV: Gemma4SharedKVState,
+        offsetArray: MLXArray
+    ) -> MLXArray {
+        var queries = qProj(x).reshaped(1, seqLen, numHeads, headDim)
+        queries = qNorm(queries).transposed(0, 2, 1, 3)
+        if let p = shapelessPropRoPE {
+            let rotated = take(queries, p.rotGatherIdx, axis: -1)
+            let rotatedOut = MLXFast.RoPE(
+                rotated, dimensions: p.rotatedDims, traditional: config.ropeTraditional,
+                base: nil, scale: 1.0, offset: offsetArray, freqs: p.freqs)
+            queries = concatenated([
+                take(rotatedOut, p.rotFirstHalfIdx, axis: -1),
+                take(queries, p.passLeftIdx, axis: -1),
+                take(rotatedOut, p.rotSecondHalfIdx, axis: -1),
+                take(queries, p.passRightIdx, axis: -1),
+            ], axis: -1)
+        } else if let dynRope = rope as? any ArrayOffsetLayer {
+            queries = dynRope(queries, offset: offsetArray)
+        }
+        guard case .regular(let keys, let values) = sharedKV else {
+            fatalError("forwardSharedTailShapeless requires regular sharedKV")
+        }
+        let output = MLXFast.scaledDotProductAttention(
+            queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+        return oProj(output.transposed(0, 2, 1, 3).reshaped(1, seqLen, qDim))
+    }
 }
 
 /// Module-internal — also consumed by `Gemma4Assistant.swift`.
@@ -1067,8 +1210,62 @@ final class Gemma4TextDecoderLayer: Module {
     }
 
     func prepareFusedProjections() {
-        selfAttention.prepareFusedQKV()
-        mlp.prepareFusedGateUp()
+        var pending: [MLXArray] = []
+        prepareFusedProjections(deferredEval: &pending)
+        if !pending.isEmpty { eval(pending) }
+    }
+
+    func prepareFusedProjections(deferredEval: inout [MLXArray]) {
+        selfAttention.prepareFusedQKV(deferredEval: &deferredEval)
+        mlp.prepareFusedGateUp(deferredEval: &deferredEval)
+    }
+
+    /// All weight tensors read by a KV-shared layer (attention + FFN + PLE) for compiled tail tracing.
+    func sharedTailTraceWeights() -> [MLXArray] {
+        var pending: [MLXArray] = []
+        mlp.prepareFusedGateUp(deferredEval: &pending)
+        if !pending.isEmpty { eval(pending) }
+        let modules: [Module] = [inputLayerNorm, selfAttention]
+        var weights = modules.flatMap { $0.innerState() }
+        weights.append(contentsOf: selfAttention.shapelessTailExtraState)
+        weights.append(contentsOf: postAttnTraceWeights())
+        return weights
+    }
+
+    /// Runs a KV-shared layer inside an outer `compile(shapeless: true)` trace for fixed `seqLen`
+    /// and dynamic `kvLen` (uses Gather-based MLP & proportional RoPE — zero `Split`/`Slice` ops).
+    func forwardSharedTail(
+        _ x: MLXArray,
+        seqLen: Int,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        perLayerInput: MLXArray?,
+        sharedKV: Gemma4SharedKVState,
+        offsetArray: MLXArray,
+        gateIdx: MLXArray,
+        upIdx: MLXArray
+    ) -> MLXArray {
+        let residual = x
+        let hNorm = inputLayerNorm(x)
+        let attentionOutput = selfAttention.forwardSharedTailShapeless(
+            hNorm, seqLen: seqLen, mask: mask, sharedKV: sharedKV, offsetArray: offsetArray)
+
+        var h = residual + MLXFast.rmsNorm(attentionOutput, weight: postAttentionLayerNorm.weight, eps: postAttentionLayerNorm.eps)
+        var res = h
+        h = preFeedforwardLayerNorm(h)
+        h = mlp.forwardShapeless(h, seqLen: seqLen, gateIdx: gateIdx, upIdx: upIdx)
+        if let perLayerInputGate, let perLayerProjection, let postPerLayerInputNorm,
+            let perLayerInput
+        {
+            h = res + MLXFast.rmsNorm(h, weight: postFeedforwardLayerNorm.weight, eps: postFeedforwardLayerNorm.eps)
+            res = h
+            var gated = perLayerInputGate(h)
+            gated = geluApproximate(gated) * perLayerInput
+            gated = perLayerProjection(gated)
+            return (res + MLXFast.rmsNorm(gated, weight: postPerLayerInputNorm.weight, eps: postPerLayerInputNorm.eps))
+                * layerScalar
+        }
+        return (res + MLXFast.rmsNorm(h, weight: postFeedforwardLayerNorm.weight, eps: postFeedforwardLayerNorm.eps))
+            * layerScalar
     }
 
     private func postAttnBody(
@@ -1161,10 +1358,24 @@ final class Gemma4TextDecoderLayer: Module {
             h, mask: mask, cache: cache, sharedKV: sharedKV, offset: offset,
             offsetArray: offsetArray)
 
+        // Iris (P1-5): compiled static-shape FFN + PLE (`shapeless: false`, safe for `split`)
+        // covering ALL decode & PLD verify lengths `1...32` via compact buckets `{1..6, 8, 16, 32}`.
+        // Because `postAttnBody` is strictly token-independent, padding `7..31` up to `{8, 16, 32}`
+        // and slicing back `..<seqLen` is bit-exact and adds only 2 traces (`8`, `16`) beyond `32`.
         let seqLen = x.dim(1)
-        let shouldCompile = !training && !enableMoE && x.dim(0) == 1
-            && (seqLen <= 6 || seqLen == 32)
+        let shouldCompile = !training && !enableMoE && x.dim(0) == 1 && seqLen >= 1 && seqLen <= 32
         if shouldCompile {
+            let bucket: Int
+            if seqLen <= 6 {
+                bucket = seqLen
+            } else if seqLen <= 8 {
+                bucket = 8
+            } else if seqLen <= 16 {
+                bucket = 16
+            } else {
+                bucket = 32
+            }
+            let pad = bucket - seqLen
             if let perLayerInput, perLayerInputGate != nil {
                 let fn = compiledPostAttnWithPLE.getOrCreate {
                     let weights = postAttnTraceWeights()
@@ -1172,7 +1383,17 @@ final class Gemma4TextDecoderLayer: Module {
                         [self.postAttnBody(residual: args[0], attentionOutput: args[1], perLayerInput: args[2])]
                     }
                 }
-                return (fn([residual, attentionOutput, perLayerInput])[0], kvState, attentionOffset)
+                if pad == 0 {
+                    return (fn([residual, attentionOutput, perLayerInput])[0], kvState, attentionOffset)
+                }
+                let padH = MLXArray.zeros([1, pad, residual.dim(2)], dtype: residual.dtype)
+                let padPLE = MLXArray.zeros([1, pad, perLayerInput.dim(2)], dtype: perLayerInput.dtype)
+                let out = fn([
+                    concatenated([residual, padH], axis: 1),
+                    concatenated([attentionOutput, padH], axis: 1),
+                    concatenated([perLayerInput, padPLE], axis: 1),
+                ])[0][0..., ..<seqLen, 0...]
+                return (out, kvState, attentionOffset)
             } else {
                 let fn = compiledPostAttnNoPLE.getOrCreate {
                     let weights = postAttnTraceWeights()
@@ -1180,7 +1401,15 @@ final class Gemma4TextDecoderLayer: Module {
                         [self.postAttnBody(residual: args[0], attentionOutput: args[1], perLayerInput: nil)]
                     }
                 }
-                return (fn([residual, attentionOutput])[0], kvState, attentionOffset)
+                if pad == 0 {
+                    return (fn([residual, attentionOutput])[0], kvState, attentionOffset)
+                }
+                let padH = MLXArray.zeros([1, pad, residual.dim(2)], dtype: residual.dtype)
+                let out = fn([
+                    concatenated([residual, padH], axis: 1),
+                    concatenated([attentionOutput, padH], axis: 1),
+                ])[0][0..., ..<seqLen, 0...]
+                return (out, kvState, attentionOffset)
             }
         }
 
@@ -1216,6 +1445,40 @@ final class Gemma4TextBackbone: Module {
     @ModuleInfo(key: "per_layer_model_projection") var perLayerModelProjection: Linear?
     @ModuleInfo(key: "per_layer_projection_norm") var perLayerProjectionNorm:
         Gemma4RMSNormZeroShift?
+
+    /// Thread-safe, `invalidateCompiledTraces()`-aware container compiling the contiguous
+    /// KV-shared tail (`layers[firstKVSharedLayerIdx...] + norm`) into one dynamic-KV trace per
+    /// fixed query length (`seqLen <= 6 || seqLen == 32`).
+    private final class CompiledKVSharedTailBox: CompiledTraceInvalidating {
+        struct Key: Hashable {
+            let seqLen: Int
+            let fullIsCausal: Bool
+            let slidingIsCausal: Bool
+            let hasPLE: Bool
+        }
+        private let lock = NSLock()
+        private var cache: [Key: ([MLXArray]) -> [MLXArray]] = [:]
+
+        func invalidate() {
+            lock.withLock { cache.removeAll() }
+        }
+
+        func getOrCreate(
+            key: Key, build: () -> ([MLXArray]) -> [MLXArray]
+        ) -> ([MLXArray]) -> [MLXArray] {
+            lock.withLock {
+                if let fn = cache[key] { return fn }
+                let created = build()
+                cache[key] = created
+                return created
+            }
+        }
+    }
+
+    private let compiledKVSharedTail = CompiledKVSharedTailBox()
+    private let tailGateIdx = MLXArray(Int32(0))
+    private let tailUpIdx = MLXArray(Int32(1))
+    private var tailSupportsShapeless: Bool = false
 
     init(_ config: Gemma4TextConfiguration) {
         self.config = config
@@ -1290,17 +1553,56 @@ final class Gemma4TextBackbone: Module {
         }
 
         super.init()
+        let kvOwningEnd = Swift.min(self.firstKVSharedLayerIdx, self.layers.count)
+        self.tailSupportsShapeless =
+            kvOwningEnd < self.layers.count
+            && self.layers[kvOwningEnd ..< self.layers.count].allSatisfy {
+                $0.selfAttention.supportsShapelessTail
+            }
     }
 
-    func getPerLayerInputs(_ inputIds: MLXArray) -> MLXArray {
-        let validMask =
-            logicalAnd(
-                inputIds .>= 0, inputIds .< config.vocabularySizePerLayerInput)
-        let tokens = MLX.where(validMask, inputIds, MLXArray.zeros(like: inputIds))
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        compiledKVSharedTail.invalidate()
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    @discardableResult
+    override func update(
+        modules: ModuleChildren, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        compiledKVSharedTail.invalidate()
+        return try super.update(
+            modules: modules, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        compiledKVSharedTail.invalidate()
+        try super.updateModule(key: key, value)
+    }
+
+    func getPerLayerInputs(_ inputIds: MLXArray, knownTokenIds: [Int32]? = nil) -> MLXArray {
         var result: MLXArray
         if let wordTableOnDisk {
-            result = wordTableOnDisk.lookup(tokens)
+            if let knownTokenIds, knownTokenIds.count == inputIds.size {
+                result = wordTableOnDisk.lookup(ids: knownTokenIds, shape: inputIds.shape)
+            } else {
+                let validMask =
+                    logicalAnd(
+                        inputIds .>= 0, inputIds .< config.vocabularySizePerLayerInput)
+                let tokens = MLX.where(validMask, inputIds, MLXArray.zeros(like: inputIds))
+                result = wordTableOnDisk.lookup(tokens)
+            }
         } else {
+            let validMask =
+                logicalAnd(
+                    inputIds .>= 0, inputIds .< config.vocabularySizePerLayerInput)
+            let tokens = MLX.where(validMask, inputIds, MLXArray.zeros(like: inputIds))
             guard let embedTokensPerLayer else {
                 fatalError("Per-layer inputs requested for a model without embed_tokens_per_layer")
             }
@@ -1342,7 +1644,8 @@ final class Gemma4TextBackbone: Module {
         cache: [KVCache?]? = nil,
         perLayerInputs: MLXArray? = nil,
         tokenTypeIds: MLXArray? = nil,
-        emitDrafterState: Bool = false
+        emitDrafterState: Bool = false,
+        knownTokenIds: [Int32]? = nil
     ) -> (
         hidden: MLXArray, sharedKV: [String: (MLXArray, MLXArray)]?,
         sharedKVSources: [String: Int]
@@ -1374,7 +1677,7 @@ final class Gemma4TextBackbone: Module {
             if let perLayerInputs {
                 processedPerLayerInputs = perLayerInputs
             } else if let inputs {
-                processedPerLayerInputs = getPerLayerInputs(inputs)
+                processedPerLayerInputs = getPerLayerInputs(inputs, knownTokenIds: knownTokenIds)
             } else {
                 processedPerLayerInputs = nil
             }
@@ -1463,23 +1766,108 @@ final class Gemma4TextBackbone: Module {
             intermediates[idx] = (kvState, attentionOffset)
         }
 
-        for idx in kvOwningEnd ..< layers.count {
-            let layer = layers[idx]
-            let sourceIdx = layerIdxToCacheIdx[idx]
-            let layerMask = layer.layerType == "full_attention" ? fullMask : slidingMask
-            let layerInput: MLXArray? = finalPerLayerInputs?[0..., 0..., idx, 0...]
-            let (output, kvState, attentionOffset) = layer(
-                h,
-                mask: layerMask,
-                cache: nil,
-                perLayerInput: layerInput,
-                sharedKV: intermediates[sourceIdx].kv,
-                offset: intermediates[sourceIdx].offset
-            )
-            h = output
-            intermediates[idx] = (kvState, attentionOffset)
+        // Iris (P1-5): compile the entire contiguous KV-shared tail (`layers[kvOwningEnd...] + norm`,
+        // 18 layers on E4B / 20 layers on E2B) into ONE dynamic-KV trace per fixed decode/verify
+        // query width (`seqLen <= 6 || seqLen == 32`). Pre-slicing PLE views outside the trace and
+        // using Gather-based MLP/RoPE avoids `Split`/`Slice` so one trace serves every KV length.
+        let tailSeqLen = h.dim(1)
+        let finalHidden: MLXArray
+        if !training,
+            !config.enableMoEBlock,
+            h.dim(0) == 1,
+            (tailSeqLen <= 6 || tailSeqLen == 32),
+            tailSupportsShapeless,
+            kvOwningEnd < layers.count,
+            case .regular(let fullK, let fullV) = intermediates[sharedFullCacheIdx].kv,
+            case .regular(let slidingK, let slidingV) = intermediates[sharedSlidingCacheIdx].kv,
+            let fullOff = intermediates[sharedFullCacheIdx].offset,
+            let slidingOff = intermediates[sharedSlidingCacheIdx].offset,
+            let fullIsCausal: Bool = {
+                switch fullMask {
+                case .none: return false
+                case .causal: return true
+                default: return nil
+                }
+            }(),
+            let slidingIsCausal: Bool = {
+                switch slidingMask {
+                case .none: return false
+                case .causal: return true
+                default: return nil
+                }
+            }()
+        {
+            let hasPLE = finalPerLayerInputs != nil
+            let key = CompiledKVSharedTailBox.Key(
+                seqLen: tailSeqLen, fullIsCausal: fullIsCausal,
+                slidingIsCausal: slidingIsCausal, hasPLE: hasPLE)
+            let fn = compiledKVSharedTail.getOrCreate(key: key) {
+                var weights: [MLXArray] = [self.tailGateIdx, self.tailUpIdx]
+                for idx in kvOwningEnd ..< self.layers.count {
+                    weights.append(contentsOf: self.layers[idx].sharedTailTraceWeights())
+                }
+                weights.append(contentsOf: self.norm.innerState())
+                let fMask: MLXFast.ScaledDotProductAttentionMaskMode = fullIsCausal ? .causal : .none
+                let sMask: MLXFast.ScaledDotProductAttentionMaskMode = slidingIsCausal ? .causal : .none
+                let fixedSeq = tailSeqLen
+                return MLX.compile(inputs: [weights], shapeless: true) { [unowned self] args in
+                    var hCur = args[0]
+                    let fState = Gemma4SharedKVState.regular(keys: args[1], values: args[2])
+                    let sState = Gemma4SharedKVState.regular(keys: args[3], values: args[4])
+                    let fOffArr = args[5]
+                    let sOffArr = args[6]
+                    for (offsetIdx, idx) in (kvOwningEnd ..< self.layers.count).enumerated() {
+                        let layer = self.layers[idx]
+                        let isFull = layer.layerType == "full_attention"
+                        let layerInput: MLXArray? = hasPLE ? args[7 + offsetIdx] : nil
+                        hCur = layer.forwardSharedTail(
+                            hCur,
+                            seqLen: fixedSeq,
+                            mask: isFull ? fMask : sMask,
+                            perLayerInput: layerInput,
+                            sharedKV: isFull ? fState : sState,
+                            offsetArray: isFull ? fOffArr : sOffArr,
+                            gateIdx: self.tailGateIdx,
+                            upIdx: self.tailUpIdx
+                        )
+                    }
+                    return [self.norm(hCur)]
+                }
+            }
+            var args: [MLXArray] = [
+                h, fullK, fullV, slidingK, slidingV,
+                MLXArray(Int32(fullOff)), MLXArray(Int32(slidingOff)),
+            ]
+            if let ple = finalPerLayerInputs {
+                args.reserveCapacity(7 + (layers.count - kvOwningEnd))
+                for idx in kvOwningEnd ..< layers.count {
+                    args.append(ple[0..., 0..., idx, 0...])
+                }
+            }
+            finalHidden = fn(args)[0]
+            for idx in kvOwningEnd ..< layers.count {
+                let sourceIdx = layerIdxToCacheIdx[idx]
+                intermediates[idx] = intermediates[sourceIdx]
+            }
+        } else {
+            for idx in kvOwningEnd ..< layers.count {
+                let layer = layers[idx]
+                let sourceIdx = layerIdxToCacheIdx[idx]
+                let layerMask = layer.layerType == "full_attention" ? fullMask : slidingMask
+                let layerInput: MLXArray? = finalPerLayerInputs?[0..., 0..., idx, 0...]
+                let (output, kvState, attentionOffset) = layer(
+                    h,
+                    mask: layerMask,
+                    cache: nil,
+                    perLayerInput: layerInput,
+                    sharedKV: intermediates[sourceIdx].kv,
+                    offset: intermediates[sourceIdx].offset
+                )
+                h = output
+                intermediates[idx] = (kvState, attentionOffset)
+            }
+            finalHidden = norm(h)
         }
-        let finalHidden = norm(h)
 
         guard emitDrafterState else {
             return (finalHidden, nil, [:])
@@ -1520,8 +1908,12 @@ final class Gemma4TextBackbone: Module {
     }
 
     func prepareFusedProjections() {
+        var pending: [MLXArray] = []
         for layer in layers {
-            layer.prepareFusedProjections()
+            layer.prepareFusedProjections(deferredEval: &pending)
+        }
+        if !pending.isEmpty {
+            eval(pending)
         }
     }
 }
@@ -1577,13 +1969,15 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
         mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
         emitDrafterState: Bool = false,
         lastTokenLogitsOnly: Bool = false,
-        skipLogitSoftcap: Bool = false
+        skipLogitSoftcap: Bool = false,
+        knownTokenIds: [Int32]? = nil
     ) -> LMOutput {
         let (hidden, sharedKV, sharedKVSources) = model(
             inputs, inputsEmbeds: inputsEmbeds, mask: mask, cache: cache?.map { $0 as KVCache? },
             perLayerInputs: perLayerInputs,
             tokenTypeIds: tokenTypeIds,
-            emitDrafterState: emitDrafterState
+            emitDrafterState: emitDrafterState,
+            knownTokenIds: knownTokenIds
         )
         // Iris: during prefill, only the final prompt token's logits are ever sampled. Projecting
         // just hidden[:, -1:, :] avoids L× redundant 262K-vocab matmuls and softcaps.
@@ -1757,7 +2151,7 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
                 config.imageTokenId, config.audioTokenId,
                 config.boiTokenId, config.eoiTokenId,
             ].compactMap { $0 })
-        self.textOnly = Gemma4TextOnly.wordTableFile != nil
+        self.textOnly = Gemma4TextOnly.isTextOnly
         self._visionTower.wrappedValue = Gemma4VisionModel(
             config: textOnly ? Gemma4TextOnly.withoutLayers(config.visionConfiguration) : config.visionConfiguration)
         self._languageModel.wrappedValue = Gemma4TextLanguageModel(config.textConfiguration)
@@ -1905,14 +2299,21 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
     }
 
     /// Iris: prefill prompt tokens into `cache` without projecting 262K-vocab logits (for prefix caching).
-    public func prefillOnly(_ tokens: MLXArray, cache: [any KVCache], stepSize: Int = 512) {
+    public func prefillOnly(
+        _ tokens: MLXArray, cache: [any KVCache], stepSize: Int = 512,
+        knownTokenIds: [Int32]? = nil
+    ) {
         let y = tokens.ndim == 1 ? tokens.expandedDimensions(axis: 0) : tokens
         let total = y.dim(1)
         let optCache = cache.map { $0 as KVCache? }
+        let ids: [Int32]? =
+            (knownTokenIds?.count == total) ? knownTokenIds : nil
         var pos = 0
         while pos < total {
             let end = Swift.min(pos + stepSize, total)
-            _ = languageModel.model(y[0..., pos ..< end], cache: optCache)
+            let chunkKnown = ids.map { Array($0[pos ..< end]) }
+            _ = languageModel.model(
+                y[0..., pos ..< end], cache: optCache, knownTokenIds: chunkKnown)
             if end < total { asyncEval(cache) }
             pos = end
         }
@@ -1966,10 +2367,12 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
     ) -> LMOutput {
         let emit = state?[mtpEmitFlagKey] ?? false
         let skipSoftcap = state?[mtpSkipLogitSoftcapKey] ?? false
+        let knownIds = state?[gemma4KnownTokenIdsKey]
         return languageModel(
             input.tokens, cache: cache?.map { $0 },
             emitDrafterState: emit,
-            skipLogitSoftcap: skipSoftcap
+            skipLogitSoftcap: skipSoftcap,
+            knownTokenIds: knownIds
         )
     }
 
@@ -2491,10 +2894,12 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
     ) -> LMOutput {
         let emit = state?[mtpEmitFlagKey] ?? false
         let skipSoftcap = state?[mtpSkipLogitSoftcapKey] ?? false
+        let knownIds = state?[gemma4KnownTokenIdsKey]
         return languageModel(
             input.tokens, cache: cache?.map { $0 },
             emitDrafterState: emit,
-            skipLogitSoftcap: skipSoftcap
+            skipLogitSoftcap: skipSoftcap,
+            knownTokenIds: knownIds
         )
     }
 
@@ -3261,16 +3666,34 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
 
 // MARK: - Chat conventions
 
-extension Gemma4 {
+extension Gemma4: LogitSoftcappingModel {
     public var toolCallFormat: ToolCallFormat? { .gemma4 }
 
     /// Gemma 4 brackets its thinking in labeled channels rather than a delimiter
     /// pair (see `ReasoningConfig.gemma4`).
     public var reasoningConfig: ReasoningConfig? { .gemma4 }
+
+    public var finalLogitSoftcapping: Float? { languageModel.finalLogitSoftcapping }
 }
 
-extension Gemma4Unified {
+extension Gemma4Unified: LogitSoftcappingModel {
     public var toolCallFormat: ToolCallFormat? { .gemma4 }
 
     public var reasoningConfig: ReasoningConfig? { .gemma4 }
+
+    public var finalLogitSoftcapping: Float? { languageModel.finalLogitSoftcapping }
+}
+
+public extension Gemma4AssistantDraftModel {
+    /// Iris (P1-9): eagerly coalesce the 4-layer drafter's dense `gate_proj` + `up_proj`
+    /// projections at load time in one batched `eval`, avoiding 4 lazy syncs on the first MTP round.
+    func prepareFusedProjections() {
+        var pending: [MLXArray] = []
+        for layer in model.layers {
+            layer.prepareFusedProjections(deferredEval: &pending)
+        }
+        if !pending.isEmpty {
+            eval(pending)
+        }
+    }
 }

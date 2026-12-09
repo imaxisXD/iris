@@ -27,6 +27,11 @@ pub struct SettingsView {
     fields: [Entity<TextField>; 5],
     /// The recorders' keyboard: where keys go while one listens.
     keys: [FocusHandle; 2],
+    /// Active periodic wakeup task (strictly `None` on quiet pages / unfocused windows).
+    tick_task: Option<Task<()>>,
+    tick_interval_ms: u64,
+    /// Listener for async frames arriving from `pages::about`'s `iris-meadow` thread (only alive on About).
+    about_wake_task: Option<Task<()>>,
 }
 
 /// What the window keeps between frames that isn't saved: the recorder listening, Try Bench's
@@ -93,54 +98,12 @@ impl SettingsView {
         })));
         // About starts playing again, its phrases at their first catch.
         crate::pages::about::reset();
+        if page == Page::Apps {
+            crate::appicon::warm_installed_async(None);
+        }
         let reduce_motion = crate::live_slip::reduce_motion();
-        // Animate Settings › Model & memory's garden (and ticker), Settings › Updates's progress
-        // bar while an update is building/installing, and Try Bench's wilted flower expiry even
-        // under Reduce Motion or light mode so progress and timed UI states never stall. Under
-        // `--on-display` (`driven::on()`), idle gardens stay still for deterministic snapshot
-        // diffs, while active update progress still advances live.
-        let driven = crate::driven::on();
-        cx.spawn(async move |this, cx| {
-            loop {
-                let active = this.read_with(cx, |v, cx| {
-                    let light = crate::app::with_settings(|s| s.light_mode_active());
-                    match v.page {
-                        Page::Model if !driven => {
-                            let working = crate::brain::get(cx).is_some_and(|b| b.read(cx).engine.is_working());
-                            if working || (!v.reduce_motion && !light) {
-                                Some(crate::garden::frame_interval(light))
-                            } else {
-                                None
-                            }
-                        }
-                        Page::Updates => {
-                            let updating = matches!(crate::updater::phase(cx), crate::updater::Phase::Updating(_))
-                                || crate::update_install::phase(cx).is_user_visible_progress();
-                            updating.then(|| crate::garden::frame_interval(light))
-                        }
-                        Page::Shortcuts if !driven && (v.reduce_motion || light) && v.values.bench.flower_active() => {
-                            Some(Duration::from_millis(200))
-                        }
-                        _ => None,
-                    }
-                });
-                match active {
-                    Ok(Some(interval)) => {
-                        cx.background_executor().timer(interval).await;
-                        if this.update(cx, |_, cx| cx.notify()).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(None) => {
-                        cx.background_executor().timer(Duration::from_millis(200)).await;
-                    }
-                    Err(_) => return,
-                }
-            }
-        })
-        .detach();
         OPEN_PAGE.with(|p| p.set(Some(page)));
-        SettingsView {
+        let mut view = SettingsView {
             page,
             values: Values::default(),
             anim: Rc::default(),
@@ -153,6 +116,79 @@ impl SettingsView {
             focus: cx.focus_handle(),
             fields,
             keys,
+            tick_task: None,
+            tick_interval_ms: 0,
+            about_wake_task: None,
+        };
+        if page == Page::About {
+            view.start_about_waker(cx);
+        }
+        view
+    }
+
+    /// Starts the coalesced waker bridge from `iris-meadow` to this `SettingsView` while on About.
+    fn start_about_waker(&mut self, cx: &mut Context<Self>) {
+        if self.about_wake_task.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        crate::pages::about::set_waker(Some(tx));
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        self.about_wake_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let rx_bg = rx.clone();
+                let ok = cx
+                    .background_executor()
+                    .spawn(async move { rx_bg.lock().ok().and_then(|r| r.recv().ok()).is_some() })
+                    .await;
+                if !ok {
+                    return;
+                }
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn stop_about_waker(&mut self) {
+        crate::pages::about::set_waker(None);
+        self.about_wake_task = None;
+    }
+
+    /// Arms a timer ONLY when the currently visible page has active periodic motion or progress;
+    /// cancels the timer completely (0 wakeups) on quiet pages, static holds, or unfocused windows.
+    fn sync_tick(&mut self, want_ms: Option<u64>, one_shot: bool, cx: &mut Context<Self>) {
+        match want_ms {
+            None => {
+                self.tick_task = None;
+                self.tick_interval_ms = 0;
+            }
+            Some(ms) => {
+                let tag = if one_shot { ms | (1u64 << 63) } else { ms };
+                if self.tick_task.is_some() && self.tick_interval_ms == tag {
+                    return;
+                }
+                self.tick_interval_ms = tag;
+                let dur = Duration::from_millis(ms.max(16));
+                self.tick_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(dur).await;
+                        if this.update(cx, |v, cx| {
+                            if one_shot {
+                                v.tick_task = None;
+                                v.tick_interval_ms = 0;
+                            }
+                            cx.notify();
+                        }).is_err() {
+                            return;
+                        }
+                        if one_shot {
+                            return;
+                        }
+                    }
+                }));
+            }
         }
     }
 }
@@ -164,6 +200,7 @@ impl Drop for SettingsView {
         // and stop the About meadow painter thread / release its buffers.
         crate::pages::shortcuts::stop(None);
         crate::hotkey::set_stage_router(None);
+        crate::pages::about::set_waker(None);
         crate::pages::about::shutdown();
     }
 }
@@ -295,6 +332,14 @@ impl Render for SettingsView {
             for f in &self.fields {
                 f.update(cx, |f, _| f.clear_focus_state());
             }
+            if self.page == Page::Apps {
+                crate::appicon::warm_installed_async(None);
+            }
+            if self.page == Page::About {
+                self.start_about_waker(cx);
+            } else {
+                self.stop_about_waker();
+            }
             self.shown = self.page;
         }
         let light = crate::app::with_settings(|s| s.light_mode_active());
@@ -325,12 +370,59 @@ impl Render for SettingsView {
             settings::window_live(page_, values, &turn, viewport, Some(scroll), Some(rail_scroll), &Ctx { scale })
         });
         let t_build = began.elapsed().as_secs_f64() * 1000.0;
-        // The note demo plays; Try Bench's flower animates while blooming/stamping (held still under Reduce Motion or light mode).
-        if (self.page == Page::General && !self.reduce_motion && !light)
-            || (self.page == Page::Shortcuts && !self.reduce_motion && !light && self.values.bench.flower_active())
-        {
+        // Gate animation wakeups strictly to active, visible motion windows so static pauses,
+        // scrolled-away demos, quiet pages, and unfocused windows draw at 0 Hz.
+        let driven = crate::driven::on();
+        let active_win = window.is_window_active() || crate::textbridge::under_test();
+        let mut want_raf = false;
+        let mut tick_ms: Option<u64> = None;
+        let mut one_shot = false;
+        match self.page {
+            Page::General if !driven && !self.reduce_motion && !light && active_win => {
+                // NoteDemo sits in Section 2 (~y = 240..780 pt); skip RAF when scrolled completely past it.
+                let scroll_y = (-f32::from(self.scroll.offset().y)).max(0.0);
+                let view_h = (viewport.1 - settings::TITLE_BAR).max(200.0);
+                let demo_visible = scroll_y < 820.0 && scroll_y + view_h > 220.0;
+                if demo_visible
+                    && let Some((note, t)) = self.values.demo
+                {
+                    if crate::pages::notes::is_moving(note, t) {
+                        want_raf = true;
+                    } else {
+                        tick_ms = Some(crate::pages::notes::next_motion_ms(note, t));
+                        one_shot = true;
+                    }
+                }
+            }
+            Page::Shortcuts if !driven && self.values.bench.flower_active() => {
+                if !self.reduce_motion && !light {
+                    want_raf = true;
+                } else {
+                    tick_ms = Some(200);
+                }
+            }
+            Page::Model if !driven => {
+                if model_working || (!self.reduce_motion && !light && active_win) {
+                    tick_ms = Some(crate::garden::frame_interval(light).as_millis() as u64);
+                }
+            }
+            Page::Updates => {
+                let updating = matches!(crate::updater::phase(cx), crate::updater::Phase::Updating(_))
+                    || crate::update_install::phase(cx).is_user_visible_progress();
+                if updating {
+                    tick_ms = Some(crate::garden::frame_interval(light).as_millis() as u64);
+                }
+            }
+            Page::About if !driven && !self.reduce_motion && !light && active_win && crate::pages::about::is_meadow_animating() => {
+                // Paced to match `iris-meadow`'s 30 FPS rate instead of 60–120 Hz VSync RAF.
+                tick_ms = Some(33);
+            }
+            _ => {}
+        }
+        if want_raf {
             window.request_animation_frame();
         }
+        self.sync_tick(tick_ms, one_shot, cx);
         // After layout, refresh once if the scroll travel changed (first frame, page turn, or
         // resize) so the ink scrollbar reflects the new page height immediately.
         let scroll_ref = self.scroll.clone();
@@ -456,13 +548,17 @@ pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) -> Option<W
             // System Settings meanwhile. Leaving Settings closes any open dropdown slip.
             cx.observe_window_activation(window, |_, window, cx| {
                 if window.is_window_active() {
-                    crate::login_item::forget();
+                    let me = cx.entity().downgrade();
+                    crate::login_item::refresh_async(cx, move |cx| {
+                        let _ = me.update(cx, |_, cx| cx.notify());
+                    });
                     if !crate::hotkey::tap_listener_ready() {
                         crate::hotkey::refresh();
                     }
                     cx.notify();
                 } else {
                     crate::menu_panel::close_now(window, cx);
+                    cx.notify();
                 }
             }).detach();
             // The model's state, settings changes from other windows, and update checks all redraw Settings.

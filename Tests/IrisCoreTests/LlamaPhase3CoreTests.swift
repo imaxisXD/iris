@@ -1883,6 +1883,9 @@ private struct MLXReferenceLookup {
                 let decoded = LlamaSnapshotEnvelope.decode(slice, expected: metadata)
                 #expect(decoded == state)
                 #expect(decoded?.startIndex == 0)
+                let zeroCopy = LlamaSnapshotEnvelope.decodeSlice(slice, expected: metadata)
+                #expect(zeroCopy == state)
+                #expect((zeroCopy?.startIndex ?? 0) > 5)
             }
         }
 
@@ -2084,7 +2087,7 @@ private struct MLXReferenceLookup {
     // MARK: Context plan
 
     @Suite struct ContextPlan {
-        @Test func qwenUsesQ8KVWhereTheBudgetAsksForIt() {
+        @Test func qwenAndGemmaUseUniversalQ8KVAcrossAllTiers() {
             let tinyBytes: Int64 = 900_000_000
             let bestBytes: Int64 = 5_000_000_000
 
@@ -2098,17 +2101,18 @@ private struct MLXReferenceLookup {
             let lightCompact = LlamaContextPlan.make(budget: .forMachine(memoryGB: 8, lightMode: true, modelBytes: tinyBytes), family: .qwen35)
             #expect(lightCompact.kvType == .q8_0 && lightCompact.snapshotRamBytes == 128 * 1024 * 1024)
 
-            // 8 GB, light mode off: still under 12 GB, so still q8.
+            // 8 GB, light mode off.
             let eight = LlamaContextPlan.make(budget: .forMachine(memoryGB: 8, lightMode: false), family: .qwen35)
             #expect(eight.kvType == .q8_0 && eight.snapshotRamBytes == 128 * 1024 * 1024)
 
-            // 12 GB and up, light mode off: f16.
+            // 12 GB and up: still universal Q8_0 KV (with Flash Attention enabled) for 2x bandwidth + VRAM savings.
             for memory in [12, 16, 32, 64] {
-                let plan = LlamaContextPlan.make(budget: .forMachine(memoryGB: memory, lightMode: false), family: .qwen35)
-                #expect(plan.kvType == .f16)
-                #expect(plan.snapshotRamBytes == 512 * 1024 * 1024)
+                for family in LlamaModelFamily.allCases {
+                    let plan = LlamaContextPlan.make(budget: .forMachine(memoryGB: memory, lightMode: false), family: family)
+                    #expect(plan.kvType == .q8_0)
+                    #expect(plan.snapshotRamBytes == 512 * 1024 * 1024)
+                }
             }
-            // Light mode on a big machine asks for q8 again.
             #expect(LlamaContextPlan.make(budget: .forMachine(memoryGB: 16, lightMode: true), family: .qwen35).kvType == .q8_0)
         }
 
@@ -2135,7 +2139,7 @@ private struct MLXReferenceLookup {
             #expect(!LlamaContextPlan.make(budget: .forMachine(memoryGB: 16, lightMode: false, isARM64: true), family: .gemma4).repack)
         }
 
-        @Test func everyTierKeepsTheFixedShapeAndGemmaIsAlwaysF16() {
+        @Test func everyTierKeepsTheFixedShapeAndUniversalQ8KV() {
             for memory in [2, 4, 6, 8, 10, 12, 16, 24, 32, 64, 128] {
                 for lightMode in [false, true] {
                     for modelBytes in [nil, 900_000_000, 5_000_000_000] as [Int64?] {
@@ -2148,9 +2152,10 @@ private struct MLXReferenceLookup {
                                     for pld in [true, false] {
                                         let plan = LlamaContextPlan.make(budget: budget, family: family, pldEnabled: pld)
                                         #expect(plan.nCtx == 6144)
+                                        #expect(plan.initialNCtx == 2048)
                                         #expect(plan.nCtx == budget.contextPerSlot)
-                                        // Gemma 4 decodes 64 tokens a chunk so a cancel lands in ~70 ms.
-                                        #expect(plan.nUBatch == (family == .gemma4 ? 64 : 256))
+                                        // Gemma 4 decodes 128 tokens a chunk on CPU for better SIMD occupancy.
+                                        #expect(plan.nUBatch == (family == .gemma4 ? 128 : 256))
                                         #expect(plan.nUBatch >= plan.nRsSeq + 2)
                                         #expect(plan.maxDraftCap == 31)
                                         #expect(plan.nOutputsMax == 32)
@@ -2161,12 +2166,11 @@ private struct MLXReferenceLookup {
                                         #expect(plan.repack == !budget.noRepack)
                                         #expect(plan.snapshotRamBytes == budget.cacheRamMB * 1024 * 1024)
                                         #expect(plan.pldEnabled == pld)
+                                        #expect(plan.kvType == .q8_0)
                                         switch family {
                                         case .gemma4:
-                                            #expect(plan.kvType == .f16)
                                             #expect(plan.rollback == .attention)
                                         case .qwen35:
-                                            #expect(plan.kvType == (budget.q8KV ? .q8_0 : .f16))
                                             #expect(plan.rollback == .checkpointReplay)
                                         }
                                     }
@@ -2177,6 +2181,10 @@ private struct MLXReferenceLookup {
                 }
             }
             #expect(LlamaContextPlan.make(budget: .forMachine(memoryGB: 8, lightMode: true), family: .qwen35).pldEnabled)
+            #expect(LlamaContextPlan.initialContextTokens(maxContext: 6144) == 2048)
+            #expect(LlamaContextPlan.initialContextTokens(maxContext: 1024) == 1024)
+            #expect(LlamaContextPlan.initialMaxDraft(usingGPU: true) == 16)
+            #expect(LlamaContextPlan.initialMaxDraft(usingGPU: false) == 6)
             // A cache size no machine has can't overflow the byte count.
             let absurd = LlamaBudget(slots: 1, cacheRamMB: Int.max, noRepack: true)
             #expect(LlamaContextPlan.make(budget: absurd, family: .gemma4).snapshotRamBytes == Int.max)
@@ -2204,6 +2212,13 @@ private struct MLXReferenceLookup {
             #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 1000, decodeTokPerSec: 50, minDraft: 2, maxDraft: 8) == 8)
             // A floor above the cap can't raise the cap.
             #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 1, decodeTokPerSec: 1000, minDraft: 40, maxDraft: 31) == 31)
+
+            // GPU ridge-point curve (`usingGPU: true`): 16...24 across realistic Vulkan speed ratios.
+            #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 400, decodeTokPerSec: 100, usingGPU: true) == 16)
+            #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 800, decodeTokPerSec: 100, usingGPU: true) == 20)
+            #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 1600, decodeTokPerSec: 100, usingGPU: true) == 24)
+            #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 200, decodeTokPerSec: 100, usingGPU: true) == 8)
+            #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 50, decodeTokPerSec: 100, usingGPU: true) == 4)
         }
 
         @Test func adaptiveMaxDraftFallsBackToTheCapWithoutAMeasurement() {

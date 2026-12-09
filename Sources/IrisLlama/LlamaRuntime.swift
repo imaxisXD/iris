@@ -303,6 +303,21 @@ final class CLLamaTokenSession: LlamaTokenSession {
         _ = iris_session_slot_clear(session, id)
     }
 
+    func snapshotSlot(_ slot: Int) throws -> Data {
+        guard let id = Int32(exactly: slot), id >= 1 else { throw LlamaSessionError.stateError }
+        let size = iris_session_slot_snapshot_size(session, id)
+        guard size > 0 else { throw LlamaSessionError.stateError }
+        var data = Data(count: size)
+        var written = 0
+        let status = data.withUnsafeMutableBytes { raw in
+            iris_session_slot_snapshot(session, id, raw.bindMemory(to: UInt8.self).baseAddress, size, &written)
+        }
+        try LlamaStatus.check(status)
+        guard written > 0, written <= size else { throw LlamaSessionError.stateError }
+        data.count = written
+        return data
+    }
+
     func restore(snapshot: Data, nPast: Int) throws {
         guard !snapshot.isEmpty, let past = Int32(exactly: nPast) else {
             restoreFailed = true
@@ -466,12 +481,102 @@ struct LoadingBreadcrumb {
     func clear() { try? FileManager.default.removeItem(at: url) }
 }
 
+// MARK: - Warm-up speed cache
+
+/// Persists measured `(prefill_tok_s, decode_tok_s, max_draft)` per model + backend fingerprint
+/// so subsequent launches skip the synthetic warm-up pass and start with tuned PLD immediately.
+struct WarmupCache: Sendable {
+    struct Entry: Equatable, Sendable {
+        let prefillTokPerSec: Double
+        let decodeTokPerSec: Double
+        let maxDraft: Int
+    }
+
+    let modelsDirectory: URL
+
+    static func backendHash(
+        backend: String, usingGPU: Bool, gpuLayers: Int, kvType: LlamaKVType,
+        repack: Bool, commit: String = LlamaPin.commit
+    ) -> String {
+        let raw = "\(commit)|\(backend)|gpu=\(usingGPU ? 1 : 0)|layers=\(gpuLayers)|kv=\(kvType.rawValue)|repack=\(repack ? 1 : 0)"
+        return String(IrisSHA256.hex(IrisSHA256.hash(Array(raw.utf8))).prefix(8))
+    }
+
+    func url(modelSHA256: String, backendKey: String) -> URL {
+        let sha8 = String(modelSHA256.prefix(8))
+        return modelsDirectory.appendingPathComponent("warmup-\(sha8)-\(backendKey).txt")
+    }
+
+    func load(modelSHA256: String, backendKey: String) -> Entry? {
+        let file = url(modelSHA256: modelSHA256, backendKey: backendKey)
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        let parts = text.split(whereSeparator: \.isWhitespace)
+        guard parts.count >= 4, parts[0] == "v1",
+              let prefill = Double(parts[1]), prefill.isFinite, prefill > 0,
+              let decode = Double(parts[2]), decode.isFinite, decode > 0,
+              let draft = Int(parts[3]), draft >= 2, draft <= 64
+        else { return nil }
+        return Entry(prefillTokPerSec: prefill, decodeTokPerSec: decode, maxDraft: draft)
+    }
+
+    func save(modelSHA256: String, backendKey: String, entry: Entry) {
+        let file = url(modelSHA256: modelSHA256, backendKey: backendKey)
+        try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        let payload = String(format: "v1 %.2f %.2f %d\n", entry.prefillTokPerSec, entry.decodeTokPerSec, entry.maxDraft)
+        try? Data(payload.utf8).write(to: file, options: .atomic)
+    }
+
+    /// On Windows Vulkan, checks whether the persistent shader cache directory already holds
+    /// compiled pipelines. If empty (fresh install or cleared cache), we still run one warm-up
+    /// pass so shader compilation happens in the background instead of on the first Fix.
+    static func hasPopulatedVulkanShaderCache(env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        #if os(Windows)
+        if let override = env["IRIS_VULKAN_CACHE_DIR"], !override.isEmpty {
+            let low = override.lowercased()
+            if ["0", "off", "none", "false"].contains(low) { return false }
+            return directoryHasNonEmptyFile(URL(fileURLWithPath: override))
+        }
+        guard let localAppData = env["LOCALAPPDATA"], !localAppData.isEmpty else { return false }
+        let dir = URL(fileURLWithPath: localAppData)
+            .appendingPathComponent("Iris")
+            .appendingPathComponent("vulkan-cache")
+        return directoryHasNonEmptyFile(dir)
+        #else
+        return true
+        #endif
+    }
+
+    private static func directoryHasNonEmptyFile(_ dir: URL) -> Bool {
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])
+        else { return false }
+        for item in items {
+            if let values = try? item.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+               values.isRegularFile == true, (values.fileSize ?? 0) > 0
+            {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 // MARK: - The runtime
 
 /// What the worker thread owns.
 struct LlamaWorkerState {
     var model: OpaquePointer?
     var session: CLLamaTokenSession?
+    /// Active session context window (starts at `plan.initialNCtx` = 2048; lazily expands to `plan.nCtx` = 6144).
+    var activeNCtx: Int = LlamaContextPlan.initialDynamicContextTokens
+    /// Effective KV type of the active session (`q8_0` default, or `f16` if GPU fell back).
+    var effectiveKVType: LlamaKVType = .q8_0
+    /// Effective `swa_full` flag of the active session.
+    var effectiveSwaFull: Bool = false
+    /// Effective microbatch size of the active session.
+    var effectiveUBatch: Int = 256
+    /// Whether the active session offloads KQV to GPU.
+    var effectiveOffloadKQV: Bool = false
     /// Prefix plans by cache key (nil inside: that prompt has no fixed part worth saving).
     var plans: [String: LlamaPrefixPlan?] = [:]
     /// Saved prefix states in memory, by `cacheKey#prefixSHA`.
@@ -480,7 +585,7 @@ struct LlamaWorkerState {
     /// zero-copy in-place trim on consecutive attention-only requests (`iris_session_trim`).
     var activePrefixKey: String?
     var activePrefixCount = 0
-    /// Persistent multi-tone prefix slots (`1 ... capacity`) kept hot in VRAM alongside seq 0.
+    /// Persistent multi-tone prefix slots (`1 ... capacity`) kept hot in VRAM/RAM alongside seq 0.
     var slotTable = LlamaPrefixSlotTable(capacity: 0)
     /// Most draft tokens to verify at once, set by the warm-up's measured speeds.
     var maxDraft = LlamaContextPlan.defaultMaxDraftCap
@@ -496,14 +601,19 @@ final class LlamaRuntime: @unchecked Sendable {
     let family: LlamaModelFamily
     let budget: LlamaBudget
     let plan: LlamaContextPlan
+    let modelsDirectory: URL
     /// "<variant>: <features>" (with " | <gpu>" when Vulkan is registered). Set before `start` returns.
     private(set) var backend = ""
     /// Whether this runtime actually loaded layers onto the Vulkan GPU.
     private(set) var usingGPU = false
     /// Actual layers offloaded to GPU (0 on CPU).
     private(set) var gpuLayersOffloaded = 0
-    /// Number of persistent tone prefix slots kept resident in VRAM (0 on CPU or tight VRAM).
+    /// Number of persistent tone prefix slots kept resident in VRAM/RAM (0 on tight VRAM/RAM).
     private(set) var prefixSlots = 0
+    /// Effective KV cache type after any GPU fallback (`q8_0` default, or `f16`).
+    private(set) var effectiveKVType: LlamaKVType = .q8_0
+    /// Warm-up cache fingerprint for this loaded backend.
+    private(set) var warmupBackendKey = ""
     private(set) var store: PrefixSnapshotStore
     private let worker: InferenceWorker<LlamaWorkerState>
     private let handle: SessionHandle
@@ -533,13 +643,17 @@ final class LlamaRuntime: @unchecked Sendable {
         family = model.family
         self.budget = budget
         self.plan = plan
+        self.modelsDirectory = modelsDirectory
         modelSHA256 = model.sha256
+        effectiveKVType = plan.kvType
         store = PrefixSnapshotStore(
             modelsDirectory: modelsDirectory, model: model.rawValue, modelSHA256: model.sha256,
             kvType: plan.kvType, rollback: plan.rollback, llamaCommit: LlamaPin.commit)
         let handle = SessionHandle()
         self.handle = handle
         var state = LlamaWorkerState()
+        state.activeNCtx = plan.initialNCtx
+        state.effectiveKVType = plan.kvType
         state.ram = SnapshotLRUCache<String>(maxBytes: plan.snapshotRamBytes)
         state.defaultTopK = model.family.defaultTopK
         worker = InferenceWorker(
@@ -560,9 +674,9 @@ final class LlamaRuntime: @unchecked Sendable {
     }
 
     /// Loads `model` from `file` with a session sized by `budget`, then warms it up in the
-    /// background. Automatically offloads to Vulkan on Windows when VRAM and RAM allow, falling
-    /// back cleanly to CPU on driver/VRAM failure or previous GPU crash. Cancelling the calling
-    /// task stops the load.
+    /// background (or skips warm-up when cached speeds + shader cache are already present).
+    /// Automatically offloads to Vulkan on Windows when VRAM and RAM allow, falling back cleanly
+    /// from `Q8_0` to `F16` KV on GPU before falling back to CPU. Cancelling the calling task stops the load.
     static func start(
         model: LlamaModel, budget: LlamaBudget, file: URL? = nil,
         modelsDirectory: URL = LlamaEngine.modelsDirectory,
@@ -572,6 +686,7 @@ final class LlamaRuntime: @unchecked Sendable {
         isARM64: Bool = false
     ) async throws -> LlamaRuntime {
         let plan = LlamaContextPlan.make(budget: budget, family: model.family)
+        let initialNCtx = plan.initialNCtx
         let breadcrumb = LoadingBreadcrumb(modelsDirectory: modelsDirectory)
         let safeModeRepack = breadcrumb.crashedWithRepack(model: model.rawValue)
         let dynamicRepack = LlamaContextPlan.shouldEnableDynamicRepack(
@@ -593,6 +708,7 @@ final class LlamaRuntime: @unchecked Sendable {
         let prefixSlotsOverride = LlamaGpuOverride.prefixSlotsFromEnvironment(env)
         let cpuPrefixSlots = prefixSlotsOverride ?? LlamaContextPlan.cpuPrefixSlots(
             memoryGB: memoryGB, lightMode: lightMode, modelBytes: model.modelBytes, family: model.family)
+        let warmupCache = WarmupCache(modelsDirectory: modelsDirectory)
 
         struct StartOutcome: Sendable {
             let backend: String
@@ -600,93 +716,187 @@ final class LlamaRuntime: @unchecked Sendable {
             let gpuLayers: Int
             let prefixSlots: Int
             let effectiveRepack: Bool
+            let kvType: LlamaKVType
+            let activeNCtx: Int
             let gpuReason: String
+            let warmupKey: String
+            let cachedWarmup: WarmupCache.Entry?
+        }
+
+        @Sendable func swaFull(for kvType: LlamaKVType, prefixSlots: Int) -> Bool {
+            // On Gemma 4 with multi-slot prefix sharing (`n_seq_max > 1`), `swa_full = true` avoids
+            // llama.cpp's multi-sequence SWA slowdown while Q8_0 keeps the SWA buffer compact.
+            model.family == .gemma4 && prefixSlots > 0 && kvType == .q8_0
         }
 
         let outcome: StartOutcome
         do {
             // On the worker, not this task's thread: on Windows the backend loads its DLLs,
-            // scores every CPU variant, and probes Vulkan. Urgent: nothing may preempt the load.
+            // selects the CPU variant, and probes Vulkan. Urgent: nothing may preempt the load.
             outcome = try await runtime.worker.run(priority: .urgent) { state, token in
                 let backend = try LlamaBackend.initialize()
                 let gpuDevice = LlamaBackend.gpuDevice()
-                let gpuPlan = LlamaGpuPlan.make(
-                    device: gpuDevice, modelDownloadBytes: model.downloadBytes,
-                    layerCount: model.layerCount, kvEstimateBytes: model.kvEstimateBytes(for: plan.kvType),
-                    perLayerEmbdBytes: model.perLayerEmbdBytes, perSlotBytes: model.perSlotBytes,
-                    systemMemoryGB: memoryGB, lightMode: lightMode,
-                    safeModeDisabled: gpuSafeMode, override: gpuOverride,
-                    prefixSlotsOverride: prefixSlotsOverride)
 
-                if gpuPlan.usesGPU {
-                    // Full GPU offload keeps weights in VRAM; skip CPU weight repacking to save host RAM.
-                    let gpuRepack = gpuPlan.nGpuLayers < 0 ? false : repack
+                func makeGpuPlan(kvType: LlamaKVType) -> LlamaGpuPlan {
+                    LlamaGpuPlan.make(
+                        device: gpuDevice, modelDownloadBytes: model.downloadBytes,
+                        layerCount: model.layerCount,
+                        kvEstimateBytes: model.kvEstimateBytes(for: kvType, nCtx: initialNCtx),
+                        perLayerEmbdBytes: model.perLayerEmbdBytes,
+                        perSlotBytes: model.perSlotBytes(for: kvType),
+                        systemMemoryGB: memoryGB, lightMode: lightMode,
+                        safeModeDisabled: gpuSafeMode, override: gpuOverride,
+                        prefixSlotsOverride: prefixSlotsOverride)
+                }
+
+                let initialGpuPlan = makeGpuPlan(kvType: plan.kvType)
+
+                func finishOutcome(
+                    usingGPU: Bool, gpuLayers: Int, prefixSlots: Int, effectiveRepack: Bool,
+                    kvType: LlamaKVType, gpuReason: String
+                ) -> StartOutcome {
+                    let key = WarmupCache.backendHash(
+                        backend: backend, usingGPU: usingGPU, gpuLayers: gpuLayers,
+                        kvType: kvType, repack: effectiveRepack)
+                    let cached = warmupCache.load(modelSHA256: model.sha256, backendKey: key)
+                    if let cached {
+                        state.maxDraft = min(plan.maxDraftCap, max(2, cached.maxDraft))
+                    } else {
+                        state.maxDraft = LlamaContextPlan.initialMaxDraft(
+                            usingGPU: usingGPU, maxDraftCap: plan.maxDraftCap)
+                    }
+                    return StartOutcome(
+                        backend: backend, usingGPU: usingGPU, gpuLayers: gpuLayers,
+                        prefixSlots: prefixSlots, effectiveRepack: effectiveRepack,
+                        kvType: kvType, activeNCtx: state.activeNCtx,
+                        gpuReason: gpuReason, warmupKey: key, cachedWarmup: cached)
+                }
+
+                if initialGpuPlan.usesGPU {
+                    let gpuRepack = initialGpuPlan.nGpuLayers < 0 ? false : repack
                     breadcrumb.write(model: model.rawValue, repack: gpuRepack, gpu: true, commit: LlamaPin.commit)
                     defer { breadcrumb.clear() }
-                    do {
-                        var effectiveSlots = gpuPlan.prefixSlots
-                        let loadedLayers: Int
+
+                    // Try primary KV type (`Q8_0`), then fall back to `F16` on GPU before CPU fallback.
+                    let kvAttempts: [LlamaKVType] = plan.kvType == .q8_0 ? [.q8_0, .f16] : [plan.kvType]
+                    var lastGpuError: Error?
+                    for attemptKV in kvAttempts {
+                        let attemptPlan = attemptKV == plan.kvType ? initialGpuPlan : makeGpuPlan(kvType: attemptKV)
+                        guard attemptPlan.usesGPU else { continue }
+                        let attemptRepack = attemptPlan.nGpuLayers < 0 ? false : repack
                         do {
-                            loadedLayers = try Self.load(
-                                path: path, repack: gpuRepack, nGpuLayers: gpuPlan.nGpuLayers,
-                                offloadKQV: gpuPlan.offloadKQV, hostPerLayerEmbd: gpuPlan.hostPerLayerEmbd,
-                                prefixSlots: effectiveSlots, plan: plan, token: token, into: &state, handle: handle)
+                            var effectiveSlots = attemptPlan.prefixSlots
+                            let loadedLayers: Int
+                            do {
+                                loadedLayers = try Self.load(
+                                    path: path, repack: attemptRepack, nGpuLayers: attemptPlan.nGpuLayers,
+                                    offloadKQV: attemptPlan.offloadKQV, hostPerLayerEmbd: attemptPlan.hostPerLayerEmbd,
+                                    prefixSlots: effectiveSlots, nCtx: initialNCtx, kvType: attemptKV,
+                                    swaFull: swaFull(for: attemptKV, prefixSlots: effectiveSlots),
+                                    plan: plan, token: token, into: &state, handle: handle)
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch where effectiveSlots > 0 {
+                                // If multi-slot unified KV exceeded actual driver headroom, retry single-sequence
+                                // on GPU before falling back to F16 or CPU.
+                                Self.teardownWorker(state: &state, handle: handle)
+                                stderrLog("llama: Vulkan load with \(effectiveSlots) prefix slots failed (\(error)); retrying single-sequence on GPU")
+                                effectiveSlots = 0
+                                loadedLayers = try Self.load(
+                                    path: path, repack: attemptRepack, nGpuLayers: attemptPlan.nGpuLayers,
+                                    offloadKQV: attemptPlan.offloadKQV, hostPerLayerEmbd: attemptPlan.hostPerLayerEmbd,
+                                    prefixSlots: 0, nCtx: initialNCtx, kvType: attemptKV,
+                                    swaFull: false, plan: plan, token: token, into: &state, handle: handle)
+                            }
+                            try Self.gpuSmokeTest(state: &state, token: token)
+                            return finishOutcome(
+                                usingGPU: loadedLayers > 0, gpuLayers: loadedLayers,
+                                prefixSlots: loadedLayers > 0 ? effectiveSlots : 0,
+                                effectiveRepack: attemptRepack, kvType: attemptKV,
+                                gpuReason: attemptKV == plan.kvType
+                                    ? attemptPlan.reason
+                                    : "\(attemptPlan.reason), F16 KV fallback")
                         } catch is CancellationError {
-                            throw CancellationError()
-                        } catch where effectiveSlots > 0 {
-                            // If multi-slot unified KV exceeded actual driver headroom, retry single-sequence
-                            // on GPU before falling all the way back to CPU.
                             Self.teardownWorker(state: &state, handle: handle)
-                            stderrLog("llama: Vulkan load with \(effectiveSlots) prefix slots failed (\(error)); retrying single-sequence on GPU")
-                            effectiveSlots = 0
-                            loadedLayers = try Self.load(
-                                path: path, repack: gpuRepack, nGpuLayers: gpuPlan.nGpuLayers,
-                                offloadKQV: gpuPlan.offloadKQV, hostPerLayerEmbd: gpuPlan.hostPerLayerEmbd,
-                                prefixSlots: 0, plan: plan, token: token, into: &state, handle: handle)
+                            throw CancellationError()
+                        } catch {
+                            lastGpuError = error
+                            Self.teardownWorker(state: &state, handle: handle)
+                            if attemptKV == .q8_0 && kvAttempts.contains(.f16) {
+                                stderrLog("llama: Vulkan Q8_0 KV failed (\(error)); retrying with F16 KV on GPU")
+                            }
                         }
-                        try Self.gpuSmokeTest(state: &state, token: token)
-                        return StartOutcome(
-                            backend: backend, usingGPU: loadedLayers > 0, gpuLayers: loadedLayers,
-                            prefixSlots: loadedLayers > 0 ? effectiveSlots : 0,
-                            effectiveRepack: gpuRepack, gpuReason: gpuPlan.reason)
-                    } catch is CancellationError {
-                        Self.teardownWorker(state: &state, handle: handle)
-                        throw CancellationError()
-                    } catch {
-                        Self.teardownWorker(state: &state, handle: handle)
-                        stderrLog("llama: Vulkan load failed (\(error)); falling back to CPU")
-                        breadcrumb.write(model: model.rawValue, repack: repack, gpu: false, commit: LlamaPin.commit)
+                    }
+
+                    stderrLog("llama: Vulkan load failed (\(lastGpuError.map(String.init(describing:)) ?? "unknown")); falling back to CPU")
+                    breadcrumb.write(model: model.rawValue, repack: repack, gpu: false, commit: LlamaPin.commit)
+                    let cpuKV: LlamaKVType = plan.kvType
+                    do {
                         _ = try Self.load(
                             path: path, repack: repack, nGpuLayers: 0, offloadKQV: false,
-                            hostPerLayerEmbd: false, prefixSlots: 0, plan: plan, token: token, into: &state, handle: handle)
-                        return StartOutcome(
-                            backend: backend, usingGPU: false, gpuLayers: 0, prefixSlots: 0,
-                            effectiveRepack: repack, gpuReason: "CPU fallback after Vulkan error")
+                            hostPerLayerEmbd: false, prefixSlots: 0, nCtx: initialNCtx, kvType: cpuKV,
+                            swaFull: false, plan: plan, token: token, into: &state, handle: handle)
+                        return finishOutcome(
+                            usingGPU: false, gpuLayers: 0, prefixSlots: 0, effectiveRepack: repack,
+                            kvType: cpuKV, gpuReason: "CPU fallback after Vulkan error")
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch where cpuKV == .q8_0 {
+                        Self.teardownWorker(state: &state, handle: handle)
+                        _ = try Self.load(
+                            path: path, repack: repack, nGpuLayers: 0, offloadKQV: false,
+                            hostPerLayerEmbd: false, prefixSlots: 0, nCtx: initialNCtx, kvType: .f16,
+                            swaFull: false, plan: plan, token: token, into: &state, handle: handle)
+                        return finishOutcome(
+                            usingGPU: false, gpuLayers: 0, prefixSlots: 0, effectiveRepack: repack,
+                            kvType: .f16, gpuReason: "CPU fallback after Vulkan error (F16 KV)")
                     }
                 } else {
                     breadcrumb.write(model: model.rawValue, repack: repack, gpu: false, commit: LlamaPin.commit)
                     defer { breadcrumb.clear() }
                     var effectiveSlots = cpuPrefixSlots
+                    var effectiveKV = plan.kvType
                     do {
                         _ = try Self.load(
                             path: path, repack: repack, nGpuLayers: 0, offloadKQV: false,
-                            hostPerLayerEmbd: false, prefixSlots: effectiveSlots, plan: plan, token: token,
-                            into: &state, handle: handle)
+                            hostPerLayerEmbd: false, prefixSlots: effectiveSlots, nCtx: initialNCtx,
+                            kvType: effectiveKV, swaFull: swaFull(for: effectiveKV, prefixSlots: effectiveSlots),
+                            plan: plan, token: token, into: &state, handle: handle)
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch where effectiveSlots > 0 {
-                        // If multi-slot RAM KV/recurrent exceeded free RAM, retry cleanly single-sequence.
                         Self.teardownWorker(state: &state, handle: handle)
                         stderrLog("llama: CPU load with \(effectiveSlots) prefix slots failed (\(error)); retrying single-sequence")
                         effectiveSlots = 0
+                        do {
+                            _ = try Self.load(
+                                path: path, repack: repack, nGpuLayers: 0, offloadKQV: false,
+                                hostPerLayerEmbd: false, prefixSlots: 0, nCtx: initialNCtx,
+                                kvType: effectiveKV, swaFull: false, plan: plan, token: token,
+                                into: &state, handle: handle)
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch where effectiveKV == .q8_0 {
+                            Self.teardownWorker(state: &state, handle: handle)
+                            effectiveKV = .f16
+                            _ = try Self.load(
+                                path: path, repack: repack, nGpuLayers: 0, offloadKQV: false,
+                                hostPerLayerEmbd: false, prefixSlots: 0, nCtx: initialNCtx,
+                                kvType: .f16, swaFull: false, plan: plan, token: token,
+                                into: &state, handle: handle)
+                        }
+                    } catch where effectiveKV == .q8_0 {
+                        Self.teardownWorker(state: &state, handle: handle)
+                        effectiveKV = .f16
                         _ = try Self.load(
                             path: path, repack: repack, nGpuLayers: 0, offloadKQV: false,
-                            hostPerLayerEmbd: false, prefixSlots: 0, plan: plan, token: token,
+                            hostPerLayerEmbd: false, prefixSlots: 0, nCtx: initialNCtx,
+                            kvType: .f16, swaFull: false, plan: plan, token: token,
                             into: &state, handle: handle)
                     }
-                    return StartOutcome(
-                        backend: backend, usingGPU: false, gpuLayers: 0, prefixSlots: effectiveSlots,
-                        effectiveRepack: repack, gpuReason: gpuPlan.reason)
+                    return finishOutcome(
+                        usingGPU: false, gpuLayers: 0, prefixSlots: effectiveSlots,
+                        effectiveRepack: repack, kvType: effectiveKV, gpuReason: initialGpuPlan.reason)
                 }
             }
         } catch {
@@ -698,10 +908,13 @@ final class LlamaRuntime: @unchecked Sendable {
         runtime.usingGPU = outcome.usingGPU
         runtime.gpuLayersOffloaded = outcome.gpuLayers
         runtime.prefixSlots = outcome.prefixSlots
-        if outcome.usingGPU {
+        runtime.effectiveKVType = outcome.kvType
+        runtime.warmupBackendKey = outcome.warmupKey
+        if outcome.usingGPU || outcome.kvType != plan.kvType {
             runtime.store = PrefixSnapshotStore(
                 modelsDirectory: modelsDirectory, model: model.rawValue, modelSHA256: model.sha256,
-                kvType: plan.kvType, rollback: plan.rollback, llamaCommit: LlamaPin.commit, gpuOffload: true)
+                kvType: outcome.kvType, rollback: plan.rollback, llamaCommit: LlamaPin.commit,
+                gpuOffload: outcome.usingGPU)
         }
         runtime.store.prepare()
 
@@ -710,8 +923,16 @@ final class LlamaRuntime: @unchecked Sendable {
             ? "gpu \(outcome.gpuLayers) layers\(slotNote) (\(outcome.gpuReason))"
             : "cpu\(slotNote) (\(outcome.gpuReason))"
         stderrLog("llama: \(model.rawValue) ready on \(runtime.backend) [\(execSummary)] "
-            + "(n_ctx \(plan.nCtx), n_ubatch \(plan.nUBatch), kv \(plan.kvType), repack \(outcome.effectiveRepack))")
-        runtime.warmUp()
+            + "(n_ctx \(outcome.activeNCtx)/\(plan.nCtx), n_ubatch \(plan.nUBatch), kv \(outcome.kvType), repack \(outcome.effectiveRepack))")
+        let canSkipWarmup = outcome.cachedWarmup != nil
+            && (!outcome.usingGPU || WarmupCache.hasPopulatedVulkanShaderCache(env: env))
+        if let cached = outcome.cachedWarmup, canSkipWarmup {
+            stderrLog(String(
+                format: "llama: warm-up cached (%.0f tok/s prefill, %.1f tok/s decode, drafts up to %d); skipping synthetic pass",
+                cached.prefillTokPerSec, cached.decodeTokPerSec, Int32(clamping: min(plan.maxDraftCap, max(2, cached.maxDraft)))))
+        } else {
+            runtime.warmUp()
+        }
         return runtime
     }
 
@@ -726,15 +947,17 @@ final class LlamaRuntime: @unchecked Sendable {
         state.model = nil
     }
 
-    /// Worker thread: 1-token forward pass right after a GPU load to validate Vulkan shader
-    /// compilation and queue submission while the crash breadcrumb is still on disk.
+    /// Worker thread: 1-token forward + sampling pass right after a GPU load to validate Vulkan
+    /// shader compilation, Flash Attention + Q8_0 KV, queue submission, and backend sampling while
+    /// the crash breadcrumb is still on disk.
     private static func gpuSmokeTest(state: inout LlamaWorkerState, token: CancelToken) throws {
         guard let session = state.session else { throw LlamaError.loadFailed("no session for GPU smoke check") }
         let tokens = try CLLamaTokenSession.tokenize(
             model: session.model, "hi", addSpecial: true, parseSpecial: false)
         guard let first = tokens.first else { return }
         var tok = first
-        let status = iris_session_prefill(session.session, &tok, 1, token.raw, nil)
+        var sampled: iris_token = 0
+        let status = iris_session_prefill(session.session, &tok, 1, token.raw, &sampled)
         if status == IRIS_CANCELLED { throw CancellationError() }
         guard status == IRIS_OK else {
             throw LlamaError.loadFailed(LlamaStatus.lastError(or: "Vulkan smoke test failed"))
@@ -745,11 +968,45 @@ final class LlamaRuntime: @unchecked Sendable {
         }
     }
 
+    /// Worker thread: creates a fresh `iris_session` over an already-loaded `model` and publishes it.
+    private static func createSession(
+        model: OpaquePointer, nCtx: Int, uBatch: Int, kvType: LlamaKVType, swaFull: Bool,
+        prefixSlots: Int, offloadKQV: Bool, plan: LlamaContextPlan,
+        into state: inout LlamaWorkerState, handle: SessionHandle
+    ) throws {
+        let clampedCtx = max(16, nCtx)
+        let clampedUBatch = min(clampedCtx, max(plan.nOutputsMax, uBatch))
+        let effectiveSlots = max(0, min(prefixSlots, 16))
+        var params = iris_session_params(
+            n_ctx: UInt32(clamping: clampedCtx), n_ubatch: UInt32(clamping: clampedUBatch),
+            n_outputs_max: UInt32(clamping: plan.nOutputsMax), n_threads: 0, n_threads_batch: 0,
+            kv_type: kvType.rawValue, n_rs_seq: UInt32(clamping: plan.nRsSeq),
+            n_prefix_slots: UInt32(clamping: effectiveSlots),
+            offload_kqv: offloadKQV, swa_full: swaFull, keep_logits: false)
+        var created: OpaquePointer?
+        let sessionStatus = iris_session_new(model, &params, &created)
+        guard sessionStatus == IRIS_OK, let session = created else {
+            let message = LlamaStatus.lastError(or: "couldn't set up the model's memory")
+            if sessionStatus == IRIS_CANCELLED { throw CancellationError() }
+            throw LlamaError.loadFailed(message)
+        }
+        let tokenSession = CLLamaTokenSession(model: model, session: session, nCtx: clampedCtx)
+        state.session = tokenSession
+        state.activeNCtx = clampedCtx
+        state.effectiveKVType = kvType
+        state.effectiveSwaFull = swaFull
+        state.effectiveUBatch = clampedUBatch
+        state.effectiveOffloadKQV = offloadKQV
+        state.slotTable = LlamaPrefixSlotTable(capacity: tokenSession.prefixSlotCount)
+        handle.publish(session)
+    }
+
     /// Worker thread: the model, its session, and the session's publication for shutdown.
     /// Returns the actual number of layers offloaded to GPU (0 on CPU).
     private static func load(
         path: String, repack: Bool, nGpuLayers: Int, offloadKQV: Bool, hostPerLayerEmbd: Bool,
-        prefixSlots: Int, plan: LlamaContextPlan, token: CancelToken,
+        prefixSlots: Int, nCtx: Int, kvType: LlamaKVType, swaFull: Bool,
+        plan: LlamaContextPlan, token: CancelToken,
         into state: inout LlamaWorkerState, handle: SessionHandle
     ) throws -> Int {
         var loaded: OpaquePointer?
@@ -778,44 +1035,39 @@ final class LlamaRuntime: @unchecked Sendable {
             + IrisSHA256.hex(template).prefix(16))
 
         // On Vulkan GPU, use a 512-token microbatch so prompt prefill saturates GPU cores with
-        // fewer command-buffer submissions; CPU keeps the smaller plan.nUBatch (64/256) for cancel.
-        let effectiveUBatch = info.using_gpu ? min(plan.nCtx, max(plan.nUBatch, 512)) : plan.nUBatch
-        let effectiveSlots = max(0, min(prefixSlots, 16))
-        var params = iris_session_params(
-            n_ctx: UInt32(clamping: plan.nCtx), n_ubatch: UInt32(clamping: effectiveUBatch),
-            n_outputs_max: UInt32(clamping: plan.nOutputsMax), n_threads: 0, n_threads_batch: 0,
-            kv_type: plan.kvType.rawValue, n_rs_seq: UInt32(clamping: plan.nRsSeq),
-            n_prefix_slots: UInt32(clamping: effectiveSlots),
-            offload_kqv: offloadKQV, keep_logits: false)
-        var created: OpaquePointer?
-        let sessionStatus = iris_session_new(model, &params, &created)
-        guard sessionStatus == IRIS_OK, let session = created else {
-            let message = LlamaStatus.lastError(or: "couldn't set up the model's memory")
+        // fewer command-buffer submissions; CPU keeps the smaller plan.nUBatch (128/256) for cancel.
+        let effectiveUBatch = info.using_gpu ? min(nCtx, max(plan.nUBatch, 512)) : min(nCtx, plan.nUBatch)
+        do {
+            try Self.createSession(
+                model: model, nCtx: nCtx, uBatch: effectiveUBatch, kvType: kvType, swaFull: swaFull,
+                prefixSlots: prefixSlots, offloadKQV: offloadKQV, plan: plan, into: &state, handle: handle)
+        } catch {
             iris_model_free(model)
-            if sessionStatus == IRIS_CANCELLED { throw CancellationError() }
-            throw LlamaError.loadFailed(message)
+            throw error
         }
         state.model = model
-        let tokenSession = CLLamaTokenSession(model: model, session: session, nCtx: plan.nCtx)
-        state.session = tokenSession
-        state.slotTable = LlamaPrefixSlotTable(capacity: tokenSession.prefixSlotCount)
         if info.default_top_k > 0 { state.defaultTopK = Int(info.default_top_k) }
-        handle.publish(session)
         return info.using_gpu ? Int(info.n_gpu_layers) : 0
     }
 
     // MARK: Warm-up
 
-    /// Pages the weights in and measures this machine's speeds (in the background: a check
-    /// preempts it), then sizes prompt lookup's drafts to them. The model is usually loaded for a
-    /// check that preempts the first try at once, so a preempted warm-up queues again behind it.
+    /// Pages the weights in, compiles/caches Vulkan shaders, and measures this machine's speeds
+    /// (in the background: a check preempts it), then sizes prompt lookup's drafts to them and
+    /// persists the measurement so future launches skip warm-up.
     private func warmUp(attempt: Int = 1) {
         let maxDraftCap = plan.maxDraftCap
         let worker = self.worker
+        let isGPU = self.usingGPU
+        let warmupCache = WarmupCache(modelsDirectory: modelsDirectory)
+        let modelSHA = self.modelSHA256
+        let backendKey = self.warmupBackendKey
         Task.detached(priority: .utility) { [weak self] in
             do {
                 let preempted = try await worker.run(priority: .background) { state, token -> Bool in
                     guard let session = state.session else { return false }
+                    let priorKey = state.activePrefixKey
+                    let priorCount = state.activePrefixCount
                     state.activePrefixKey = nil
                     state.activePrefixCount = 0
                     var rates = iris_rates()
@@ -828,7 +1080,27 @@ final class LlamaRuntime: @unchecked Sendable {
                     }
                     state.maxDraft = LlamaContextPlan.adaptiveMaxDraft(
                         prefillTokPerSec: rates.prefill_tok_s, decodeTokPerSec: rates.decode_tok_s,
-                        maxDraft: maxDraftCap)
+                        maxDraft: maxDraftCap, usingGPU: isGPU)
+                    if rates.prefill_tok_s.isFinite, rates.prefill_tok_s > 0,
+                       rates.decode_tok_s.isFinite, rates.decode_tok_s > 0
+                    {
+                        warmupCache.save(
+                            modelSHA256: modelSHA, backendKey: backendKey,
+                            entry: .init(
+                                prefillTokPerSec: rates.prefill_tok_s,
+                                decodeTokPerSec: rates.decode_tok_s,
+                                maxDraft: state.maxDraft))
+                    }
+                    // If a real check already ran before warm-up and pinned its prefix in a slot,
+                    // restore seq 0 from that slot (<0.1 ms) so Tier 1 in-place trim stays warm.
+                    if let priorKey, priorCount > 0,
+                       let slot = state.slotTable.slot(for: priorKey, nPast: priorCount),
+                       session.loadPrefixSlot(slot, nPast: priorCount),
+                       session.nPast == priorCount, !session.isDirty
+                    {
+                        state.activePrefixKey = priorKey
+                        state.activePrefixCount = priorCount
+                    }
                     stderrLog(String(
                         format: "llama: warm-up %.0f tok/s prefill, %.1f tok/s decode, drafts up to %d",
                         rates.prefill_tok_s, rates.decode_tok_s, Int32(clamping: state.maxDraft)))
@@ -846,12 +1118,12 @@ final class LlamaRuntime: @unchecked Sendable {
 
     // MARK: Prefix states
 
-    private func metadata(for prefix: LlamaPrefixPlan) -> LlamaSnapshotMetadata {
+    private func metadata(for prefix: LlamaPrefixPlan, state: LlamaWorkerState) -> LlamaSnapshotMetadata {
         LlamaSnapshotMetadata(
             abiVersion: IRIS_LLAMA_ABI, llamaCommit: LlamaPin.commit, modelSHA256: modelSHA256,
-            nCtx: UInt32(clamping: plan.nCtx), kvType: UInt32(clamping: plan.kvType.rawValue),
-            nRsSeq: UInt32(clamping: plan.nRsSeq), swaFull: plan.swaFull,
-            nSeqMax: UInt32(clamping: 1 + prefixSlots),
+            nCtx: UInt32(clamping: state.activeNCtx), kvType: UInt32(clamping: state.effectiveKVType.rawValue),
+            nRsSeq: UInt32(clamping: plan.nRsSeq), swaFull: state.effectiveSwaFull,
+            nSeqMax: UInt32(clamping: 1 + state.slotTable.capacity),
             prefixTokenCount: UInt32(clamping: prefix.prefixTokens.count),
             prefixTokensSHA256: prefix.prefixSHA256)
     }
@@ -859,11 +1131,11 @@ final class LlamaRuntime: @unchecked Sendable {
     @discardableResult
     private static func pinCurrentPrefix(
         key: String, nPast: Int, session: CLLamaTokenSession, slotTable: inout LlamaPrefixSlotTable
-    ) -> Bool {
-        guard session.prefixSlotCount > 0, let slot = slotTable.allocateSlot(for: key) else { return false }
-        guard session.savePrefixSlot(slot) else { return false }
+    ) -> Int? {
+        guard session.prefixSlotCount > 0, let slot = slotTable.allocateSlot(for: key) else { return nil }
+        guard session.savePrefixSlot(slot) else { return nil }
         slotTable.record(key: key, slot: slot, nPast: nPast)
-        return true
+        return slot
     }
 
     private static func ramKey(_ cacheKey: String, _ prefix: LlamaPrefixPlan) -> String {
@@ -883,27 +1155,54 @@ final class LlamaRuntime: @unchecked Sendable {
         return made
     }
 
-    /// The saved state for this prefix: memory first, then disk (kept in memory once read).
+    /// The saved state for this prefix: memory first, then disk. Keeps a RAM copy only when
+    /// resident prefix slots are unavailable (otherwise the caller pins directly into a slot).
     private func savedState(
         cacheKey: String, prefix: LlamaPrefixPlan, state: inout LlamaWorkerState
     ) -> Data? {
         let key = Self.ramKey(cacheKey, prefix)
         if let blob = state.ram.get(key) { return blob }
-        guard let blob = store.load(key: cacheKey, expected: metadata(for: prefix)) else { return nil }
-        state.ram.put(key, blob)
+        guard let blob = store.load(key: cacheKey, expected: metadata(for: prefix, state: state)) else { return nil }
+        if state.slotTable.capacity == 0 {
+            state.ram.put(key, blob)
+        }
         return blob
     }
 
-    private func keep(_ blob: Data, cacheKey: String, prefix: LlamaPrefixPlan, state: inout LlamaWorkerState) {
-        state.ram.put(Self.ramKey(cacheKey, prefix), blob)
-        store.save(key: cacheKey, metadata: metadata(for: prefix), blob: blob)
+    private func keep(
+        _ blob: Data, cacheKey: String, prefix: LlamaPrefixPlan, state: inout LlamaWorkerState,
+        keepInRam: Bool
+    ) {
+        if keepInRam {
+            state.ram.put(Self.ramKey(cacheKey, prefix), blob)
+        }
+        store.save(key: cacheKey, metadata: metadata(for: prefix, state: state), blob: blob)
+    }
+
+    /// Persists a freshly-pinned prefix slot to disk in the background after generation finishes,
+    /// keeping synchronous PCIe readback + SHA-256 + disk I/O completely off the cold TTFT path.
+    private func scheduleDeferredSlotSnapshot(
+        slot: Int, key: String, cacheKey: String, prefix: LlamaPrefixPlan, expectedNCtx: Int
+    ) {
+        let worker = self.worker
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            _ = try? await worker.run(priority: .background) { [self] state, _ in
+                guard let session = state.session,
+                      state.activeNCtx == expectedNCtx,
+                      state.slotTable.slot(for: key, nPast: prefix.prefixTokens.count) == slot
+                else { return }
+                guard let blob = try? session.snapshotSlot(slot) else { return }
+                self.store.save(key: cacheKey, metadata: self.metadata(for: prefix, state: state), blob: blob)
+            }
+        }
     }
 
     // MARK: Requests
 
     /// Reads the fixed part of a prompt ahead of the request that needs it, and keeps its state
-    /// in memory and on disk. Gives way to any check. The turns' last message is the rewriter's
-    /// stand-in ("x"), and the plan holds none of it whatever it is.
+    /// in a resident slot (when a free slot exists) and on disk. Gives way to any check. The turns'
+    /// last message is the rewriter's stand-in ("x"), and the plan holds none of it whatever it is.
     func prewarm(turns: [PromptTurn], cacheKey: String) async {
         do {
             try await worker.run(priority: .background) { [self] state, token in
@@ -915,18 +1214,24 @@ final class LlamaRuntime: @unchecked Sendable {
                 }
                 let key = Self.ramKey(cacheKey, prefix)
                 let count = prefix.prefixTokens.count
+                // Fast path: already pinned in a resident prefix slot — skip disk I/O & SHA-256 entirely.
+                if state.slotTable.slot(for: key, nPast: count) != nil {
+                    return
+                }
                 if let existing = savedState(cacheKey: cacheKey, prefix: prefix, state: &state) {
-                    // Already on disk/RAM: if a free VRAM prefix slot is available, hydrate it in the
-                    // background so the very first check or tone switch hits VRAM with zero PCIe copy.
-                    if session.prefixSlotCount > 0, state.slotTable.hasFreeSlot,
-                       state.slotTable.slot(for: key, nPast: count) == nil
-                    {
+                    // Already on disk/RAM: if a free prefix slot is available, hydrate it in the
+                    // background so the very first check or tone switch hits the slot with zero copy.
+                    if session.prefixSlotCount > 0, state.slotTable.hasFreeSlot {
                         state.activePrefixKey = nil
                         state.activePrefixCount = 0
                         do {
                             try session.restore(snapshot: existing, nPast: count)
                             if session.nPast == count, !session.isDirty {
-                                Self.pinCurrentPrefix(key: key, nPast: count, session: session, slotTable: &state.slotTable)
+                                if Self.pinCurrentPrefix(
+                                    key: key, nPast: count, session: session, slotTable: &state.slotTable) != nil
+                                {
+                                    state.ram.remove(key)
+                                }
                                 state.activePrefixKey = key
                                 state.activePrefixCount = count
                             }
@@ -949,8 +1254,11 @@ final class LlamaRuntime: @unchecked Sendable {
                     session: session, turns: turns, family: family, plan: prefix)
                 state.activePrefixKey = key
                 state.activePrefixCount = count
-                Self.pinCurrentPrefix(key: key, nPast: count, session: session, slotTable: &state.slotTable)
-                keep(blob, cacheKey: cacheKey, prefix: prefix, state: &state)
+                // Only pin into a free slot during background prewarm so we never evict an active tone.
+                let pinned = state.slotTable.hasFreeSlot
+                    && Self.pinCurrentPrefix(key: key, nPast: count, session: session, slotTable: &state.slotTable) != nil
+                if pinned { state.ram.remove(key) }
+                keep(blob, cacheKey: cacheKey, prefix: prefix, state: &state, keepInRam: !pinned)
             }
         } catch {
             if !(error is CancellationError), error as? LlamaSessionError != .cancelled {
@@ -962,22 +1270,94 @@ final class LlamaRuntime: @unchecked Sendable {
     /// One answer, streamed. Cancelling (ending the stream) stops the decode within one graph node.
     func stream(
         turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?, logitBiases: [(Int, Float)],
-        sectionTokenId: Int?
+        sectionTokenId: Int?, stopOnFirstTokenId: Int? = nil, chunkDelimiterTokenId: Int? = nil
     ) -> AsyncThrowingStream<TextStreamEvent, Error> {
         worker.stream(priority: .urgent) { [self] state, token, yield in
             do {
                 try generate(
                     state: &state, token: token, turns: turns, temperature: temperature, maxTokens: maxTokens,
-                    cacheKey: cacheKey, logitBiases: logitBiases, sectionTokenId: sectionTokenId, yield: yield)
+                    cacheKey: cacheKey, logitBiases: logitBiases, sectionTokenId: sectionTokenId,
+                    stopOnFirstTokenId: stopOnFirstTokenId, chunkDelimiterTokenId: chunkDelimiterTokenId,
+                    yield: yield)
             } catch {
                 throw LlamaStatus.publicError(error)
             }
         }
     }
 
+    /// Lazily grows the active session from `plan.initialNCtx` (2048) to `plan.nCtx` (6144) on
+    /// demand for long documents without reloading model weights.
+    private func expandContextForLongDraft(state: inout LlamaWorkerState) throws {
+        guard let modelPtr = state.model, state.activeNCtx < plan.nCtx else {
+            throw RewriteError.tooLong(limit: Rewriter.maxInputCharacters)
+        }
+        let targetNCtx = plan.nCtx
+        stderrLog("llama: expanding context \(state.activeNCtx) -> \(targetNCtx) for long draft")
+        let priorSlots = state.slotTable.capacity
+        let kvType = state.effectiveKVType
+        let swaFull = state.effectiveSwaFull
+        let uBatch = state.effectiveUBatch
+        let offloadKQV = state.effectiveOffloadKQV
+
+        state.activePrefixKey = nil
+        state.activePrefixCount = 0
+        state.slotTable.clear()
+        state.ram.clear()
+        let oldSession = handle.take()
+        state.session = nil
+        if let oldSession { iris_session_free(oldSession) }
+
+        do {
+            try Self.createSession(
+                model: modelPtr, nCtx: targetNCtx, uBatch: uBatch, kvType: kvType,
+                swaFull: swaFull, prefixSlots: priorSlots, offloadKQV: offloadKQV,
+                plan: plan, into: &state, handle: handle)
+        } catch where priorSlots > 0 {
+            stderrLog("llama: expanded context with \(priorSlots) slots failed (\(error)); retrying single-sequence at \(targetNCtx)")
+            try Self.createSession(
+                model: modelPtr, nCtx: targetNCtx, uBatch: uBatch, kvType: kvType,
+                swaFull: false, prefixSlots: 0, offloadKQV: offloadKQV,
+                plan: plan, into: &state, handle: handle)
+        }
+    }
+
     private func generate(
         state: inout LlamaWorkerState, token: CancelToken, turns: [PromptTurn], temperature: Float, maxTokens: Int,
         cacheKey: String?, logitBiases: [(Int, Float)], sectionTokenId: Int?,
+        stopOnFirstTokenId: Int?, chunkDelimiterTokenId: Int?,
+        yield: (TextStreamEvent) -> Void
+    ) throws {
+        var yieldedAny = false
+        let wrappedYield: (TextStreamEvent) -> Void = { event in
+            yieldedAny = true
+            yield(event)
+        }
+        do {
+            try generateOnce(
+                state: &state, token: token, turns: turns, temperature: temperature, maxTokens: maxTokens,
+                cacheKey: cacheKey, logitBiases: logitBiases, sectionTokenId: sectionTokenId,
+                stopOnFirstTokenId: stopOnFirstTokenId, chunkDelimiterTokenId: chunkDelimiterTokenId,
+                yield: wrappedYield)
+        } catch let err where !yieldedAny && state.activeNCtx < plan.nCtx && Self.isContextOverflow(err) {
+            try expandContextForLongDraft(state: &state)
+            try generateOnce(
+                state: &state, token: token, turns: turns, temperature: temperature, maxTokens: maxTokens,
+                cacheKey: cacheKey, logitBiases: logitBiases, sectionTokenId: sectionTokenId,
+                stopOnFirstTokenId: stopOnFirstTokenId, chunkDelimiterTokenId: chunkDelimiterTokenId,
+                yield: yield)
+        }
+    }
+
+    private static func isContextOverflow(_ error: Error) -> Bool {
+        if case RewriteError.tooLong = error { return true }
+        if case LlamaSessionError.contextFull = error { return true }
+        return false
+    }
+
+    private func generateOnce(
+        state: inout LlamaWorkerState, token: CancelToken, turns: [PromptTurn], temperature: Float, maxTokens: Int,
+        cacheKey: String?, logitBiases: [(Int, Float)], sectionTokenId: Int?,
+        stopOnFirstTokenId: Int?, chunkDelimiterTokenId: Int?,
         yield: (TextStreamEvent) -> Void
     ) throws {
         guard let session = state.session else { throw LlamaError.unavailable("no model loaded") }
@@ -988,12 +1368,10 @@ final class LlamaRuntime: @unchecked Sendable {
         // A plan that can't be made only costs the saved state: the prompt is read whole.
         var prefix: LlamaPrefixPlan?
         var prefixKey: String?
-        var existing: Data?
         if let cacheKey {
             prefix = try? prefixPlan(turns, cacheKey: cacheKey, session: session, state: &state)
             if let prefix {
                 prefixKey = Self.ramKey(cacheKey, prefix)
-                existing = savedState(cacheKey: cacheKey, prefix: prefix, state: &state)
             }
         }
         let canReuseInPlace = prefixKey != nil
@@ -1006,14 +1384,20 @@ final class LlamaRuntime: @unchecked Sendable {
         state.activePrefixKey = nil
         state.activePrefixCount = 0
         var captured: Data?
-        var pinnedFresh = false
+        var loadedExistingSnapshot = false
+        var pinnedFreshSlot: Int?
+        let currentStateSnapshot = state
         defer {
             state.slotTable = slotTable
+            if let key = prefixKey, pinnedFreshSlot != nil {
+                // Slot holds the prefix now: don't keep a duplicate copy in RAM LRU.
+                state.ram.remove(key)
+            }
             // Taken at the exact end of the fixed prefix, before any of the draft was read: kept
             // even when the answer itself was then cancelled.
             if let captured, let cacheKey, let prefix {
-                keep(captured, cacheKey: cacheKey, prefix: prefix, state: &state)
-            } else if session.restoreFailed, existing != nil, let cacheKey, let prefix {
+                keep(captured, cacheKey: cacheKey, prefix: prefix, state: &state, keepInRam: pinnedFreshSlot == nil)
+            } else if session.restoreFailed, loadedExistingSnapshot, let cacheKey, let prefix {
                 // Refused on restore and not replaced (even if cancelled before recapturing):
                 // forget the stale snapshot everywhere so the next request refills cleanly.
                 state.ram.remove(Self.ramKey(cacheKey, prefix))
@@ -1022,38 +1406,74 @@ final class LlamaRuntime: @unchecked Sendable {
         }
         let request = LlamaGenerationRequest(
             turns: turns, family: family, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
-            logitBiases: logitBiases, sectionTokenId: sectionTokenId, defaultTopK: state.defaultTopK,
+            logitBiases: logitBiases, sectionTokenId: sectionTokenId,
+            stopOnFirstTokenId: stopOnFirstTokenId, chunkDelimiterTokenId: chunkDelimiterTokenId,
+            allowAllTonesPLD: usingGPU, defaultTopK: state.defaultTopK,
             pldEnabled: plan.pldEnabled, maxDraft: state.maxDraft)
         let started = ProcessInfo.processInfo.systemUptime
+        var ramCache = state.ram
         let stats: LlamaGenerationStats
         do {
             stats = try LlamaGenerationDriver.generate(
-                session: session, request: request, prefixPlan: prefix, existingSnapshot: existing,
+                session: session, request: request, prefixPlan: prefix, existingSnapshot: nil,
+                loadSnapshot: { [self] in
+                    guard let cacheKey, let prefix, let key = prefixKey else { return nil }
+                    if let ramHit = ramCache.get(key) {
+                        loadedExistingSnapshot = true
+                        return ramHit
+                    }
+                    guard let diskHit = store.load(
+                        key: cacheKey, expected: metadata(for: prefix, state: currentStateSnapshot))
+                    else { return nil }
+                    loadedExistingSnapshot = true
+                    if slotTable.capacity == 0 {
+                        ramCache.put(key, diskHit)
+                    }
+                    return diskHit
+                },
                 reuseInPlacePrefix: canReuseInPlace,
                 residentPrefixSlot: residentSlot,
-                onPrefixReady: prefixKey.flatMap { key in
-                    prefix.map { plan in
+                pinPrefix: prefixKey.flatMap { key in
+                    prefix.map { p in
                         {
-                            pinnedFresh = Self.pinCurrentPrefix(
-                                key: key, nPast: plan.prefixTokens.count, session: session, slotTable: &slotTable)
+                            if let slot = Self.pinCurrentPrefix(
+                                key: key, nPast: p.prefixTokens.count, session: session, slotTable: &slotTable)
+                            {
+                                pinnedFreshSlot = slot
+                                return true
+                            }
+                            return false
                         }
                     }
                 },
                 onCapturedSnapshot: prefix == nil ? nil : { captured = $0 }, onEvent: yield)
         } catch let err as LlamaSessionError where usingGPU {
+            state.ram = ramCache
             if case .decodeFailed = err {
                 // e.g. Vulkan VK_ERROR_DEVICE_LOST after display sleep/wake or TDR: force clean reload.
                 markUnhealthy()
                 stderrLog("llama: GPU decode failed (\(err)); will reload cleanly on next check")
             }
             throw err
+        } catch {
+            state.ram = ramCache
+            throw error
         }
-        if let residentSlot, !stats.prefixTrimmed, !stats.prefixSlotHit, !pinnedFresh {
+        state.ram = ramCache
+        if let residentSlot, !stats.prefixTrimmed, !stats.prefixSlotHit, pinnedFreshSlot == nil {
             slotTable.invalidate(slot: residentSlot)
         }
         if let prefixKey, stats.prefixTokens > 0, !session.isDirty, session.nPast >= stats.prefixTokens {
             state.activePrefixKey = prefixKey
             state.activePrefixCount = stats.prefixTokens
+        }
+        // Deferred post-generation disk persistence for freshly prefilled & slot-pinned prefixes:
+        // zero synchronous PCIe readback / SHA-256 / disk write on the cold TTFT path.
+        if let slot = pinnedFreshSlot, !stats.snapshotHit, !stats.snapshotCaptured,
+           let key = prefixKey, let cacheKey, let prefix
+        {
+            scheduleDeferredSlotSnapshot(
+                slot: slot, key: key, cacheKey: cacheKey, prefix: prefix, expectedNCtx: state.activeNCtx)
         }
         state.lastStats = stats
         let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
@@ -1061,7 +1481,8 @@ final class LlamaRuntime: @unchecked Sendable {
         let prefixMode = stats.prefixTrimmed ? "trimmed"
             : stats.prefixSlotHit ? "slot"
             : stats.snapshotHit ? "restored"
-            : stats.snapshotCaptured ? "saved" : "read"
+            : stats.snapshotCaptured ? "saved"
+            : pinnedFreshSlot != nil ? "pinned" : "read"
         stderrLog("llama: \(ms) ms, prompt \(stats.promptTokens) (prefix \(stats.prefixTokens), \(prefixMode)), "
             + "wrote \(stats.emittedTokens), lookup \(stats.pldAccepted)/\(stats.pldDrafted) in \(stats.pldRounds)"
             + (stats.pldPassthroughReason.map { " (\($0))" } ?? ""))

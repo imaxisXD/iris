@@ -380,8 +380,12 @@ public struct FixEditStreamParser: Sendable {
     private var editedIndices: Set<Int> = []
     private var lastCommittedK = 0
     private var processedUTF8Offset = 0
+    private var leadingWSUTF8Offset = 0
+    private var leadingWSLocked = false
     private var isSectionZeroMode = false
     private var singleModeConfirmed = false
+    private var unmarkedPrefixTrimUTF8Offset: Int? = nil
+    private var unmarkedHasProtocolMarker = false
 
     public private(set) var shouldStopImmediately = false
     public private(set) var shouldAbort = false
@@ -436,13 +440,33 @@ public struct FixEditStreamParser: Sendable {
         }
         raw += piece
 
-        let trimmedStart = Self.trimLeadingWS(raw)
-        if trimmedStart.isEmpty { return nil }
+        // Advance past leading ASCII whitespace once (O(1) amortized instead of rescanning from byte 0).
+        if !leadingWSLocked {
+            let utf8 = raw.utf8
+            var idx = utf8.index(utf8.startIndex, offsetBy: leadingWSUTF8Offset)
+            while idx < utf8.endIndex {
+                let b = utf8[idx]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    idx = utf8.index(after: idx)
+                } else {
+                    leadingWSLocked = true
+                    break
+                }
+            }
+            leadingWSUTF8Offset = utf8.distance(from: utf8.startIndex, to: idx)
+            if !leadingWSLocked { return nil }
+        }
+        let trimmedStartIdx = raw.utf8.index(raw.utf8.startIndex, offsetBy: leadingWSUTF8Offset)
+        let trimmedStart = raw[trimmedStartIdx...]
 
         // Token-0 clean sentinel detection: stop immediately without waiting for EOS.
         if trimmedStart.unicodeScalars.first?.value == 0x2713 {
-            let rest = Self.trimLeadingWS(String(trimmedStart.unicodeScalars.dropFirst()))
-            if rest.isEmpty {
+            let afterCheck = trimmedStart.unicodeScalars.index(after: trimmedStart.unicodeScalars.startIndex)
+            let restEmpty = trimmedStart.unicodeScalars[afterCheck...].allSatisfy {
+                let v = $0.value
+                return v == 0x20 || v == 0x09 || v == 0x0A || v == 0x0D
+            }
+            if restEmpty {
                 shouldStopImmediately = true
                 return nil
             }
@@ -459,10 +483,23 @@ public struct FixEditStreamParser: Sendable {
                     return nil
                 }
                 singleModeConfirmed = true
+                let prefixStripped = Self.stripUnmarkedPrefix(String(trimmedStart), chunkCount: chunks.count)
+                let delta = trimmedStart.utf8.count - prefixStripped.utf8.count
+                unmarkedPrefixTrimUTF8Offset = leadingWSUTF8Offset + max(0, delta)
+                unmarkedHasProtocolMarker = Self.containsProtocolMarker(prefixStripped)
+                if prefixStripped.isEmpty || unmarkedHasProtocolMarker { return nil }
+                return prefixStripped
             }
-            let display = Self.stripUnmarkedPrefix(String(trimmedStart), chunkCount: chunks.count)
-            if display.isEmpty || Self.containsProtocolMarker(display) { return nil }
-            return display
+            if !unmarkedHasProtocolMarker && Self.containsProtocolMarker(piece) {
+                unmarkedHasProtocolMarker = true
+            }
+            if unmarkedHasProtocolMarker { return nil }
+            let startOff = unmarkedPrefixTrimUTF8Offset ?? leadingWSUTF8Offset
+            guard startOff < raw.utf8.count else { return nil }
+            let display = startOff == 0
+                ? raw
+                : String(raw[raw.utf8.index(raw.utf8.startIndex, offsetBy: startOff)...])
+            return display.isEmpty ? nil : display
         }
 
         // Marked >=2-chunk mode: check for rare §0 escape prefix on line 1.

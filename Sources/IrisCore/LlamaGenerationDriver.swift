@@ -42,6 +42,9 @@ public protocol LlamaTokenSession: AnyObject {
     func loadPrefixSlot(_ slot: Int, nPast: Int) -> Bool
     /// Evicts resident prefix slot `slot` (`1 ... prefixSlotCount`), leaving seq 0 untouched.
     func clearPrefixSlot(_ slot: Int)
+    /// Serializes resident prefix slot `slot` (`1 ... prefixSlotCount`) without touching seq 0,
+    /// enabling deferred post-generation disk persistence.
+    func snapshotSlot(_ slot: Int) throws -> Data
     /// Replaces the sequence with a saved state of `nPast` tokens and makes the session clean.
     func restore(snapshot: Data, nPast: Int) throws
     /// The whole sequence's state as bytes.
@@ -69,6 +72,7 @@ public extension LlamaTokenSession {
     func savePrefixSlot(_ slot: Int) -> Bool { false }
     func loadPrefixSlot(_ slot: Int, nPast: Int) -> Bool { false }
     func clearPrefixSlot(_ slot: Int) {}
+    func snapshotSlot(_ slot: Int) throws -> Data { throw LlamaSessionError.stateError }
 }
 
 /// LRU directory mapping prefix keys (`cacheKey#prefixSHA`) to resident KV/recurrent slot indices
@@ -208,6 +212,16 @@ public struct LlamaGenerationRequest: Sendable {
     public var logitBiases: [(Int, Float)]
     /// The `§` token on a marked Fix attempt: when it comes first, the first round is a plain step.
     public var sectionTokenId: Int?
+    /// Optional token ID that ends generation synchronously as soon as it is emitted as token 0
+    /// (e.g. `✓` on Hybrid Edit Fix), avoiding a trailing `step()` decode and keeping the session
+    /// clean for instant in-place prefix reuse on the next check.
+    public var stopOnFirstTokenId: Int?
+    /// Optional chunk boundary marker (`§`) passed to `PromptLookupMatcher` on marked Fix prompts
+    /// for unique `§k` anchor jumps, chunk-boundary span clamping, and cooldown reset.
+    public var chunkDelimiterTokenId: Int?
+    /// Enables speculative prompt lookup across all greedy tone prompts (not just Fix / Funny /
+    /// Concise). Recommended when running on Vulkan GPU where short verify batches are nearly free.
+    public var allowAllTonesPLD: Bool
     /// `top_k` for a sampled answer (`LlamaModelFamily.defaultTopK`).
     public var defaultTopK: Int
     public var pldEnabled: Bool
@@ -221,7 +235,8 @@ public struct LlamaGenerationRequest: Sendable {
     public init(
         turns: [PromptTurn], family: LlamaModelFamily, temperature: Float, maxTokens: Int,
         cacheKey: String? = nil, logitBiases: [(Int, Float)] = [], sectionTokenId: Int? = nil,
-        defaultTopK: Int? = nil, pldEnabled: Bool = true,
+        stopOnFirstTokenId: Int? = nil, chunkDelimiterTokenId: Int? = nil,
+        allowAllTonesPLD: Bool = false, defaultTopK: Int? = nil, pldEnabled: Bool = true,
         maxDraft: Int = LlamaContextPlan.defaultMaxDraftCap, seed: UInt32 = LlamaGenerationRequest.randomSeed
     ) {
         self.turns = turns
@@ -231,6 +246,9 @@ public struct LlamaGenerationRequest: Sendable {
         self.cacheKey = cacheKey
         self.logitBiases = logitBiases
         self.sectionTokenId = sectionTokenId
+        self.stopOnFirstTokenId = stopOnFirstTokenId
+        self.chunkDelimiterTokenId = chunkDelimiterTokenId
+        self.allowAllTonesPLD = allowAllTonesPLD
         self.defaultTopK = defaultTopK ?? family.defaultTopK
         self.pldEnabled = pldEnabled
         self.maxDraft = maxDraft
@@ -246,12 +264,25 @@ public enum LlamaGenerationDriver {
     /// Tokens kept free at the end of the context: a prompt that leaves less is too long.
     public static let contextMargin = 16
 
-    /// Whether a cache key names a Fix prompt (`fix:` plain, `fix-v2:` Hybrid Edit). Only those
-    /// copy the draft closely enough for prompt lookup; a translation or a tone does not.
+    /// Whether a cache key names a Fix prompt (`fix:` plain, `fix-v2:` Hybrid Edit).
     public static func isFixCacheKey(_ cacheKey: String?) -> Bool {
         guard let cacheKey else { return false }
         return cacheKey.hasPrefix("fix:") || cacheKey.hasPrefix("fix-v2:")
     }
+
+    /// Whether a non-Fix tone cache key should run short-draft speculative prompt lookup (capped
+    /// at `tonePLDMaxDraft` with a <25% acceptance circuit breaker). Translations and custom
+    /// prompts never use tone PLD; on CPU only high-overlap tones (`funny:`, `concise:`) enable
+    /// it, while on GPU (`allowAllTones: true`) all greedy tones benefit.
+    public static func isTonePLDCacheKey(_ cacheKey: String?, allowAllTones: Bool = false) -> Bool {
+        guard let cacheKey, !cacheKey.isEmpty, !isFixCacheKey(cacheKey) else { return false }
+        if cacheKey.hasPrefix("translate:") || cacheKey.hasPrefix("custom-fix:") { return false }
+        if allowAllTones { return true }
+        return cacheKey.hasPrefix("funny:") || cacheKey.hasPrefix("concise:")
+    }
+
+    /// Maximum draft length for tone-rewrite speculative prompt lookup.
+    public static let tonePLDMaxDraft = 8
 
     /// Reads a prompt's fixed prefix ahead of time and returns the session's state right after
     /// it, to be saved for the requests that follow.
@@ -294,9 +325,11 @@ public enum LlamaGenerationDriver {
         request: LlamaGenerationRequest,
         prefixPlan: LlamaPrefixPlan?,
         existingSnapshot: Data?,
+        loadSnapshot: (() -> Data?)? = nil,
         reuseInPlacePrefix: Bool = false,
         residentPrefixSlot: Int? = nil,
         onPrefixReady: (() -> Void)? = nil,
+        pinPrefix: (() -> Bool)? = nil,
         onCapturedSnapshot: ((Data) -> Void)?,
         onEvent: (TextStreamEvent) -> Void
     ) throws -> LlamaGenerationStats {
@@ -341,21 +374,23 @@ public enum LlamaGenerationDriver {
                     stats.prefixTrimmed = true
                 }
             }
-            // Tier 2 (resident VRAM prefix slot): copy seq `slot` -> seq 0 inside VRAM (<0.1 ms,
-            // zero PCIe upload) for instant multi-tone switching on both Gemma 4 and Qwen 3.5.
+            // Tier 2 (resident VRAM/RAM prefix slot): copy seq `slot` -> seq 0 (<0.1 ms, zero
+            // PCIe upload and zero disk I/O) for instant multi-tone switching on Gemma 4 & Qwen 3.5.
             if !restored, let slot = residentPrefixSlot, slot >= 1, slot <= session.prefixSlotCount {
                 if session.loadPrefixSlot(slot, nPast: prefix.count), session.nPast == prefix.count, !session.isDirty {
                     restored = true
                     stats.prefixSlotHit = true
                 }
             }
-            // Tier 3 (RAM/disk snapshot restore): upload serialized KV/recurrent state into seq 0,
-            // then notify `onPrefixReady` so the runtime can pin it into a resident VRAM slot.
-            if !restored, let existingSnapshot {
+            // Tier 3 (RAM/disk snapshot restore): lazily load from RAM/disk ONLY when Tiers 1 & 2
+            // missed, restore into seq 0, and pin into a resident prefix slot.
+            if !restored, let snap = existingSnapshot ?? loadSnapshot?() {
                 do {
-                    try session.restore(snapshot: existingSnapshot, nPast: prefix.count)
+                    try session.restore(snapshot: snap, nPast: prefix.count)
                     restored = session.nPast == prefix.count && !session.isDirty
-                    if restored { onPrefixReady?() }
+                    if restored {
+                        if let pinPrefix { _ = pinPrefix() } else { onPrefixReady?() }
+                    }
                 } catch LlamaSessionError.cancelled {
                     throw LlamaSessionError.cancelled
                 } catch {
@@ -367,17 +402,22 @@ public enum LlamaGenerationDriver {
             if restored {
                 stats.snapshotHit = true
             } else {
-                // Tier 4 (fresh prefill): read prefix tokens once, snapshot to RAM/disk, and pin to VRAM slot.
+                // Tier 4 (fresh prefill): read prefix tokens once, pin into a resident slot if
+                // available (deferring disk serialization until after generation so TTFT doesn't
+                // pay a synchronous PCIe readback + SHA-256 + disk write), else snapshot inline.
                 try session.clear()
                 _ = try session.prefill(prefix, sampleNext: false)
                 if session.isCancelled { throw LlamaSessionError.cancelled }
                 guard session.nPast == prefix.count, !session.isDirty else { throw LlamaSessionError.stateError }
                 // The session holds exactly the prefix: the only moment its state may be saved or pinned.
-                if let onCapturedSnapshot, let captured = try captureIfPossible(session) {
-                    onCapturedSnapshot(captured)
-                    stats.snapshotCaptured = true
+                let pinned = pinPrefix?() ?? false
+                if !pinned {
+                    if let onCapturedSnapshot, let captured = try captureIfPossible(session) {
+                        onCapturedSnapshot(captured)
+                        stats.snapshotCaptured = true
+                    }
+                    if pinPrefix == nil { onPrefixReady?() }
                 }
-                onPrefixReady?()
             }
             stats.prefixTokens = prefix.count
             usedPlan = plan
@@ -408,13 +448,16 @@ public enum LlamaGenerationDriver {
             return stats
         }
 
-        // Prompt lookup: a temperature-0 Fix on a session that can undo a rejected guess, with
-        // at least two tokens of draft to guess from.
-        let maxDraft = min(request.maxDraft, LlamaContextPlan.defaultMaxDraftCap)
+        // Prompt lookup: temperature-0 Fix (full maxDraft) or eligible Tone (capped draft with
+        // acceptance-rate circuit breaker) on a session that can undo a rejected guess.
+        let isFix = isFixCacheKey(request.cacheKey)
+        let isTonePLD = !isFix && isTonePLDCacheKey(request.cacheKey, allowAllTones: request.allowAllTonesPLD)
+        let baseMaxDraft = min(request.maxDraft, LlamaContextPlan.defaultMaxDraftCap)
+        let maxDraft = isTonePLD ? min(baseMaxDraft, tonePLDMaxDraft) : baseMaxDraft
         var matcher: PromptLookupMatcher?
         if !request.pldEnabled {
             stats.pldPassthroughReason = "disabled"
-        } else if !isFixCacheKey(request.cacheKey) {
+        } else if !isFix && !isTonePLD {
             stats.pldPassthroughReason = "not_fix"
         } else if request.temperature != 0 {
             stats.pldPassthroughReason = "sampling"
@@ -429,7 +472,8 @@ public enum LlamaGenerationDriver {
             if source.count >= 2 {
                 matcher = PromptLookupMatcher(
                     sourceTokens: source, maxDraft: maxDraft,
-                    skipFirstTokenId: request.sectionTokenId.flatMap { Int32(exactly: $0) })
+                    skipFirstTokenId: isFix ? request.sectionTokenId.flatMap { Int32(exactly: $0) } : nil,
+                    chunkDelimiterTokenId: isFix ? request.chunkDelimiterTokenId.flatMap { Int32(exactly: $0) } : nil)
             } else {
                 stats.pldPassthroughReason = "short_draft"
             }
@@ -440,6 +484,11 @@ public enum LlamaGenerationDriver {
 
         matcher?.recordEmitted(t0)
         guard emit(t0) else { return finish(truncated: false) }
+        // Synchronous Token-0 clean stop (e.g. `✓` on Hybrid Edit Fix): skip trailing step()
+        // decode so clean drafts return immediately and leave seq 0 clean for instant trim reuse.
+        if let stopId = request.stopOnFirstTokenId, Int(t0) == stopId {
+            return finish(truncated: false)
+        }
         var y = t0
 
         while true {
@@ -479,6 +528,14 @@ public enum LlamaGenerationDriver {
                     }
                     matcher?.recordVerifyResult(
                         accepted: accepted, drafted: proposal.drafts.count, matchEnd: proposal.matchEnd)
+                    // Acceptance circuit breaker for tone rewrites: if fewer than 25% of drafted
+                    // tokens matched after 3 rounds, stop speculating for the rest of this tone.
+                    if isTonePLD && stats.pldRounds >= 3 && stats.pldDrafted > 0
+                        && Double(stats.pldAccepted) / Double(stats.pldDrafted) < 0.25
+                    {
+                        lookupActive = false
+                        stats.pldPassthroughReason = "low_accept"
+                    }
                     y = verified.targets[accepted]
                     continue
                 }

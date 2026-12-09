@@ -319,9 +319,11 @@ public actor Engine: TextGenerator {
     /// it uses is unloaded or switched stops at its next token instead of finishing on a model
     /// that's gone, which kept both models in memory until it ended.
     private let unloads = UnloadCount()
-    let prefixes = PrefixStore(capacity: LlamaBudget.recommendedLightMode(memoryGB: ModelChoice.macMemoryGB) ? 2 : 12)
+    let prefixes = PrefixStore(capacity: LlamaBudget.recommendedLightMode(memoryGB: ModelChoice.macMemoryGB) ? 6 : 12)
     /// Lean memory mode ("Go easy on this Mac"): smaller MLX buffer cache and fewer cached tone prompts.
     private var lightMode = LlamaBudget.recommendedLightMode(memoryGB: ModelChoice.macMemoryGB)
+    /// Guarded Metal wired-memory reservation for active model weights on >=16 GB Macs (`!lightMode`).
+    private var wiredTicket: WiredMemoryTicket?
     /// How the last request went, for local tools that measure the pipeline.
     private(set) var lastStats: GenerationStats?
 
@@ -413,10 +415,66 @@ public actor Engine: TextGenerator {
         scheduleIdleUnload()
     }
 
+    private func targetPrefixCapacity(for choice: ModelChoice? = nil) -> Int {
+        guard lightMode else { return 12 }
+        // Gemma 4 ~100-token prefix KV is only 1.7 MB (E2B) to 5.7 MB (E4B), so holding all 6
+        // built-in modes costs 10–34 MB total and avoids tone-switch re-prefills even on 8 GB Macs.
+        return (choice ?? preferredChoice).usesVLMFactory ? 6 : 4
+    }
+
+    private func effectiveWordTableFile(for choice: ModelChoice) -> URL? {
+        guard configurationOverride == nil, let file = choice.wordTableFile else { return nil }
+        if let raw = ProcessInfo.processInfo.environment["IRIS_WORD_TABLE_ON_DISK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        {
+            if raw == "1" || raw == "true" || raw == "on" { return file }
+            if raw == "0" || raw == "false" || raw == "off" { return nil }
+        }
+        // On >=24 GB Macs outside light mode, keep `embed_tokens_per_layer` resident in unified RAM
+        // (+1.6 GB) to eliminate the per-round GPU→CPU `eval(flat)` barrier and enable true
+        // drafter+verifier graph fusion. On 8–16 GB Macs or light mode, stream via mmap + LRU.
+        if !lightMode && ModelChoice.macMemoryGB >= 24 {
+            return nil
+        }
+        return file
+    }
+
+    private func releaseWiredMemory() {
+        guard let ticket = wiredTicket else { return }
+        wiredTicket = nil
+        Task { _ = await ticket.end() }
+    }
+
+    private func acquireWiredMemory(for container: ModelContainer, load id: UUID) async {
+        releaseWiredMemory()
+        guard !lightMode, ModelChoice.macMemoryGB >= 16,
+            isLoaded(id: id),
+            let maxRec = GPU.maxRecommendedWorkingSetBytes(), maxRec > 0
+        else { return }
+        let capBytes = Int(Double(maxRec) * 0.6)
+        guard capBytes > 0 else { return }
+        let weightBytes = await container.perform { context in
+            context.model.parameters().flattened().reduce(0) { $0 + $1.1.nbytes }
+        }
+        guard isLoaded(id: id), !lightMode else { return }
+        let budget = min(weightBytes + 256 * 1024 * 1024, capBytes)
+        guard budget > 0 else { return }
+        let policy = WiredSumPolicy(cap: capBytes)
+        let ticket = policy.ticket(size: budget, kind: .active)
+        self.wiredTicket = ticket
+        _ = await ticket.start()
+        if !isLoaded(id: id) || lightMode {
+            releaseWiredMemory()
+        }
+    }
+
     public func setLightMode(_ on: Bool) {
         guard on != lightMode else { return }
         lightMode = on
-        prefixes.setCapacity(on ? 2 : 12)
+        prefixes.setCapacity(targetPrefixCapacity())
+        if on {
+            releaseWiredMemory()
+        }
         if isLoaded {
             MLX.Memory.cacheLimit = on ? 64 * 1024 * 1024 : preferredChoice.cacheLimitBytes
             if on { MLX.Memory.clearCache() }
@@ -554,6 +612,7 @@ public actor Engine: TextGenerator {
         // Keep MLX's buffer cache modest; the weights themselves are not affected.
         // Set here, not in init, so creating the engine never touches the GPU.
         MLX.Memory.cacheLimit = lightMode ? 64 * 1024 * 1024 : choice.cacheLimitBytes
+        prefixes.setCapacity(targetPrefixCapacity(for: choice))
 
         let id = UUID()
         let loadAllowsDownload = !alreadyOnDisk && allowDownload
@@ -571,7 +630,8 @@ public actor Engine: TextGenerator {
             drafterLoad = id
         }
         let useVLM = configurationOverride == nil ? choice.usesVLMFactory : (drafterConfiguration != nil)
-        let wordTableFile = configurationOverride == nil ? choice.wordTableFile : nil
+        let wordTableFile = effectiveWordTableFile(for: choice)
+        let forceTextOnly = configurationOverride == nil && (choice == .best || choice == .lighter)
         // Optional so it can be let go of: a finished task keeps its container alive.
         var task: Task<ModelContainer, Error>? = Task<ModelContainer, Error> {
             let progressHandler: @Sendable (Progress) -> Void = { progress in
@@ -591,6 +651,7 @@ public actor Engine: TextGenerator {
                             using: LanguageModelTokenizerLoader(strict: true),
                             configuration: drafterConfiguration!)
                         if let loaded = context {
+                            (loaded.model as? Gemma4AssistantDraftModel)?.prepareFusedProjections()
                             let attached = self.attachPreloadedDrafter(loaded.model, load: id)
                             if !attached {
                                 context = nil
@@ -610,12 +671,21 @@ public actor Engine: TextGenerator {
             do {
                 if useVLM {
                     // Scoped to this load task so overlapping loads can't clobber each other.
-                    container = try await Gemma4TextOnly.withWordTableFile(wordTableFile) {
+                    // Always strip vision encoder layers for Iris's Gemma 4 models, even when
+                    // `wordTableFile == nil` (resident PLE on >=24 GB Macs).
+                    let loadBody: @Sendable () async throws -> ModelContainer = {
                         try await VLMModelFactory.shared.loadContainer(
                             from: downloader, using: LanguageModelTokenizerLoader(strict: true),
                             configuration: configuration, progressHandler: progressHandler)
                     }
-                    // Prepare fused Gemma 4 projections immediately instead of lazily on first forward.
+                    if forceTextOnly {
+                        container = try await Gemma4TextOnly.withTextOnly(
+                            wordTableFile: wordTableFile, operation: loadBody)
+                    } else {
+                        container = try await Gemma4TextOnly.withWordTableFile(
+                            wordTableFile, operation: loadBody)
+                    }
+                    // Prepare fused Gemma 4 projections immediately (single batched eval).
                     await container.perform { context in
                         (context.model as? Gemma4)?.prepareFusedProjections()
                     }
@@ -673,6 +743,7 @@ public actor Engine: TextGenerator {
             setState(.ready(choice), for: choice)
             lastActivity = Date()
             scheduleIdleUnload()
+            Task { await self.acquireWiredMemory(for: container, load: id) }
             if let drafterConfiguration, self.drafter == nil {
                 loadDrafter(drafterConfiguration, load: id)
             }
@@ -777,6 +848,7 @@ public actor Engine: TextGenerator {
                     MLX.Memory.clearCache()
                     return
                 }
+                (loaded.model as? Gemma4AssistantDraftModel)?.prepareFusedProjections()
                 drafter = loaded.model
                 Self.log.notice("drafter ready: \(configuration.name, privacy: .public)")
                 if activeGenerations == 0 {
@@ -847,7 +919,9 @@ public actor Engine: TextGenerator {
             }
         }
         let warmed = await Self.runShaderWarmup(
-            container: container!, choice: choice, drafter: activeDrafter, blockSize: Self.mtpBlockSize)
+            container: container!, choice: choice, loadID: id,
+            store: prefixCacheEnabled ? prefixes : nil,
+            drafter: activeDrafter, blockSize: Self.mtpBlockSize)
         if warmed {
             shadersWarmedLoad = id
             needsShaderWarmup = false
@@ -857,28 +931,58 @@ public actor Engine: TextGenerator {
     }
 
     private static func runShaderWarmup(
-        container: ModelContainer, choice: ModelChoice,
-        drafter: (any MTPDrafterModel)?, blockSize: Int
+        container: ModelContainer, choice: ModelChoice, loadID: UUID,
+        store: PrefixStore?, drafter: (any MTPDrafterModel)?, blockSize: Int
     ) async -> Bool {
         nonisolated(unsafe) let activeDrafter = drafter
-        // Tiny prompt compiles every decode & verify Metal kernel without paying a long prefill.
-        let turns: [PromptTurn] = activeDrafter != nil
-            ? Prompts.fixTurns(for: "hello world")
-            : [PromptTurn(.user, "ok")]
+        // Build the real active Fix prompt for this choice so warmup seeds `PrefixStore` and the
+        // user's very first Fix check gets an immediate prefix hit (0 probe calls, 0 system prefill).
+        let useEditFix = choice.fixProtocol != .plain
+        let turns: [PromptTurn] = Prompts.fixTurns(
+            for: "hello world", editFix: useEditFix, markedChunks: nil)
+        let fixCacheKey = Rewriter.cacheKey(for: turns, mode: .fix, translating: false, editFix: useEditFix)
+        let scopedFixKey = "\(choice.rawValue):\(loadID.uuidString):\(fixCacheKey)"
         do {
             return try await container.perform { context in
                 (context.model as? Gemma4)?.prepareFusedProjections()
+                let messages = Self.messages(turns)
                 let prepared = try await context.processor.prepare(
-                    input: Self.input(Self.messages(turns)))
+                    input: Self.input(messages))
+                let fullTokens = prepared.text.tokens.asArray(Int32.self).map(Int.init)
+
+                // Seed the real Fix prefix entry once and run both warmup passes as tiny
+                // continuations of it (avoids prefilling the ~85-token system prompt twice).
+                let seededEntry: PrefixStore.Entry?
+                if let store {
+                    seededEntry = try await Self.prefixEntry(
+                        for: messages, key: scopedFixKey, loadID: loadID,
+                        store: store, context: context)
+                } else {
+                    seededEntry = nil
+                }
+
+                func warmupContinuation() -> (input: LMInput, cache: [KVCache]?) {
+                    if let entry = seededEntry,
+                        fullTokens.count > entry.tokens.count,
+                        fullTokens.starts(with: entry.tokens)
+                    {
+                        let tail = LMInput(tokens: MLXArray(fullTokens[entry.tokens.count...].map(Int32.init)))
+                        return (tail, entry.cache.map { $0.copy(preservingCapacity: true) })
+                    }
+                    return (prepared, nil)
+                }
+
                 // Give MTP at least `blockSize + 2` tokens so `maxRemainingDraft >= blockSize - 1`
                 // and `draftBlock` + multi-token verify actually execute during warmup.
                 let pass1Max = activeDrafter != nil ? blockSize + 2 : 2
                 let params = GenerateParameters(maxTokens: pass1Max, temperature: 0)
+                let cont1 = warmupContinuation()
                 let (tokens, workerTask) = try activeDrafter.map {
                     try generateTokenBatchesTask(
-                        input: prepared, parameters: params, context: context,
+                        input: cont1.input, cache: cont1.cache, parameters: params, context: context,
                         mtpDrafter: $0, blockSize: blockSize)
-                } ?? generateTokenBatchesTask(input: prepared, parameters: params, context: context)
+                } ?? generateTokenBatchesTask(
+                    input: cont1.input, cache: cont1.cache, parameters: params, context: context)
                 var firstToken: Int?
                 var pass1Emitted = 0
                 for await generation in tokens {
@@ -897,9 +1001,11 @@ public actor Engine: TextGenerator {
                 if !Task.isCancelled, let firstToken {
                     let mismatch = firstToken == 0 ? 1 : 0
                     let lookup = [firstToken] + Array(repeating: mismatch, count: Self.promptLookupMaxDraft)
+                    let cont2 = warmupContinuation()
                     if let activeDrafter {
                         let (pldTokens, pldWorker) = try generateTokenBatchesTask(
-                            input: prepared,
+                            input: cont2.input,
+                            cache: cont2.cache,
                             parameters: GenerateParameters(
                                 maxTokens: Self.promptLookupMaxDraft + 3, temperature: 0),
                             context: context,
@@ -921,7 +1027,8 @@ public actor Engine: TextGenerator {
                         .supportsSpeculativeReplayStash == true
                     {
                         let (pldTokens, pldWorker) = try generateTokenBatchesTask(
-                            input: prepared,
+                            input: cont2.input,
+                            cache: cont2.cache,
                             parameters: GenerateParameters(
                                 maxTokens: Self.promptLookupMaxDraft + 3, temperature: 0),
                             context: context,
@@ -1031,6 +1138,7 @@ public actor Engine: TextGenerator {
         unloads.bump()
         idleTask?.cancel()
         idleTask = nil
+        releaseWiredMemory()
         // A load still in flight is cancelled, and no longer current when it returns.
         if case .loading(_, let task, _, _) = residency { task.cancel() }
         let hadModel = isLoaded || drafter != nil
@@ -1074,20 +1182,26 @@ public actor Engine: TextGenerator {
                 container = nil
                 if stale { MLX.Memory.clearCache() }
             }
-            guard activeGenerations == 0 else { return }
+            guard activeGenerations == 0, !Task.isCancelled else { return }
             guard await gate.acquire() else { return }
             defer { gate.release() }
+            guard !Task.isCancelled else { return }
             let scopedKey: String
+            let loadedID: UUID
             do {
                 guard activeGenerations == 0,
-                    case .loaded(let loadedChoice, let liveContainer, let loadedID) = residency,
+                    case .loaded(let loadedChoice, let liveContainer, let id) = residency,
                     liveContainer === container
                 else { return }
-                scopedKey = "\(loadedChoice.rawValue):\(loadedID.uuidString):\(cacheKey)"
+                loadedID = id
+                scopedKey = "\(loadedChoice.rawValue):\(id.uuidString):\(cacheKey)"
             }
             let store = prefixes
             try await container!.perform { context in
-                _ = try await Self.prefixEntry(for: Self.messages(turns), key: scopedKey, store: store, context: context)
+                guard !Task.isCancelled else { return }
+                _ = try await Self.prefixEntry(
+                    for: Self.messages(turns), key: scopedKey, loadID: loadedID,
+                    store: store, context: context)
             }
         } catch {
             Self.log.debug("prewarm skipped: \(error.localizedDescription, privacy: .public)")
@@ -1183,6 +1297,7 @@ public actor Engine: TextGenerator {
             maxTokens: maxTokens,
             temperature: temperature,
             topP: temperature == 0 ? 1.0 : 0.95,
+            topK: temperature == 0 ? 0 : 64,
             tokenLogitBiases: logitBiases)
 
         activeDrafter = drafterLoad == loadedID ? self.drafter : nil  // used only inside the serialized perform below
@@ -1191,27 +1306,45 @@ public actor Engine: TextGenerator {
         let stats: GenerationStats = try await {
             nonisolated(unsafe) let drafter = activeDrafter
             return try await container!.perform { context in
+            try Task.checkCancellation()
             let messages = Self.messages(turns)
             let started = Date()
             var stats = GenerationStats()
             let full = try await context.processor.prepare(
                 input: Self.input(messages))
+            try Task.checkCancellation()
             let fullTokens = full.text.tokens.asArray(Int32.self).map(Int.init)
             stats.promptTokens = fullTokens.count
+            let storeGeneration = store.currentGeneration()
 
             var input = full
             var cache: [KVCache]? = nil
             var draftTokens: [Int]? = nil
-            if let cacheKey = scopedCacheKey,
-                let entry = try await Self.prefixEntry(for: messages, key: cacheKey, store: store, context: context),
-                fullTokens.count > entry.tokens.count, fullTokens.starts(with: entry.tokens)
-            {
-                cache = entry.cache.map { $0.copy() }
-                input = LMInput(tokens: MLXArray(fullTokens[entry.tokens.count...].map(Int32.init)))
-                stats.reusedTokens = entry.tokens.count
-                let draftEnd = fullTokens.count - entry.suffixCount
-                if draftEnd > entry.tokens.count {
-                    draftTokens = Array(fullTokens[entry.tokens.count ..< draftEnd])
+            if let cacheKey = scopedCacheKey {
+                let entry = try await Self.prefixEntry(
+                    for: messages, key: cacheKey, loadID: loadedID,
+                    store: store, context: context)
+                try Task.checkCancellation()
+                if let entry, fullTokens.count > entry.tokens.count, fullTokens.starts(with: entry.tokens) {
+                    let draftEnd = fullTokens.count - entry.suffixCount
+                    if draftEnd > entry.tokens.count {
+                        draftTokens = Array(fullTokens[entry.tokens.count ..< draftEnd])
+                    }
+                    // Retry / Attempt-2 fast path: reuse the exact trimmed full-prompt KV from the
+                    // previous attempt so only the final 1 prompt token is prefilled (-50% to -90% TTFT).
+                    if let lastPrompt = store.lastPrompt(matching: fullTokens) {
+                        cache = lastPrompt.cache.map { $0.copy(preservingCapacity: true) }
+                        input = LMInput(tokens: MLXArray([Int32(fullTokens.last!)]))
+                        stats.reusedTokens = lastPrompt.tokens.count
+                    } else {
+                        cache = entry.cache.map { $0.copy(preservingCapacity: true) }
+                        input = LMInput(tokens: MLXArray(fullTokens[entry.tokens.count...].map(Int32.init)))
+                        stats.reusedTokens = entry.tokens.count
+                    }
+                } else if let lastPrompt = store.lastPrompt(matching: fullTokens) {
+                    cache = lastPrompt.cache.map { $0.copy(preservingCapacity: true) }
+                    input = LMInput(tokens: MLXArray([Int32(fullTokens.last!)]))
+                    stats.reusedTokens = lastPrompt.tokens.count
                 }
             }
 
@@ -1242,25 +1375,29 @@ public actor Engine: TextGenerator {
                 (tokens, workerTask) = try generateTokenBatchesTask(
                     input: input, cache: cache, parameters: parameters, context: context)
             }
-            for await generation in tokens {
-                if Task.isCancelled || unloads.count != unloadsAtStart { break }
-                switch generation {
-                case .tokens(let batch):
-                    if first {
-                        stats.firstTokenMs = Int(Date().timeIntervalSince(started) * 1000)
-                        stats.prefillMs = Int(Date().timeIntervalSince(prefillStart) * 1000)
-                        first = false
-                    }
-                    if let text = decoder.appendBatch(batch) { onEvent(.text(text)) }
-                case .info(let info):
-                    stats.generatedTokens = info.generationTokenCount
-                    stats.proposedDraftTokens = info.proposedDraftTokens ?? 0
-                    stats.acceptedDraftTokens = info.acceptedDraftTokens ?? 0
-                    stats.passthroughReason = info.passthroughReason
-                    if info.stopReason == .length {
-                        onEvent(.truncated)
+            await withTaskCancellationHandler {
+                for await generation in tokens {
+                    if Task.isCancelled || unloads.count != unloadsAtStart { break }
+                    switch generation {
+                    case .tokens(let batch):
+                        if first {
+                            stats.firstTokenMs = Int(Date().timeIntervalSince(started) * 1000)
+                            stats.prefillMs = Int(Date().timeIntervalSince(prefillStart) * 1000)
+                            first = false
+                        }
+                        if let text = decoder.appendBatch(batch) { onEvent(.text(text)) }
+                    case .info(let info):
+                        stats.generatedTokens = info.generationTokenCount
+                        stats.proposedDraftTokens = info.proposedDraftTokens ?? 0
+                        stats.acceptedDraftTokens = info.acceptedDraftTokens ?? 0
+                        stats.passthroughReason = info.passthroughReason
+                        if info.stopReason == .length {
+                            onEvent(.truncated)
+                        }
                     }
                 }
+            } onCancel: {
+                workerTask.cancel()
             }
             if !Task.isCancelled, unloads.count == unloadsAtStart, let tail = decoder.flush() {
                 onEvent(.text(tail))
@@ -1270,6 +1407,32 @@ public actor Engine: TextGenerator {
             await workerTask.value
             // Stopped by an unload: not an answer (whoever asked hears the check didn't finish).
             if unloads.count != unloadsAtStart { throw CancellationError() }
+
+            // Snapshot a 1-entry trimmed full-prompt KV (`fullTokens.count - 1`) for instant Retry
+            // / Attempt-2 continuation when every layer is trimmable without loss (unwrapped Gemma 4).
+            if !Task.isCancelled, scopedCacheKey != nil,
+                let liveCache = cache, !liveCache.isEmpty,
+                fullTokens.count >= 16,
+                liveCache.allSatisfy({ !($0 is MambaCache) && $0.isTrimmable })
+            {
+                let targetOffset = fullTokens.count - 1
+                let currentOffset = liveCache[0].offset
+                let excess = currentOffset - targetOffset
+                if excess >= 0,
+                    liveCache.allSatisfy({ $0.offset == currentOffset && $0.maxTrimCount >= excess })
+                {
+                    if excess > 0 {
+                        for layerCache in liveCache { _ = layerCache.trim(excess) }
+                    }
+                    store.storeLastPrompt(
+                        PrefixStore.Entry(
+                            tokens: Array(fullTokens.dropLast()),
+                            suffixCount: 0,
+                            cache: liveCache),
+                        ifGeneration: storeGeneration)
+                }
+            }
+
             stats.totalMs = Int(Date().timeIntervalSince(started) * 1000)
             return stats
             }
@@ -1287,7 +1450,8 @@ public actor Engine: TextGenerator {
     /// with two different final user messages and keep the tokens they share. Everything
     /// up to the start of the user's text is identical across requests, so it's cached.
     private static func prefixEntry(
-        for messages: [Chat.Message], key: String, store: PrefixStore, context: ModelContext
+        for messages: [Chat.Message], key: String, loadID: UUID,
+        store: PrefixStore, context: ModelContext
     ) async throws -> PrefixStore.Entry? {
         if let entry = store[key] { return entry }
         let generation = store.currentGeneration()
@@ -1304,20 +1468,47 @@ public actor Engine: TextGenerator {
                 input: Self.input(probe))
             return prepared.text.tokens.asArray(Int32.self).map(Int.init)
         }
-        let a = try await tokens(lastUser: "alpha")
-        let b = try await tokens(lastUser: "omega")
-        let shared = zip(a, b).prefix { $0 == $1 }.count
-        guard shared >= 16 else { return nil }
-        let prefix = Array(a.prefix(shared))
-        let commonSuffix = zip(a.reversed(), b.reversed()).prefix { $0 == $1 }.count
-        let suffixCount = max(0, min(commonSuffix, min(a.count, b.count) - shared - 1))
 
+        // Reuse the cached template `(alphaTailTokens, suffixCount)` once discovered for this
+        // loaded model so subsequent tone misses pay only 1 probe tokenization instead of 2.
+        let boundaryKey = PrefixStore.TemplateBoundaryKey(
+            loadID: loadID, wrappedInMessageTags: wrappedInMessageTags)
+        let prefix: [Int]
+        let suffixCount: Int
+        let a = try await tokens(lastUser: "alpha")
+        if let cached = store.templateBoundary(for: boundaryKey),
+            a.count > cached.alphaTailTokens.count,
+            Array(a.suffix(cached.alphaTailTokens.count)) == cached.alphaTailTokens
+        {
+            let shared = a.count - cached.alphaTailTokens.count
+            guard shared >= 16 else { return nil }
+            prefix = Array(a.prefix(shared))
+            suffixCount = cached.suffixCount
+        } else {
+            let b = try await tokens(lastUser: "omega")
+            let shared = zip(a, b).prefix { $0 == $1 }.count
+            guard shared >= 16 else { return nil }
+            prefix = Array(a.prefix(shared))
+            let commonSuffix = zip(a.reversed(), b.reversed()).prefix { $0 == $1 }.count
+            suffixCount = max(0, min(commonSuffix, min(a.count, b.count) - shared - 1))
+            let alphaTail = Array(a[shared...])
+            store.storeTemplateBoundary(
+                PrefixStore.TemplateBoundary(alphaTailTokens: alphaTail, suffixCount: suffixCount),
+                for: boundaryKey, ifGeneration: generation)
+        }
+
+        let prefixInt32 = prefix.map(Int32.init)
+        let prefixArray = MLXArray(prefixInt32)
         let cache = try context.model.newCache(parameters: nil)
         if let gemma4 = context.model as? Gemma4 {
-            gemma4.prefillOnly(MLXArray(prefix.map(Int32.init)), cache: cache)
+            gemma4.prefillOnly(prefixArray, cache: cache, knownTokenIds: prefixInt32)
+        } else if let qwen35 = context.model as? Qwen35Model {
+            qwen35.prefillOnly(prefixArray, cache: cache)
+        } else if let qwen35Text = context.model as? Qwen35TextModel {
+            qwen35Text.prefillOnly(prefixArray, cache: cache)
         } else {
             _ = try TokenIterator(
-                input: LMInput(tokens: MLXArray(prefix.map(Int32.init))), model: context.model, cache: cache,
+                input: LMInput(tokens: prefixArray), model: context.model, cache: cache,
                 parameters: GenerateParameters(maxTokens: 1, temperature: 0))
         }
         eval(cache)
@@ -1378,6 +1569,9 @@ public actor Engine: TextGenerator {
     }
 
     private func handleMemoryPressure(_ event: DispatchSource.MemoryPressureEvent) {
+        if event.contains(.warning) || event.contains(.critical) {
+            releaseWiredMemory()
+        }
         guard activeRequests == 0 else { return }
         if event.contains(.critical), isLoaded {
             Self.log.info("critical memory pressure: unloading")
@@ -1454,9 +1648,21 @@ final class PrefixStore: @unchecked Sendable {
         let cache: [KVCache]
     }
 
+    struct TemplateBoundaryKey: Hashable {
+        let loadID: UUID
+        let wrappedInMessageTags: Bool
+    }
+
+    struct TemplateBoundary {
+        let alphaTailTokens: [Int]
+        let suffixCount: Int
+    }
+
     private var capacity: Int
     private var entries: [String: Entry] = [:]
     private var order: [String] = []
+    private var lastPromptEntry: Entry?
+    private var templateBoundaries: [TemplateBoundaryKey: TemplateBoundary] = [:]
     private var generation: UInt64 = 0
     private let lock = NSLock()
 
@@ -1480,6 +1686,36 @@ final class PrefixStore: @unchecked Sendable {
             order.removeAll { $0 == key }
             order.append(key)
             while order.count > capacity { entries[order.removeFirst()] = nil }
+        }
+    }
+
+    func storeLastPrompt(_ entry: Entry, ifGeneration expected: UInt64) {
+        lock.withLock {
+            guard generation == expected else { return }
+            lastPromptEntry = entry
+        }
+    }
+
+    func lastPrompt(matching fullTokens: [Int]) -> Entry? {
+        lock.withLock {
+            guard let entry = lastPromptEntry,
+                fullTokens.count == entry.tokens.count + 1,
+                fullTokens.starts(with: entry.tokens)
+            else { return nil }
+            return entry
+        }
+    }
+
+    func templateBoundary(for key: TemplateBoundaryKey) -> TemplateBoundary? {
+        lock.withLock { templateBoundaries[key] }
+    }
+
+    func storeTemplateBoundary(
+        _ boundary: TemplateBoundary, for key: TemplateBoundaryKey, ifGeneration expected: UInt64
+    ) {
+        lock.withLock {
+            guard generation == expected else { return }
+            templateBoundaries[key] = boundary
         }
     }
 
@@ -1507,6 +1743,8 @@ final class PrefixStore: @unchecked Sendable {
             generation &+= 1
             entries.removeAll()
             order.removeAll()
+            lastPromptEntry = nil
+            templateBoundaries.removeAll()
         }
     }
 }

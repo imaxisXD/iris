@@ -41,12 +41,12 @@ impl Status {
     /// Converts a signed policy `Verdict` into a `Status` for Settings › Updates and the slip.
     pub fn from_verdict(verdict: &crate::update_policy::Verdict) -> Option<Status> {
         use crate::update_policy::{self, Verdict};
-        let can_install = crate::update_install::can_self_update();
-        let local_base = crate::update_feed::local_asset_base();
-        let platform = update_policy::current_platform();
         match verdict {
             Verdict::UpToDate => Some(Status::UpToDate),
             Verdict::Available { target, .. } | Verdict::Recommended { target, .. } => {
+                let can_install = crate::update_install::can_self_update();
+                let local_base = crate::update_feed::local_asset_base();
+                let platform = update_policy::current_platform();
                 let page = update_policy::release_page_url(target);
                 let url = can_install
                     .then(|| update_policy::download_url(target, platform, local_base.as_deref()))
@@ -54,6 +54,9 @@ impl Status {
                 Some(Status::NewRelease(target.tag(), page, url))
             }
             Verdict::Required { target, why, .. } | Verdict::Unsafe { target, why, .. } => {
+                let can_install = crate::update_install::can_self_update();
+                let local_base = crate::update_feed::local_asset_base();
+                let platform = update_policy::current_platform();
                 let page = update_policy::release_page_url(target);
                 let url = can_install
                     .then(|| update_policy::download_url(target, platform, local_base.as_deref()))
@@ -99,11 +102,42 @@ pub fn phase(cx: &App) -> Phase {
 
 // MARK: - This copy
 
+#[cfg(target_os = "macos")]
 fn info(key: &str) -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let plist = exe.parent()?.parent()?.join("Info.plist");
-    let out = Command::new("/usr/libexec/PlistBuddy").args(["-c", &format!("Print :{key}")]).arg(&plist).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static PLIST: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let map = PLIST.get_or_init(|| {
+        use objc2::rc::autoreleasepool;
+        use objc2_foundation::{NSBundle, NSString};
+        let mut out = HashMap::new();
+        autoreleasepool(|_| {
+            let Some(dict) = NSBundle::mainBundle().infoDictionary() else { return };
+            for &k in &["CFBundleShortVersionString", "IrisCommit", "IrisSourcePath", "IrisChannel"] {
+                let ns_k = NSString::from_str(k);
+                if let Some(obj) = dict.objectForKey(&ns_k) {
+                    let s = match obj.downcast::<NSString>() {
+                        Ok(ns) => ns.to_string(),
+                        Err(o) => {
+                            let desc: objc2::rc::Retained<NSString> = unsafe { objc2::msg_send![&*o, description] };
+                            desc.to_string()
+                        }
+                    };
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        out.insert(k.to_string(), trimmed.to_string());
+                    }
+                }
+            }
+        });
+        out
+    });
+    map.get(key).cloned()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn info(_key: &str) -> Option<String> {
+    None
 }
 
 /// "0.1.0", or "dev" for a build without one.
@@ -138,14 +172,16 @@ pub fn commit() -> Option<String> {
 
 /// The checkout this copy was built from, if it's still there.
 pub fn source_path() -> Option<String> {
-    let path = info("IrisSourcePath")?;
-    std::path::Path::new(&path).join("scripts/update.sh").exists().then_some(path)
+    static RAW: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let path = RAW.get_or_init(|| info("IrisSourcePath")).as_ref()?;
+    std::path::Path::new(path).join("scripts/update.sh").exists().then(|| path.clone())
 }
 
 /// True on macOS builds produced by `scripts/release.sh` (`IrisChannel = release`).
 #[cfg(not(windows))]
 pub fn is_release_channel() -> bool {
-    info("IrisChannel").as_deref() == Some("release")
+    static REL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REL.get_or_init(|| info("IrisChannel").as_deref() == Some("release"))
 }
 
 /// This copy's app bundle (…/Iris.app) on macOS or install directory on Windows.

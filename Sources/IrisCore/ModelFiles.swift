@@ -33,11 +33,64 @@ public enum ModelFiles {
         "sentencepiece.bpe.model",
     ]
 
+    private struct CacheKey: Hashable {
+        let repoPath: String
+        let revision: String?
+    }
+
+    private struct FileFingerprint: Equatable {
+        let queryPath: String
+        let followSymlinks: Bool
+        let resolvedPath: String
+        let exists: Bool
+        let size: Int64
+        let mtime: TimeInterval
+        let fileNumber: UInt64
+    }
+
+    private struct CacheEntry {
+        let fingerprints: [FileFingerprint]
+    }
+
+    private static let cacheLock = NSLock()
+    private static let cacheLimit = 32
+    private nonisolated(unsafe) static var completeCache: [CacheKey: CacheEntry] = [:]
+
+    private static func fingerprint(for url: URL, followSymlinks: Bool, fm: FileManager) -> FileFingerprint {
+        let target = followSymlinks ? url.resolvingSymlinksInPath() : url
+        guard let attrs = try? fm.attributesOfItem(atPath: target.path),
+            let type = attrs[.type] as? FileAttributeType,
+            type == .typeRegular || type == .typeDirectory
+        else {
+            return FileFingerprint(
+                queryPath: url.path, followSymlinks: followSymlinks,
+                resolvedPath: target.path, exists: false, size: -1, mtime: 0, fileNumber: 0)
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+        let fileNumber = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        return FileFingerprint(
+            queryPath: url.path, followSymlinks: followSymlinks,
+            resolvedPath: target.path, exists: true, size: size, mtime: mtime, fileNumber: fileNumber)
+    }
+
     /// Returns true once every required model, config, and tokenizer file for `revision` (or
     /// any snapshot when `revision` is nil) is linked, non-empty, and matches any recorded
     /// Hugging Face snapshot manifest on disk.
     public static func complete(in repoFolder: URL, revision: String? = nil) -> Bool {
         let fm = FileManager.default
+        let key = CacheKey(repoPath: repoFolder.standardizedFileURL.path, revision: revision)
+        cacheLock.lock()
+        let cached = completeCache[key]
+        cacheLock.unlock()
+        if let cached,
+            cached.fingerprints.allSatisfy({ fp in
+                fingerprint(for: URL(fileURLWithPath: fp.queryPath), followSymlinks: fp.followSymlinks, fm: fm) == fp
+            })
+        {
+            return true
+        }
+
         let snapshots = repoFolder.appendingPathComponent("snapshots")
         let candidates: [URL]
         if let revision {
@@ -50,25 +103,58 @@ public enum ModelFiles {
             }
             candidates = commits
         }
-        return candidates.contains { snapshot in
-            snapshotComplete(snapshot, in: repoFolder, fm: fm)
+        for snapshot in candidates {
+            if let fps = completeSnapshotFingerprints(snapshot, in: repoFolder, fm: fm) {
+                var all = [fingerprint(for: snapshots, followSymlinks: false, fm: fm)]
+                all.append(contentsOf: fps)
+                cacheLock.lock()
+                if completeCache.count >= cacheLimit {
+                    completeCache.removeAll(keepingCapacity: true)
+                }
+                completeCache[key] = CacheEntry(fingerprints: all)
+                cacheLock.unlock()
+                return true
+            }
         }
+        cacheLock.lock()
+        completeCache.removeValue(forKey: key)
+        cacheLock.unlock()
+        return false
     }
 
-    private static func snapshotComplete(_ snapshot: URL, in repoFolder: URL, fm: FileManager) -> Bool {
-        guard let weights = weightFiles(in: snapshot, fm: fm), !weights.isEmpty else { return false }
-        guard weights.allSatisfy({ resolvedFileSize(snapshot.appendingPathComponent($0), fm: fm).map { $0 > 0 } ?? false }) else {
-            return false
+    private static func completeSnapshotFingerprints(
+        _ snapshot: URL, in repoFolder: URL, fm: FileManager
+    ) -> [FileFingerprint]? {
+        guard let weights = weightFiles(in: snapshot, fm: fm), !weights.isEmpty else { return nil }
+        var tracked: [FileFingerprint] = [
+            fingerprint(for: snapshot, followSymlinks: false, fm: fm),
+            fingerprint(for: snapshot.appendingPathComponent("model.safetensors.index.json"), followSymlinks: true, fm: fm),
+        ]
+        for weight in weights {
+            let url = snapshot.appendingPathComponent(weight)
+            guard let size = resolvedFileSize(url, fm: fm), size > 0 else { return nil }
+            tracked.append(fingerprint(for: url, followSymlinks: true, fm: fm))
         }
-        guard validJSONObject(at: snapshot.appendingPathComponent("config.json"), fm: fm),
-              validJSONObject(at: snapshot.appendingPathComponent("tokenizer_config.json"), fm: fm),
-              tokenizerModelCandidates.contains(where: {
-                  resolvedFileSize(snapshot.appendingPathComponent($0), fm: fm).map { $0 > 0 } ?? false
-              })
-        else {
-            return false
+        let configURL = snapshot.appendingPathComponent("config.json")
+        let tokCfgURL = snapshot.appendingPathComponent("tokenizer_config.json")
+        guard validJSONObject(at: configURL, fm: fm),
+            validJSONObject(at: tokCfgURL, fm: fm)
+        else { return nil }
+        tracked.append(fingerprint(for: configURL, followSymlinks: true, fm: fm))
+        tracked.append(fingerprint(for: tokCfgURL, followSymlinks: true, fm: fm))
+
+        guard let tokName = tokenizerModelCandidates.first(where: {
+            resolvedFileSize(snapshot.appendingPathComponent($0), fm: fm).map { $0 > 0 } ?? false
+        }) else {
+            return nil
         }
-        return manifestComplete(for: snapshot, in: repoFolder, fm: fm)
+        tracked.append(fingerprint(for: snapshot.appendingPathComponent(tokName), followSymlinks: true, fm: fm))
+
+        guard let manifestFps = manifestCompleteFingerprints(for: snapshot, in: repoFolder, fm: fm) else {
+            return nil
+        }
+        tracked.append(contentsOf: manifestFps)
+        return tracked
     }
 
     /// Follows symlinks into `blobs/` and returns the resolved regular file's byte size,
@@ -96,31 +182,40 @@ public enum ModelFiles {
 
     /// If `swift-huggingface` saved a commit manifest under `<hub>/.metadata/<repo>/<commit>.json`,
     /// verify every downloaded model/config/template entry is linked and matches its recorded size.
-    private static func manifestComplete(for snapshot: URL, in repoFolder: URL, fm: FileManager) -> Bool {
+    private static func manifestCompleteFingerprints(
+        for snapshot: URL, in repoFolder: URL, fm: FileManager
+    ) -> [FileFingerprint]? {
         let commit = snapshot.lastPathComponent
         let manifestURL = repoFolder.deletingLastPathComponent()
             .appendingPathComponent(".metadata")
             .appendingPathComponent(repoFolder.lastPathComponent)
             .appendingPathComponent("\(commit).json")
-        guard fm.fileExists(atPath: manifestURL.path) else { return true }
+        let manifestFp = fingerprint(for: manifestURL, followSymlinks: true, fm: fm)
+        guard manifestFp.exists else { return [manifestFp] }
         guard let data = try? Data(contentsOf: manifestURL),
               let metadata = try? JSONDecoder().decode(SnapshotMetadata.self, from: data)
-        else { return false }
+        else { return nil }
         let required = metadata.entries.filter { entry in
             (entry.type ?? "file") == "file"
                 && !entry.path.split(separator: "/").contains("..")
                 && matchesModelDownloadPattern(entry.path)
         }
-        guard !required.isEmpty else { return false }
-        return required.allSatisfy { entry in
-            guard let actual = resolvedFileSize(snapshot.appendingPathComponent(entry.path), fm: fm) else {
-                return false
+        guard !required.isEmpty else { return nil }
+        var fps: [FileFingerprint] = [manifestFp]
+        fps.reserveCapacity(required.count + 1)
+        for entry in required {
+            let entryURL = snapshot.appendingPathComponent(entry.path)
+            guard let actual = resolvedFileSize(entryURL, fm: fm) else {
+                return nil
             }
             if let expected = entry.lfs?.size ?? entry.size, expected > 0 {
-                return actual == expected
+                guard actual == expected else { return nil }
+            } else {
+                guard actual > 0 else { return nil }
             }
-            return actual > 0
+            fps.append(fingerprint(for: entryURL, followSymlinks: true, fm: fm))
         }
+        return fps
     }
 
     /// Removes superseded Hugging Face snapshots and unreferenced blobs once `revision` is

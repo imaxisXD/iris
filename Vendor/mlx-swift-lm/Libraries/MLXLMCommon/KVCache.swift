@@ -110,6 +110,10 @@ public protocol KVCache: Evaluatable {
     /// Create an independent deep copy of this cache.
     func copy() -> any KVCache
 
+    /// Create an independent copy of this cache, optionally preserving preallocated step
+    /// capacity (`step` headroom) so the first continuation `update()` avoids reallocating.
+    func copy(preservingCapacity: Bool) -> any KVCache
+
     /// Prepare cache metadata for a batched sequence.
     func prepare(lengths: [Int]?)
 
@@ -138,6 +142,10 @@ extension KVCache {
     }
 
     public var maxTrimCount: Int { isTrimmable ? offset : 0 }
+
+    public func copy(preservingCapacity: Bool) -> any KVCache {
+        copy()
+    }
 
     public func prepare(lengths: [Int]?) {}
 
@@ -291,6 +299,10 @@ open class BaseKVCache: KVCache {
 
     open func copy() -> any KVCache {
         fatalError("copy() must be implemented by subclass")
+    }
+
+    open func copy(preservingCapacity: Bool) -> any KVCache {
+        copy()
     }
 
     open func prepare(lengths: [Int]?) {}
@@ -599,6 +611,18 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
         if !s.isEmpty {
             new.state = s.map { $0[.ellipsis] }
         }
+        return new
+    }
+
+    public override func copy(preservingCapacity: Bool) -> any KVCache {
+        guard preservingCapacity, let keys = self.keys, let values = self.values else {
+            return copy()
+        }
+        let new = KVCacheSimple()
+        new.step = self.step
+        new.keys = keys[.ellipsis]
+        new.values = values[.ellipsis]
+        new.offset = self.offset
         return new
     }
 
@@ -1124,6 +1148,17 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         if !s.isEmpty {
             new.state = s.map { $0[.ellipsis] }
         }
+        new.metaState = self.metaState
+        return new
+    }
+
+    public override func copy(preservingCapacity: Bool) -> any KVCache {
+        guard preservingCapacity, !wrapped, let keys = self.keys, let values = self.values else {
+            return copy()
+        }
+        let new = RotatingKVCache(maxSize: maxCacheSize, keep: keep, step: step)
+        new.keys = keys[.ellipsis]
+        new.values = values[.ellipsis]
         new.metaState = self.metaState
         return new
     }

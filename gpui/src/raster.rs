@@ -81,12 +81,22 @@ pub fn shape(font: &[u8], s: &str, size: f32) -> Vec<(skrifa::GlyphId, f32)> {
 }
 
 /// True when every character in `s` maps to a real glyph in `font` (no `.notdef` tofu boxes).
+/// Uses `skrifa::FontRef` charmap lookup (zero heap allocations, no OpenType shaping) with a
+/// fast `OnceLock` cache for Iris's bundled static faces (`CAVEAT`, `MONO_430`).
 pub fn has_all_glyphs(font: &[u8], s: &str) -> bool {
-    let Some(face) = rustybuzz::Face::from_slice(font, 0) else { return false };
-    let mut b = rustybuzz::UnicodeBuffer::new();
-    b.push_str(s);
-    let g = rustybuzz::shape(&face, &[], b);
-    g.glyph_infos().iter().all(|i| i.glyph_id != 0)
+    let check_face = |f: &FontRef<'_>| {
+        let cm = f.charmap();
+        s.chars().all(|c| cm.map(c).is_some_and(|g| g != skrifa::GlyphId::NOTDEF))
+    };
+    if std::ptr::eq(font.as_ptr(), crate::parts::CAVEAT.as_ptr()) {
+        static CAVEAT_REF: std::sync::OnceLock<Option<FontRef<'static>>> = std::sync::OnceLock::new();
+        return CAVEAT_REF.get_or_init(|| FontRef::new(crate::parts::CAVEAT).ok()).as_ref().is_some_and(check_face);
+    }
+    if std::ptr::eq(font.as_ptr(), crate::parts::MONO_430.as_ptr()) {
+        static MONO430_REF: std::sync::OnceLock<Option<FontRef<'static>>> = std::sync::OnceLock::new();
+        return MONO430_REF.get_or_init(|| FontRef::new(crate::parts::MONO_430).ok()).as_ref().is_some_and(check_face);
+    }
+    FontRef::new(font).ok().as_ref().is_some_and(check_face)
 }
 
 /// A line of text as one path in points, its baseline at (`x`, `base`).
@@ -165,6 +175,18 @@ impl Sheet {
         self.picture_with(rgba, pw, ph, w, h, local, opacity, tiny_skia::FilterQuality::Nearest);
     }
 
+    /// Draws a pre-premultiplied `Pixmap` (`w`×`h` points) through `local` without per-frame
+    /// scratch allocation or premultiplication.
+    pub fn pixmap_at(&mut self, src: &Pixmap, w: f32, h: f32, local: Transform, opacity: f32, quality: tiny_skia::FilterQuality) {
+        let (pw, ph) = (src.width(), src.height());
+        if opacity <= 0.0 || pw == 0 || ph == 0 {
+            return;
+        }
+        let t = self.t(0.0, 0.0).pre_concat(local).pre_scale(w / pw as f32, h / ph as f32);
+        let paint = tiny_skia::PixmapPaint { quality, opacity: opacity.min(1.0), ..Default::default() };
+        self.pm.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn picture_with(&mut self, rgba: &[u8], pw: u32, ph: u32, w: f32, h: f32, local: Transform, opacity: f32, quality: tiny_skia::FilterQuality) {
         if opacity <= 0.0 || pw == 0 || ph == 0 {
@@ -174,9 +196,7 @@ impl Sheet {
         for (o, i) in src.pixels_mut().iter_mut().zip(rgba.chunks_exact(4)) {
             *o = tiny_skia::ColorU8::from_rgba(i[0], i[1], i[2], i[3]).premultiply();
         }
-        let t = self.t(0.0, 0.0).pre_concat(local).pre_scale(w / pw as f32, h / ph as f32);
-        let paint = tiny_skia::PixmapPaint { quality, opacity: opacity.min(1.0), ..Default::default() };
-        self.pm.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
+        self.pixmap_at(&src, w, h, local, opacity, quality);
     }
 
     /// A path filled through `local`.
@@ -200,10 +220,41 @@ impl Sheet {
 
     /// The picture as straight-alpha RGBA.
     pub fn rgba(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.pm.data().len());
-        for p in self.pm.pixels() {
-            let c = p.demultiply();
-            out.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+        let mut out = self.pm.take();
+        for px in out.chunks_exact_mut(4) {
+            let a = px[3];
+            if a == 0 || a == 255 {
+                continue;
+            }
+            let a32 = a as u32;
+            let half = a32 / 2;
+            px[0] = ((px[0] as u32 * 255 + half) / a32).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255 + half) / a32).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255 + half) / a32).min(255) as u8;
+        }
+        out
+    }
+
+    /// The picture as straight-alpha BGRA (single-pass demultiply + channel swap for GPUI).
+    pub fn into_bgra(self) -> Vec<u8> {
+        let mut out = self.pm.take();
+        for px in out.chunks_exact_mut(4) {
+            let a = px[3];
+            if a == 0 {
+                continue;
+            }
+            if a == 255 {
+                px.swap(0, 2);
+                continue;
+            }
+            let a32 = a as u32;
+            let half = a32 / 2;
+            let r = ((px[0] as u32 * 255 + half) / a32).min(255) as u8;
+            let g = ((px[1] as u32 * 255 + half) / a32).min(255) as u8;
+            let b = ((px[2] as u32 * 255 + half) / a32).min(255) as u8;
+            px[0] = b;
+            px[1] = g;
+            px[2] = r;
         }
         out
     }

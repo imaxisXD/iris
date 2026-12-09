@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{AnyElement, AppContext, Div, Font, FontFallbacks, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Rgba, Role, SharedString, ShapedLine, Stateful, StatefulInteractiveElement, Styled, TextRun, TextSystem, WindowTextSystem, canvas, div, px};
 use skrifa::outline::DrawSettings;
@@ -133,6 +133,36 @@ pub fn set_text_system(ts: Arc<TextSystem>) {
     TEXT_SYS.with(|slot| *slot.borrow_mut() = Some((ts, wts, 0)));
 }
 
+fn caveat_font() -> &'static FontRef<'static> {
+    static FONT: OnceLock<FontRef<'static>> = OnceLock::new();
+    FONT.get_or_init(|| FontRef::new(CAVEAT).expect("embedded Caveat Brush font"))
+}
+
+fn martian_font() -> &'static FontRef<'static> {
+    static FONT: OnceLock<FontRef<'static>> = OnceLock::new();
+    FONT.get_or_init(|| FontRef::new(MARTIAN).expect("embedded Martian Mono font"))
+}
+
+fn fallbacks() -> FontFallbacks {
+    thread_local! {
+        static FB: FontFallbacks = FontFallbacks::from_fonts(vec!["Menlo".into(), "Segoe UI Symbol".into()]);
+    }
+    FB.with(Clone::clone)
+}
+
+/// Resets GPUI's standalone shaping cache cleanly between frames once it grows large, rather
+/// than nuking it mid-frame every 512 shapes.
+pub fn maybe_reset_text_cache() {
+    TEXT_SYS.with(|slot| {
+        if let Some((arc, wts, uses)) = slot.borrow_mut().as_mut()
+            && *uses >= 2048
+        {
+            *wts = WindowTextSystem::new(arc.clone());
+            *uses = 0;
+        }
+    });
+}
+
 /// Shapes a single line (`\n`-free) using GPUI's platform text system with Iris's exact fallbacks.
 pub fn shape_line(ts: Ts, s: &str) -> Option<ShapedLine> {
     if s.is_empty() || s.contains('\n') {
@@ -142,13 +172,13 @@ pub fn shape_line(ts: Ts, s: &str) -> Option<ShapedLine> {
         let mut guard = slot.borrow_mut();
         let (arc, wts, uses) = guard.as_mut()?;
         *uses += 1;
-        if *uses >= 512 {
+        if *uses >= 4096 {
             *wts = WindowTextSystem::new(arc.clone());
             *uses = 0;
         }
         let font = Font {
             family: ts.family.into(),
-            fallbacks: Some(FontFallbacks::from_fonts(vec!["Menlo".into(), "Segoe UI Symbol".into()])),
+            fallbacks: Some(fallbacks()),
             ..Default::default()
         };
         let run = TextRun { len: s.len(), font, color: Hsla::black(), background_color: None, underline: None, strikethrough: None };
@@ -202,11 +232,27 @@ pub fn measured_w(ts: Ts, s: &str) -> f32 {
     if ts.mono && s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
         return mono_w(s, ts.size, ts.tracking);
     }
-    if let Some(line) = shape_line(ts, s) {
-        return f32::from(line.width());
+    thread_local! {
+        static MEASURED_W: RefCell<HashMap<(&'static str, u32, String), f32>> = RefCell::new(HashMap::new());
     }
-    let adv = ts.size * MONO_ADVANCE;
-    s.graphemes(true).map(|g| fallback_grapheme_w(g, adv)).sum()
+    let key = (ts.family, ts.size.to_bits(), s.to_string());
+    if let Some(w) = MEASURED_W.with(|m| m.borrow().get(&key).copied()) {
+        return w;
+    }
+    let w = if let Some(line) = shape_line(ts, s) {
+        f32::from(line.width())
+    } else {
+        let adv = ts.size * MONO_ADVANCE;
+        s.graphemes(true).map(|g| fallback_grapheme_w(g, adv)).sum()
+    };
+    MEASURED_W.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= 1024 {
+            m.clear();
+        }
+        m.insert(key, w);
+    });
+    w
 }
 
 /// The width of a line of mono text: every glyph is one advance, plus the tracking.
@@ -218,10 +264,29 @@ pub fn mono_w(s: &str, size: f32, tracking: f32) -> f32 {
 /// overhangs either end (Caveat's letters reach past their advance). Uses GPUI's fallback-capable
 /// shaper directly whenever `s` contains characters outside Caveat Brush (CJK, Arabic, emoji, Vietnamese).
 pub fn brush_w(s: &str, size: f32) -> f32 {
-    if s.is_empty() || crate::raster::has_all_glyphs(CAVEAT, s) {
-        return brush_box(s, size).1;
+    if s.is_empty() {
+        return 0.0;
     }
-    measured_w(brush(size), s)
+    thread_local! {
+        static BW: RefCell<HashMap<(String, u32), f32>> = RefCell::new(HashMap::new());
+    }
+    let key = (s.to_string(), size.to_bits());
+    if let Some(w) = BW.with(|m| m.borrow().get(&key).copied()) {
+        return w;
+    }
+    let w = if crate::raster::has_all_glyphs(CAVEAT, s) {
+        brush_box(s, size).1
+    } else {
+        measured_w(brush(size), s)
+    };
+    BW.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= 512 {
+            m.clear();
+        }
+        m.insert(key, w);
+    });
+    w
 }
 
 /// (lead, width): the ink overhanging the start, and the width with both overhangs.
@@ -231,7 +296,7 @@ pub fn brush_box(s: &str, size: f32) -> (f32, f32) {
     if let Some(w) = W.with(|m| m.borrow().get(&key).copied()) {
         return w;
     }
-    let font = FontRef::new(CAVEAT).unwrap();
+    let font = caveat_font();
     let gm = font.glyph_metrics(Size::new(size), LocationRef::default());
     let (mut pen, mut left, mut right) = (0.0f32, 0.0f32, 0.0f32);
     for (g, adv) in crate::raster::shape(CAVEAT, s, size) {
@@ -255,11 +320,19 @@ pub fn brush_box(s: &str, size: f32) -> (f32, f32) {
 
 /// A text box in a style: one line, its line box `ts.line` tall.
 pub fn styled(ts: Ts, c: Rgb8) -> Div {
-    let mut d = div().flex_none().font_family(ts.family).text_size(z(ts.size)).line_height(z(ts.line))
+    let k = zoom();
+    // During transient panel unroll / press squeeze (`k != 1.0`), snap font size to 0.5 pt
+    // increments so the monochrome glyph atlas isn't thrashed by 30+ unique fractional sizes.
+    let font_sz = if (k - 1.0).abs() <= 1e-4 {
+        px(ts.size)
+    } else {
+        px(((ts.size * k * 2.0).round() / 2.0).max(1.0))
+    };
+    let mut d = div().flex_none().font_family(ts.family).text_size(font_sz).line_height(z(ts.line))
         .text_color(col(c)).whitespace_nowrap();
     // The keycaps' ⌘ ⇥ ↵ aren't in Martian Mono: Core Text falls back to Menlo for them in the
     // Swift app; Windows has them in Segoe UI Symbol.
-    d.text_style().font_fallbacks = Some(FontFallbacks::from_fonts(vec!["Menlo".into(), "Segoe UI Symbol".into()]));
+    d.text_style().font_fallbacks = Some(fallbacks());
     let _ = ts.mono;
     d
 }
@@ -295,6 +368,9 @@ pub fn at(e: impl IntoElement, x: f32, y: f32) -> Div {
 
 /// A pen path in a `w`×`h` box: stroked `width` wide, or filled when `width` is `None`.
 pub fn drawn(w: f32, h: f32, path: Pen, width: Option<f32>, color: Rgba) -> AnyElement {
+    if color.a <= 0.001 || w <= 0.0 || h <= 0.0 {
+        return div().flex_none().w(z(w.max(0.0))).h(z(h.max(0.0))).into_any_element();
+    }
     let k = zoom();
     canvas(|_, _, _| (), move |b, _, window, _| {
         if let Some(p) = path.gpui(b.origin, width, k) {
@@ -302,6 +378,64 @@ pub fn drawn(w: f32, h: f32, path: Pen, width: Option<f32>, color: Rgba) -> AnyE
         }
     })
     .flex_none().w(z(w)).h(z(h)).into_any_element()
+}
+
+fn rgba_key(c: Rgba) -> u32 {
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (b(c.r) << 24) | (b(c.g) << 16) | (b(c.b) << 8) | b(c.a)
+}
+
+fn pixmap_into_bgra(pm: tiny_skia::Pixmap) -> Vec<u8> {
+    let mut out = pm.take();
+    for px in out.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            continue;
+        }
+        if a == 255 {
+            px.swap(0, 2);
+            continue;
+        }
+        let a32 = a as u32;
+        let half = a32 / 2;
+        let r = ((px[0] as u32 * 255 + half) / a32).min(255) as u8;
+        let g = ((px[1] as u32 * 255 + half) / a32).min(255) as u8;
+        let b = ((px[2] as u32 * 255 + half) / a32).min(255) as u8;
+        px[0] = b;
+        px[1] = g;
+        px[2] = r;
+    }
+    out
+}
+
+fn stroke_plate_bgra(plate: &Plate, path: &Pen, width: f32, color: Rgba) -> Vec<u8> {
+    let (pw, ph) = plate.px();
+    let mut pm = tiny_skia::Pixmap::new(pw, ph).unwrap();
+    if let Some(p) = path.skia() {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(tiny_skia::Color::from_rgba(color.r.clamp(0.0, 1.0), color.g.clamp(0.0, 1.0), color.b.clamp(0.0, 1.0), color.a.clamp(0.0, 1.0)).unwrap());
+        paint.anti_alias = true;
+        let st = tiny_skia::Stroke {
+            width,
+            line_cap: tiny_skia::LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Default::default()
+        };
+        pm.stroke_path(&p, &paint, &st, plate.transform(), None);
+    }
+    pixmap_into_bgra(pm)
+}
+
+fn fill_plate_bgra(plate: &Plate, path: &Pen, color: Rgba) -> Vec<u8> {
+    let (pw, ph) = plate.px();
+    let mut pm = tiny_skia::Pixmap::new(pw, ph).unwrap();
+    if let Some(p) = path.skia() {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(tiny_skia::Color::from_rgba(color.r.clamp(0.0, 1.0), color.g.clamp(0.0, 1.0), color.b.clamp(0.0, 1.0), color.a.clamp(0.0, 1.0)).unwrap());
+        paint.anti_alias = true;
+        pm.fill_path(&p, &paint, FillRule::Winding, plate.transform(), None);
+    }
+    pixmap_into_bgra(pm)
 }
 
 /// A printed picture in a `w`×`h` box, one image pixel a device pixel.
@@ -322,18 +456,48 @@ pub fn printed_fill(img: &Img) -> AnyElement {
     .size_full().into_any_element()
 }
 
-/// `PenRule`: a divider drawn with the pen, `length` long, 3 points tall.
+/// `PenRule`: a divider drawn with the pen, `length` long, 3 points tall. Cached in `riso::PRINTS`
+/// so static dividers draw as a single textured quad instead of re-tessellating ~80 cubics/frame.
 pub fn pen_rule(seed: i64, length: f32, color: Rgba, width: f32) -> AnyElement {
-    drawn(length, 3.0, pen::hand_line(seed, 0.5, 0.0, 1.5, length), Some(width), color)
+    if color.a <= 0.001 || length <= 0.0 {
+        return sized(length.max(0.0), 3.0).into_any_element();
+    }
+    let scale = crate::interact::get().map_or(2.0, |l| l.scale);
+    let pad_x = 2.0f32;
+    let pad_y = 1.0f32;
+    let plate = Plate { w: length + 2.0 * pad_x, h: 3.0 + 2.0 * pad_y, scale };
+    let ck = rgba_key(color);
+    let img = riso::cached_bgra(format!("pen-rule-{seed}-{length}-{ck:08x}-{width}"), &plate, || {
+        stroke_plate_bgra(&plate, &pen::hand_line(seed, 0.5, pad_x, 1.5 + pad_y, length), width, color)
+    });
+    sized(length, 3.0).child(at(printed(plate.w, plate.h, &img), -pad_x, -pad_y)).into_any_element()
 }
 
 /// `HandRect` filled flat (a key's drop, a wash).
 pub fn hand_fill(seed: i64, wobble: f32, w: f32, h: f32, color: Rgba) -> AnyElement {
+    if color.a <= 0.001 || w <= 0.0 || h <= 0.0 {
+        return div().flex_none().w(z(w.max(0.0))).h(z(h.max(0.0))).into_any_element();
+    }
     drawn(w, h, pen::hand_rect(seed, wobble, 0.0, true, 0.0, 0.0, w, h), None, color)
 }
 
-/// `HandRect` stroked with the pen.
+/// `HandRect` stroked with the pen. Small static controls (switches, checkboxes, dropdown caps,
+/// badges) are cached as tiny BGRA plates to avoid per-frame Slug tessellation; large dynamic
+/// borders stay crisp vector paths so they never bloat the GPU atlas with hollow transparent tiles.
 pub fn hand_outline(seed: i64, wobble: f32, overshoot: f32, w: f32, h: f32, color: Rgba, width: f32) -> AnyElement {
+    if color.a <= 0.001 || w <= 0.0 || h <= 0.0 {
+        return div().flex_none().w(z(w.max(0.0))).h(z(h.max(0.0))).into_any_element();
+    }
+    if w <= 120.0 && h <= 60.0 {
+        let scale = crate::interact::get().map_or(2.0, |l| l.scale);
+        let pad = (wobble + width + 2.0).ceil();
+        let plate = Plate { w: w + 2.0 * pad, h: h + 2.0 * pad, scale };
+        let ck = rgba_key(color);
+        let img = riso::cached_bgra(format!("hand-out-{seed}-{wobble}-{overshoot}-{w}-{h}-{ck:08x}-{width}"), &plate, || {
+            stroke_plate_bgra(&plate, &pen::hand_rect(seed, wobble, overshoot, false, pad, pad, w, h), width, color)
+        });
+        return sized(w, h).child(at(printed(plate.w, plate.h, &img), -pad, -pad)).into_any_element();
+    }
     drawn(w, h, pen::hand_rect(seed, wobble, overshoot, false, 0.0, 0.0, w, h), Some(width), color)
 }
 
@@ -569,12 +733,20 @@ pub const BRUSH: i64 = 4242;
 
 /// `InkDots`: three pen dots darkening in turn, in place of a spinner: `0.25 + 0.75 × wave`,
 /// the wave `sin(5t − 0.9 i)`. Drawn at one moment (`t` seconds); the live panel animates it.
+/// Each dot shape is baked once into `riso::PRINTS` and faded via GPU opacity so waiting frames
+/// emit zero vector paths.
 pub fn ink_dots_at(c: Rgb8, dot: f32, time: f32) -> Div {
+    let scale = crate::interact::get().map_or(2.0, |l| l.scale);
+    let pad = 2.0f32;
+    let plate = Plate { w: dot + 2.0 * pad, h: dot + 2.0 * pad, scale };
     let mut r = div().flex().flex_row().flex_none().gap(z(dot * 0.8)).items_center();
     for i in 0..3 {
         let wave = 0.5 + 0.5 * (5.0 * time - 0.9 * i as f32).sin();
         let a = 0.25 + 0.75 * wave;
-        r = r.child(drawn(dot, dot, pen::hand_ellipse(30 + i, 0.6, dot, dot), None, Rgba { a, ..col(c) }));
+        let img = riso::cached_bgra(format!("ink-dot-{i}-{dot}-{c:?}"), &plate, || {
+            fill_plate_bgra(&plate, &pen::hand_ellipse(30 + i, 0.6, dot, dot).translated(pad, pad), col(c))
+        });
+        r = r.child(sized(dot, dot).opacity(a).child(at(printed(plate.w, plate.h, &img), -pad, -pad)));
     }
     r
 }
@@ -741,11 +913,11 @@ pub fn word_into(sheet: &mut Sheet, ts: Ts, s: &str, x: f32, base: f32, c: Rgb8)
 /// drawn by `draw` (in the unpadded box's points). Placed so the box sits where it would unturned.
 pub fn turned(key: String, w: f32, h: f32, pad: f32, degrees: f32, scale: f32, draw: impl FnOnce(&mut Sheet)) -> Div {
     let plate = Plate { w: w + 2.0 * pad, h: h + 2.0 * pad, scale };
-    let img = riso::cached(key, &plate, || {
+    let img = riso::cached_bgra(key, &plate, || {
         let mut sheet = Sheet::new(Plate { w: plate.w, h: plate.h, scale }, degrees, plate.w / 2.0, plate.h / 2.0);
         sheet.turn = sheet.turn.pre_translate(pad, pad);
         draw(&mut sheet);
-        sheet.rgba()
+        sheet.into_bgra()
     });
     sized(w, h).child(at(printed(plate.w, plate.h, &img), -pad, -pad))
 }
@@ -962,13 +1134,41 @@ pub fn badge_w(words: &str) -> f32 {
 /// `TapeLabel` with an explicit `icon_key` (e.g. `bundle_id`) so two apps that truncate to the
 /// same display prefix never share each other's cached icon, and GPUI text fallback for scripts
 /// (`CJK`, Arabic, emoji, Vietnamese) outside `IrisMono-430.ttf`.
+#[allow(dead_code)]
 pub fn tape_label_keyed(name: &str, icon_key: &str, icon: Option<&(Vec<u8>, u32)>, faded_icon: bool, text_w: f32, scale: f32) -> Div {
+    let has_icon = icon.is_some();
+    let cache_tag = if faded_icon { "true" } else { "false" };
+    tape_label_lazy_tagged(name, icon_key, cache_tag, has_icon, move || (icon.cloned().expect("checked"), faded_icon), text_w, scale)
+}
+
+/// Same as `tape_label_keyed`, computing the icon pixels and fade flag lazily only on a
+/// `riso::PRINTS` cache miss so hot panel frames never look up or clone app icon buffers.
+pub fn tape_label_lazy(
+    name: &str,
+    icon_key: &str,
+    has_icon: bool,
+    make_icon: impl FnOnce() -> ((Vec<u8>, u32), bool),
+    text_w: f32,
+    scale: f32,
+) -> Div {
+    tape_label_lazy_tagged(name, icon_key, "auto", has_icon, make_icon, text_w, scale)
+}
+
+fn tape_label_lazy_tagged(
+    name: &str,
+    icon_key: &str,
+    cache_tag: &str,
+    has_icon: bool,
+    make_icon: impl FnOnce() -> ((Vec<u8>, u32), bool),
+    text_w: f32,
+    scale: f32,
+) -> Div {
     let pad_x = 10.5 * 0.62 + 4.0;
     let pad_y = 10.5 * 0.26;
     let text_w = text_w.max(4.0);
     let tw = text_w + 2.0 * pad_x;
     let th = line_box(10.5, MONO_LINE) + 2.0 * pad_y;
-    let lead = if icon.is_some() { 16.0 } else { 0.0 };
+    let lead = if has_icon { 16.0 } else { 0.0 };
     let name_s = name.to_string();
     let strip = if raster::has_all_glyphs(MONO_430, name) {
         turned(format!("tape-{name}-{tw}"), tw, th, 4.0, -1.5, scale, move |s| {
@@ -992,10 +1192,9 @@ pub fn tape_label_keyed(name: &str, icon_key: &str, icon: Option<&(Vec<u8>, u32)
             .child(at(label, pad_x, 0.0))
     };
     let mut e = sized(lead + tw, th).child(at(strip, lead, 0.0));
-    if let Some((rgba, n)) = icon {
-        let (rgba, n) = (rgba.clone(), *n);
-        let icon_pic = turned(format!("icon-{}-{faded_icon}", riso::str_seed(icon_key, 3)), 22.0, 22.0, 4.0, -9.0, scale, move |s| {
-            let mut px_ = rgba;
+    if has_icon {
+        let icon_pic = turned(format!("icon-{}-{cache_tag}", riso::str_seed(icon_key, 3)), 22.0, 22.0, 4.0, -9.0, scale, move |s| {
+            let ((mut px_, n), faded_icon) = make_icon();
             if faded_icon {
                 for a in px_.iter_mut().skip(3).step_by(4) {
                     *a = (*a as f32 * 0.45).round() as u8;
@@ -1182,7 +1381,7 @@ pub fn mono_adv(size: f32, wght: f32, wdth: f32) -> f32 {
 
 /// Martian Mono's ascent and descent at `size` (the same at every weight and width).
 pub fn mono_metrics(size: f32) -> (f32, f32) {
-    let m = FontRef::new(MARTIAN).unwrap().metrics(Size::new(size), LocationRef::default());
+    let m = martian_font().metrics(Size::new(size), LocationRef::default());
     (m.ascent, -m.descent)
 }
 
@@ -1195,7 +1394,7 @@ pub fn mono_base(size: f32, line_h: f32) -> f32 {
 /// A line of Martian Mono at `wght` and `wdth` as one path, its baseline at (`x`, `base`), each
 /// glyph one advance plus `tracking` along.
 pub fn martian_path(s: &str, size: f32, wght: f32, wdth: f32, tracking: f32, x: f32, base: f32) -> Option<tiny_skia::Path> {
-    let font = FontRef::new(MARTIAN).ok()?;
+    let font = martian_font();
     let loc = font.axes().location([("wght", wght), ("wdth", wdth)]);
     let adv = mono_adv(size, wght, wdth);
     let glyphs = font.outline_glyphs();

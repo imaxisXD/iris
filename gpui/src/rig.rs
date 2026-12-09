@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use tiny_skia::{FillRule, LineCap, LineJoin, Mask, Paint, Pixmap, Stroke, StrokeDash, Transform};
 
@@ -325,20 +326,23 @@ impl P {
                 let a = -p0 + 3.0 * p1 - 3.0 * p2 + p3;
                 let b = 2.0 * (p0 - 2.0 * p1 + p2);
                 let c = p1 - p0;
-                let mut roots = Vec::new();
+                let mut roots = [0.0f64; 2];
+                let mut n_roots = 0usize;
                 if a.abs() < 1e-12 {
                     if b.abs() > 1e-12 {
-                        roots.push(-c / b);
+                        roots[0] = -c / b;
+                        n_roots = 1;
                     }
                 } else {
                     let disc = b * b - 4.0 * a * c;
                     if disc >= 0.0 {
                         let s = disc.sqrt();
-                        roots.push((-b + s) / (2.0 * a));
-                        roots.push((-b - s) / (2.0 * a));
+                        roots[0] = (-b + s) / (2.0 * a);
+                        roots[1] = (-b - s) / (2.0 * a);
+                        n_roots = 2;
                     }
                 }
-                for t in roots {
+                for &t in &roots[..n_roots] {
                     if t > 0.0 && t < 1.0 {
                         add(at(t, cur.0, ax, bx, x), at(t, cur.1, ay, by, y));
                     }
@@ -473,17 +477,25 @@ impl Ctx {
 struct Tile {
     w: usize,
     h: usize,
+    inv_w: f64,
+    inv_h: f64,
     px: Vec<[f32; 4]>,
     pitch: f64,
 }
 
 impl Tile {
+    fn new(w: usize, h: usize, px: Vec<[f32; 4]>, pitch: f64) -> Tile {
+        Tile { w, h, inv_w: 1.0 / w as f64, inv_h: 1.0 / h as f64, px, pitch }
+    }
+
     /// The tile at (`u`, `v`) in its own pixels: bilinear clamped at each tile's edges, matching
     /// CoreGraphics' `.tiledImage` without blending across tile seams.
     #[inline(always)]
     fn sample(&self, u: f64, v: f64) -> [f32; 4] {
         let (w, h) = (self.w as f64, self.h as f64);
-        let (lu, lv) = (u - (u / w).floor() * w - 0.5, v - (v / h).floor() * h - 0.5);
+        // `w` and `h` are powers of two (64 or 128), so `inv_w`/`inv_h` are exact IEEE-754
+        // powers of two and `u * inv_w` is bit-identical to `u / w`.
+        let (lu, lv) = (u - (u * self.inv_w).floor() * w - 0.5, v - (v * self.inv_h).floor() * h - 0.5);
         let (lu, lv) = (lu.clamp(0.0, w - 1.0), lv.clamp(0.0, h - 1.0));
         let (x0f, y0f) = (lu.floor(), lv.floor());
         let (fx, fy) = ((lu - x0f) as f32, (lv - y0f) as f32);
@@ -504,16 +516,69 @@ impl Tile {
 
 struct Canvas {
     pm: Pixmap,
-    /// Reused per-call raster mask so tiled fills don't allocate+free 50+ full-canvas masks per frame.
+    /// Reused per-call raster mask so tiled fills & translucent strokes don't allocate+free
+    /// 50+ full-canvas masks per frame.
     scratch: Mask,
+    /// Dirty bounding rect `(x0, x1, y0, y1)` of `scratch`, so clearing only zeroes the touched
+    /// strip instead of memsetting the full mask 40× per frame.
+    scratch_dirty: (usize, usize, usize, usize),
 }
 
 impl Canvas {
     fn new(w: u32, h: u32) -> Canvas {
         let w = w.max(1);
         let h = h.max(1);
-        Canvas { pm: Pixmap::new(w, h).unwrap(), scratch: Mask::new(w, h).unwrap() }
+        Canvas { pm: Pixmap::new(w, h).unwrap(), scratch: Mask::new(w, h).unwrap(), scratch_dirty: (0, 0, 0, 0) }
     }
+
+    /// Clear only the previously written rect of `scratch`.
+    fn clear_scratch(&mut self) {
+        let (x0, x1, y0, y1) = self.scratch_dirty;
+        if x0 < x1 && y0 < y1 {
+            let w = self.scratch.width() as usize;
+            let data = self.scratch.data_mut();
+            if x0 == 0 && x1 == w {
+                data[y0 * w..y1 * w].fill(0);
+            } else {
+                for y in y0..y1 {
+                    let row = y * w;
+                    data[row + x0..row + x1].fill(0);
+                }
+            }
+            self.scratch_dirty = (0, 0, 0, 0);
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.pm.data_mut().fill(0);
+        self.clear_scratch();
+    }
+
+    fn pad_bounds(&self, (x0, x1, y0, y1): (usize, usize, usize, usize)) -> (usize, usize, usize, usize) {
+        let (w, h) = (self.pm.width() as usize, self.pm.height() as usize);
+        (x0.saturating_sub(1), (x1 + 1).min(w), y0.saturating_sub(1), (y1 + 1).min(h))
+    }
+}
+
+/// Reuse one thread-local `Canvas` when `(w, h)` matches, eliminating ~720 KB/frame alloc+free
+/// during flower animation on the rig worker thread.
+fn with_canvas<R>(w: u32, h: u32, f: impl FnOnce(&mut Canvas) -> R) -> R {
+    thread_local! {
+        static POOL: RefCell<Option<Canvas>> = const { RefCell::new(None) };
+    }
+    let w = w.max(1);
+    let h = h.max(1);
+    POOL.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let cv = match slot.as_mut() {
+            Some(c) if c.pm.width() == w && c.pm.height() == h => {
+                c.clear_all();
+                c
+            }
+            _ => slot.insert(Canvas::new(w, h)),
+        };
+        f(cv)
+    })
 }
 
 fn color(c: Rgb, alpha: f32) -> Paint<'static> {
@@ -563,19 +628,43 @@ impl Canvas {
             return;
         }
         // Translucent: blended in float, as CoreGraphics does (tiny-skia's 8-bit pipeline puts
-        // ink over ink a level off).
+        // ink over ink a level off). Rasterize into the reused scratch mask and scan only its
+        // pixel bounding box instead of allocating a full-canvas Mask and walking every pixel.
         let res = ctx.ts.det().abs().sqrt() as f32;
         let Some(outline) = p.stroke(stroke, res.max(0.01)) else { return };
-        let m = self.mask(ctx, &outline);
+        let bounds = self.pad_bounds(self.path_pixel_bounds(ctx, &outline));
+        let (x0, x1, y0, y1) = bounds;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        self.clear_scratch();
+        self.scratch.fill_path(&outline, FillRule::Winding, true, ctx.ts.skia());
+        self.scratch_dirty = bounds;
+        let w = self.pm.width() as usize;
+        let md = self.scratch.data();
+        let clip = ctx.clip.as_deref().map(Mask::data);
         let data = self.pm.data_mut();
         let src = [c.0 as f32, c.1 as f32, c.2 as f32, 255.0];
-        for (px, cov) in data.chunks_exact_mut(4).zip(m.data()) {
-            if *cov == 0 {
-                continue;
-            }
-            let k = *cov as f32 / 255.0 * alpha;
-            for i in 0..4 {
-                px[i] = (src[i] * k + px[i] as f32 * (1.0 - k)).round().clamp(0.0, 255.0) as u8;
+        let alpha_scale = alpha / 255.0;
+        for y in y0..y1 {
+            let row = y * w;
+            for x in x0..x1 {
+                let mut cov = md[row + x];
+                if cov == 0 {
+                    continue;
+                }
+                if let Some(cd) = clip {
+                    cov = ((cov as u32 * cd[row + x] as u32 + 127) / 255) as u8;
+                    if cov == 0 {
+                        continue;
+                    }
+                }
+                let k = cov as f32 * alpha_scale;
+                let inv_k = 1.0 - k;
+                let o = (row + x) * 4;
+                for i in 0..4 {
+                    data[o + i] = (src[i] * k + data[o + i] as f32 * inv_k).round().clamp(0.0, 255.0) as u8;
+                }
             }
         }
     }
@@ -664,8 +753,9 @@ impl Canvas {
         if bounds.0 >= bounds.1 || bounds.2 >= bounds.3 {
             return;
         }
-        self.scratch.data_mut().fill(0);
+        self.clear_scratch();
         self.scratch.fill_path(path, FillRule::Winding, true, ctx.ts.skia());
+        self.scratch_dirty = self.pad_bounds(bounds);
         Self::composite_tiled_mask(
             &mut self.pm,
             &inv,
@@ -687,8 +777,9 @@ impl Canvas {
         if bounds.0 >= bounds.1 || bounds.2 >= bounds.3 {
             return;
         }
-        self.scratch.data_mut().fill(0);
+        self.clear_scratch();
         self.scratch.fill_path(path, FillRule::Winding, true, ctx.ts.skia());
+        self.scratch_dirty = self.pad_bounds(bounds);
         let clip = ctx.clip.as_deref().map(Mask::data);
         Self::composite_tiled_mask(&mut self.pm, &inv, self.scratch.data(), clip, bounds, t1, o1);
         Self::composite_tiled_mask(&mut self.pm, &inv, self.scratch.data(), clip, bounds, t2, o2);
@@ -709,24 +800,24 @@ impl Canvas {
 
 // MARK: - Screens and grain
 
-thread_local! {
-    static DOT_TILES: RefCell<HashMap<u32, Rc<Tile>>> = RefCell::new(HashMap::new());
-    static GRAIN: Rc<Tile> = Rc::new(grain_tile());
-    static SALT: Rc<Tile> = Rc::new(salt_tile());
-}
+static DOT_TILES: LazyLock<RwLock<HashMap<u32, Arc<Tile>>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+static GRAIN: LazyLock<Tile> = LazyLock::new(grain_tile);
+static SALT: LazyLock<Tile> = LazyLock::new(salt_tile);
 
 /// `IrisRig.dots`: an ink as ordered-dither dots, 0–16 sixteenths of the way to solid.
-fn dots(c: Rgb, density: f64) -> Rc<Tile> {
+fn dots(c: Rgb, density: f64) -> Arc<Tile> {
     let level = (density.clamp(0.0, 1.0) * 16.0).round() as u32;
     let key = ((c.0 as u32) << 24) | ((c.1 as u32) << 16) | ((c.2 as u32) << 8) | level;
-    DOT_TILES.with(|m| {
-        if let Some(t) = m.borrow().get(&key) {
-            return t.clone();
-        }
-        let t = Rc::new(screen(level as f64 / 16.0, c));
-        m.borrow_mut().insert(key, t.clone());
-        t
-    })
+    if let Ok(map) = DOT_TILES.read()
+        && let Some(t) = map.get(&key)
+    {
+        return t.clone();
+    }
+    let t = Arc::new(screen(level as f64 / 16.0, c));
+    if let Ok(mut map) = DOT_TILES.write() {
+        return map.entry(key).or_insert_with(|| t).clone();
+    }
+    t
 }
 
 /// `IrisRig.screen`: a 64-pixel tile, 4 pixels a cell, shown 16 points big and tiled at
@@ -749,7 +840,7 @@ fn screen(density: f64, c: Rgb) -> Tile {
             }
         }
     }
-    Tile { w, h: w, px: out, pitch: cells as f64 * DOT_SCALE / w as f64 }
+    Tile::new(w, w, out, cells as f64 * DOT_SCALE / w as f64)
 }
 
 /// `Grain.tile`: 128 pixels shown at 64 points, (26, 20, 16) at a noisy alpha, written as is into
@@ -764,7 +855,7 @@ fn grain_tile() -> Tile {
             [26.0, 20.0, 16.0, alpha as f32]
         })
         .collect();
-    Tile { w: size, h: size, px, pitch: 0.5 * 0.9 }
+    Tile::new(size, size, px, 0.5 * 0.9)
 }
 
 /// `Grain.salt`: premultiplied paper specks, 128 pixels at 64 points; `scale: 0.5`.
@@ -777,7 +868,7 @@ fn salt_tile() -> Tile {
             [(252.0 * alpha) as u8 as f32, (249.0 * alpha) as u8 as f32, (246.0 * alpha) as u8 as f32, (255.0 * alpha) as u8 as f32]
         })
         .collect();
-    Tile { w: size, h: size, px, pitch: 0.5 * 0.5 }
+    Tile::new(size, size, px, 0.5 * 0.5)
 }
 
 /// The ink `m` (0–1) of the way along a ramp.
@@ -827,7 +918,7 @@ fn fill_pink_skia(cv: &mut Canvas, ctx: &Ctx, moved: &tiny_skia::Path) {
     }
     cv.pm.fill_path(moved, &color(PINK, 1.0), FillRule::Winding, ctx.ts.skia(), ctx.clip.as_deref());
     // Clipped to the shape, the grained box round it is the shape itself.
-    SALT.with(|salt| GRAIN.with(|grain| cv.fill_tiled_pair(ctx, moved, salt, 0.18, grain, 0.45)));
+    cv.fill_tiled_pair(ctx, moved, &SALT, 0.18, &GRAIN, 0.45);
 }
 
 // MARK: - The pen
@@ -910,18 +1001,17 @@ fn standard(length: f64, width: f64, curl: f64) -> P {
 
 /// An irregular grained blot, like a fleck of spilled ink.
 fn blob(c: (f64, f64), r: f64, seed: i64, squash: f64) -> P {
-    let n = 7usize;
-    let pts: Vec<(f64, f64)> = (0..n)
-        .map(|i| {
-            let a = i as f64 / n as f64 * 2.0 * PI;
-            let rr = r * (1.0 + 0.28 * noise(seed * 31 + i as i64));
-            (c.0 + a.cos() * rr, c.1 + a.sin() * rr * squash)
-        })
-        .collect();
+    const N: usize = 7;
+    let mut pts = [(0.0f64, 0.0f64); N];
+    for (i, slot) in pts.iter_mut().enumerate() {
+        let a = i as f64 / N as f64 * 2.0 * PI;
+        let rr = r * (1.0 + 0.28 * noise(seed * 31 + i as i64));
+        *slot = (c.0 + a.cos() * rr, c.1 + a.sin() * rr * squash);
+    }
     let mut p = P::new();
-    p.m((pts[0].0 + pts[n - 1].0) / 2.0, (pts[0].1 + pts[n - 1].1) / 2.0);
-    for i in 0..n {
-        let next = pts[(i + 1) % n];
+    p.m((pts[0].0 + pts[N - 1].0) / 2.0, (pts[0].1 + pts[N - 1].1) / 2.0);
+    for i in 0..N {
+        let next = pts[(i + 1) % N];
         p.q((pts[i].0 + next.0) / 2.0, (pts[i].1 + next.1) / 2.0, pts[i].0, pts[i].1);
     }
     p.z();
@@ -1802,23 +1892,62 @@ fn straight(pm: &Pixmap) -> Vec<u8> {
     out
 }
 
+/// Premultiplied pixmap bytes as straight-alpha BGRA (GPUI `RenderImage` native format),
+/// demultiplying and channel-swapping in a single pass with zero work on transparent pixels.
+fn straight_bgra(pm: &Pixmap) -> Vec<u8> {
+    let src = pm.data();
+    let mut out = vec![0u8; src.len()];
+    for (o, i) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let a = i[3];
+        if a == 0 {
+            continue;
+        }
+        if a == 255 {
+            o[0] = i[2];
+            o[1] = i[1];
+            o[2] = i[0];
+            o[3] = 255;
+            continue;
+        }
+        let a32 = a as u32;
+        let half = a32 / 2;
+        o[0] = ((i[2] as u32 * 255 + half) / a32).min(255) as u8;
+        o[1] = ((i[1] as u32 * 255 + half) / a32).min(255) as u8;
+        o[2] = ((i[0] as u32 * 255 + half) / a32).min(255) as u8;
+        o[3] = a;
+    }
+    out
+}
+
 /// The rig posed for `clock` into a `w`×`h` pixel image, the canvas's top-left corner at pixel
 /// (`dx`, `dy`), `size` the flower's size (92 is the rig's own) at `scale` pixels per point.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_rig_at(clock: &RigClock, size: f32, scale: f32, w: u32, h: u32, dx: f64, dy: f64) -> Vec<u8> {
-    let mut cv = Canvas::new(w, h);
-    let ctx = Ctx { ts: Affine::IDENTITY.translate(dx, dy).scale(scale as f64, scale as f64), clip: None };
-    draw(&mut cv, &ctx, &Pose::new(clock), size as f64 / 92.0);
-    straight(&cv.pm)
+    with_canvas(w, h, |cv| {
+        let ctx = Ctx { ts: Affine::IDENTITY.translate(dx, dy).scale(scale as f64, scale as f64), clip: None };
+        draw(cv, &ctx, &Pose::new(clock), size as f64 / 92.0);
+        straight(&cv.pm)
+    })
+}
+
+/// Same as `draw_rig_at`, returning straight-alpha BGRA directly for `riso::frame_image_bgra`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rig_bgra_at(clock: &RigClock, size: f32, scale: f32, w: u32, h: u32, dx: f64, dy: f64) -> Vec<u8> {
+    with_canvas(w, h, |cv| {
+        let ctx = Ctx { ts: Affine::IDENTITY.translate(dx, dy).scale(scale as f64, scale as f64), clip: None };
+        draw(cv, &ctx, &Pose::new(clock), size as f64 / 92.0);
+        straight_bgra(&cv.pm)
+    })
 }
 
 /// Same as `draw_rig_gazed`, into an exact `w`×`h` pixel canvas (safe for `riso::cached` plates).
 pub fn draw_rig_gazed_at(clock: &RigClock, gaze: (f64, f64), burst_elapsed: Option<f64>, size: f32, scale: f32, w: u32, h: u32) -> Vec<u8> {
     let k = size as f64 / 92.0;
-    let mut cv = Canvas::new(w, h);
-    let ctx = Ctx { ts: Affine::IDENTITY.scale(scale as f64, scale as f64), clip: None };
-    draw(&mut cv, &ctx, &Pose::new_gazed(clock, gaze, burst_elapsed), k);
-    straight(&cv.pm)
+    with_canvas(w, h, |cv| {
+        let ctx = Ctx { ts: Affine::IDENTITY.scale(scale as f64, scale as f64), clip: None };
+        draw(cv, &ctx, &Pose::new_gazed(clock, gaze, burst_elapsed), k);
+        straight(&cv.pm)
+    })
 }
 
 /// Setup's meadow flower: `draw_rig_gazed_at`, standing in its patch of earth, and swaying in the
@@ -1835,10 +1964,11 @@ pub fn draw_rig_meadow_at(
     h: u32,
 ) -> Vec<u8> {
     let k = size as f64 / 92.0;
-    let mut cv = Canvas::new(w, h);
-    let ctx = Ctx { ts: Affine::IDENTITY.scale(scale as f64, scale as f64), clip: None };
-    draw(&mut cv, &ctx, &Pose::new_meadow(clock, gaze, burst_elapsed, breeze), k);
-    straight(&cv.pm)
+    with_canvas(w, h, |cv| {
+        let ctx = Ctx { ts: Affine::IDENTITY.scale(scale as f64, scale as f64), clip: None };
+        draw(cv, &ctx, &Pose::new_meadow(clock, gaze, burst_elapsed, breeze), k);
+        straight(&cv.pm)
+    })
 }
 
 /// `draw_rig_meadow_at` at the rig's own canvas size.

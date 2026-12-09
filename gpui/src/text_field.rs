@@ -102,6 +102,7 @@ pub struct TextField {
     /// the field had the keyboard when last drawn (only then does it blink).
     moved: std::time::Instant,
     had_keys: bool,
+    blink_active: bool,
 }
 
 impl TextField {
@@ -111,19 +112,35 @@ impl TextField {
         self.had_keys = false;
     }
 
-    pub fn new(cx: &mut App) -> Entity<TextField> {
-        cx.new(|cx| {
-            // The caret blinks at the Mac's pace while the field has the keyboard.
+    /// Updates focus tracking and lazily spawns the caret blink task only while focused,
+    /// exiting automatically when focus leaves so unfocused fields cause zero idle wakeups.
+    fn set_focused(&mut self, had: bool, cx: &mut Context<Self>) {
+        self.had_keys = had;
+        if had && !self.blink_active {
+            self.blink_active = true;
             cx.spawn(async move |this: WeakEntity<TextField>, cx| {
                 loop {
                     cx.background_executor().timer(std::time::Duration::from_millis(BLINK_MS)).await;
-                    if this.update(cx, |f, cx| if f.had_keys { cx.notify() }).is_err() {
+                    let keep = this.update(cx, |f, cx| {
+                        if f.had_keys {
+                            cx.notify();
+                            true
+                        } else {
+                            f.blink_active = false;
+                            false
+                        }
+                    });
+                    if !matches!(keep, Ok(true)) {
                         return;
                     }
                 }
             })
             .detach();
-            TextField {
+        }
+    }
+
+    pub fn new(cx: &mut App) -> Entity<TextField> {
+        cx.new(|cx| TextField {
             // A tab stop: Tab and ⇧Tab move between a page's fields.
             focus: cx.focus_handle().tab_stop(true),
             content: String::new(),
@@ -140,7 +157,7 @@ impl TextField {
             scroll_y: px(0.0),
             moved: std::time::Instant::now(),
             had_keys: false,
-            }
+            blink_active: false,
         })
     }
 
@@ -771,9 +788,11 @@ fn with_actions(el: Stateful<Div>, e: &Entity<TextField>, submit: Act) -> Statef
 /// The well, `k` of the way to having the keyboard: i3 to i4, the pen ring fading in.
 fn well(w: f32, h: f32, k: f32) -> Div {
     let fill_ = crate::interact::mix(hue::I3, hue::I4, k);
-    sized(w, h)
-        .child(at(hand_fill(81, 0.4, w, h, col(fill_)), 0.0, 0.0))
-        .child(at(hand_outline(83, 0.45, 2.0, w + 4.0, h + 4.0, alpha(col(hue::I10), k), 2.0), -2.0, -2.0))
+    let mut box_ = sized(w, h).child(at(hand_fill(81, 0.4, w, h, col(fill_)), 0.0, 0.0));
+    if k > 0.001 {
+        box_ = box_.child(at(hand_outline(83, 0.45, 2.0, w + 4.0, h + 4.0, alpha(col(hue::I10), k), 2.0), -2.0, -2.0));
+    }
+    box_
 }
 
 /// The field as the component sheet draws it, with the keyboard: `text` typed, the caret after it.
@@ -881,8 +900,8 @@ impl Element for TextElement {
         });
         let scroll = p.scroll;
         let had = focus.is_focused(window);
-        self.field.update(cx, |f, _| {
-            f.had_keys = had;
+        self.field.update(cx, |f, cx| {
+            f.set_focused(had, cx);
             f.last_layout = Some(line);
             f.last_bounds = Some(bounds);
             f.scroll = scroll;
@@ -1061,7 +1080,7 @@ impl Element for AreaElement {
             }
         });
         let had = focus.is_focused(window);
-        self.field.update(cx, |f, _| f.had_keys = had);
+        self.field.update(cx, |f, cx| f.set_focused(had, cx));
     }
 }
 

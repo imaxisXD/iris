@@ -205,10 +205,11 @@ fn destructive(title: &str, scale: f32) -> AnyElement {
     let face = hand_printed(seed, 0.45, w, h, ink::RED, seed, scale);
     let ts = title.to_string();
     let el = live::pressable(&l, &format!("confirm-{title}"), w, h, 0.97, Some(live::act(|window, cx| accept(window, cx))), move |hover| {
-        sized(w, h)
-            .child(at(face, 0.0, 0.0))
-            .child(at(hand_fill(seed, 0.45, w, h, Rgba { a: 0.05 * hover, ..col((0, 0, 0)) }), 0.0, 0.0))
-            .child(at(row().w(z(w)).h(z(h)).pl(z(12.0)).items_center().child(t(ts.clone(), body().tracked(-0.12), (255, 255, 255))), 0.0, 0.0))
+        let mut b = sized(w, h).child(at(face, 0.0, 0.0));
+        if hover > 0.001 {
+            b = b.child(at(hand_fill(seed, 0.45, w, h, Rgba { a: 0.05 * hover, ..col((0, 0, 0)) }), 0.0, 0.0));
+        }
+        b.child(at(row().w(z(w)).h(z(h)).pl(z(12.0)).items_center().child(t(ts.clone(), body().tracked(-0.12), (255, 255, 255))), 0.0, 0.0))
             .into_any_element()
     });
     el.role(Role::Button).aria_label(title.to_string()).into_any_element()

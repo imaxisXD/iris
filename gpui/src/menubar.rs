@@ -58,7 +58,26 @@ fn draw_mark_pixmap(w: u32, h: u32, t: Transform, dark: bool, hatch_width: f32) 
     pm
 }
 
+/// The mark, 18 points at `scale`, as straight RGBA bytes `(w, h, rgba)`.
+/// `dark`: the bar is dark, so the crayon is white.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn rgba(dark: bool, scale: f32) -> (u32, u32, Vec<u8>) {
+    let px = ((18.0 * scale) as u32).max(1);
+    let pm = draw_mark_pixmap(px, px, Transform::from_scale(scale, scale), dark, 0.7);
+    let mut out = pm.take();
+    for p in out.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a > 0 && a < 255 {
+            p[0] = ((p[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            p[1] = ((p[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            p[2] = ((p[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    (px, px, out)
+}
+
 /// The mark, 18 points at `scale`, as PNG bytes. `dark`: the bar is dark, so the crayon is white.
+#[allow(dead_code)]
 pub fn png(dark: bool, scale: f32) -> Vec<u8> {
     let px = (18.0 * scale) as u32;
     draw_mark_pixmap(px, px, Transform::from_scale(scale, scale), dark, 0.7).encode_png().unwrap()
@@ -104,7 +123,7 @@ mod mac {
     use objc2::runtime::{AnyObject, NSObject};
     use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{NSApplication, NSImage, NSStatusBar, NSStatusItem};
-    use objc2_foundation::{NSData, NSSize, NSString};
+    use objc2_foundation::{NSSize, NSString};
 
     use super::Clicked;
 
@@ -187,10 +206,26 @@ mod mac {
         // Both inks made once; the image picks one each time the bar draws it, from the bar's own
         // appearance (`NSAppearance.currentDrawing()`), as a template image would. Iris itself is
         // always light, so the app's appearance can't say which the bar is.
+        // Direct premultiplied RGBA -> CGImage -> NSImage: zero PNG encode/decode at boot.
         let make = |dark: bool| -> Option<Retained<NSImage>> {
-            let data = NSData::with_bytes(&super::png(dark, 2.0));
-            let image = NSImage::initWithData(mtm.alloc::<NSImage>(), &data)?;
-            image.setSize(NSSize::new(18.0, 18.0));
+            use foreign_types::ForeignType;
+            let px = 36u32;
+            let pm = super::draw_mark_pixmap(px, px, tiny_skia::Transform::from_scale(2.0, 2.0), dark, 0.7);
+            let space = core_graphics::color_space::CGColorSpace::create_device_rgb();
+            let mut ctx = core_graphics::context::CGContext::create_bitmap_context(
+                None,
+                px as usize,
+                px as usize,
+                8,
+                px as usize * 4,
+                &space,
+                core_graphics::base::kCGImageAlphaPremultipliedLast,
+            );
+            ctx.data().copy_from_slice(pm.data());
+            let cg = ctx.create_image()?;
+            let image: Retained<NSImage> = unsafe {
+                msg_send![mtm.alloc::<NSImage>(), initWithCGImage: cg.as_ptr() as *const objc2_core_graphics::CGImage, size: NSSize::new(18.0, 18.0)]
+            };
             Some(image)
         };
         let (Some(light), Some(dark)) = (make(false), make(true)) else { return };

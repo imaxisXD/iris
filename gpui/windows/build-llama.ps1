@@ -30,6 +30,8 @@ param(
   [int]$Jobs = 0,
   [string]$LlvmBin = "",
   [switch]$CpuOnly,
+  [switch]$NoOpenMP,
+  [switch]$Lto,
   [switch]$KeepWork
 )
 $ErrorActionPreference = "Stop"
@@ -70,6 +72,7 @@ if ($allow.Count -ne 19) { throw "PIN: WIN_RUNTIME_ALLOWLIST has $($allow.Count)
 if (@($allow | Where-Object { $_ -like 'ggml-cpu-*.dll' }).Count -ne 14) { throw "PIN: WIN_RUNTIME_ALLOWLIST must name 14 ggml-cpu-*.dll variants" }
 if ($allow -notcontains 'ggml-vulkan.dll') { throw "PIN: WIN_RUNTIME_ALLOWLIST must include ggml-vulkan.dll" }
 if ($CpuOnly) { $allow = @($allow | Where-Object { $_ -ne 'ggml-vulkan.dll' }) }
+if ($NoOpenMP) { $allow = @($allow | Where-Object { $_ -ne 'libomp.dll' }) }
 
 if (-not $Out) {
   $suffix = if ($CpuOnly) { "win-cpu-x64" } else { "win-vulkan-x64" }
@@ -146,7 +149,7 @@ foreach ($cand in $clangCandidates) {
   $first = if ($text.Count -gt 0) { [string]$text[0] } else { "" }
   $target = @($text | Where-Object { $_ -match '^Target:' } | Select-Object -First 1)
   $seen += "$cand ($first; $(if ($target.Count) { $target[0] } else { 'no target' }))"
-  if ($first -match 'clang version (\d+)\.' -and [int]$Matches[1] -eq 20 -and $target.Count -and $target[0] -match 'x86_64-pc-windows-msvc') {
+  if ($first -match 'clang version (\d+)\.' -and (([int]$Matches[1] -eq 20) -or ($NoOpenMP -and [int]$Matches[1] -ge 18)) -and $target.Count -and $target[0] -match 'x86_64-pc-windows-msvc') {
     $clang = $cand
     $clangVersion = $first.Trim()
     break
@@ -226,8 +229,8 @@ try {
   }
   "headers: $($pinned.Count) pinned files match PIN"
 
-  # ---- 7-Zip, for llama.cpp's OpenMP fetch (skipped when this -Work already has it) ----------------
-  $ompCached = Test-Path -LiteralPath (Join-Path $build "_deps\llvm-openmp-20.1.8-x64\bin\libomp.dll")
+  # ---- 7-Zip, for llama.cpp's OpenMP fetch (skipped with -NoOpenMP or when -Work already has it) ----
+  $ompCached = $NoOpenMP -or (Test-Path -LiteralPath (Join-Path $build "_deps\llvm-openmp-20.1.8-x64\bin\libomp.dll"))
   if (-not $ompCached) {
     $sevenZip = $null
     foreach ($n in '7z', '7zz', '7za') {
@@ -252,8 +255,8 @@ try {
     '-DGGML_BACKEND_DL=ON',
     '-DGGML_CPU_ALL_VARIANTS=ON',
     '-DGGML_NATIVE=OFF',
-    '-DGGML_OPENMP=ON',
-    '-DGGML_OPENMP_FETCH=ON',
+    ("-DGGML_OPENMP=" + $(if ($NoOpenMP) { "OFF" } else { "ON" })),
+    ("-DGGML_OPENMP_FETCH=" + $(if ($NoOpenMP) { "OFF" } else { "ON" })),
     ("-DGGML_VULKAN=" + $(if ($CpuOnly) { "OFF" } else { "ON" })),
     '-DGGML_RPC=OFF',
     '-DGGML_BLAS=OFF',
@@ -276,6 +279,10 @@ try {
     "-DCMAKE_C_FLAGS=$prefixMap",
     "-DCMAKE_CXX_FLAGS=$prefixMap"
   )
+  if ($Lto) {
+    $cmakeFlags += '-DGGML_LTO=ON'
+    $cmakeFlags += '-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON'
+  }
   if ($Config -eq 'RelWithDebInfo') {
     # The DLLs' debug directory names only the PDB's file name, not the build folder.
     $cmakeFlags += '-DCMAKE_SHARED_LINKER_FLAGS=-Xlinker /pdbaltpath:%_PDB%'
@@ -297,7 +304,8 @@ try {
   New-Item -ItemType Directory -Force -Path $bin, $lib | Out-Null
 
   $missing = @()
-  foreach ($name in @($allow) + @('LICENSE-LLVM-OpenMP')) {
+  $expectedFiles = if ($NoOpenMP) { @($allow) } else { @($allow) + @('LICENSE-LLVM-OpenMP') }
+  foreach ($name in $expectedFiles) {
     $from = Join-Path $built $name
     if (-not (Test-Path -LiteralPath $from -PathType Leaf)) { $missing += $name; continue }
     Copy-Item -LiteralPath $from -Destination (Join-Path $bin $name)

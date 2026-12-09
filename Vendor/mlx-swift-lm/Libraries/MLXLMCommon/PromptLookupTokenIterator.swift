@@ -35,6 +35,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     private let promptLookupTokens: [Int]
     private let promptLookupMaxDraft: Int
     private let usesReplayStash: Bool
+    private let trigramIndex: [UInt64: [Int]]
     private var passthrough: Bool
 
     private var emittedHistory = [Int]()
@@ -109,6 +110,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         self.skipFirstTokenId = skipFirstTokenId
         self.maxTokens = parameters.maxTokens
         self.promptLookupTokens = promptLookupTokens
+        self.trigramIndex = Self.buildTrigramIndex(for: promptLookupTokens)
 
         let windowMaxBlock = MTPSpeculativeTokenIterator.maximumBlockSize(for: cache)
         let cappedMaxDraft = Swift.max(0, Swift.min(promptLookupMaxDraft, windowMaxBlock - 1))
@@ -235,6 +237,54 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         }
 
         if lookupCooldown > 0 {
+            let isStateless = (processor == nil) || (processor is SuppressTokensProcessor)
+            // Pipeline 2 cooldown steps into one GPU sync when caches are trimmable and
+            // at least 2 tokens remain, eliminating back-to-back GPU→CPU barriers.
+            if lookupCooldown >= 2, !usesReplayStash, isStateless,
+                mainCache.allSatisfy(\.isTrimmable),
+                (maxTokens == nil || (maxTokens! - tokenCount) >= 2)
+            {
+                lookupCooldown -= 2
+                mainState?[speculativeReplayStashFlagKey] = nil
+                let r1 = mainModel.nextTokenLogits(
+                    y[text: .newAxis], cache: mainCache, state: mainState)
+                mainState = r1.state
+                mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
+                var l1 = r1.logits[0..., -1, 0...]
+                l1 = processor?.process(logits: l1) ?? l1
+                if let tokenLogitBias { l1 = tokenLogitBias.apply(to: l1) }
+                let tok1 = sampler.sample(logits: l1)
+                processor?.didSample(token: tok1)
+                kvCachePlan.apply(to: mainCacheStorage)
+                asyncEval(tok1)
+
+                let y1 = LMInput.Text(tokens: tok1)
+                let r2 = mainModel.nextTokenLogits(
+                    y1[text: .newAxis], cache: mainCache, state: mainState)
+                mainState = r2.state
+                mainCacheStorage.commitProcessedTokens(y1.cacheSequenceLength)
+                var l2 = r2.logits[0..., -1, 0...]
+                l2 = processor?.process(logits: l2) ?? l2
+                if let tokenLogitBias { l2 = tokenLogitBias.apply(to: l2) }
+                let tok2 = sampler.sample(logits: l2)
+                processor?.didSample(token: tok2)
+                kvCachePlan.apply(to: mainCacheStorage)
+
+                eval(tok1, tok2)
+                let t1 = tok1.item(Int.self)
+                let t2 = tok2.item(Int.self)
+                y = .init(tokens: tok2)
+                recordEmitted(t1)
+                recordEmitted(t2)
+                lookupCursor = Swift.min(promptLookupTokens.count, lookupCursor + 2)
+                if lookupMissStreak > 0 {
+                    lookupMissStreak = Swift.max(0, lookupMissStreak - 2)
+                }
+                pendingTokens.append(t1)
+                pendingTokens.append(t2)
+                committedPendingTokenCount = 1
+                return
+            }
             lookupCooldown -= 1
             if let tok = singleTokenStep() {
                 pendingTokens.append(tok)
@@ -375,6 +425,24 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         emittedHistory.append(token)
     }
 
+    private static func trigramKey(_ a: Int, _ b: Int, _ c: Int) -> UInt64 {
+        let ua = UInt64(UInt32(truncatingIfNeeded: a))
+        let ub = UInt64(UInt32(truncatingIfNeeded: b))
+        let uc = UInt64(UInt32(truncatingIfNeeded: c))
+        return (ua &* 0x9E37_79B9_7F4A_7C15) ^ (ub &* 0xBF58_476D_1CE4_E5B9) ^ (uc &* 0x94D0_49BB_1331_11EB)
+    }
+
+    private static func buildTrigramIndex(for src: [Int]) -> [UInt64: [Int]] {
+        guard src.count >= 64 else { return [:] }
+        var index: [UInt64: [Int]] = [:]
+        index.reserveCapacity(src.count)
+        for pos in 3 ... src.count {
+            let key = trigramKey(src[pos - 3], src[pos - 2], src[pos - 1])
+            index[key, default: []].append(pos)
+        }
+        return index
+    }
+
     private func proposeFromPrompt(maxCount: Int) -> (drafts: [Int], matchEnd: Int)? {
         let src = promptLookupTokens
         let srcCount = src.count
@@ -425,6 +493,32 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             return nil
         }
 
+        func findIndexedGlobal(n: Int) -> Int? {
+            if trigramIndex.isEmpty {
+                return findMatch(n: n, from: n, to: srcCount)
+            }
+            let key = Self.trigramKey(
+                emittedHistory[histCount - 3],
+                emittedHistory[histCount - 2],
+                emittedHistory[histCount - 1]
+            )
+            guard let candidates = trigramIndex[key] else { return nil }
+            let baseHist = histCount - n
+            for pos in candidates where pos >= n && pos < srcCount {
+                var ok = true
+                var k = 0
+                while k < n {
+                    if src[pos - n + k] != emittedHistory[baseHist + k] {
+                        ok = false
+                        break
+                    }
+                    k += 1
+                }
+                if ok { return pos }
+            }
+            return nil
+        }
+
         let strongHit = Swift.max(4, Swift.min(6, promptLookupMaxDraft))
         let minN = (lookupMissStreak == 0 && lookupLastAccepted >= strongHit) ? 2 : 3
         let maxN = Swift.min(4, histCount)
@@ -439,7 +533,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
                 let matchPos =
                     findMatch(n: n, from: forwardLo, to: localHi)
                     ?? findMatch(n: n, from: localLo, to: forwardLo)
-                    ?? (n >= 3 ? findMatch(n: n, from: n, to: srcCount) : nil)
+                    ?? (n >= 3 ? findIndexedGlobal(n: n) : nil)
                 if let pos = matchPos {
                     let avail = Swift.min(maxCount, srcCount - pos)
                     if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {

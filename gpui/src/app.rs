@@ -109,14 +109,12 @@ pub fn settings() -> Settings {
     with_settings(Settings::clone)
 }
 
-/// Changes the settings and saves them.
+/// Changes the settings and saves them (coalesced off the UI thread in live runs).
 pub fn change(f: impl FnOnce(&mut Settings)) {
     SETTINGS.with(|s| {
         let mut s = s.borrow_mut();
         f(&mut s);
-        if let Err(e) = s.save() {
-            eprintln!("settings: couldn't save: {e}");
-        }
+        s.save_async();
     });
     tell_keys();
     bump_settings_signal();
@@ -155,9 +153,13 @@ pub fn run() {
         let _ = settings_signal(cx);
         SETTINGS.with(|s| *s.borrow_mut() = Settings::load());
         tell_keys();
-        // The first start writes the defaults down, so the brain reads the same settings.
+        // The first start writes the defaults down synchronously so `iris-brain` reads the same settings.
         if !store::file().exists() {
-            change(|_| {});
+            SETTINGS.with(|s| {
+                if let Err(e) = s.borrow().save() {
+                    eprintln!("settings: couldn't save defaults: {e}");
+                }
+            });
         }
         crate::start(cx);
         // Once the brain has said which models are on disk: recompute cached update posture now
@@ -196,37 +198,66 @@ pub fn run() {
                 finish_boot(cx);
             }
         };
-        let update_report = crate::update_watch::init(cx);
-        if update_report.crash_loop {
-            // Two consecutive early crashes before 15 s boot confirmation: hold brain/model
-            // startup briefly so the immediate policy check can offer an urgent fix before a
-            // crashing model loop takes Iris down again.
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
-                let _ = cx.update(|cx| {
-                    if !crate::update_watch::verdict(cx).is_unsafe() {
-                        crate::brain::start(cx);
-                        watch_brain_boot(cx);
-                    } else {
-                        crate::open_settings(crate::settings::Page::Updates, cx);
-                    }
-                });
-            })
-            .detach();
-        } else {
+        // Arm hotkeys and install tray / menu bar immediately after settings + font registration
+        // so Iris is interactive right away before update reconciliation or window warmup runs.
+        crate::hotkey::start(cx);
+        #[cfg(windows)]
+        crate::hotkey::listen();
+        // Windows: the flower in the tray, opening Iris's paper slip (and native menu on right click).
+        #[cfg(windows)]
+        crate::tray::install(cx);
+        let acx = cx.to_async();
+        crate::menubar::install(Box::new(move |frame| {
+            let acx = acx.clone();
+            acx.foreground_executor().spawn({
+                let acx = acx.clone();
+                async move {
+                    let _ = acx.update(|cx| crate::toggle_slip(frame, cx));
+                }
+            }).detach();
+        }));
+
+        // Start the brain immediately unless persisted crash-loop strikes (>= 2) need the
+        // urgent policy check first.
+        let crash_loop = crate::update_install::looks_like_crash_loop();
+        if !crash_loop {
             crate::brain::start(cx);
             watch_brain_boot(cx);
         }
-        cx.on_app_quit(|_| async { crate::brain::stop() }).detach();
+
+        let update_report = crate::update_watch::init(cx);
+        if crash_loop || update_report.crash_loop {
+            // Two consecutive early crashes before 15 s boot confirmation: hold brain/model
+            // startup briefly so the immediate policy check can offer an urgent fix before a
+            // crashing model loop takes Iris down again.
+            if !crash_loop {
+                // Already started above only if `!crash_loop`; normally both agree.
+            } else {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    let _ = cx.update(|cx| {
+                        if !crate::update_watch::verdict(cx).is_unsafe() {
+                            crate::brain::start(cx);
+                            watch_brain_boot(cx);
+                        } else {
+                            crate::open_settings(crate::settings::Page::Updates, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.on_app_quit(|_| async {
+            crate::store::flush_saves();
+            crate::brain::stop();
+        })
+        .detach();
         if std::env::var("IRIS_OPEN_SETTINGS").is_ok() {
             crate::open_settings(crate::settings::Page::General, cx);
         }
         if std::env::var("IRIS_OPEN_PANEL").is_ok() {
             crate::call_panel(cx);
         }
-        crate::hotkey::start(cx);
-        #[cfg(windows)]
-        crate::hotkey::listen();
         // Another app holds the shortcut: said under the menu bar flower, where Iris lives, a
         // moment after launch once the flower has its place (and kept in the slip after).
         if shortcut_taken() {
@@ -256,19 +287,6 @@ pub fn run() {
             })
             .detach();
         }
-        // Windows: the flower in the tray, opening Iris's paper slip (and native menu on right click).
-        #[cfg(windows)]
-        crate::tray::install(cx);
-        let acx = cx.to_async();
-        crate::menubar::install(Box::new(move |frame| {
-            let acx = acx.clone();
-            acx.foreground_executor().spawn({
-                let acx = acx.clone();
-                async move {
-                    let _ = acx.update(|cx| crate::toggle_slip(frame, cx));
-                }
-            }).detach();
-        }));
         #[cfg(target_os = "macos")]
         {
             crate::update_watch::sync_flower_visibility(cx);

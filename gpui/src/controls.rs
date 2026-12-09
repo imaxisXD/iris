@@ -29,15 +29,27 @@ pub fn toggle(on: bool, title: &str, scale: f32, act: Act) -> AnyElement {
 pub fn toggle_visual(k: f32, scale: f32) -> Div {
     let (w, h) = (50.0, 26.0);
     let fade = k.clamp(0.0, 1.0);
-    let knob = sized(20.0, 16.0)
-        .child(at(hand_fill(65, 0.3, 20.0, 16.0, drop(0.22)), 0.0, 1.0))
-        .child(at(faded(hand_printed(66, 0.35, 20.0, 16.0, ink::CREMA, 66, scale), 1.0 - fade), 0.0, 0.0))
-        .child(at(faded(hand_printed(66, 0.35, 20.0, 16.0, ink::INK, 66, scale), fade), 0.0, 0.0))
-        .child(at(hand_outline(67, 0.35, 1.5, 20.0, 16.0, col(hue::I12), 1.2), 0.0, 0.0));
-    sized(w, h)
-        .child(at(faded(hand_fill(61, 0.4, w, h, col(hue::I3)), 1.0 - fade), -0.8, -0.5))
-        .child(at(faded(hand_printed(61, 0.4, w, h, ink::PINK, 61, scale), fade), -0.8, -0.5))
-        .child(at(hand_outline(63, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0))
+    let mut knob = sized(20.0, 16.0)
+        .child(at(hand_fill(65, 0.3, 20.0, 16.0, drop(0.22)), 0.0, 1.0));
+    if fade < 0.999 {
+        let crema = hand_printed(66, 0.35, 20.0, 16.0, ink::CREMA, 66, scale);
+        knob = knob.child(at(if fade <= 0.001 { crema } else { faded(crema, 1.0 - fade).into_any_element() }, 0.0, 0.0));
+    }
+    if fade > 0.001 {
+        let ink_k = hand_printed(66, 0.35, 20.0, 16.0, ink::INK, 66, scale);
+        knob = knob.child(at(if fade >= 0.999 { ink_k } else { faded(ink_k, fade).into_any_element() }, 0.0, 0.0));
+    }
+    let knob = knob.child(at(hand_outline(67, 0.35, 1.5, 20.0, 16.0, col(hue::I12), 1.2), 0.0, 0.0));
+    let mut box_ = sized(w, h);
+    if fade < 0.999 {
+        let off = hand_fill(61, 0.4, w, h, col(hue::I3));
+        box_ = box_.child(at(if fade <= 0.001 { off } else { faded(off, 1.0 - fade).into_any_element() }, -0.8, -0.5));
+    }
+    if fade > 0.001 {
+        let on = hand_printed(61, 0.4, w, h, ink::PINK, 61, scale);
+        box_ = box_.child(at(if fade >= 0.999 { on } else { faded(on, fade).into_any_element() }, -0.8, -0.5));
+    }
+    box_.child(at(hand_outline(63, 0.45, 2.0, w, h, col(hue::I12), 1.2), 0.0, 0.0))
         .child(at(knob, 4.0 + (w - 28.0) * k, 5.0))
 }
 
@@ -186,8 +198,10 @@ pub fn oat_dropdown_face(
 pub fn wash(seed: i64, w: f32, h: f32, hover: f32, current: bool) -> AnyElement {
     if current {
         hand_fill(seed, 0.5, w, h, col(hue::I4))
-    } else {
+    } else if hover > 0.001 {
         hand_fill(seed, 0.5, w, h, alpha(col(hue::I3), hover))
+    } else {
+        sized(w, h).into_any_element()
     }
 }
 
@@ -198,8 +212,11 @@ pub fn table_row(id: &str, content: Div, last: bool, seed: i64, w: f32, dim: f32
     let r = kit::table_row(content, last, seed, w);
     let Some(l) = live::get() else { return r.into_any_element() };
     let hv = l.hover(id);
-    div().flex_none().relative().w(z(w)).h(z(kit::ROW_H))
-        .child(at(hand_fill(211 + seed * 37, 0.5, w, kit::ROW_H, alpha(col(hue::I3), hv * dim)), 0.0, 0.0))
+    let mut row_el = div().flex_none().relative().w(z(w)).h(z(kit::ROW_H));
+    if hv * dim > 0.001 {
+        row_el = row_el.child(at(hand_fill(211 + seed * 37, 0.5, w, kit::ROW_H, alpha(col(hue::I3), hv * dim)), 0.0, 0.0));
+    }
+    row_el
         .child(at(r, 0.0, 0.0))
         .id(gpui::SharedString::from(format!("row-{id}")))
         .on_hover(l.hover_handler(id, None))
@@ -263,9 +280,11 @@ pub fn icon_button(symbol: &str, enabled: bool, label: &str, act: Act) -> AnyEle
     let sym = symbol.to_string();
     let el = pressable(&l, &id, 22.0, 22.0, 0.92, enabled.then_some(act), move |hover| {
         let hover = if enabled { hover } else { 0.0 };
-        sized(22.0, 22.0)
-            .child(at(hand_fill(23, 0.5, 22.0, 22.0, alpha(col(hue::I3), hover)), 0.0, 0.0))
-            .child(at(drawn(11.0, 11.0, kit::pen_glyph(&sym, 11.0), Some(1.6), col(mix(hue::I10, hue::I12, hover))), 5.5, 5.5))
+        let mut b = sized(22.0, 22.0);
+        if hover > 0.001 {
+            b = b.child(at(hand_fill(23, 0.5, 22.0, 22.0, alpha(col(hue::I3), hover)), 0.0, 0.0));
+        }
+        b.child(at(drawn(11.0, 11.0, kit::pen_glyph(&sym, 11.0), Some(1.6), col(mix(hue::I10, hue::I12, hover))), 5.5, 5.5))
             .into_any_element()
     });
     faded(name(el, Role::Button, label), if enabled { 1.0 } else { 0.4 }).into_any_element()
@@ -335,9 +354,11 @@ pub fn cross_out(title: &str, id: &str, scale: f32, on_hover: Rc<dyn Fn(bool, &m
     let ts = title.to_string();
     let seed = title.chars().count() as i64 * 5 + 1;
     let el = live::pressable_hearing(&l, id, w, h, 0.97, Some(act), Some(on_hover), move |hover| {
-        sized(w, h)
-            .child(at(hand_fill(seed, 0.5, w, h, alpha(col(hue::I3), hover)), 0.0, 0.0))
-            .child(at(row().h(z(h)).px(z(6.0)).gap(z(7.0)).items_center().child(printed(15.0, 15.0, &x))
+        let mut b = sized(w, h);
+        if hover > 0.001 {
+            b = b.child(at(hand_fill(seed, 0.5, w, h, alpha(col(hue::I3), hover)), 0.0, 0.0));
+        }
+        b.child(at(row().h(z(h)).px(z(6.0)).gap(z(7.0)).items_center().child(printed(15.0, 15.0, &x))
                 .child(t(ts.clone(), body().tracked(-0.12), hue::RED_TEXT)), 0.0, 0.0))
             .into_any_element()
     });
@@ -510,7 +531,7 @@ impl Button {
         (w * 2.0 - 0.01).ceil() / 2.0
     }
     fn chips_w(&self) -> f32 {
-        self.key_chip.as_deref().map_or(0.0, |k| 6.0 + button_chips(k, 1.0).1)
+        self.key_chip.as_deref().map_or(0.0, |k| 6.0 + keycaps_w(k))
     }
     /// Its width, in points.
     pub fn width(&self) -> f32 {
@@ -546,12 +567,19 @@ pub fn secondary_stroke(w: f32, h: f32, active: f32, enabled: bool, scale: f32) 
         riso::print_on(&plate, rgb, BRUSH + 11, 0.7, 1.0, ink::PAPER, &slab_mask(&plate, BRUSH, dry), 1.0, |c| c)
     });
     let paper = riso::cached(format!("sec-slab-paper-{w}-{h}"), &plate, || riso::flat(&plate, ink::PAPER, &slab_mask(&plate, BRUSH, 0.0), 1.0));
-    let face = sized(w, h).child(at(printed(w, h, &paper), 0.0, 0.0));
+    let mut face = sized(w, h).child(at(printed(w, h, &paper), 0.0, 0.0));
     if !enabled {
         return face.child(at(printed(w, h, &print("off", SECONDARY_GREY, 1.9)), 0.0, 0.0));
     }
-    face.child(at(faded(printed(w, h, &print("rest", SECONDARY_PINK, 1.9)), 1.0 - active), 0.0, 0.0))
-        .child(at(faded(printed(w, h, &print("hot", SECONDARY_PINK_HOT, 2.6)), active), 0.0, 0.0))
+    if active < 0.999 {
+        let rest = printed(w, h, &print("rest", SECONDARY_PINK, 1.9));
+        face = face.child(at(if active <= 0.001 { rest } else { faded(rest, 1.0 - active).into_any_element() }, 0.0, 0.0));
+    }
+    if active > 0.001 {
+        let hot = printed(w, h, &print("hot", SECONDARY_PINK_HOT, 2.6));
+        face = face.child(at(if active >= 0.999 { hot } else { faded(hot, active).into_any_element() }, 0.0, 0.0));
+    }
+    face
 }
 
 /// A secondary that can't act: warm grey between the off switch's i3 and i9, so the stroke still
@@ -578,20 +606,25 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
             // the espresso stroke over it. Hover: the rose comes up through a drier stroke.
             // Reduce Motion: pressing brings the rose through fully instead of squeezing.
             let plate = riso::Plate { w, h, scale };
-            let under_ink = riso::cached(format!("slab-under-ink-{w}-{h}"), &plate, || riso::print(&plate, ink::INK, BRUSH + 7, &slab_mask(&plate, BRUSH + 7, 0.0), 1.0));
-            let under_rose = riso::cached(format!("slab-under-rose-{w}-{h}"), &plate, || riso::print(&plate, ink::ROSE, BRUSH + 7, &slab_mask(&plate, BRUSH + 7, 0.0), 1.0));
-            let top = riso::cached(format!("slab-top-{w}-{h}"), &plate, || riso::print(&plate, ink::INK, BRUSH, &slab_mask(&plate, BRUSH, 1.9), 1.0));
-            let drier = riso::cached(format!("slab-top-dry-{w}-{h}"), &plate, || riso::print(&plate, ink::INK, BRUSH, &slab_mask(&plate, BRUSH, 2.6), 1.0));
             let still = reduce_motion && pressed > 0.5;
             let rose = if still { 1.0 } else { 0.35 + 0.5 * hover };
             if b.enabled {
+                let under_ink = riso::cached(format!("slab-under-ink-{w}-{h}"), &plate, || riso::print(&plate, ink::INK, BRUSH + 7, &slab_mask(&plate, BRUSH + 7, 0.0), 1.0));
+                let under_rose = riso::cached(format!("slab-under-rose-{w}-{h}"), &plate, || riso::print(&plate, ink::ROSE, BRUSH + 7, &slab_mask(&plate, BRUSH + 7, 0.0), 1.0));
                 face = face
                     .child(at(printed(w, h, &under_ink), -2.5, -2.0))
                     .child(at(faded(printed(w, h, &under_rose), rose), -2.5, -2.0));
             }
-            face = face
-                .child(at(faded(printed(w, h, &top), 1.0 - hover), 0.0, 0.0))
-                .child(at(faded(printed(w, h, &drier), hover), 0.0, 0.0));
+            if hover < 0.999 {
+                let top = riso::cached(format!("slab-top-{w}-{h}"), &plate, || riso::print(&plate, ink::INK, BRUSH, &slab_mask(&plate, BRUSH, 1.9), 1.0));
+                let el = printed(w, h, &top);
+                face = face.child(at(if hover <= 0.001 { el } else { faded(el, 1.0 - hover).into_any_element() }, 0.0, 0.0));
+            }
+            if hover > 0.001 {
+                let drier = riso::cached(format!("slab-top-dry-{w}-{h}"), &plate, || riso::print(&plate, ink::INK, BRUSH, &slab_mask(&plate, BRUSH, 2.6), 1.0));
+                let el = printed(w, h, &drier);
+                face = face.child(at(if hover >= 0.999 { el } else { faded(el, hover).into_any_element() }, 0.0, 0.0));
+            }
         }
         Kind::Secondary => {
             // The primary's own brush (`Face.brush`), one pass in pale pink instead of two in
@@ -603,13 +636,16 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
         }
         Kind::Ghost => {
             // The one hover in Iris: a pen-drawn grey ink wash.
-            face = face.child(at(hand_fill(seed, 0.5, w, h, alpha(col(hue::I3), hover)), 0.0, 0.0));
+            if hover > 0.001 {
+                face = face.child(at(hand_fill(seed, 0.5, w, h, alpha(col(hue::I3), hover)), 0.0, 0.0));
+            }
         }
         #[cfg(feature = "tooling")]
         Kind::DestructiveConfirm => {
-            face = face
-                .child(at(hand_printed(seed, 0.45, w, h, ink::RED, seed, scale), 0.0, 0.0))
-                .child(at(hand_fill(seed, 0.45, w, h, gpui::Rgba { a: 0.05 * hover, ..col((0, 0, 0)) }), 0.0, 0.0));
+            face = face.child(at(hand_printed(seed, 0.45, w, h, ink::RED, seed, scale), 0.0, 0.0));
+            if hover > 0.001 {
+                face = face.child(at(hand_fill(seed, 0.45, w, h, gpui::Rgba { a: 0.05 * hover, ..col((0, 0, 0)) }), 0.0, 0.0));
+            }
         }
     }
     let mut words = row().h(z(h)).pl(z(b.lead())).gap(z(6.0)).items_center();
@@ -703,7 +739,7 @@ pub fn pen_link(title: &str, url: &'static str, s: f32) -> AnyElement {
         let mask = plate.fill(&kit::ribbon(&pts, 2.6, 0.6, 0.2, false).skia().unwrap());
         riso::print(&plate, ink_, n, &mask, 1.0)
     });
-    let (pink, deep) = (under(ink::PINK, ""), under(ink::PINK_TEXT, "deep-"));
+    let pink = under(ink::PINK, "");
     let arrow_w = 22.0 * 0.8;
     let (w, h) = (tw + 4.0 + arrow_w, lh);
     let ts = title.to_string();
@@ -711,6 +747,7 @@ pub fn pen_link(title: &str, url: &'static str, s: f32) -> AnyElement {
     let el = pressable(&l, &id, w, h, 0.98, Some(live::act(move |_, _| open_url(url))), move |hover| {
         let mut words = sized(tw, lh).child(at(printed(tw, 5.0, &pink), 0.0, lh - 5.0 + 4.0));
         if hover > 0.001 {
+            let deep = under(ink::PINK_TEXT, "deep-");
             words = words.child(at(faded(printed(tw, 5.0, &deep), hover), 0.0, lh - 5.0 + 4.0));
         }
         let words = words.child(at(t(ts.clone(), body(), hue::I12), 0.0, 0.0));

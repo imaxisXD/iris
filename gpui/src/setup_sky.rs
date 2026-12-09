@@ -1273,7 +1273,6 @@ fn ghost_spec(station: SkyStation, returning: bool) -> (&'static str, bool) {
 fn render_ghost_strip(layout: &PlateLayout, elapsed: f64, scale: f32) -> Option<(Div, f32)> {
     let (sz, ghost_top) = ghost_size_and_top(layout)?;
     let (word, scrolls) = ghost_spec(layout.station, layout.returning);
-    let font = FontRef::new(letters::LONDRINA).unwrap();
     let size_i = sz as i32;
     let m_h = meadow_height(layout.station, layout.plate_h, layout.compact);
     // Tile height only needs to hold the glyphs cleanly (`sz * 1.05`), placed so its bottom lands at
@@ -1281,8 +1280,24 @@ fn render_ghost_strip(layout: &PlateLayout, elapsed: f64, scale: f32) -> Option<
     let tile_h = (sz * 1.12).ceil();
     let parts: Vec<&str> = word.split('|').collect();
     let gap = sz * crate::star::TICKER_GAP_RATIO;
-    let total_w: f32 = parts.iter().map(|p| londrina_adv(&font, p, sz)).sum::<f32>()
-        + if parts.len() > 1 { (parts.len() - 1) as f32 * gap } else { 0.0 };
+    thread_local! {
+        static GHOST_W: std::cell::RefCell<std::collections::HashMap<(&'static str, i32), f32>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let total_w = GHOST_W.with(|cache| {
+        if let Some(&w) = cache.borrow().get(&(word, size_i)) {
+            return w;
+        }
+        let font = FontRef::new(letters::LONDRINA).unwrap();
+        let w: f32 = parts.iter().map(|p| londrina_adv(&font, p, sz)).sum::<f32>()
+            + if parts.len() > 1 { (parts.len() - 1) as f32 * gap } else { 0.0 };
+        let mut map = cache.borrow_mut();
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert((word, size_i), w);
+        w
+    });
     let y_draw = (layout.plate_h - m_h * 0.40) - tile_h + sz * 0.14;
 
     if !scrolls {
@@ -1290,6 +1305,7 @@ fn render_ghost_strip(layout: &PlateLayout, elapsed: f64, scale: f32) -> Option<
         let plate = Plate { w: tw, h: tile_h, scale };
         let tile = riso::cached(format!("meadow-ghost-v3-{word}-{size_i}"), &plate, || {
             record_bake("ghost-static");
+            let font = FontRef::new(letters::LONDRINA).unwrap();
             draw_ghost_tile(&font, &parts, sz, tile_h, gap, 0.0, false, &plate)
         });
         let el = sized(layout.win_w, layout.plate_h)
@@ -1308,6 +1324,7 @@ fn render_ghost_strip(layout: &PlateLayout, elapsed: f64, scale: f32) -> Option<
     let plate = Plate { w: tile_w, h: tile_h, scale };
     let tile = riso::cached(format!("meadow-ghost-v3-scroll-{word}-{size_i}"), &plate, || {
         record_bake("ghost-scroll");
+        let font = FontRef::new(letters::LONDRINA).unwrap();
         draw_ghost_tile(&font, &parts, sz, tile_h, gap, cycle, true, &plate)
     });
     let mut strip = sized(layout.win_w, layout.plate_h).overflow_hidden();
@@ -2039,11 +2056,22 @@ fn render_peel_overlay(win_w: f32, plate_h: f32, peel: &PeelFrame, scale: f32) -
     };
 
     // 1. Soft blurred cast shadow onto the newly revealed Meadow Plate right behind the lifted curl.
+    // Rendered & blurred at 0.5× resolution (4× fewer pixels) and bilinearly upsampled onto `pm`.
     if let Some(p) = strip_path(&shadow_edge, &lead) {
-        let mut sh_pm = Pixmap::new(pw, ph).unwrap();
-        sh_pm.fill_path(&p, &paint(ink::INK, peel.shadow_alpha * 1.15), FillRule::Winding, tf, None);
-        blur(&mut sh_pm, 2.4 * scale);
-        pm.draw_pixmap(0, 0, sh_pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        let hw = pw.div_ceil(2).max(1);
+        let hh = ph.div_ceil(2).max(1);
+        let mut sh_pm = Pixmap::new(hw, hh).unwrap();
+        let half_tf = Transform::from_scale(scale * 0.5, scale * 0.5);
+        sh_pm.fill_path(&p, &paint(ink::INK, peel.shadow_alpha * 1.15), FillRule::Winding, half_tf, None);
+        blur(&mut sh_pm, 1.2 * scale);
+        pm.draw_pixmap(
+            0,
+            0,
+            sh_pm.as_ref(),
+            &PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() },
+            Transform::from_scale(2.0, 2.0),
+            None,
+        );
     }
 
     // 2. Remaining un-peeled warm makeready proof paper ahead of `back_curl`:

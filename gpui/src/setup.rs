@@ -882,14 +882,19 @@ fn plate_iris_rig(
         riso::cached(format!("meadow-iris-ground-{cache_tag}-o{open_q}-{}-{}", rw as i32, rh as i32), &plate, || {
             rig::draw_rig_meadow_at(&clock, (0.0, 0.0), None, None, rig_size, scale, pw, ph)
         })
-    } else if !breeze && burst_elapsed.is_none() && arrived_age >= 1.5 {
-        // Hold-state bloom (`bloom_open = Some`) depends only on bloom, size, gaze, scale, and the
-        // 8 Hz pen-boil bucket (capped at 8016 in `rig.rs`); 1-slot cache skips redundant live redraws.
-        type LiveRigKey = (i32, i32, i32, i32, i32, u32, i64);
+    } else if burst_elapsed.is_none() && arrived_age >= 1.5 {
+        // Cache live rig frames across redundant renders: hold-state blooms quantize at 8 Hz
+        // pen-boil; Done's continuous `breeze` quantizes at 24 Hz so 60–120 Hz frames never
+        // re-rasterize the full rig from scratch.
+        type LiveRigKey = (i32, i32, i32, i32, i32, u32, bool, i64);
         thread_local! {
             static LAST: RefCell<Option<(LiveRigKey, Img)>> = const { RefCell::new(None) };
         }
-        let boil = ((time * 8.0).floor() as i64).min(8016);
+        let bucket = if breeze {
+            (time * 24.0).floor() as i64
+        } else {
+            ((time * 8.0).floor() as i64).min(8016)
+        };
         let key: LiveRigKey = (
             (bloom_open * 1000.0).round() as i32,
             (rig_size * 10.0).round() as i32,
@@ -897,7 +902,8 @@ fn plate_iris_rig(
             (gaze.1 * 100.0).round() as i32,
             rw as i32,
             scale.to_bits(),
-            boil,
+            breeze,
+            bucket,
         );
         LAST.with(|slot| {
             if let Some((prev, img)) = slot.borrow().as_ref()
@@ -905,7 +911,8 @@ fn plate_iris_rig(
             {
                 return img.clone();
             }
-            let (pw, ph, rgba) = rig::draw_rig_meadow(&clock, gaze, None, None, rig_size, scale);
+            let breeze_t = breeze.then(|| bucket as f64 / 24.0);
+            let (pw, ph, rgba) = rig::draw_rig_meadow(&clock, gaze, None, breeze_t, rig_size, scale);
             let img = riso::frame_image(pw, ph, rgba);
             *slot.borrow_mut() = Some((key, img.clone()));
             img
@@ -2497,9 +2504,12 @@ fn yours_settings_transition_host(
 /// Real installed app icon (`appicon::of_app`) or faded riso `Icon::Apps` fallback, matching
 /// Settings › Apps (`pages/apps.rs`) identically.
 fn mini_app_icon_rgba(bundle: &str, side_px: u32) -> Vec<u8> {
+    #[cfg(target_os = "macos")]
     if let Some(rgba) = crate::appicon::path_of(bundle).and_then(|p| crate::appicon::of_app(&p, side_px)) {
         return rgba;
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = bundle;
     let mut rgba = crate::pages::apps::faded_apps_icon(side_px);
     for a in rgba.iter_mut().skip(3).step_by(4) {
         *a = (*a as f32 * 0.55).round() as u8;
@@ -2663,9 +2673,10 @@ fn yours_settings_page(
                 let seed = 610 + i as i64 * 11;
                 let bounce = if i == 0 { yours.quiet_demo_stamp } else { 1.0 };
                 let side_px = (icon_s * scale).round() as u32;
-                let icon_rgba = mini_app_icon_rgba(bundle, side_px);
                 let plate = Plate { w: icon_s, h: icon_s, scale };
-                let icon_img = riso::cached(format!("setup-yours-app-{bundle}-{side_px}"), &plate, || icon_rgba.clone());
+                let icon_img = riso::cached(format!("setup-yours-app-{bundle}-{side_px}"), &plate, || {
+                    mini_app_icon_rgba(bundle, side_px)
+                });
                 let x_s = (icon_s * 1.15 * bounce).round().max(4.0);
                 let x_plate = Plate { w: icon_s * 1.15, h: icon_s * 1.15, scale };
                 let x_img = riso::cached(format!("setup-yours-x-{seed}-{}", icon_s as i32), &x_plate, || {
@@ -2896,8 +2907,31 @@ fn act_try(
                     rig::draw_rig_gazed_at(&clock, (0.35, 0.1), None, rig_size, scale, pw, ph)
                 })
             } else {
-                let (pw, ph, rgba) = rig::draw_rig_gazed(&clock, gaze, None, rig_size, scale);
-                riso::frame_image(pw, ph, rgba)
+                // Cache live TryIt rig frames at 24 Hz during arrival or 8 Hz boil once settled.
+                type TryRigKey = (i32, i32, i32, u32, i64);
+                thread_local! {
+                    static LAST_TRY: RefCell<Option<(TryRigKey, Img)>> = const { RefCell::new(None) };
+                }
+                let age_q = if bud_age < 1.5 { (bud_age * 24.0).floor() as i32 } else { 10_000 };
+                let boil = ((time * 8.0).floor() as i64).min(8016);
+                let key: TryRigKey = (
+                    age_q,
+                    (gaze.0 * 100.0).round() as i32,
+                    (gaze.1 * 100.0).round() as i32,
+                    scale.to_bits(),
+                    boil,
+                );
+                LAST_TRY.with(|slot| {
+                    if let Some((prev, img)) = slot.borrow().as_ref()
+                        && *prev == key
+                    {
+                        return img.clone();
+                    }
+                    let (pw, ph, rgba) = rig::draw_rig_gazed(&clock, gaze, None, rig_size, scale);
+                    let img = riso::frame_image(pw, ph, rgba);
+                    *slot.borrow_mut() = Some((key, img.clone()));
+                    img
+                })
             };
             body = body.child(at(printed(rw, rh, &bud_img), bx, by));
         }

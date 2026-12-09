@@ -14,20 +14,25 @@
 //! and its description ("Notepad") is its name.
 
 use super::*;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use windows::core::{BSTR, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, STILL_ACTIVE, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
-use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextPattern2,
-    IUIAutomationTextRange, IUIAutomationValuePattern, TextUnit_Line, TreeScope_Descendants, UIA_HasKeyboardFocusPropertyId,
-    UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
+    CUIAutomation8, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern, TextUnit_Line, TreeScope_Descendants,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId,
+    UIA_ProcessIdPropertyId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -36,8 +41,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, GA_ROOT,
-    SW_RESTORE,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic, SendMessageTimeoutW,
+    SetForegroundWindow, ShowWindow, GA_ROOT, GUITHREADINFO, SMTO_ABORTIFHUNG, SW_RESTORE, WM_COPY,
 };
 
 /// A UI Automation element (free-threaded: COM's multithreaded apartment).
@@ -97,13 +102,56 @@ pub fn focused_app() -> Option<i32> {
     (pid != 0 && pid != std::process::id()).then_some(pid as i32)
 }
 
-type UiaJob = Box<dyn FnOnce(&IUIAutomation) + Send>;
+/// Fast main-thread focused app resolution (same <0.05 ms Win32 call as `focused_app`).
+pub fn focused_app_fast() -> Option<i32> {
+    focused_app()
+}
+
+/// Bounded cache of `exe_path -> (FileDescription, lowercase_exe_name)` so `GetFileVersionInfoW`
+/// never opens/parses the same `.exe` PE header on disk repeatedly (avoiding 3× disk + Defender
+/// stalls per hotkey press).
+static APP_INFO_CACHE: LazyLock<Mutex<HashMap<String, (String, String)>>> = LazyLock::new(Default::default);
+
+/// Chromium/Electron PIDs whose UIA accessibility tree has already materialized once; repeat
+/// invocations in canvas/non-Edit editors (Google Docs, Figma, VS Code Monaco) skip the 1.29 s
+/// poll loop and fall through cleanly to Ctrl+C in ~15–40 ms.
+static CHROMIUM_READY: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(Default::default);
+
+fn process_alive(pid: i32) -> bool {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) else { return false };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(h);
+        alive
+    }
+}
+
+type UiaJob = Box<dyn FnOnce(&IUIAutomation, Option<&IUIAutomationCacheRequest>) + Send>;
+
+fn build_focus_cache_request(ua: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
+    unsafe {
+        let cr = ua.CreateCacheRequest().ok()?;
+        let _ = cr.AddProperty(UIA_ControlTypePropertyId);
+        let _ = cr.AddProperty(UIA_ProcessIdPropertyId);
+        let _ = cr.AddProperty(UIA_IsPasswordPropertyId);
+        let _ = cr.AddProperty(UIA_BoundingRectanglePropertyId);
+        let _ = cr.AddProperty(UIA_ValueValuePropertyId);
+        let _ = cr.AddProperty(UIA_ValueIsReadOnlyPropertyId);
+        let _ = cr.AddPattern(UIA_TextPatternId);
+        let _ = cr.AddPattern(UIA_ValuePatternId);
+        Some(cr)
+    }
+}
 
 /// Dedicated MTA thread for all UI Automation COM calls: keeps UIA off the STA UI thread
-/// (avoiding `RPC_E_CHANGED_MODE` and STA deadlocks) and avoids calling `CoInitializeEx` on
+/// (avoiding `RPC_E_CHANGED_MODE` and STA deadlocks), reuses a pre-built `IUIAutomationCacheRequest`
+/// to batch focused-element metadata into 1 COM RPC, and avoids calling `CoInitializeEx` on
 /// Windows Thread Pool workers without matching `CoUninitialize`.
-fn on_uia<T: Send + 'static>(f: impl FnOnce(&IUIAutomation) -> T + Send + 'static) -> Option<T> {
-    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<UiaJob>> = std::sync::OnceLock::new();
+fn on_uia<T: Send + 'static>(
+    f: impl FnOnce(&IUIAutomation, Option<&IUIAutomationCacheRequest>) -> T + Send + 'static,
+) -> Option<T> {
+    static TX: OnceLock<std::sync::mpsc::Sender<UiaJob>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<UiaJob>();
         let _ = std::thread::Builder::new().name("iris-uia".into()).spawn(move || {
@@ -119,23 +167,26 @@ fn on_uia<T: Send + 'static>(f: impl FnOnce(&IUIAutomation) -> T + Send + 'stati
             // Made on the first job and asked again after a failure, as the old per-call
             // `CoCreateInstance` was, so one bad moment doesn't end every later read.
             let mut ua: Option<IUIAutomation> = None;
+            let mut cache_req: Option<IUIAutomationCacheRequest> = None;
             while let Ok(job) = rx.recv() {
                 if ua.is_none() {
                     ua = unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.ok();
+                    cache_req = ua.as_ref().and_then(build_focus_cache_request);
                 }
                 // No automation: the job is dropped unrun and its caller gets `None`. A job that
                 // panics also answers `None`, and the thread lives on for the next one.
                 if let Some(ua) = &ua {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(ua)));
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(ua, cache_req.as_ref())));
                 }
             }
+            drop(cache_req);
             drop(ua);
         });
         tx
     });
     let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-    tx.send(Box::new(move |ua| {
-        let _ = reply_tx.send(f(ua));
+    tx.send(Box::new(move |ua, cr| {
+        let _ = reply_tx.send(f(ua, cr));
     }))
     .ok()?;
     reply_rx.recv().ok()
@@ -145,16 +196,53 @@ fn bstr(b: windows::core::Result<BSTR>) -> Option<String> {
     b.ok().map(|s| s.to_string())
 }
 
-/// The program's file name and its description, for `pid`.
+/// Fast lowercase executable filename (`notepad.exe`) for `pid` with ZERO `GetFileVersionInfoW`
+/// PE disk read — used on the main thread for `prewarm` and exclusion checks.
+pub fn bundle_id_of(pid: i32) -> Option<String> {
+    let path = exe_path(pid)?;
+    if let Some((_, file)) = APP_INFO_CACHE.lock().unwrap().get(&path) {
+        return Some(file.clone());
+    }
+    std::path::Path::new(&path).file_name().map(|f| f.to_string_lossy().to_lowercase())
+}
+
+/// The program's file name and its description, for `pid` (cached by `exe_path` so
+/// `GetFileVersionInfoW` hits disk at most once per executable).
 pub fn app_info(pid: i32) -> (Option<String>, Option<String>) {
     let Some(path) = exe_path(pid) else { return (None, None) };
+    if let Some((name, file)) = APP_INFO_CACHE.lock().unwrap().get(&path).cloned() {
+        return (Some(name), Some(file));
+    }
     let file = std::path::Path::new(&path).file_name().map(|f| f.to_string_lossy().to_lowercase());
-    (Some(program_name(&path)), file)
+    let name = compute_program_name(&path);
+    if let Some(ref f) = file {
+        let mut cache = APP_INFO_CACHE.lock().unwrap();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(path, (name.clone(), f.clone()));
+    }
+    (Some(name), file)
 }
 
 /// A program's name as people know it: its FileDescription ("Microsoft Edge"), else its file
-/// name without ".exe", capitalized.
+/// name without ".exe", capitalized (cached by `path`).
 pub fn program_name(path: &str) -> String {
+    if let Some((name, _)) = APP_INFO_CACHE.lock().unwrap().get(path) {
+        return name.clone();
+    }
+    let name = compute_program_name(path);
+    if let Some(file) = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().to_lowercase()) {
+        let mut cache = APP_INFO_CACHE.lock().unwrap();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(path.to_string(), (name.clone(), file));
+    }
+    name
+}
+
+fn compute_program_name(path: &str) -> String {
     description(path).unwrap_or_else(|| {
         let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let mut c = stem.chars();
@@ -224,28 +312,47 @@ fn is_console(hwnd: HWND) -> bool {
 
 /// Reads the text box you're in, in the app `pid`. UI Automation calls go into the other app
 /// and can block: call it off the main thread.
+#[allow(dead_code)]
 pub fn capture(pid: i32) -> Result<Captured, CaptureError> {
+    capture_checked(pid, true, &[])
+}
 
+pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) -> Result<Captured, CaptureError> {
     let window = HWND(*FRONT.lock().unwrap() as _);
     let window = if window.0.is_null() { unsafe { GetForegroundWindow() } } else { window };
     let window = unsafe { GetAncestor(window, GA_ROOT) };
     let (app_name, bundle_id) = app_info(pid);
+    if bundle_id.as_deref().is_some_and(|b| excluded.iter().any(|e| e == b)) {
+        return Err(CaptureError::Excluded { pid, app_name, bundle_id });
+    }
     // Chromium (Edge, Chrome, Electron apps) builds its accessibility tree only once asked: the
     // first answers are a blank pane, then the whole page, before focus reaches the box (measured
-    // in Edge, where the page's answer held a password box's dots). There, only a text box or a
-    // selection is taken, polled with fast exponential backoff (15..250 ms, ~1.3 s max); never the
-    // page. Non-Chromium apps whose focused UIA element already has no text/value pattern fall
-    // straight through to Ctrl+C instead of burning 2 seconds polling an element that won't change.
+    // in Edge, where the page's answer held a password box's dots). On the first visit to a
+    // Chromium PID, poll with exponential backoff (15..250 ms, ~1.29 s max). Once that PID's UIA
+    // tree has materialized (`CHROMIUM_READY`), repeat invocations on canvas/non-Edit editors
+    // (Google Docs, Figma, VS Code Monaco) take only a brief 2-step retry (~40 ms) before falling
+    // through cleanly to Ctrl+C instead of burning 1.3 s every single time.
     let chromium = class_of(window).starts_with("Chrome_WidgetWin");
+    let chromium_known_ready = if chromium {
+        let mut ready = CHROMIUM_READY.lock().unwrap();
+        ready.retain(|&p| process_alive(p));
+        ready.contains(&pid)
+    } else {
+        false
+    };
     let settled = |r: &Read| r.secure || (r.text.is_some() && (!chromium || r.is_input || r.scope == Scope::Selection));
     // One read per job, the waits between them here: the UIA thread is never held across sleeps,
     // so a check that `still_holds` or `current_text` asks for meanwhile isn't stuck behind it.
-    let ask = || on_uia(move |ua| read_focused(ua, pid)).flatten();
+    let ask = || on_uia(move |ua, cr| read_focused(ua, cr, pid)).flatten();
     let mut read = ask();
     if !read.as_ref().is_some_and(settled) {
         if chromium {
-            const CHROMIUM_POLL_MS: [u64; 10] = [15, 25, 40, 60, 100, 150, 200, 200, 250, 250];
-            for delay_ms in CHROMIUM_POLL_MS {
+            let schedule: &[u64] = if chromium_known_ready && read.as_ref().is_some_and(|r| r.tree_ready) {
+                &[15, 25, 40]
+            } else {
+                &[15, 25, 40, 60, 100, 150, 200, 200, 250, 250]
+            };
+            for &delay_ms in schedule {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 read = ask();
                 if read.as_ref().is_some_and(settled) {
@@ -258,6 +365,9 @@ pub fn capture(pid: i32) -> Result<Captured, CaptureError> {
             std::thread::sleep(std::time::Duration::from_millis(20));
             read = ask();
         }
+    }
+    if chromium && read.as_ref().is_some_and(|r| settled(r) || r.tree_ready) {
+        CHROMIUM_READY.lock().unwrap().insert(pid);
     }
     let read = read.filter(|r| !chromium || settled(r));
     if let Some(r) = &read {
@@ -296,6 +406,8 @@ struct Read {
     element: Option<Element>,
     /// A text box (an edit control, or anything with a value to set), not a document or a page.
     is_input: bool,
+    /// True once UIA returned a real control rather than an uninitialized blank Pane/Window.
+    tree_ready: bool,
     text: Option<String>,
     scope: Scope,
     frame: Option<RECT>,
@@ -303,32 +415,72 @@ struct Read {
     secure: bool,
 }
 
-fn read_focused(ua: &IUIAutomation, pid: i32) -> Option<Read> {
+fn read_focused(ua: &IUIAutomation, cache_req: Option<&IUIAutomationCacheRequest>, pid: i32) -> Option<Read> {
     unsafe {
-        let mut el = ua.GetFocusedElement().ok()?;
+        let mut el = match cache_req {
+            Some(cr) => ua.GetFocusedElementBuildCache(cr).or_else(|_| ua.GetFocusedElement()).ok()?,
+            None => ua.GetFocusedElement().ok()?,
+        };
+        let mut kind = el
+            .CachedControlType()
+            .or_else(|_| el.CurrentControlType())
+            .map(|t| t.0)
+            .unwrap_or(0);
         // A page (Chromium reports its document as focused while a box inside it has the
         // keyboard, a password box for as long as it's focused): the element in it that has
         // the keyboard instead.
-        if el.CurrentControlType().map(|t| t.0) == Ok(50030 /* Document */) {
+        if kind == 50030 /* Document */ {
             let has_keys = ua.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &VARIANT::from(true)).ok();
-            if let Some(inner) = has_keys.and_then(|c| el.FindFirst(TreeScope_Descendants, &c).ok()) {
+            let inner = has_keys.and_then(|c| match cache_req {
+                Some(cr) => el.FindFirstBuildCache(TreeScope_Descendants, &c, cr).or_else(|_| el.FindFirst(TreeScope_Descendants, &c)).ok(),
+                None => el.FindFirst(TreeScope_Descendants, &c).ok(),
+            });
+            if let Some(inner) = inner {
                 el = inner;
+                kind = el
+                    .CachedControlType()
+                    .or_else(|_| el.CurrentControlType())
+                    .map(|t| t.0)
+                    .unwrap_or(0);
             }
         }
-        if el.CurrentProcessId().ok()? != pid {
+        let el_pid = el.CachedProcessId().or_else(|_| el.CurrentProcessId()).ok()?;
+        if el_pid != pid {
             return None;
         }
-        let secure = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
-        let frame = el.CurrentBoundingRectangle().ok().filter(|r| r.right > r.left && r.bottom > r.top);
+        let secure = el
+            .CachedIsPassword()
+            .or_else(|_| el.CurrentIsPassword())
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let frame = el
+            .CachedBoundingRectangle()
+            .or_else(|_| el.CurrentBoundingRectangle())
+            .ok()
+            .filter(|r| r.right > r.left && r.bottom > r.top);
         // An edit control or a combo box. Not "anything with a value": Chromium gives the whole
         // page a value (its address), and took a page holding a password box for a text box.
-        let kind = el.CurrentControlType().map(|t| t.0).unwrap_or(0);
         let is_input = kind == 50004 /* Edit */ || kind == 50003 /* ComboBox */;
-        let mut read = Read { element: Some(Element(el.clone())), is_input, text: None, scope: Scope::WholeField, frame, editable: true, secure };
+        let tree_ready = kind != 0 && kind != 50033 /* Pane */ && kind != 50032 /* Window */;
+        let mut read = Read {
+            element: Some(Element(el.clone())),
+            is_input,
+            tree_ready,
+            text: None,
+            scope: Scope::WholeField,
+            frame,
+            editable: true,
+            secure,
+        };
         if secure {
             return Some(read);
         }
-        if let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+        let mut sel_range: Option<IUIAutomationTextRange> = None;
+        let tp = el
+            .GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .or_else(|_| el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId))
+            .ok();
+        if let Some(ref tp) = tp {
             // The selection, when there is one; else everything.
             if let Ok(sel) = tp.GetSelection() {
                 if sel.Length().unwrap_or(0) > 0 {
@@ -336,6 +488,7 @@ fn read_focused(ua: &IUIAutomation, pid: i32) -> Option<Read> {
                         if let Some(t) = bstr(range.GetText(-1)).filter(|t| !t.is_empty()) {
                             read.text = Some(t);
                             read.scope = Scope::Selection;
+                            sel_range = Some(range);
                         }
                     }
                 }
@@ -346,24 +499,31 @@ fn read_focused(ua: &IUIAutomation, pid: i32) -> Option<Read> {
                 }
             }
         }
-        if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-            read.editable = !vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(false);
+        if let Ok(vp) = el
+            .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .or_else(|_| el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId))
+        {
+            read.editable = !vp
+                .CachedIsReadOnly()
+                .or_else(|_| vp.CurrentIsReadOnly())
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
             if read.text.as_deref().is_none_or(str::is_empty) {
-                read.text = bstr(vp.CurrentValue());
+                read.text = bstr(vp.CachedValue().or_else(|_| vp.CurrentValue()));
                 read.scope = Scope::WholeField;
             }
         }
         read.text = read.text.map(|t| t.replace("\r\n", "\n").replace('\r', "\n"));
         // A box as big as a document (Notepad's whole page): the panel goes by the line the
         // caret is on, or the selection, as the Mac goes by the selected words in a page.
-        if read.frame.is_some_and(|r| r.bottom - r.top > 160) {
+        // Reuse the already-fetched `sel_range` instead of re-querying TextPattern + GetSelection!
+        if read.text.is_some() && read.frame.is_some_and(|r| r.bottom - r.top > 160) {
             let line = if read.scope == Scope::Selection {
-                el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()
-                    .and_then(|tp| tp.GetSelection().ok()).and_then(|s| s.GetElement(0).ok()).and_then(|r| range_rect(&r))
+                sel_range.as_ref().and_then(range_rect)
             } else {
-                el.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id).ok().and_then(|tp| {
+                el.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id).ok().and_then(|tp2| {
                     let mut active = Default::default();
-                    let caret = tp.GetCaretRange(&mut active).ok()?;
+                    let caret = tp2.GetCaretRange(&mut active).ok()?;
                     let _ = caret.ExpandToEnclosingUnit(TextUnit_Line);
                     range_rect(&caret)
                 })
@@ -401,18 +561,55 @@ fn range_rect(range: &IUIAutomationTextRange) -> Option<RECT> {
     }
 }
 
-/// Whether the box Iris read still holds the same text.
+/// Whether the box Iris read still holds the same text. Lightweight check: verifies foreground
+/// window first (<0.01 ms), checks focus directly on `expected_el` (zero DOM `FindFirst` walk!),
+/// and reads text only (skipping `BoundingRectangle`, `IsPassword`, `IsReadOnly`, and `GetCaretRange`).
 pub fn still_holds(c: &Captured) -> bool {
     let Some(expected_el) = c.element.clone() else { return false };
-    let pid = c.pid;
+    let fg = unsafe { GetForegroundWindow() };
+    let root = unsafe { GetAncestor(fg, GA_ROOT) };
+    if c.window != 0 && root.0 as isize != c.window && fg.0 as isize != c.window {
+        return false;
+    }
+    if !has_keyboard(c.pid) {
+        return false;
+    }
     let expected_text = c.text.clone();
-    on_uia(move |ua| {
-        let Some(now) = read_focused(ua, pid) else { return false };
-        let same = match &now.element {
-            Some(a) => unsafe { ua.CompareElements(a.raw(), expected_el.raw()).map(|x| x.as_bool()).unwrap_or(false) },
-            None => false,
+    on_uia(move |ua, _| unsafe {
+        let el = expected_el.raw();
+        let focused_match = match ua.GetFocusedElement() {
+            Ok(now) => {
+                ua.CompareElements(&now, el).map(|x| x.as_bool()).unwrap_or(false)
+                    || (now.CurrentControlType().map(|t| t.0) == Ok(50030 /* Document */)
+                        && el.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false))
+            }
+            Err(_) => false,
         };
-        same && now.text.as_deref() == Some(expected_text.as_str())
+        if !focused_match {
+            return false;
+        }
+        let mut text: Option<String> = None;
+        if let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+            if let Ok(sel) = tp.GetSelection()
+                && sel.Length().unwrap_or(0) > 0
+                && let Ok(range) = sel.GetElement(0)
+                && let Some(t) = bstr(range.GetText(-1)).filter(|t| !t.is_empty())
+            {
+                text = Some(t);
+            }
+            if text.is_none()
+                && let Ok(doc) = tp.DocumentRange()
+            {
+                text = bstr(doc.GetText(-1));
+            }
+        }
+        if text.as_deref().is_none_or(str::is_empty)
+            && let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        {
+            text = bstr(vp.CurrentValue());
+        }
+        let normalized = text.map(|t| t.replace("\r\n", "\n").replace('\r', "\n"));
+        normalized.as_deref() == Some(expected_text.as_str())
     })
     .unwrap_or(false)
 }
@@ -420,7 +617,7 @@ pub fn still_holds(c: &Captured) -> bool {
 /// What the box holds now.
 pub fn current_text(c: &Captured) -> Option<String> {
     let el = c.element.clone()?;
-    on_uia(move |_| unsafe {
+    on_uia(move |_, _| unsafe {
         if let Ok(tp) = el.raw().GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
             return bstr(tp.DocumentRange().ok()?.GetText(-1)).map(|t| t.replace("\r\n", "\n"));
         }
@@ -433,7 +630,7 @@ pub fn current_text(c: &Captured) -> Option<String> {
 pub fn write_for_test(c: &Captured, text: &str) -> bool {
     let Some(el) = c.element.clone() else { return false };
     let text = text.to_string();
-    on_uia(move |_| unsafe {
+    on_uia(move |_, _| unsafe {
         el.raw().GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             .and_then(|vp| vp.SetValue(&BSTR::from(text)))
             .is_ok()
@@ -533,6 +730,17 @@ fn format(name: &str) -> u32 {
     unsafe { RegisterClipboardFormatW(PCWSTR(w.as_ptr())) }
 }
 
+fn transient_formats() -> (u32, u32, u32) {
+    static FMTS: OnceLock<(u32, u32, u32)> = OnceLock::new();
+    *FMTS.get_or_init(|| {
+        (
+            format("ExcludeClipboardContentFromMonitorProcessing"),
+            format("CanIncludeInClipboardHistory"),
+            format("CanUploadToCloudClipboard"),
+        )
+    })
+}
+
 /// Puts `text` on the clipboard (kept out of Windows' clipboard history and cloud clipboard
 /// when `transient`); returns `Some(sequence_number)` on success or `None` if clipboard write failed.
 pub fn put_on_clipboard(text: &str, transient: bool) -> Option<isize> {
@@ -546,9 +754,10 @@ pub fn put_on_clipboard(text: &str, transient: bool) -> Option<isize> {
         let wide: Vec<u16> = normalized.encode_utf16().chain([0]).collect();
         let ok = put(13, std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)); // CF_UNICODETEXT
         if ok && transient {
-            let _ = put(format("ExcludeClipboardContentFromMonitorProcessing"), &[0]);
-            let _ = put(format("CanIncludeInClipboardHistory"), &0u32.to_le_bytes());
-            let _ = put(format("CanUploadToCloudClipboard"), &0u32.to_le_bytes());
+            let (f_excl, f_hist, f_cloud) = transient_formats();
+            let _ = put(f_excl, &[0]);
+            let _ = put(f_hist, &0u32.to_le_bytes());
+            let _ = put(f_cloud, &0u32.to_le_bytes());
         }
         let _ = CloseClipboard();
         ok
@@ -645,15 +854,48 @@ pub fn select_all_and_paste(pid: i32, whole: bool) -> bool {
     true
 }
 
-/// Ctrl+C to the window in front.
+/// Fast-path `WM_COPY` for classic Win32 Edit/RichEdit controls: copies immediately with zero
+/// `wait_for_keys_up()` stall and without injecting synthetic keyboard input.
+fn try_wm_copy_native() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        if tid == 0 {
+            return false;
+        }
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(tid, &mut gui).is_err() || gui.hwndFocus.0.is_null() {
+            return false;
+        }
+        let cls = class_of(gui.hwndFocus).to_ascii_lowercase();
+        let is_classic_edit = cls == "edit" || cls.starts_with("richedit") || cls.starts_with("rich_edit");
+        if !is_classic_edit {
+            return false;
+        }
+        let before = clipboard_count();
+        let _ = SendMessageTimeoutW(gui.hwndFocus, WM_COPY, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 50, None);
+        clipboard_count() != before
+    }
+}
+
+/// Ctrl+C to the window in front (or `WM_COPY` directly on native Win32 Edit/RichEdit controls,
+/// bypassing `wait_for_keys_up()` and synthetic keyboard injection completely). Never synthesizes
+/// fake `KEYUP` for physically held modifier keys and never sends bare `C` without `VK_CONTROL`
+/// (which could race with lifting Ctrl and overwrite the user's selection with `'c'`).
 pub fn copy_shortcut() {
+    if try_wm_copy_native() {
+        return;
+    }
     wait_for_keys_up();
     ctrl(b'C' as u16);
 }
 
-/// Copies the selection with Ctrl+C, the clipboard put back as it was. Waits up to 0.4 s, and
-/// keeps watching a second more in case the app answers late (as the Mac does). Nothing when
-/// another window took the keyboard, before or during the copy.
+/// Copies the selection with Ctrl+C, restoring the clipboard asynchronously. Waits adaptively
+/// up to 400 ms, and keeps watching a second more in case the app answers late (as the Mac does).
+/// Nothing when another window took the keyboard, before or during the copy.
 fn copy_selection(expected_pid: i32) -> Option<String> {
-    super::copy_selection_with(expected_pid, 20, |s| s)
+    super::copy_selection_with(expected_pid, 400, |s| s)
 }

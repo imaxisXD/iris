@@ -162,20 +162,29 @@ public enum LlamaSnapshotEnvelope {
     public static let magic: [UInt8] = [0x49, 0x52, 0x53, 0x31]  // "IRS1"
 
     /// The file's bytes for `blob` saved under `metadata`.
-    public static func encode(metadata: LlamaSnapshotMetadata, blob: Data) -> Data {
+    /// Callers with a native C SHA-256 implementation (e.g. `iris_sha256`) may pass `hash` to
+    /// accelerate checksum computation without changing the `IRS1` wire format.
+    public static func encode(
+        metadata: LlamaSnapshotMetadata,
+        blob: Data,
+        hash: (UnsafeRawBufferPointer) -> [UInt8] = IrisSHA256.hash
+    ) -> Data {
         var out = Data(header(metadata))
         out.reserveCapacity(out.count + 8 + IrisSHA256.digestLength + blob.count)
         appendLE(UInt64(blob.count), to: &out)
-        out.append(contentsOf: IrisSHA256.hash(blob))
+        out.append(contentsOf: blob.withUnsafeBytes { hash($0) })
         out.append(blob)
         return out
     }
 
-    /// The state inside a file, or nil unless every part of it is what `expected` asks for: the
-    /// magic, each field, the prefix fingerprint, the length and the checksum. Nil means the file
-    /// is damaged, cut short, or was written for a different setup; the caller deletes it and
-    /// fills the prefix again. Never traps, whatever the bytes are.
-    public static func decode(_ data: Data, expected: LlamaSnapshotMetadata) -> Data? {
+    /// Zero-copy decode: verifies the header, length, and checksum in place and returns a `Data`
+    /// slice pointing directly into `data` (preserving `data`'s backing storage with zero copy;
+    /// callers must use `withUnsafeBytes` / `startIndex` rather than assuming `startIndex == 0`).
+    public static func decodeSlice(
+        _ data: Data,
+        expected: LlamaSnapshotMetadata,
+        hash: (UnsafeRawBufferPointer) -> [UInt8] = IrisSHA256.hash
+    ) -> Data? {
         guard expected.prefixTokensSHA256.count == IrisSHA256.digestLength else { return nil }
         let want = header(expected)
         let fixed = want.count + 8 + IrisSHA256.digestLength
@@ -191,9 +200,26 @@ public enum LlamaSnapshotEnvelope {
 
         let digestStart = start + want.count + 8
         let blobStart = digestStart + IrisSHA256.digestLength
-        let blob = data.subdata(in: blobStart ..< data.endIndex)
-        guard data[digestStart ..< blobStart].elementsEqual(IrisSHA256.hash(blob)) else { return nil }
-        return blob
+        let blobSlice = data[blobStart ..< data.endIndex]
+        let actualDigest = blobSlice.withUnsafeBytes { hash($0) }
+        guard data[digestStart ..< blobStart].elementsEqual(actualDigest) else { return nil }
+        return blobSlice
+    }
+
+    /// The state inside a file, or nil unless every part of it is what `expected` asks for: the
+    /// magic, each field, the prefix fingerprint, the length and the checksum. Nil means the file
+    /// is damaged, cut short, or was written for a different setup; the caller deletes it and
+    /// fills the prefix again. Never traps, whatever the bytes are.
+    ///
+    /// Validates the checksum in place before copying into a zero-based `Data` (`startIndex == 0`).
+    /// Callers that only read via `withUnsafeBytes` (such as `PrefixSnapshotStore`) can call
+    /// `decodeSlice` to avoid the copy completely.
+    public static func decode(
+        _ data: Data,
+        expected: LlamaSnapshotMetadata,
+        hash: (UnsafeRawBufferPointer) -> [UInt8] = IrisSHA256.hash
+    ) -> Data? {
+        decodeSlice(data, expected: expected, hash: hash).map { Data($0) }
     }
 
     /// Everything before the blob's length: fully determined by the metadata, so reading a file

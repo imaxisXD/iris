@@ -54,16 +54,13 @@ opt-level = 2
 strip = true
 lto = "fat"
 codegen-units = 1
-opt-level = "s"
-
-[profile.release.package.tiny-skia]
 opt-level = 3
 
 # The live test panel refuses the keyboard (see `main.rs`, `refuse_keys`).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSURL", "NSData", "NSGeometry", "NSString", "NSArray", "NSObject", "NSBundle"] }
+objc2-foundation = { version = "0.3", features = ["NSURL", "NSData", "NSGeometry", "NSString", "NSArray", "NSObject", "NSBundle", "NSDictionary", "NSProcessInfo"] }
 accessibility-sys = "0.2"
 core-foundation = "0.10"
 core-graphics = "0.24"

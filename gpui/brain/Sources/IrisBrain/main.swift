@@ -60,7 +60,7 @@ final class Out: @unchecked Sendable {
     }
 
     func send(_ object: [String: Any]) {
-        guard var data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
+        guard var data = try? JSONSerialization.data(withJSONObject: object, options: []) else { return }
         data.append(0x0A)
         lock.lock()
         pipe.write(data)
@@ -134,12 +134,44 @@ func mode(_ any: Any?) -> Mode? {
 
 // MARK: - The brain
 
-actor Brain {
-    private var checks: [Int: (token: Foundation.UUID, task: Task<Void, Never>)] = [:]
+/// Lock-protected map of in-flight check tasks so `cancel` fires in <0.1 ms directly on the
+/// stdin reader thread without waiting on `actor Brain` or any `DispatchSemaphore`.
+final class ActiveChecks: @unchecked Sendable {
+    static let shared = ActiveChecks()
+    private let lock = NSLock()
+    private var entries: [Int: (token: Foundation.UUID, task: Task<Void, Never>)] = [:]
+
+    func register(id: Int, token: Foundation.UUID, task: Task<Void, Never>) {
+        let prev: Task<Void, Never>? = lock.withLock {
+            let old = entries[id]?.task
+            entries[id] = (token, task)
+            return old
+        }
+        prev?.cancel()
+    }
+
+    func cancel(id: Int) {
+        let task: Task<Void, Never>? = lock.withLock {
+            entries.removeValue(forKey: id)?.task
+        }
+        task?.cancel()
+    }
+
+    func done(id: Int, token: Foundation.UUID) {
+        lock.withLock {
+            if entries[id]?.token == token {
+                entries[id] = nil
+            }
+        }
+    }
+}
+
+/// Serializes `hello` snapshots independently from `Brain` so filesystem model scans in
+/// `onState` never block `check`, `cancel`, or `prewarm`.
+actor ModelsReporter {
+    static let shared = ModelsReporter()
     private var wasDownloading = false
 
-    /// Which models there are, which are on disk, and the one chosen (serialized on this actor so
-    /// a stale snapshot never overtakes `configure` or `delete`).
     func sendModels() async {
         let models: [[String: Any]] = await engine.models().map {
             ["id": $0.id, "downloadSize": $0.downloadSize, "downloadBytes": $0.downloadBytes,
@@ -160,30 +192,85 @@ actor Brain {
             await sendModels()
         }
     }
+}
 
-    /// Builds the rewriter for a request: the engine, the writer's words and rules, and the
-    /// language check.
-    func rewriter(_ req: [String: Any]) async -> Rewriter {
-        let fixProto = await engine.fixProtocol()
-        // Windows' app sends its own language check (it has the dictionaries; the brain there
-        // doesn't). The Mac's app asks the Mac's own.
-        let foreign = req["looksForeign"] as? Bool
-        return Rewriter(generator: engine.generator,
-                        glossary: req["glossary"] as? [String] ?? [],
-                        styleRules: req["styleRules"] as? [String] ?? [],
-                        isForeign: { text in
-                            if let foreign { return foreign }
-                            return await engine.looksForeign(text)
-                        },
-                        fixProtocol: fixProto,
-                        timeLimitScale: engine.timeLimitScale)
+/// Starts a `check` immediately off the stdin reader thread and registers its task synchronously
+/// in `ActiveChecks`, so a subsequent `cancel` on stdin cancels it in <0.1 ms with zero head-of-line
+/// wait behind `ModelsReporter` or `Brain`.
+func startCheck(_ req: [String: Any]) {
+    guard let id = req["id"] as? Int, let text = req["text"] as? String, let m = mode(req["mode"]) else { return }
+    let retry = req["retry"] as? Bool ?? false
+    let glossary = req["glossary"] as? [String] ?? []
+    let styleRules = req["styleRules"] as? [String] ?? []
+    let foreign = req["looksForeign"] as? Bool
+    // Windows RevealGate buffers partials for 450–800 ms and commits on clause/phrase boundaries;
+    // throttling outgoing IPC after partial #1 cuts O(N^2) JSON serialization and UI wakeups ~5×.
+    let partialIntervalMs = max(0, req["partialIntervalMs"] as? Int ?? 16)
+    let token = Foundation.UUID()
+    let task = Task {
+        defer { ActiveChecks.shared.done(id: id, token: token) }
+        do {
+            if Task.isCancelled { return }
+            let fixProto = await engine.fixProtocol()
+            if Task.isCancelled { return }
+            let rw = Rewriter(generator: engine.generator,
+                              glossary: glossary,
+                              styleRules: styleRules,
+                              isForeign: { body in
+                                  if let foreign { return foreign }
+                                  return await engine.looksForeign(body)
+                              },
+                              fixProtocol: fixProto,
+                              timeLimitScale: engine.timeLimitScale,
+                              partialIntervalMs: min(partialIntervalMs, 30))
+            var lastPartialAt: ContinuousClock.Instant? = nil
+            for try await event in rw.run(text, mode: m, retry: retry) {
+                if Task.isCancelled { return }
+                switch event {
+                case .partial(let p):
+                    let now = ContinuousClock.Instant.now
+                    let shouldSend: Bool
+                    if let last = lastPartialAt, partialIntervalMs > 16 {
+                        let elapsed = now - last
+                        let hasClauseEnd = p.last.map { ".!?,;:\n\u{0964}\u{0965}".contains($0) } ?? false
+                        shouldSend = elapsed >= .milliseconds(partialIntervalMs)
+                            || (hasClauseEnd && elapsed >= .milliseconds(30))
+                    } else {
+                        shouldSend = true
+                    }
+                    if shouldSend {
+                        lastPartialAt = now
+                        Out.shared.send(["event": "partial", "id": id, "text": p])
+                    }
+                case .finished(let r):
+                    // The words a writer might put back (names, spellings they meant), for
+                    // `LearnWords` to watch for after a Replace.
+                    var result = encode(r)
+                    result["keep"] = WordWatch.candidates(FixNotes.changes(r.segments), ignoring: glossary)
+                        .map { ["from": $0.from, "to": $0.to] }
+                    Out.shared.send(["event": "finished", "id": id, "result": result])
+                }
+            }
+        } catch {
+            // Cancelled by the app (`cancel`, or the same id asked again): it isn't
+            // waiting. Anything else, the engine stopping it too (the model was switched
+            // or unloaded mid-check), is said, so the panel never waits for ever.
+            if Task.isCancelled { return }
+            log("check \(id): \(error)")
+            // Whether the check itself failed (another try can help) or getting the model did.
+            Out.shared.send(["event": "failed", "id": id, "problem": encode(engine.problem(error, draft: text)),
+                             "checkFailed": error is RewriteError || error is CancellationError])
+        }
     }
+    ActiveChecks.shared.register(id: id, token: token, task: task)
+}
 
+actor Brain {
     func handle(_ req: [String: Any]) async {
         let op = req["op"] as? String ?? ""
         switch op {
         case "hello":
-            await sendModels()
+            await ModelsReporter.shared.sendModels()
 
         case "configure":
             // The model chosen in Settings, or (none chosen yet) the one the app would start
@@ -200,7 +287,7 @@ actor Brain {
             if let light = req["lightMode"] as? Bool {
                 await engine.setLightMode(light)
             }
-            await sendModels()
+            await ModelsReporter.shared.sendModels()
 
         case "load":
             let id = req["model"] as? String
@@ -209,7 +296,7 @@ actor Brain {
                 do { try await engine.load(id, allowDownload: allow) } catch {
                     log("load: \(error)")
                     if engine.isNotDownloaded(error) {
-                        await self.sendModels()
+                        await ModelsReporter.shared.sendModels()
                     }
                 }
             }
@@ -220,53 +307,29 @@ actor Brain {
         case "delete":
             guard let raw = req["model"] as? String else { return }
             await engine.delete(raw)
-            await sendModels()
+            await ModelsReporter.shared.sendModels()
 
         case "check":
-            guard let id = req["id"] as? Int, let text = req["text"] as? String, let m = mode(req["mode"]) else { return }
-            let retry = req["retry"] as? Bool ?? false
-            let rw = await rewriter(req)
-            checks[id]?.task.cancel()
-            let token = Foundation.UUID()
-            checks[id] = (token, Task {
-                do {
-                    for try await event in rw.run(text, mode: m, retry: retry) {
-                        if Task.isCancelled { return }
-                        switch event {
-                        case .partial(let p): Out.shared.send(["event": "partial", "id": id, "text": p])
-                        case .finished(let r):
-                            // The words a writer might put back (names, spellings they meant), for
-                            // `LearnWords` to watch for after a Replace.
-                            var result = encode(r)
-                            let glossary = req["glossary"] as? [String] ?? []
-                            result["keep"] = WordWatch.candidates(FixNotes.changes(r.segments), ignoring: glossary)
-                                .map { ["from": $0.from, "to": $0.to] }
-                            Out.shared.send(["event": "finished", "id": id, "result": result])
-                        }
-                    }
-                } catch {
-                    // Cancelled by the app (`cancel`, or the same id asked again): it isn't
-                    // waiting. Anything else, the engine stopping it too (the model was switched
-                    // or unloaded mid-check), is said, so the panel never waits for ever.
-                    if Task.isCancelled { return }
-                    log("check \(id): \(error)")
-                    // Whether the check itself failed (another try can help) or getting the model did.
-                    Out.shared.send(["event": "failed", "id": id, "problem": encode(engine.problem(error, draft: text)),
-                                     "checkFailed": error is RewriteError || error is CancellationError])
-                }
-                self.done(id, token: token)
-            })
+            startCheck(req)
 
         case "cancel":
             if let id = req["id"] as? Int {
-                checks[id]?.task.cancel()
-                checks[id] = nil
+                ActiveChecks.shared.cancel(id: id)
             }
 
         case "prewarm":
             guard let m = mode(req["mode"]) else { return }
-            let rw = await rewriter(req)
-            Task { await rw.prewarm(mode: m) }
+            let glossary = req["glossary"] as? [String] ?? []
+            let styleRules = req["styleRules"] as? [String] ?? []
+            Task {
+                let fixProto = await engine.fixProtocol()
+                let rw = Rewriter(generator: engine.generator,
+                                  glossary: glossary,
+                                  styleRules: styleRules,
+                                  fixProtocol: fixProto,
+                                  timeLimitScale: engine.timeLimitScale)
+                await rw.prewarm(mode: m)
+            }
 
         case "selftest":
             // Awaited here, not in a Task of its own: the reader waits for `handle`, so the answer
@@ -278,12 +341,6 @@ actor Brain {
 
         default:
             log("unknown request: \(op)")
-        }
-    }
-
-    func done(_ id: Int, token: Foundation.UUID) {
-        if checks[id]?.token == token {
-            checks[id] = nil
         }
     }
 }
@@ -318,16 +375,44 @@ let brain = Brain()
 Task {
     await engine.observe { state in
         Out.shared.send(encode(state))
-        Task { await brain.onState(state) }
+        Task { await ModelsReporter.shared.onState(state) }
     }
 }
-// Requests in order, each handed to the brain as it arrives; the brain answers when it can.
+// Requests in order, each handed to the brain as it arrives; `cancel`, `check`, and `prewarm`
+// dispatch directly off the stdin reader thread with zero semaphore/actor head-of-line wait,
+// while lifecycle requests (`configure`, `unload`, `delete`, `selftest`) remain strictly ordered.
 // On macOS, a raw Foundation Thread has no RunLoop to drain autoreleased Objective-C objects
 // (e.g. from JSONSerialization), so each request runs inside its own autoreleasepool.
 let processLine: (String) -> Void = { line in
     guard let data = line.data(using: .utf8),
           let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         log("not JSON: \(line.prefix(80))")
+        return
+    }
+    let op = req["op"] as? String ?? ""
+    if op == "cancel" {
+        if let id = req["id"] as? Int {
+            ActiveChecks.shared.cancel(id: id)
+        }
+        return
+    }
+    if op == "check" {
+        startCheck(req)
+        return
+    }
+    if op == "prewarm" {
+        guard let m = mode(req["mode"]) else { return }
+        let glossary = req["glossary"] as? [String] ?? []
+        let styleRules = req["styleRules"] as? [String] ?? []
+        Task {
+            let fixProto = await engine.fixProtocol()
+            let rw = Rewriter(generator: engine.generator,
+                              glossary: glossary,
+                              styleRules: styleRules,
+                              fixProtocol: fixProto,
+                              timeLimitScale: engine.timeLimitScale)
+            await rw.prewarm(mode: m)
+        }
         return
     }
     let sem = DispatchSemaphore(value: 0)

@@ -1186,7 +1186,7 @@ pub fn open_card_and_install(cx: &mut App) {
     let verdict = crate::update_watch::verdict(cx);
     if let Some(target) = verdict.target().cloned() {
         let manual = update_policy::release_page_url(&target);
-        if update_install::can_self_update() && !update_install::is_app_translocated() {
+        if update_install::can_self_update_fresh() && !update_install::is_app_translocated() {
             let local_base = update_feed::local_asset_base();
             if let Some(url) = update_policy::download_url(&target, update_policy::current_platform(), local_base.as_deref()) {
                 let _ = open_card(CardMode::Proactive, None, cx);
