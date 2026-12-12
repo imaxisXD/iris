@@ -38,10 +38,12 @@ thread_local! {
     static SHOWN: std::cell::RefCell<Option<(WindowHandle<HintView>, u64)>> = const { std::cell::RefCell::new(None) };
     static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static WATCH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
 }
 
 /// Lets the note go: it fades out, then its window goes.
 pub fn close(cx: &mut App) {
+    OPENING.with(crate::winopen::Slot::cancel);
     if let Some(id) = WATCH.with(|w| w.take()) {
         crate::monitor::stop(id);
     }
@@ -115,35 +117,37 @@ fn show_under_flower(keys: Vec<String>, lead: Option<String>, detail: Option<Str
     let origin = point(px(origin_x as f32), px(origin_y as f32));
     news(&format!("menu bar note: {}", lead.as_deref().unwrap_or("find me up here")));
     let options = crate::notes_live::popup_options(origin, size(px(ww), px(wh)));
-    let Ok(handle) = cx.open_window(options, move |window, cx| {
+    let build = move |window: &mut Window, cx: &mut App| {
         crate::no_system_shadow(window);
         cx.new(|_| HintView { keys, lead, detail, tail_offset, born: Instant::now(), leaving: None })
-    }) else { return };
-    let id = NEXT.with(|n| {
-        n.set(n.get() + 1);
-        n.get()
-    });
-    SHOWN.with(|s| *s.borrow_mut() = Some((handle, id)));
-    let current = move || SHOWN.with(|s| s.borrow().as_ref().map(|x| x.1)) == Some(id);
-    // Any click goes (watched, never swallowed); never under test, where clicks are someone's.
-    if !crate::textbridge::under_test() {
-        WATCH.with(|w| {
-            w.set(Some(crate::monitor::watch_once(crate::monitor::Watch::Clicks, cx, move |cx| {
+    };
+    crate::winopen::open(cx, Some(&OPENING), options, build, |handle, cx| {
+        let id = NEXT.with(|n| {
+            n.set(n.get() + 1);
+            n.get()
+        });
+        SHOWN.with(|s| *s.borrow_mut() = Some((handle, id)));
+        let current = move || SHOWN.with(|s| s.borrow().as_ref().map(|x| x.1)) == Some(id);
+        // Any click goes (watched, never swallowed); never under test, where clicks are someone's.
+        if !crate::textbridge::under_test() {
+            WATCH.with(|w| {
+                w.set(Some(crate::monitor::watch_once(crate::monitor::Watch::Clicks, cx, move |cx| {
+                    if current() {
+                        close(cx);
+                    }
+                })));
+            });
+        }
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_secs_f32(8.0 * crate::parts::slow())).await;
+            cx.update(|cx| {
                 if current() {
                     close(cx);
                 }
-            })));
-        });
-    }
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(Duration::from_secs_f32(8.0 * crate::parts::slow())).await;
-        let _ = cx.update(|cx| {
-            if current() {
-                close(cx);
-            }
-        });
-    })
-    .detach();
+            });
+        })
+        .detach();
+    });
 }
 
 /// Pure horizontal clamping for the menu bar note: keeps the paper (`[x + SIDE .. x + SIDE + nw]`)

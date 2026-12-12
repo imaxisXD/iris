@@ -1,7 +1,8 @@
 //! Windows: installing a release Iris found (`update_install`), verified by Iris's own Ed25519
 //! release signature (distinct from the policy key):
 //!
-//! - A release carries `Iris-Setup-x64.exe`, `Iris-Setup-x64.manifest`, and `.sig`. The manifest
+//! - A release carries `Iris-Setup-x64.exe`, `Iris-Setup-x64.manifest`, and `.sig` (and the same
+//!   three as `Iris-Setup-arm64` for Windows on ARM; each copy of Iris takes its own). The manifest
 //!   is three lines (`LABEL`, the version, the installer's SHA-256), signed with Ed25519 by the
 //!   maintainer's release key (`RELEASE_KEYS` committed in source, or `IRIS_UPDATE_KEYS` at build
 //!   time for test builds).
@@ -26,8 +27,19 @@ use sha2::{Digest, Sha256};
 
 use crate::update_install::{self, DownloadControl};
 
+// This copy's own installer on a release (`update_policy::release_asset` names the same file):
+// the native ARM build updates to ARM installers, every other Windows build to x64 ones.
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const SETUP: &str = "Iris-Setup-arm64.exe";
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const MANIFEST: &str = "Iris-Setup-arm64.manifest";
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const SIGNATURE: &str = "Iris-Setup-arm64.manifest.sig";
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 pub const SETUP: &str = "Iris-Setup-x64.exe";
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 pub const MANIFEST: &str = "Iris-Setup-x64.manifest";
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 pub const SIGNATURE: &str = "Iris-Setup-x64.manifest.sig";
 const LABEL: &str = "iris windows release v1";
 

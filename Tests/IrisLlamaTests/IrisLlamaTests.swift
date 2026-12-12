@@ -471,9 +471,118 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         #expect(LlamaModel.recommended(memoryGB: 8, logicalCores: 8, hasAVX2: false) == .tiny)
         #expect(LlamaModel.recommended(memoryGB: 16, logicalCores: 4, hasAVX2: false) == .tiny)
         #expect(LlamaModel.recommended(memoryGB: 8, logicalCores: 2, hasAVX2: true) == .tiny)
+        // 2 physical cores / 4 logical threads (e.g. Core i3-1005G1 / Athlon 3050U on 8 GB) -> Tiny!
+        #expect(LlamaModel.recommended(memoryGB: 8, logicalCores: 4, physicalCores: 2, hasAVX2: true) == .tiny)
+        #expect(LlamaModel.recommended(memoryGB: 8, logicalCores: 4, physicalCores: 4, hasAVX2: true) == .fast)
         #expect(LlamaModel.recommended(memoryGB: 8, logicalCores: 4, hasAVX2: true) == .fast)
-        #expect(LlamaModel.recommended(memoryGB: 16, logicalCores: 2, hasAVX2: true) == .fast)
+        #expect(LlamaModel.recommended(memoryGB: 16, logicalCores: 2, physicalCores: 2, hasAVX2: true) == .fast)
         #expect(LlamaModel.recommended(memoryGB: 16, logicalCores: 8, hasAVX2: true) == .fast)
+        #expect(LlamaModel.hostPhysicalCores >= 1)
+        #expect(iris_cpu_physical_cores() >= 1)
+    }
+
+    @Test func idleEngineReportsCpuBackendCapabilitiesAndDisablesFastPrefetch() async {
+        let engine = LlamaEngine()
+        #expect(await engine.backendKind == "cpu")
+        #expect(await engine.supportsFastPrefetch == false)
+
+        await engine.setLightMode(true)
+        let lightCaps = await engine.capabilities
+        #expect(lightCaps.backendId == "cpu")
+        #expect(!lightCaps.supportsFastPrefetch)
+        #expect(lightCaps.recommendedPartialIntervalMs == 45)
+        #expect(lightCaps.recommendedPrewarmSlots == 1)
+        #expect(lightCaps.timeLimitScale == 2.0)
+        #expect(lightCaps.supportsSelftest)
+
+        await engine.setLightMode(false)
+        let normalCaps = await engine.capabilities
+        #expect(normalCaps.backendId == "cpu")
+        #expect(!normalCaps.supportsFastPrefetch)
+        #expect(normalCaps.recommendedPartialIntervalMs == 45)
+        #expect(normalCaps.recommendedPrewarmSlots == 2)
+        #expect(normalCaps.timeLimitScale == 2.0)
+        #expect(normalCaps.supportsSelftest)
+    }
+
+    @Test func idleShrinkControllerShrinksExpandedContextWhenQuietAndCancelsOnUrgent() async throws {
+        struct MockCtxState {
+            var nCtx: Int = 4096
+            var slots: Int = 2
+            var shrinkRuns: Int = 0
+        }
+        let worker = InferenceWorker<MockCtxState>(name: "test.idle-shrink", state: MockCtxState())
+        let controller = IdleShrinkController(delay: .milliseconds(40))
+
+        // 1. Expanding to 4096 and going quiet shrinks back to 2048 with full 6 prefix slots.
+        controller.schedule(
+            isQuiet: { worker.isQuiet(idleFor: 0.01) },
+            perform: {
+                _ = try? await worker.run(priority: .background) { state, token in
+                    guard !token.isFired,
+                          LlamaContextPlan.shouldShrinkContext(activeNCtx: state.nCtx)
+                    else { return }
+                    state.nCtx = LlamaContextPlan.initialDynamicContextTokens
+                    state.slots = 6
+                    state.shrinkRuns += 1
+                }
+            })
+        #expect(await eventually(2.0) { !controller.isScheduled })
+        let afterShrink = try await worker.run { state, _ in state }
+        #expect(afterShrink.nCtx == 2048)
+        #expect(afterShrink.slots == 6)
+        #expect(afterShrink.shrinkRuns == 1)
+
+        // 2. Cancelling immediately when an urgent request arrives prevents the shrink from running!
+        try await worker.run { state, _ in
+            state.nCtx = 6144
+            state.slots = 0
+        }
+        let slowController = IdleShrinkController(delay: .milliseconds(120))
+        slowController.schedule(
+            isQuiet: { worker.isQuiet(idleFor: 0.01) },
+            perform: {
+                _ = try? await worker.run(priority: .background) { state, _ in
+                    state.nCtx = LlamaContextPlan.initialDynamicContextTokens
+                    state.shrinkRuns += 1
+                }
+            })
+        #expect(slowController.isScheduled)
+        // Urgent request arrives before the idle delay elapses and cancels shrink.
+        slowController.cancel()
+        #expect(!slowController.isScheduled)
+        try await Task.sleep(for: .milliseconds(180))
+        let afterCancel = try await worker.run { state, _ in state }
+        #expect(afterCancel.nCtx == 6144)
+        #expect(afterCancel.shrinkRuns == 1)
+
+        // 3. When an urgent job is actively running (`!isQuiet`), shrink waits and skips rather than interrupting it.
+        let started = Gate()
+        let release = Gate()
+        let urgentTask = Task {
+            try await worker.run(priority: .urgent) { _, _ in
+                started.open()
+                _ = release.waitBlocking()
+            }
+        }
+        #expect(await started.waitAsync())
+        controller.schedule(
+            isQuiet: { worker.isQuiet(idleFor: 0.01) },
+            perform: {
+                _ = try? await worker.run(priority: .background) { state, _ in
+                    state.nCtx = LlamaContextPlan.initialDynamicContextTokens
+                    state.shrinkRuns += 1
+                }
+            })
+        // Wait past both idle checks while urgent job still holds the worker.
+        try await Task.sleep(for: .milliseconds(120))
+        release.open()
+        try await urgentTask.value
+        let afterBusy = try await worker.run { state, _ in state }
+        #expect(afterBusy.nCtx == 6144)
+        #expect(afterBusy.shrinkRuns == 1)
+
+        await worker.shutdown()
     }
     @Test func familyFollowsTheModelFile() {
         #expect(LlamaModel.fast.family == .qwen35)
@@ -557,6 +666,14 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         #expect(throws: Never.self) { try LlamaGenerator.checkProtocol("fix:1", model: .lighter) }
         #expect(throws: Never.self) { try LlamaGenerator.checkProtocol("friendly:1", model: .fast) }
         #expect(throws: Never.self) { try LlamaGenerator.checkProtocol(nil, model: .best) }
+
+        // Explicit `GenerationModeKind` guards work without cacheKey prefix parsing.
+        #expect(throws: CancellationError.self) { try LlamaGenerator.checkProtocol(modeKind: .editFix, model: .lighter) }
+        #expect(throws: CancellationError.self) { try LlamaGenerator.checkProtocol(modeKind: .fix, model: .best) }
+        #expect(throws: Never.self) { try LlamaGenerator.checkProtocol(modeKind: .editFix, model: .best) }
+        #expect(throws: Never.self) { try LlamaGenerator.checkProtocol(modeKind: .fix, model: .lighter) }
+        #expect(throws: Never.self) { try LlamaGenerator.checkProtocol(modeKind: .tone, model: .fast) }
+        #expect(throws: Never.self) { try LlamaGenerator.checkProtocol(modeKind: .translate, model: .best) }
     }
 
     @Test func llamaLogLinesLoseTheirPaths() {
@@ -671,9 +788,9 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         let blob = Data((0 ..< 10_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
         store.save(key: "fix-v2:42", metadata: Self.metadata(), blob: blob)
         store.flush()
-        // One file, no temporary left behind.
-        #expect(Self.files(store) == [PrefixSnapshotStore.fileName("fix-v2:42")])
-        let raw = try Data(contentsOf: store.fileURL(for: "fix-v2:42"))
+        // One file, no temporary left behind, keyed by nCtx so dynamic tiers coexist.
+        #expect(Self.files(store) == [PrefixSnapshotStore.fileName("fix-v2:42", nCtx: 6144)])
+        let raw = try Data(contentsOf: store.fileURL(for: "fix-v2:42", nCtx: 6144))
         #expect(Array(raw.prefix(4)) == LlamaSnapshotEnvelope.magic)
         #expect(store.load(key: "fix-v2:42", expected: Self.metadata()) == blob)
         // Saving again replaces it whole.
@@ -694,39 +811,47 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         let blob = Data(repeating: 9, count: 2048)
 
         // Garbage.
-        try Data("not a snapshot".utf8).write(to: store.fileURL(for: "garbage"))
+        try Data("not a snapshot".utf8).write(to: store.fileURL(for: "garbage", nCtx: 6144))
         #expect(store.load(key: "garbage", expected: Self.metadata()) == nil)
-        #expect(!FileManager.default.fileExists(atPath: store.fileURL(for: "garbage").path))
+        #expect(!FileManager.default.fileExists(atPath: store.fileURL(for: "garbage", nCtx: 6144).path))
 
         // Cut short.
         store.save(key: "short", metadata: Self.metadata(), blob: blob)
         store.flush()
-        let whole = try Data(contentsOf: store.fileURL(for: "short"))
-        try whole.prefix(whole.count - 10).write(to: store.fileURL(for: "short"))
+        let whole = try Data(contentsOf: store.fileURL(for: "short", nCtx: 6144))
+        try whole.prefix(whole.count - 10).write(to: store.fileURL(for: "short", nCtx: 6144))
         #expect(store.load(key: "short", expected: Self.metadata()) == nil)
-        #expect(!FileManager.default.fileExists(atPath: store.fileURL(for: "short").path))
+        #expect(!FileManager.default.fileExists(atPath: store.fileURL(for: "short", nCtx: 6144).path))
 
         // A flipped byte in the state.
         store.save(key: "flipped", metadata: Self.metadata(), blob: blob)
         store.flush()
-        var bytes = try Data(contentsOf: store.fileURL(for: "flipped"))
+        var bytes = try Data(contentsOf: store.fileURL(for: "flipped", nCtx: 6144))
         bytes[bytes.count - 1] ^= 0xFF
-        try bytes.write(to: store.fileURL(for: "flipped"))
+        try bytes.write(to: store.fileURL(for: "flipped", nCtx: 6144))
         #expect(store.load(key: "flipped", expected: Self.metadata()) == nil)
 
-        // Written for another context size, or after other prefix tokens.
-        store.save(key: "setup", metadata: Self.metadata(), blob: blob)
-        store.flush()
-        #expect(store.load(key: "setup", expected: Self.metadata(nCtx: 4096)) == nil)
-        #expect(!FileManager.default.fileExists(atPath: store.fileURL(for: "setup").path))
+        // Prefix tokens mismatch deletes only that nCtx file.
         store.save(key: "tokens", metadata: Self.metadata(), blob: blob)
         store.flush()
         #expect(store.load(key: "tokens", expected: Self.metadata(tokens: [1, 2, 4])) == nil)
+        #expect(!FileManager.default.fileExists(atPath: store.fileURL(for: "tokens", nCtx: 6144).path))
 
-        // And refilled cleanly afterwards.
-        store.save(key: "setup", metadata: Self.metadata(nCtx: 4096), blob: blob)
+        // Stepped context sizes (2048, 4096, 6144) coexist without deleting each other!
+        let b2048 = Data(repeating: 2, count: 512)
+        let b4096 = Data(repeating: 4, count: 512)
+        let b6144 = Data(repeating: 6, count: 512)
+        store.save(key: "fix-v2:stepped", metadata: Self.metadata(nCtx: 2048), blob: b2048)
         store.flush()
-        #expect(store.load(key: "setup", expected: Self.metadata(nCtx: 4096)) == blob)
+        #expect(store.load(key: "fix-v2:stepped", expected: Self.metadata(nCtx: 4096)) == nil)
+        // Reading missing 4096 MUST NOT delete the warm 2048 snapshot!
+        #expect(store.load(key: "fix-v2:stepped", expected: Self.metadata(nCtx: 2048)) == b2048)
+        store.save(key: "fix-v2:stepped", metadata: Self.metadata(nCtx: 4096), blob: b4096)
+        store.save(key: "fix-v2:stepped", metadata: Self.metadata(nCtx: 6144), blob: b6144)
+        store.flush()
+        #expect(store.load(key: "fix-v2:stepped", expected: Self.metadata(nCtx: 2048)) == b2048)
+        #expect(store.load(key: "fix-v2:stepped", expected: Self.metadata(nCtx: 4096)) == b4096)
+        #expect(store.load(key: "fix-v2:stepped", expected: Self.metadata(nCtx: 6144)) == b6144)
     }
 
     @Test func keepsTheTwentyMostRecentlyUsed() throws {
@@ -739,7 +864,8 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
             store.save(key: "tone:\(i)", metadata: Self.metadata(), blob: Data(repeating: UInt8(i), count: 64))
             store.flush()
             try FileManager.default.setAttributes(
-                [.modificationDate: base.addingTimeInterval(Double(i))], ofItemAtPath: store.fileURL(for: "tone:\(i)").path)
+                [.modificationDate: base.addingTimeInterval(Double(i))],
+                ofItemAtPath: store.fileURL(for: "tone:\(i)", nCtx: 6144).path)
         }
         // Pruned on every save: only the newest 20 of the first 24 survive their own saves.
         #expect(Self.files(store).count == 20)
@@ -750,10 +876,10 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         store.flush()
         let kept = Set(Self.files(store))
         #expect(kept.count == 20)
-        #expect(kept.contains(PrefixSnapshotStore.fileName("latest")))
-        #expect(kept.contains(PrefixSnapshotStore.fileName("tone:4")))
-        #expect(!kept.contains(PrefixSnapshotStore.fileName("tone:5")))
-        #expect(kept.contains(PrefixSnapshotStore.fileName("tone:23")))
+        #expect(kept.contains(PrefixSnapshotStore.fileName("latest", nCtx: 6144)))
+        #expect(kept.contains(PrefixSnapshotStore.fileName("tone:4", nCtx: 6144)))
+        #expect(!kept.contains(PrefixSnapshotStore.fileName("tone:5", nCtx: 6144)))
+        #expect(kept.contains(PrefixSnapshotStore.fileName("tone:23", nCtx: 6144)))
     }
 
     @Test func keepsWithinTheByteCapButAlwaysTheNewest() throws {
@@ -768,17 +894,18 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
             store.save(key: "k\(i)", metadata: Self.metadata(), blob: blob)
             store.flush()
             try FileManager.default.setAttributes(
-                [.modificationDate: base.addingTimeInterval(Double(i))], ofItemAtPath: store.fileURL(for: "k\(i)").path)
+                [.modificationDate: base.addingTimeInterval(Double(i))],
+                ofItemAtPath: store.fileURL(for: "k\(i)", nCtx: 6144).path)
         }
         store.save(key: "k5", metadata: Self.metadata(), blob: blob)
         store.flush()
-        #expect(Set(Self.files(store)) == Set(["k3", "k4", "k5"].map(PrefixSnapshotStore.fileName)))
+        #expect(Set(Self.files(store)) == Set(["k3", "k4", "k5"].map { PrefixSnapshotStore.fileName($0, nCtx: 6144) }))
 
         let tiny = Self.store(temporaryDirectory(), maxBytes: 1)
         defer { try? FileManager.default.removeItem(at: tiny.modelsDirectory) }
         tiny.save(key: "big", metadata: Self.metadata(), blob: blob)
         tiny.flush()
-        #expect(Self.files(tiny) == [PrefixSnapshotStore.fileName("big")])
+        #expect(Self.files(tiny) == [PrefixSnapshotStore.fileName("big", nCtx: 6144)])
     }
 
     @Test func prepareClearsStaleFoldersAndTheLegacySlots() throws {
@@ -814,7 +941,7 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         store.prepare()
         store.save(key: "late", metadata: Self.metadata(), blob: Data(repeating: 5, count: 4096))
         await store.drain()
-        #expect(FileManager.default.fileExists(atPath: store.fileURL(for: "late").path))
+        #expect(FileManager.default.fileExists(atPath: store.fileURL(for: "late", nCtx: 6144).path))
         // So Delete after unload finds it and nothing recreates the folder afterwards.
         PrefixSnapshotStore.removeAll(model: "tiny", modelsDirectory: dir)
         await store.drain()
@@ -867,6 +994,11 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
             #expect(m.kvEstimateBytes(for: .q8_0) > 0)
             #expect(m.kvEstimateBytes(for: .q8_0) <= m.kvEstimateBytes(for: .f16))
             #expect(m.kvEstimateBytes(for: .q8_0, nCtx: 2048) < m.kvEstimateBytes(for: .q8_0, nCtx: 6144))
+            if m.family == .gemma4 {
+                // Full-SWA mode scales all sliding-window layers with nCtx (critical for VRAM planning).
+                #expect(m.kvEstimateBytes(for: .q8_0, nCtx: 6144, swaFull: true) > m.kvEstimateBytes(for: .q8_0, nCtx: 6144, swaFull: false))
+                #expect(m.kvEstimateBytes(for: .q8_0, nCtx: 2048, swaFull: true) < m.kvEstimateBytes(for: .q8_0, nCtx: 6144, swaFull: true))
+            }
             #expect(m.perSlotBytes > 0)
             #expect(m.perSlotBytes(for: .q8_0) <= m.perSlotBytes(for: .f16))
         }
@@ -874,7 +1006,7 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         // Weak-CPU recommendation propagates into `LlamaModel.starting(...)`.
         #expect(LlamaModel.starting(onDisk: { _ in false }, memoryGB: 8, logicalCores: 2, hasAVX2: true) == .tiny)
         #expect(LlamaModel.starting(onDisk: { _ in false }, memoryGB: 16, logicalCores: 8, hasAVX2: false) == .tiny)
-        #expect(LlamaModel.starting(onDisk: { _ in false }, memoryGB: 8, logicalCores: 4, hasAVX2: true) == .fast)
+        #expect(LlamaModel.starting(onDisk: { _ in false }, memoryGB: 8, logicalCores: 4, physicalCores: 4, hasAVX2: true) == .fast)
         // Existing model on disk is preserved even when hardware recommends Tiny.
         #expect(LlamaModel.starting(onDisk: { $0 == .fast }, memoryGB: 8, logicalCores: 2, hasAVX2: false) == .fast)
 
@@ -913,6 +1045,27 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         // Corrupt file is rejected cleanly.
         try Data("garbage\n".utf8).write(to: cache.url(modelSHA256: LlamaModel.best.sha256, backendKey: k1))
         #expect(cache.load(modelSHA256: LlamaModel.best.sha256, backendKey: k1) == nil)
+    }
+
+    @Test func warmupCacheMeasuresAgainAfterASpeedChange() throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = WarmupCache(modelsDirectory: dir)
+        let key = WarmupCache.backendHash(
+            backend: "haswell: AVX2", usingGPU: false, gpuLayers: 0, kvType: .q8_0, repack: true)
+        let file = cache.url(modelSHA256: LlamaModel.best.sha256, backendKey: key)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Written by a build from before Windows kept its worker threads awake between tokens:
+        // decode reads 5x too slow, which would size drafts far too large.
+        try Data("v1 439.34 27.86 7\n".utf8).write(to: file)
+        #expect(cache.load(modelSHA256: LlamaModel.best.sha256, backendKey: key) == nil)
+
+        cache.save(
+            modelSHA256: LlamaModel.best.sha256, backendKey: key,
+            entry: .init(prefillTokPerSec: 546, decodeTokPerSec: 150, maxDraft: 4))
+        let text = try String(contentsOf: file, encoding: .utf8)
+        #expect(text.hasPrefix(WarmupCache.formatVersion + " "))
+        #expect(cache.load(modelSHA256: LlamaModel.best.sha256, backendKey: key)?.maxDraft == 4)
     }
 
     @Test func sha256MatchesIrisCoresForEveryLength() {
@@ -1088,7 +1241,7 @@ struct EndToEndTests {
         #expect(!first.isEmpty)
         runtime.store.flush()
         let saved = (try? FileManager.default.contentsOfDirectory(atPath: runtime.store.directory.path)) ?? []
-        #expect(saved.contains(PrefixSnapshotStore.fileName(key)))
+        #expect(saved.contains(PrefixSnapshotStore.fileName(key, nCtx: UInt32(LlamaContextPlan.initialDynamicContextTokens))))
 
         // The same request from the saved prefix gives the same greedy answer.
         let (second, _) = try await Self.collect(runtime.stream(
@@ -1128,7 +1281,7 @@ struct EndToEndTests {
         await runtime.prewarm(turns: tone, cacheKey: "formal:e2e")
         runtime.store.flush()
         let afterPrewarm = (try? FileManager.default.contentsOfDirectory(atPath: runtime.store.directory.path)) ?? []
-        #expect(afterPrewarm.contains(PrefixSnapshotStore.fileName("formal:e2e")))
+        #expect(afterPrewarm.contains(PrefixSnapshotStore.fileName("formal:e2e", nCtx: UInt32(LlamaContextPlan.initialDynamicContextTokens))))
 
         await runtime.shutdown()
         #expect(!runtime.isAlive)

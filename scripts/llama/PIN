@@ -14,8 +14,18 @@ WIN_CPU_X64_SHA256=98901e327c252875accaf2d1bf364e10e868843b0b63468baad1aa945cdc5
 WIN_VULKAN_X64_ZIP=llama-b12110-bin-win-vulkan-x64.zip
 WIN_VULKAN_X64_SHA256=9732a5e48887ca54d0bfe4af4324dc85fd56cd8cda19b52df3542fa6ebe6874f
 
+# Upstream's prebuilt Windows ARM64 build, for the native ARM installer (Snapdragon PCs): the
+# same clang, /MD, LLVM OpenMP build with one NEON CPU backend, ggml-cpu.dll.
+WIN_VULKAN_ARM64_ZIP=llama-b12110-bin-win-vulkan-arm64.zip
+WIN_VULKAN_ARM64_SHA256=2be672cf538aabfc9fcb22c21648422b01d623673f15c2742bd43a9bd1a11ce2
+
 # The only DLLs Iris ships from it (19: 4 core + 14 CPU variants + Vulkan GPU), space-separated.
 WIN_RUNTIME_ALLOWLIST=llama.dll ggml.dll ggml-base.dll libomp.dll ggml-vulkan.dll ggml-cpu-x64.dll ggml-cpu-sse42.dll ggml-cpu-sandybridge.dll ggml-cpu-ivybridge.dll ggml-cpu-piledriver.dll ggml-cpu-haswell.dll ggml-cpu-skylakex.dll ggml-cpu-cannonlake.dll ggml-cpu-cascadelake.dll ggml-cpu-icelake.dll ggml-cpu-cooperlake.dll ggml-cpu-zen4.dll ggml-cpu-alderlake.dll ggml-cpu-sapphirerapids.dll
+
+# The ARM64 installer's (5: 4 core + the one CPU backend). No ggml-vulkan.dll: Vulkan on
+# Snapdragon's GPU has not been measured, so ARM PCs run on the CPU until it has (the brain
+# runs on the CPU when the file isn't there).
+WIN_RUNTIME_ALLOWLIST_ARM64=llama.dll ggml.dll ggml-base.dll libomp.dll ggml-cpu.dll
 
 # SHA-256 of every file in Sources/CIrisLlama/llama-include, exactly as in LLAMA_COMMIT
 # (include/llama.h, ggml/include/*.h, LICENSE). Key: HEADER_SHA256_ + the file name with every

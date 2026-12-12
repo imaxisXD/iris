@@ -27,6 +27,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     var processor: LogitProcessor?
     let tokenLogitBias: TokenLogitBias?
     let skipFirstTokenId: Int?
+    let chunkDelimiterTokenId: Int?
     let sampler: LogitSampler
 
     public var tokenCount: Int { telemetry.emittedTokenCount }
@@ -34,8 +35,11 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
 
     private let promptLookupTokens: [Int]
     private let promptLookupMaxDraft: Int
+    private let adaptiveDraft: Bool
+    private let allowUnrewoundCooldownPipeline: Bool
     private let usesReplayStash: Bool
     private let trigramIndex: [UInt64: [Int]]
+    private let chunkDelimiterPositions: [Int]
     private var passthrough: Bool
 
     private var emittedHistory = [Int]()
@@ -44,6 +48,8 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     private var lookupMissStreak = 0
     private var lookupCooldown = 0
     private var lookupLastAccepted = 0
+    private var currentMaxDraft: Int
+    private var consecutivePoorRounds = 0
 
     private var pendingTokens = [Int]()
     private var pendingIndex = 0
@@ -91,7 +97,11 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         components: GenerationComponents = .init(),
         promptLookupTokens: [Int],
         promptLookupMaxDraft: Int = 31,
-        skipFirstTokenId: Int? = nil
+        promptLookupInitialDraft: Int? = nil,
+        promptLookupAdaptiveDraft: Bool = false,
+        skipFirstTokenId: Int? = nil,
+        chunkDelimiterTokenId: Int? = nil,
+        allowUnrewoundCooldownPipeline: Bool = false
     ) throws {
         let kvCachePlan = try parameters.kvCachePlan()
         let storage = try kvCachePlan.validated(
@@ -108,13 +118,30 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
         self.tokenLogitBias = TokenLogitBias(entries: parameters.tokenLogitBiases)
         self.skipFirstTokenId = skipFirstTokenId
+        self.chunkDelimiterTokenId = chunkDelimiterTokenId
         self.maxTokens = parameters.maxTokens
         self.promptLookupTokens = promptLookupTokens
         self.trigramIndex = Self.buildTrigramIndex(for: promptLookupTokens)
+        if let delim = chunkDelimiterTokenId {
+            var positions: [Int] = []
+            for i in 0 ..< promptLookupTokens.count where promptLookupTokens[i] == delim {
+                positions.append(i)
+            }
+            self.chunkDelimiterPositions = positions
+        } else {
+            self.chunkDelimiterPositions = []
+        }
 
         let windowMaxBlock = MTPSpeculativeTokenIterator.maximumBlockSize(for: cache)
         let cappedMaxDraft = Swift.max(0, Swift.min(promptLookupMaxDraft, windowMaxBlock - 1))
         self.promptLookupMaxDraft = cappedMaxDraft
+        self.adaptiveDraft = promptLookupAdaptiveDraft
+        self.allowUnrewoundCooldownPipeline = allowUnrewoundCooldownPipeline
+        let requestedInitial = promptLookupInitialDraft ?? cappedMaxDraft
+        self.currentMaxDraft =
+            cappedMaxDraft >= 2
+            ? Swift.max(2, Swift.min(cappedMaxDraft, requestedInitial))
+            : cappedMaxDraft
 
         let supportsReplayStash =
             ((mainModel as? any SpeculativeCacheRewindModel)?.supportsSpeculativeReplayStash
@@ -238,10 +265,13 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
 
         if lookupCooldown > 0 {
             let isStateless = (processor == nil) || (processor is SuppressTokensProcessor)
-            // Pipeline 2 cooldown steps into one GPU sync when caches are trimmable and
-            // at least 2 tokens remain, eliminating back-to-back GPU→CPU barriers.
-            if lookupCooldown >= 2, !usesReplayStash, isStateless,
-                mainCache.allSatisfy(\.isTrimmable),
+            // Pipeline 2 cooldown steps into one GPU sync when caches are trimmable (or on
+            // one-shot Qwen streams where post-EOS cache rewind is unused), overlapping GPU
+            // execution of step 1 with CPU graph construction of step 2.
+            let canPipelineCooldown =
+                (!usesReplayStash && mainCache.allSatisfy(\.isTrimmable))
+                || (usesReplayStash && allowUnrewoundCooldownPipeline)
+            if lookupCooldown >= 2, canPipelineCooldown, isStateless,
                 (maxTokens == nil || (maxTokens! - tokenCount) >= 2)
             {
                 lookupCooldown -= 2
@@ -256,7 +286,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
                 let tok1 = sampler.sample(logits: l1)
                 processor?.didSample(token: tok1)
                 kvCachePlan.apply(to: mainCacheStorage)
-                asyncEval(tok1)
+                asyncEval([tok1] + mainCache.flatMap { $0.state })
 
                 let y1 = LMInput.Text(tokens: tok1)
                 let r2 = mainModel.nextTokenLogits(
@@ -282,7 +312,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
                 }
                 pendingTokens.append(t1)
                 pendingTokens.append(t2)
-                committedPendingTokenCount = 1
+                committedPendingTokenCount = usesReplayStash ? 0 : 1
                 return
             }
             lookupCooldown -= 1
@@ -292,9 +322,10 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             return
         }
 
+        let roundBudget = adaptiveDraft ? currentMaxDraft : promptLookupMaxDraft
         guard
             let pld = proposeFromPrompt(
-                maxCount: Swift.min(promptLookupMaxDraft, maxRemainingDraft))
+                maxCount: Swift.min(roundBudget, maxRemainingDraft))
         else {
             if let tok = singleTokenStep() {
                 pendingTokens.append(tok)
@@ -369,10 +400,27 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         } else {
             lookupMissStreak += 1
         }
-        // Short cooldown (2 single compiled steps) on typo clusters / heavy rewrites
-        // avoids back-to-back low-accept verify rounds while resuming quickly after a fix.
+        // Adaptive AIMD draft sizing (aligned to NAX tile widths 4/8/16/32 via 3/7/15/31)
+        // + sliding-window cooldown (never permanently kills PLD on heavy-rewrite openings).
+        if adaptiveDraft {
+            if accepted == numDraft {
+                if !pld.clampedToEnd || numDraft >= currentMaxDraft {
+                    currentMaxDraft = Swift.min(promptLookupMaxDraft, currentMaxDraft * 2 + 1)
+                }
+            } else if accepted < 3 {
+                // Keep replay-stash models (Qwen 3.5 GDN) at S>=8 (draft>=7) so we don't pay full
+                // 24-layer uncompiled verify + 18-layer GDN replay for at most 3 tokens.
+                let minDraft = usesReplayStash ? 7 : 3
+                currentMaxDraft = Swift.max(minDraft, (currentMaxDraft - 1) / 2)
+            } else if accepted < numDraft / 2 {
+                currentMaxDraft = Swift.max(7, (currentMaxDraft - 1) / 2)
+            }
+        }
         if accepted < 3 && accepted < numDraft {
-            lookupCooldown = 2
+            consecutivePoorRounds += 1
+            lookupCooldown = adaptiveDraft ? Swift.min(8, 2 * consecutivePoorRounds) : 2
+        } else if accepted >= 3 || accepted == numDraft {
+            consecutivePoorRounds = 0
         }
 
         committedPendingTokenCount = accepted
@@ -423,6 +471,11 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             emittedHistory.removeFirst()
         }
         emittedHistory.append(token)
+        if let delim = chunkDelimiterTokenId, token == delim {
+            lookupCooldown = 0
+            consecutivePoorRounds = 0
+            currentMaxDraft = promptLookupMaxDraft
+        }
     }
 
     private static func trigramKey(_ a: Int, _ b: Int, _ c: Int) -> UInt64 {
@@ -433,7 +486,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     }
 
     private static func buildTrigramIndex(for src: [Int]) -> [UInt64: [Int]] {
-        guard src.count >= 64 else { return [:] }
+        guard src.count >= 32 else { return [:] }
         var index: [UInt64: [Int]] = [:]
         index.reserveCapacity(src.count)
         for pos in 3 ... src.count {
@@ -443,12 +496,38 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         return index
     }
 
-    private func proposeFromPrompt(maxCount: Int) -> (drafts: [Int], matchEnd: Int)? {
+    private func proposeFromPrompt(maxCount: Int) -> (drafts: [Int], matchEnd: Int, clampedToEnd: Bool)? {
         let src = promptLookupTokens
         let srcCount = src.count
         let histCount = emittedHistory.count
         guard srcCount >= 2, emittedHistoryCount >= 1, histCount >= 1, maxCount >= 2 else {
             return nil
+        }
+
+        /// Upper bound (`<= srcCount`) for a proposed span starting at `start`, clamping right
+        /// before the next `§` chunk delimiter when `chunkDelimiterTokenId` is active.
+        func spanEnd(from start: Int) -> (end: Int, hitsEnd: Bool) {
+            let naturalEnd = Swift.min(srcCount, start + maxCount)
+            guard !chunkDelimiterPositions.isEmpty else {
+                return (naturalEnd, naturalEnd == srcCount)
+            }
+            var lo = 0
+            var hi = chunkDelimiterPositions.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if chunkDelimiterPositions[mid] < start {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo < chunkDelimiterPositions.count {
+                let delimIdx = chunkDelimiterPositions[lo]
+                if delimIdx <= naturalEnd {
+                    return (delimIdx, true)
+                }
+            }
+            return (naturalEnd, naturalEnd == srcCount)
         }
 
         // First round right after prefill: if token 0 matches near the start of the draft,
@@ -462,16 +541,88 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             let searchEnd = srcCount < 25 ? 1 : Swift.min(6, srcCount - 1)
             for i in 0 ..< searchEnd where src[i] == t0 {
                 let start = i + 1
-                let count = Swift.min(maxCount, srcCount - start)
-                if count >= 2 {
-                    return (Array(src[start ..< (start + count)]), start)
+                let (end, hitsEnd) = spanEnd(from: start)
+                if end - start >= 2 {
+                    return (Array(src[start ..< end]), start, hitsEnd)
                 }
             }
             return nil
         }
 
+        // Chunk-header anchor match for marked Fix: once the model emits a unique `§k` (or `§kk`)
+        // header, jump straight to that chunk's body without waiting for a 3-gram inside the text.
+        if let delim = chunkDelimiterTokenId, !chunkDelimiterPositions.isEmpty {
+            for headerLen in [3, 2]
+            where histCount >= headerLen && emittedHistory[histCount - headerLen] == delim {
+                let baseHist = histCount - headerLen
+                var uniqueEnd: Int?
+                var matches = 0
+                for idx in chunkDelimiterPositions {
+                    guard idx + headerLen < srcCount else { continue }
+                    var ok = true
+                    var k = 1
+                    while k < headerLen {
+                        if src[idx + k] != emittedHistory[baseHist + k] {
+                            ok = false
+                            break
+                        }
+                        k += 1
+                    }
+                    if ok {
+                        matches += 1
+                        if matches > 1 { break }
+                        uniqueEnd = idx + headerLen
+                    }
+                }
+                if matches == 1, let pos = uniqueEnd {
+                    let (end, hitsEnd) = spanEnd(from: pos)
+                    if end - pos >= 2 {
+                        return (Array(src[pos ..< end]), pos, hitsEnd)
+                    }
+                }
+            }
+        }
+
         func findMatch(n: Int, from lo: Int, to hi: Int) -> Int? {
             guard lo < hi else { return nil }
+            if n >= 3 && !trigramIndex.isEmpty {
+                let key = Self.trigramKey(
+                    emittedHistory[histCount - 3],
+                    emittedHistory[histCount - 2],
+                    emittedHistory[histCount - 1]
+                )
+                guard let candidates = trigramIndex[key] else { return nil }
+                var l = 0
+                var r = candidates.count
+                while l < r {
+                    let mid = (l + r) >> 1
+                    if candidates[mid] < lo {
+                        l = mid + 1
+                    } else {
+                        r = mid
+                    }
+                }
+                let baseHist = histCount - n
+                var idx = l
+                while idx < candidates.count {
+                    let pos = candidates[idx]
+                    if pos >= hi { break }
+                    if pos >= n {
+                        var ok = true
+                        var k = 0
+                        while k < n {
+                            if src[pos - n + k] != emittedHistory[baseHist + k] {
+                                ok = false
+                                break
+                            }
+                            k += 1
+                        }
+                        if ok { return pos }
+                    }
+                    idx += 1
+                }
+                return nil
+            }
             let lastTok = emittedHistory[histCount - 1]
             let baseHist = histCount - n
             var pos = lo
@@ -493,51 +644,28 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             return nil
         }
 
-        func findIndexedGlobal(n: Int) -> Int? {
-            if trigramIndex.isEmpty {
-                return findMatch(n: n, from: n, to: srcCount)
-            }
-            let key = Self.trigramKey(
-                emittedHistory[histCount - 3],
-                emittedHistory[histCount - 2],
-                emittedHistory[histCount - 1]
-            )
-            guard let candidates = trigramIndex[key] else { return nil }
-            let baseHist = histCount - n
-            for pos in candidates where pos >= n && pos < srcCount {
-                var ok = true
-                var k = 0
-                while k < n {
-                    if src[pos - n + k] != emittedHistory[baseHist + k] {
-                        ok = false
-                        break
-                    }
-                    k += 1
-                }
-                if ok { return pos }
-            }
-            return nil
-        }
-
-        let strongHit = Swift.max(4, Swift.min(6, promptLookupMaxDraft))
+        let strongHit = Swift.max(4, Swift.min(6, maxCount))
         let minN = (lookupMissStreak == 0 && lookupLastAccepted >= strongHit) ? 2 : 3
         let maxN = Swift.min(4, histCount)
-        let minAvail = Swift.max(2, Swift.min(5, promptLookupMaxDraft))
+        let minAvail = Swift.max(2, Swift.min(5, maxCount))
         if maxN >= minN {
             for n in stride(from: maxN, through: minN, by: -1) {
                 let forwardLo = Swift.max(n, Swift.min(lookupCursor, srcCount))
                 let localLo = Swift.max(n, lookupCursor - 8)
                 let localHi = Swift.min(srcCount, lookupCursor + 64)
-                // Search at/ahead of `lookupCursor` first so repeated phrases advance monotonically;
+                // Forward-first search: near-ahead -> far-ahead -> near-behind -> far-behind.
+                // Prevents `Shorter`/`Clearer`/marked Fix skips from pulling `lookupCursor` backward;
                 // restrict 2-gram lookups to the local window so unrelated bigrams don't misfire.
                 let matchPos =
                     findMatch(n: n, from: forwardLo, to: localHi)
+                    ?? (n >= 3 ? findMatch(n: n, from: localHi, to: srcCount) : nil)
                     ?? findMatch(n: n, from: localLo, to: forwardLo)
-                    ?? (n >= 3 ? findIndexedGlobal(n: n) : nil)
+                    ?? (n >= 3 ? findMatch(n: n, from: n, to: localLo) : nil)
                 if let pos = matchPos {
-                    let avail = Swift.min(maxCount, srcCount - pos)
-                    if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {
-                        return (Array(src[pos ..< (pos + avail)]), pos)
+                    let (end, hitsEnd) = spanEnd(from: pos)
+                    let avail = end - pos
+                    if avail >= minAvail || (avail >= 2 && hitsEnd) {
+                        return (Array(src[pos ..< end]), pos, hitsEnd)
                     }
                 }
             }
@@ -552,9 +680,10 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             let searchLo = Swift.max(1, lookupCursor - 2)
             let searchHi = Swift.min(srcCount, lookupCursor + 4)
             for pos in searchLo ..< searchHi where src[pos - 1] == lastTok {
-                let avail = Swift.min(maxCount, srcCount - pos)
-                if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {
-                    return (Array(src[pos ..< (pos + avail)]), pos)
+                let (end, hitsEnd) = spanEnd(from: pos)
+                let avail = end - pos
+                if avail >= minAvail || (avail >= 2 && hitsEnd) {
+                    return (Array(src[pos ..< end]), pos, hitsEnd)
                 }
             }
         }

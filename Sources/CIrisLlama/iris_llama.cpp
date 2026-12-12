@@ -262,6 +262,8 @@ void iris_cancel_free(iris_cancel * c) { delete c; }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
 #  include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#  include <arm_neon.h>
 #endif
 
 static_assert(sizeof(iris_token) == sizeof(llama_token), "iris_token must match llama_token");
@@ -287,6 +289,9 @@ struct iris_session {
 
     ggml_threadpool_t tp       = nullptr;
     ggml_threadpool_t tp_batch = nullptr;   // == tp when the counts match
+    int32_t           n_threads = 0;
+    int32_t           n_threads_batch = 0;
+    int32_t           small_verify_tp_max = 0;
 
     llama_batch batch{};
     bool        batch_ok = false;
@@ -297,6 +302,12 @@ struct iris_session {
     std::atomic<bool>          shutdown{false};
     std::atomic<iris_cancel *> active{nullptr};
 
+    enum BackendSamplerMode {
+        kBackendNone   = 0,
+        kBackendGreedy = 1,
+        kBackendTopK   = 2,
+    };
+
     // sampling
     float                         temperature              = 0.0f;
     bool                          has_positive_bias        = false;
@@ -304,8 +315,10 @@ struct iris_session {
     std::vector<llama_token>      suppress;    // GGUF tokenizer.ggml.suppress_tokens (-inf)
     llama_sampler *               chain                    = nullptr;   // temperature > 0 only
     llama_sampler *               backend_greedy           = nullptr;   // GPU argmax chain (temp == 0, unbiased)
+    llama_sampler *               backend_topk             = nullptr;   // GPU top-K chain (temp == 0, <=16 neg biases)
     bool                          backend_greedy_supported = false;
-    bool                          backend_greedy_attached  = false;
+    bool                          backend_topk_supported   = false;
+    BackendSamplerMode            backend_mode             = kBackendNone;
     bool                          on_device_ckpt           = false;     // GPU-resident verify checkpoints
 
     std::vector<float>   row;                  // scratch: one biased logits row
@@ -1462,10 +1475,10 @@ int32_t argmax_first_avx2(const float * row, int32_t n) {
 
     alignas(32) float   vals[32];
     alignas(32) int32_t idxs[32];
-    _mm256_store_ps(vals + 0,  v0); _mm256_store_si256((__m256i *) (idxs + 0),  i0);
-    _mm256_store_ps(vals + 8,  v1); _mm256_store_si256((__m256i *) (idxs + 8),  i1);
-    _mm256_store_ps(vals + 16, v2); _mm256_store_si256((__m256i *) (idxs + 16), i2);
-    _mm256_store_ps(vals + 24, v3); _mm256_store_si256((__m256i *) (idxs + 24), i3);
+    _mm256_storeu_ps(vals + 0,  v0); _mm256_storeu_si256((__m256i *) (idxs + 0),  i0);
+    _mm256_storeu_ps(vals + 8,  v1); _mm256_storeu_si256((__m256i *) (idxs + 8),  i1);
+    _mm256_storeu_ps(vals + 16, v2); _mm256_storeu_si256((__m256i *) (idxs + 16), i2);
+    _mm256_storeu_ps(vals + 24, v3); _mm256_storeu_si256((__m256i *) (idxs + 24), i3);
 
     int32_t best = idxs[0];
     float   bv   = vals[0];
@@ -1480,14 +1493,167 @@ int32_t argmax_first_avx2(const float * row, int32_t n) {
     }
     return best;
 }
+
+// Baseline x86-64 SSE2 16-wide strict first-maximum scan for pre-AVX2 Windows PCs (Core 2 /
+// Sandy Bridge / Ivy Bridge / Celeron / Pentium Silver): ~3-4x faster than scalar over 248K vocab.
+int32_t argmax_first_sse2(const float * row, int32_t n) {
+    __m128 v0 = _mm_loadu_ps(row + 0);
+    __m128 v1 = _mm_loadu_ps(row + 4);
+    __m128 v2 = _mm_loadu_ps(row + 8);
+    __m128 v3 = _mm_loadu_ps(row + 12);
+    const __m128 nan_chk = _mm_or_ps(
+        _mm_or_ps(_mm_cmpunord_ps(v0, v0), _mm_cmpunord_ps(v1, v1)),
+        _mm_or_ps(_mm_cmpunord_ps(v2, v2), _mm_cmpunord_ps(v3, v3)));
+    if (_mm_movemask_ps(nan_chk) != 0) {
+        return -1;
+    }
+    const __m128i base = _mm_setr_epi32(0, 1, 2, 3);
+    __m128i i0 = base;
+    __m128i i1 = _mm_add_epi32(base, _mm_set1_epi32(4));
+    __m128i i2 = _mm_add_epi32(base, _mm_set1_epi32(8));
+    __m128i i3 = _mm_add_epi32(base, _mm_set1_epi32(12));
+    const __m128i step16 = _mm_set1_epi32(16);
+    __m128i c0 = _mm_add_epi32(i0, step16);
+    __m128i c1 = _mm_add_epi32(i1, step16);
+    __m128i c2 = _mm_add_epi32(i2, step16);
+    __m128i c3 = _mm_add_epi32(i3, step16);
+
+    int32_t j = 16;
+    for (; j + 15 < n; j += 16) {
+        const __m128 x0 = _mm_loadu_ps(row + j + 0);
+        const __m128 x1 = _mm_loadu_ps(row + j + 4);
+        const __m128 x2 = _mm_loadu_ps(row + j + 8);
+        const __m128 x3 = _mm_loadu_ps(row + j + 12);
+        const __m128 m0 = _mm_cmpgt_ps(x0, v0);
+        const __m128 m1 = _mm_cmpgt_ps(x1, v1);
+        const __m128 m2 = _mm_cmpgt_ps(x2, v2);
+        const __m128 m3 = _mm_cmpgt_ps(x3, v3);
+        v0 = _mm_or_ps(_mm_and_ps(m0, x0), _mm_andnot_ps(m0, v0));
+        v1 = _mm_or_ps(_mm_and_ps(m1, x1), _mm_andnot_ps(m1, v1));
+        v2 = _mm_or_ps(_mm_and_ps(m2, x2), _mm_andnot_ps(m2, v2));
+        v3 = _mm_or_ps(_mm_and_ps(m3, x3), _mm_andnot_ps(m3, v3));
+        const __m128i mi0 = _mm_castps_si128(m0);
+        const __m128i mi1 = _mm_castps_si128(m1);
+        const __m128i mi2 = _mm_castps_si128(m2);
+        const __m128i mi3 = _mm_castps_si128(m3);
+        i0 = _mm_or_si128(_mm_and_si128(mi0, c0), _mm_andnot_si128(mi0, i0));
+        i1 = _mm_or_si128(_mm_and_si128(mi1, c1), _mm_andnot_si128(mi1, i1));
+        i2 = _mm_or_si128(_mm_and_si128(mi2, c2), _mm_andnot_si128(mi2, i2));
+        i3 = _mm_or_si128(_mm_and_si128(mi3, c3), _mm_andnot_si128(mi3, i3));
+        c0 = _mm_add_epi32(c0, step16);
+        c1 = _mm_add_epi32(c1, step16);
+        c2 = _mm_add_epi32(c2, step16);
+        c3 = _mm_add_epi32(c3, step16);
+    }
+
+    alignas(16) float   vals[16];
+    alignas(16) int32_t idxs[16];
+    _mm_storeu_ps(vals + 0,  v0); _mm_storeu_si128((__m128i *) (idxs + 0),  i0);
+    _mm_storeu_ps(vals + 4,  v1); _mm_storeu_si128((__m128i *) (idxs + 4),  i1);
+    _mm_storeu_ps(vals + 8,  v2); _mm_storeu_si128((__m128i *) (idxs + 8),  i2);
+    _mm_storeu_ps(vals + 12, v3); _mm_storeu_si128((__m128i *) (idxs + 12), i3);
+
+    int32_t best = idxs[0];
+    float   bv   = vals[0];
+    for (int k = 1; k < 16; k++) {
+        if (vals[k] > bv || (vals[k] == bv && idxs[k] < best)) {
+            bv   = vals[k];
+            best = idxs[k];
+        }
+    }
+    for (; j < n; j++) {
+        if (row[j] > bv) { bv = row[j]; best = j; }
+    }
+    return best;
+}
+#elif defined(__aarch64__) || defined(_M_ARM64)
+// ARM64 NEON 16-wide strict first-maximum scan for Windows on ARM (Snapdragon X / Apple Silicon VMs)
+// and macOS ARM64: ~3-4x faster than scalar over 248K vocab with bit-exact NaN fallback.
+int32_t argmax_first_neon(const float * row, int32_t n) {
+    float32x4_t v0 = vld1q_f32(row + 0);
+    float32x4_t v1 = vld1q_f32(row + 4);
+    float32x4_t v2 = vld1q_f32(row + 8);
+    float32x4_t v3 = vld1q_f32(row + 12);
+    // NaN check: x == x is all-ones only for non-NaN lanes.
+    const uint32x4_t ord = vandq_u32(
+        vandq_u32(vceqq_f32(v0, v0), vceqq_f32(v1, v1)),
+        vandq_u32(vceqq_f32(v2, v2), vceqq_f32(v3, v3)));
+    if (vminvq_u32(ord) == 0u) {
+        return -1;
+    }
+    const int32_t base_arr[4] = {0, 1, 2, 3};
+    const int32x4_t base = vld1q_s32(base_arr);
+    int32x4_t i0 = base;
+    int32x4_t i1 = vaddq_s32(base, vdupq_n_s32(4));
+    int32x4_t i2 = vaddq_s32(base, vdupq_n_s32(8));
+    int32x4_t i3 = vaddq_s32(base, vdupq_n_s32(12));
+    const int32x4_t step16 = vdupq_n_s32(16);
+    int32x4_t c0 = vaddq_s32(i0, step16);
+    int32x4_t c1 = vaddq_s32(i1, step16);
+    int32x4_t c2 = vaddq_s32(i2, step16);
+    int32x4_t c3 = vaddq_s32(i3, step16);
+
+    int32_t j = 16;
+    for (; j + 15 < n; j += 16) {
+        const float32x4_t x0 = vld1q_f32(row + j + 0);
+        const float32x4_t x1 = vld1q_f32(row + j + 4);
+        const float32x4_t x2 = vld1q_f32(row + j + 8);
+        const float32x4_t x3 = vld1q_f32(row + j + 12);
+        const uint32x4_t m0 = vcgtq_f32(x0, v0);
+        const uint32x4_t m1 = vcgtq_f32(x1, v1);
+        const uint32x4_t m2 = vcgtq_f32(x2, v2);
+        const uint32x4_t m3 = vcgtq_f32(x3, v3);
+        v0 = vbslq_f32(m0, x0, v0);
+        v1 = vbslq_f32(m1, x1, v1);
+        v2 = vbslq_f32(m2, x2, v2);
+        v3 = vbslq_f32(m3, x3, v3);
+        i0 = vbslq_s32(m0, c0, i0);
+        i1 = vbslq_s32(m1, c1, i1);
+        i2 = vbslq_s32(m2, c2, i2);
+        i3 = vbslq_s32(m3, c3, i3);
+        c0 = vaddq_s32(c0, step16);
+        c1 = vaddq_s32(c1, step16);
+        c2 = vaddq_s32(c2, step16);
+        c3 = vaddq_s32(c3, step16);
+    }
+
+    float   vals[16];
+    int32_t idxs[16];
+    vst1q_f32(vals + 0,  v0); vst1q_s32(idxs + 0,  i0);
+    vst1q_f32(vals + 4,  v1); vst1q_s32(idxs + 4,  i1);
+    vst1q_f32(vals + 8,  v2); vst1q_s32(idxs + 8,  i2);
+    vst1q_f32(vals + 12, v3); vst1q_s32(idxs + 12, i3);
+
+    int32_t best = idxs[0];
+    float   bv   = vals[0];
+    for (int k = 1; k < 16; k++) {
+        if (vals[k] > bv || (vals[k] == bv && idxs[k] < best)) {
+            bv   = vals[k];
+            best = idxs[k];
+        }
+    }
+    for (; j < n; j++) {
+        if (row[j] > bv) { bv = row[j]; best = j; }
+    }
+    return best;
+}
 #endif
 
-// Strict first-maximum scan over `n >= 1` logits: AVX2 32-wide on x64, 4-way unrolled fallback.
+// Strict first-maximum scan over `n >= 1` logits: AVX2 32-wide / SSE2 16-wide on x64,
+// NEON 16-wide on ARM64, 4-way scalar fallback.
 int32_t argmax_first(const float * row, int32_t n) {
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
     if (n >= 32 && cpu_has_avx2_runtime()) {
         const int32_t avx = argmax_first_avx2(row, n);
         if (avx >= 0) { return avx; }
+    } else if (n >= 16) {
+        const int32_t sse = argmax_first_sse2(row, n);
+        if (sse >= 0) { return sse; }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (n >= 16) {
+        const int32_t neon = argmax_first_neon(row, n);
+        if (neon >= 0) { return neon; }
     }
 #endif
     if (n >= 4 && !(std::isnan(row[0]) || std::isnan(row[1]) || std::isnan(row[2]) || std::isnan(row[3]))) {
@@ -1528,38 +1694,109 @@ bool token_is_biased_or_suppressed(const iris_session * s, int32_t tok) {
     return false;
 }
 
+constexpr size_t  kBackendTopKMaxBiases = 16u;
+constexpr int32_t kBackendTopKCandidates = 24;
+
 void sync_backend_sampler(iris_session * s) {
-    if (!s || !s->ctx || !s->backend_greedy || !s->backend_greedy_supported) { return; }
-    const bool want = s->model->using_gpu && !s->keep_logits &&
-                      s->temperature <= 0.0f && s->biases.empty() && s->suppress.empty();
-    if (want == s->backend_greedy_attached) { return; }
-    if (want) {
+    if (!s || !s->ctx) { return; }
+    const size_t neg_count = s->biases.size() + s->suppress.size();
+    iris_session::BackendSamplerMode want = iris_session::kBackendNone;
+    if (s->model->using_gpu && !s->keep_logits && s->temperature <= 0.0f) {
+        if (neg_count == 0 && s->backend_greedy && s->backend_greedy_supported) {
+            want = iris_session::kBackendGreedy;
+        } else if (!s->has_positive_bias && neg_count > 0 && neg_count <= kBackendTopKMaxBiases &&
+                   s->backend_topk && s->backend_topk_supported) {
+            want = iris_session::kBackendTopK;
+        }
+    }
+    if (want == s->backend_mode) { return; }
+    if (want == iris_session::kBackendGreedy) {
         if (llama_set_sampler(s->ctx, 0, s->backend_greedy)) {
-            s->backend_greedy_attached = true;
+            s->backend_mode = iris_session::kBackendGreedy;
         } else {
             s->backend_greedy_supported = false;
-            s->backend_greedy_attached  = false;
+            (void) llama_set_sampler(s->ctx, 0, nullptr);
+            s->backend_mode = iris_session::kBackendNone;
+        }
+    } else if (want == iris_session::kBackendTopK) {
+        if (llama_set_sampler(s->ctx, 0, s->backend_topk)) {
+            s->backend_mode = iris_session::kBackendTopK;
+        } else {
+            s->backend_topk_supported = false;
+            (void) llama_set_sampler(s->ctx, 0, nullptr);
+            s->backend_mode = iris_session::kBackendNone;
         }
     } else {
         (void) llama_set_sampler(s->ctx, 0, nullptr);
-        s->backend_greedy_attached = false;
+        s->backend_mode = iris_session::kBackendNone;
     }
 }
 
 // Biased logits row for batch index `idx` into s->row (when biases, suppression or a kept copy
 // need it) and its first maximum.
 iris_status pick_greedy(iris_session * s, int32_t idx, int32_t keep_row, llama_token * out, const char * fn) {
-    // GPU backend sampling fast path: read the 4-byte argmax token directly instead of pulling a
-    // ~1 MB logits row over PCIe. Falls back seamlessly to host logits if the backend didn't sample.
-    if (keep_row < 0 && s->backend_greedy_attached) {
+    // GPU backend sampling fast path 1: unbiased greedy reads the 4-byte argmax token directly
+    // instead of pulling a ~1 MB logits row over PCIe.
+    if (keep_row < 0 && s->backend_mode == iris_session::kBackendGreedy) {
         const llama_token sampled = llama_get_sampled_token_ith(s->ctx, idx);
         if (valid_token(s, sampled)) {
             *out = sampled;
             return IRIS_OK;
         }
         (void) llama_set_sampler(s->ctx, 0, nullptr);
-        s->backend_greedy_attached  = false;
+        s->backend_mode             = iris_session::kBackendNone;
         s->backend_greedy_supported = false;
+    }
+    // GPU backend sampling fast path 2 (Hybrid Edit Fix negative biases): top-K (K = 24 > 16
+    // negative biases) pulls ~192 bytes/row instead of ~1 MB/row. By the Pigeonhole Principle,
+    // whenever `best_val > min_raw` (every token outside top-K has raw logit <= min_raw and
+    // bias <= 0), the winner among the K candidates is bit-exact with full-vocab biased argmax.
+    if (keep_row < 0 && s->backend_mode == iris_session::kBackendTopK && !s->has_positive_bias) {
+        const float * sl       = llama_get_sampled_logits_ith(s->ctx, idx);
+        const uint32_t nl      = llama_get_sampled_logits_count_ith(s->ctx, idx);
+        const llama_token * sc = llama_get_sampled_candidates_ith(s->ctx, idx);
+        const uint32_t nc      = llama_get_sampled_candidates_count_ith(s->ctx, idx);
+        if (sl && sc && nl > 0 && nl == nc && nl > s->biases.size() + s->suppress.size()) {
+            bool has_nan       = false;
+            float min_raw      = INFINITY;
+            float best_val     = -INFINITY;
+            llama_token best_t = -1;
+            for (uint32_t i = 0; i < nl; i++) {
+                const llama_token tok = sc[i];
+                const float raw       = sl[i];
+                if (!valid_token(s, tok) || std::isnan(raw)) {
+                    has_nan = true;
+                    break;
+                }
+                if (raw < min_raw) { min_raw = raw; }
+                float adj = raw;
+                bool suppressed = false;
+                for (llama_token st : s->suppress) {
+                    if (st == tok) { suppressed = true; break; }
+                }
+                if (suppressed) {
+                    adj = -INFINITY;
+                } else {
+                    for (const llama_logit_bias & b : s->biases) {
+                        if (b.token == tok) { adj += b.bias; break; }
+                    }
+                }
+                if (best_t < 0 || adj > best_val || (adj == best_val && tok < best_t)) {
+                    best_val = adj;
+                    best_t   = tok;
+                }
+            }
+            if (!has_nan && valid_token(s, best_t)) {
+                if (best_val > min_raw || nl >= (uint32_t) s->n_vocab || llama_get_logits_ith(s->ctx, idx) == nullptr) {
+                    *out = best_t;
+                    return IRIS_OK;
+                }
+            }
+        } else {
+            (void) llama_set_sampler(s->ctx, 0, nullptr);
+            s->backend_mode           = iris_session::kBackendNone;
+            s->backend_topk_supported = false;
+        }
     }
     const float * lg = llama_get_logits_ith(s->ctx, idx);
     if (!lg) { return broken(s, fn, "no logits for that row"); }
@@ -1630,9 +1867,9 @@ iris_status prefill_chunks(iris_session * s, const llama_token * toks, int32_t n
 void free_session(iris_session * s) {
     if (!s) { return; }
     if (s->ctx) {
-        if (s->backend_greedy_attached) {
+        if (s->backend_mode != iris_session::kBackendNone) {
             (void) llama_set_sampler(s->ctx, 0, nullptr);
-            s->backend_greedy_attached = false;
+            s->backend_mode = iris_session::kBackendNone;
         }
         llama_detach_threadpool(s->ctx);
         llama_free(s->ctx);
@@ -1645,6 +1882,7 @@ void free_session(iris_session * s) {
     s->tp = s->tp_batch = nullptr;
     if (s->chain) { llama_sampler_free(s->chain); s->chain = nullptr; }
     if (s->backend_greedy) { llama_sampler_free(s->backend_greedy); s->backend_greedy = nullptr; }
+    if (s->backend_topk) { llama_sampler_free(s->backend_topk); s->backend_topk = nullptr; }
     if (s->batch_ok) { llama_batch_free(s->batch); s->batch_ok = false; }
     delete s;
 }
@@ -1683,6 +1921,14 @@ bool backend_ready(const char * fn) {
 
 extern "C" {
 
+int32_t iris_cpu_physical_cores(void) {
+    try {
+        return std::max<int32_t>(1, (int32_t) detect_cpu_topology().physical_total);
+    } catch (...) {
+        return 1;
+    }
+}
+
 iris_status iris_backend_init(const char * dir, const char * force_variant, char * desc, size_t cap) {
     try {
         std::lock_guard<std::mutex> lock(g_backend_mu);
@@ -1694,9 +1940,18 @@ iris_status iris_backend_init(const char * dir, const char * force_variant, char
 #if defined(_WIN32)
         // Suppress modal CRT abort/WER dialogs if ggml ever calls abort() inside this process.
         _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
-        // Disable LLVM OpenMP's 200 ms busy-spin before libomp.dll initialises: stops idle worker
-        // spin from burning laptop battery/thermals and contending with ggml's own threadpool.
-        set_env_if_unset(L"KMP_BLOCKTIME", L"0");
+        // How long LLVM OpenMP's worker threads stay awake after their last piece of work, set
+        // before libomp.dll initialises. Its own default (200 ms) keeps every core spinning for
+        // 200 ms after each answer, which costs a laptop battery. 0 is far worse while writing:
+        // ggml waits at an OpenMP barrier after every node of the graph, so with 0 each worker
+        // goes to sleep and is woken again hundreds of times per token (measured on Windows 11,
+        // 4 cores: 28 tok/s decode at 0, 150 tok/s at 1 ms and above, the same as at 200).
+        // 1 ms is the smallest value on that plateau: long enough to span a barrier and the gap
+        // between two tokens, short enough that an idle Iris burns nothing (measured). With the
+        // model on a GPU the workers can spin up to 1 ms after each piece of host-side work:
+        // not measured, the test VMs have no GPU.
+        // Rates measured under another value are stale: raise `WarmupCache.formatVersion` with it.
+        set_env_if_unset(L"KMP_BLOCKTIME", L"1");
 #endif
         const char * force = (force_variant && *force_variant) ? force_variant : nullptr;
         if (force && !valid_variant_name(force)) {
@@ -2014,8 +2269,10 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
             // - Decode is memory-bandwidth bound and barrier-sensitive: on hybrid CPUs with >=4 P-cores,
             //   strictly pin decode to P-cores so E-core stragglers never stall every layer;
             //   on 2P+E laptops, pin 4 threads to both P-cores + 2 fastest E-cores so Windows never
-            //   migrates decode onto E/LP-E cores only; on homogeneous CPUs, cap decode at 8 cores.
-            // - Prefill/verify is compute bound: use all physical cores (P + E, capped at 16).
+            //   migrates decode onto E/LP-E cores only; on <=4-core homogeneous CPUs, use all physical
+            //   cores at NORMAL priority (leaving 1 core idle throws away 25% of a 4-core PC); on larger
+            //   homogeneous CPUs, cap decode at 8 cores.
+            // - Prefill is compute bound: use all physical cores (P + E, capped at 16).
             int auto_decode = topo.physical_total;
             if (topo.hybrid) {
                 if (topo.perf_cores >= 4) {
@@ -2070,18 +2327,33 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         cp.kv_unified            = p->n_prefix_slots > 0;
 
         llama_sampler_seq_config sampler_cfg{};
-        if (m->using_gpu && !p->keep_logits && s->suppress.empty() && env_backend_sampling_enabled()) {
+        if (m->using_gpu && !p->keep_logits && env_backend_sampling_enabled()) {
             llama_sampler * greedy_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
             llama_sampler * greedy = greedy_chain ? llama_sampler_init_greedy() : nullptr;
             if (greedy_chain && greedy) {
                 llama_sampler_chain_add(greedy_chain, greedy);
                 s->backend_greedy = greedy_chain;
-                sampler_cfg.seq_id  = 0;
-                sampler_cfg.sampler = s->backend_greedy;
-                cp.samplers         = &sampler_cfg;
-                cp.n_samplers       = 1;
             } else if (greedy_chain) {
                 llama_sampler_free(greedy_chain);
+            }
+            const int32_t k_cand = std::min<int32_t>(s->n_vocab, kBackendTopKCandidates);
+            if (k_cand >= 2) {
+                llama_sampler * topk_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                llama_sampler * topk = topk_chain ? llama_sampler_init_top_k(k_cand) : nullptr;
+                if (topk_chain && topk) {
+                    llama_sampler_chain_add(topk_chain, topk);
+                    s->backend_topk = topk_chain;
+                } else if (topk_chain) {
+                    llama_sampler_free(topk_chain);
+                }
+            }
+            llama_sampler * init_smpl = s->suppress.empty() ? s->backend_greedy
+                : (s->suppress.size() <= kBackendTopKMaxBiases ? s->backend_topk : nullptr);
+            if (init_smpl) {
+                sampler_cfg.seq_id  = 0;
+                sampler_cfg.sampler = init_smpl;
+                cp.samplers         = &sampler_cfg;
+                cp.n_samplers       = 1;
             }
         }
 
@@ -2090,25 +2362,35 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
             emit_log(IRIS_LOG_INFO, "iris_llama: backend sampler init declined; retrying with host sampling\n");
             cp.samplers   = nullptr;
             cp.n_samplers = 0;
-            llama_sampler_free(s->backend_greedy);
-            s->backend_greedy = nullptr;
+            if (s->backend_greedy) { llama_sampler_free(s->backend_greedy); s->backend_greedy = nullptr; }
+            if (s->backend_topk) { llama_sampler_free(s->backend_topk); s->backend_topk = nullptr; }
             s->ctx = llama_init_from_model(m->model, cp);
         }
         if (!s->ctx) {
             set_error("%s: llama.cpp couldn't create the context (memory, or an unsupported KV type)", fn);
             return IRIS_E_NOMEM;
         }
-        if (cp.samplers != nullptr && s->backend_greedy != nullptr) {
-            s->backend_greedy_supported = true;
-            s->backend_greedy_attached  = true;
+        if (cp.samplers != nullptr) {
+            s->backend_greedy_supported = (s->backend_greedy != nullptr);
+            s->backend_topk_supported   = (s->backend_topk != nullptr);
+            s->backend_mode = (sampler_cfg.sampler == s->backend_greedy)
+                ? iris_session::kBackendGreedy
+                : iris_session::kBackendTopK;
         }
         s->on_device_ckpt = m->using_gpu;
         s->mem = llama_get_memory(s->ctx);
 
+        const bool low_core_cpu = !full_gpu && topo.physical_total <= 4;
         if (g_tp_new) {
             struct ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
             if (full_gpu) {
                 tpp.poll = 0;   // don't spin host threads while Vulkan computes
+            } else if (low_core_cpu) {
+                // On <=4 physical-core CPUs, stay at NORMAL priority so GPUI Tab/click/cancel never
+                // starve, with a light spin-poll (25 vs ggml's default 50) to avoid millisecond-scale
+                // Windows condvar wakeups on every layer barrier.
+                tpp.prio = GGML_SCHED_PRIO_NORMAL;
+                tpp.poll = 25;
             } else {
                 tpp.prio = GGML_SCHED_PRIO_MEDIUM;   // Above Normal: avoid background OS jitter mid-decode
                 if (use_pcore_mask) {
@@ -2125,6 +2407,9 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
                 struct ggml_threadpool_params tpb = ggml_threadpool_params_default(n_threads_batch);
                 if (full_gpu) {
                     tpb.poll = 0;
+                } else if (low_core_cpu) {
+                    tpb.prio = GGML_SCHED_PRIO_NORMAL;
+                    tpb.poll = 25;
                 } else {
                     tpb.prio = GGML_SCHED_PRIO_MEDIUM;
                 }
@@ -2133,7 +2418,12 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
                 s->tp_batch = s->tp;
             }
             if (s->tp && s->tp_batch) {
+                s->n_threads       = n_threads;
+                s->n_threads_batch = n_threads_batch;
                 llama_attach_threadpool(s->ctx, s->tp, s->tp_batch);
+                if (!full_gpu && s->tp != s->tp_batch) {
+                    s->small_verify_tp_max = topo.hybrid ? 16 : (low_core_cpu ? 8 : 0);
+                }
             } else {
                 emit_log(IRIS_LOG_WARN, "iris_llama: couldn't create a thread pool; ggml will make its own\n");
             }
@@ -2676,6 +2966,32 @@ iris_status iris_session_verify(iris_session * s, iris_token y, const iris_token
             }
         }
 
+        // On hybrid CPUs (<= 16 tokens) and 3-4 core CPUs (<= 8 tokens) with separate decode/batch
+        // pools, route small PLD verify batches through the decode pool (`s->tp`) via O(1) pointer
+        // swap: avoids LP-E stragglers on hybrid CPUs and cross-pool wake thrash / UI core starvation
+        // on low-core PCs (`poll = 0`).
+        struct SmallVerifyPoolGuard {
+            iris_session * s;
+            bool           swapped;
+            SmallVerifyPoolGuard(iris_session * s_, int32_t batch_tokens)
+                : s(s_), swapped(s_->small_verify_tp_max > 0 && batch_tokens <= s_->small_verify_tp_max) {
+                if (swapped) {
+                    // Match `cparams.n_threads_batch` to `s->tp`'s capacity (`s->n_threads`) before
+                    // routing a multi-token verify batch through `s->tp`, or ggml reads past `tp`'s
+                    // allocated worker array (`n_threads < n_threads_batch` -> 0xC0000005).
+                    llama_set_n_threads(s->ctx, s->n_threads, s->n_threads);
+                    llama_attach_threadpool(s->ctx, s->tp, s->tp);
+                }
+            }
+            ~SmallVerifyPoolGuard() {
+                if (swapped) {
+                    llama_set_n_threads(s->ctx, s->n_threads, s->n_threads_batch);
+                    llama_attach_threadpool(s->ctx, s->tp, s->tp_batch);
+                }
+            }
+        };
+        SmallVerifyPoolGuard tp_guard(s, n + 1);
+
         // [y, d0 .. dn-1] at p_before .. p_before + n, a logits row for every token.
         const llama_token head = y;
         fill_batch(s, n + 1, p_before, &head, 1, d, true, true);
@@ -2710,6 +3026,8 @@ iris_status iris_session_verify(iris_session * s, iris_token y, const iris_token
         const int32_t keep = p_before + a + 1;   // y and the accepted drafts stay
 
         if (a < n) {
+            // Check cancel before expensive recurrent checkpoint restore + replay decode.
+            if (stop_requested(s, cancel)) { return cancelled_before(s, fn); }
             if (use_ckpt) {
                 // Restore the partial state from before the batch, drop everything the batch wrote,
                 // and replay [y, d0 .. d(a-1)] without logits (llama-server's own path).
@@ -2759,6 +3077,10 @@ iris_status iris_session_last_logits(iris_session * s, int32_t row, float * dst,
 // Stub: built without llama.cpp. Nothing is loaded; every engine call says so.
 // ---------------------------------------------------------------------------------------------
 
+#if defined(__APPLE__)
+#  include <sys/sysctl.h>
+#endif
+
 struct iris_model {};
 struct iris_session {};
 
@@ -2770,6 +3092,19 @@ iris_status unavailable(const char * fn) {
 } // namespace
 
 extern "C" {
+
+int32_t iris_cpu_physical_cores(void) {
+#if defined(__APPLE__)
+    int total = 0;
+    size_t len = sizeof(total);
+    if (sysctlbyname("hw.physicalcpu", &total, &len, nullptr, 0) == 0 && total > 0) {
+        return (int32_t) total;
+    }
+#endif
+    const unsigned hc = std::thread::hardware_concurrency();
+    const int n = hc == 0 ? 4 : (hc <= 4 ? (int) hc : (int) hc / 2);
+    return (int32_t) std::max(1, n);
+}
 
 iris_status iris_backend_init(const char *, const char *, char * desc, size_t cap) {
     if (desc && cap > 0) { desc[0] = '\0'; }

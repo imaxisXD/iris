@@ -41,6 +41,9 @@ pub const POLICY_KEYS: &[(&str, &str)] = &[
 
 pub const PLATFORM_MACOS_ARM64: &str = "macos-arm64";
 pub const PLATFORM_WINDOWS_X64: &str = "windows-x64";
+/// Iris built natively for Windows on ARM (Snapdragon PCs). An x64 Iris running there under
+/// Windows' emulation is still `windows-x64`: it keeps updating to x64 builds, as it was installed.
+pub const PLATFORM_WINDOWS_ARM64: &str = "windows-arm64";
 
 pub const MAX_WHY_CHARS: usize = 160;
 pub const MAX_NOTE_CHARS: usize = 140;
@@ -72,9 +75,14 @@ pub const REQUIRED_STALE_SECS: u64 = 7 * 86_400;
 /// Number of failed installs for the same target before a `Required` gate unlocks bypass.
 pub const INSTALL_FAILURE_BYPASS_STRIKES: u32 = 2;
 
-/// Platform key for the running binary (`macos-arm64` or `windows-x64`).
+/// Platform key for the running binary (`macos-arm64`, `windows-x64` or `windows-arm64`): what
+/// this copy was built for, so an update is always the same kind of build as the one installed.
 pub fn current_platform() -> &'static str {
-    #[cfg(windows)]
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    {
+        PLATFORM_WINDOWS_ARM64
+    }
+    #[cfg(all(windows, not(target_arch = "aarch64")))]
     {
         PLATFORM_WINDOWS_X64
     }
@@ -454,14 +462,21 @@ pub fn release_page_url(target: &SemVer) -> String {
     format!("{RELEASE_TAG_BASE}{}", target.tag())
 }
 
+/// The file a release carries for `platform`. A Windows installer's signed manifest and its
+/// signature sit beside it under the same name (`update_win::MANIFEST`, `SIGNATURE`).
+pub fn release_asset(platform: &str) -> Option<&'static str> {
+    match platform {
+        PLATFORM_MACOS_ARM64 => Some("Iris.zip"),
+        PLATFORM_WINDOWS_X64 => Some("Iris-Setup-x64.exe"),
+        PLATFORM_WINDOWS_ARM64 => Some("Iris-Setup-arm64.exe"),
+        _ => None,
+    }
+}
+
 /// Asset download URL derived strictly from compiled-in `DOWNLOADS_BASE` (or a `127.0.0.1` test
 /// base URL under test).
 pub fn download_url(target: &SemVer, platform: &str, local_base: Option<&str>) -> Option<String> {
-    let asset = match platform {
-        PLATFORM_MACOS_ARM64 => "Iris.zip",
-        PLATFORM_WINDOWS_X64 => "Iris-Setup-x64.exe",
-        _ => return None,
-    };
+    let asset = release_asset(platform)?;
     let base = match local_base {
         Some(b) if b.starts_with("http://127.0.0.1:") => {
             let trimmed = b.trim_end_matches('/');

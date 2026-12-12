@@ -261,10 +261,10 @@ public struct PromptLookupMatcher: Sendable {
             return nil
         }
 
-        let strongHit = max(4, min(6, maxDraft))
+        let strongHit = max(4, min(6, maxCount))
         let minN = (lookupMissStreak == 0 && lookupLastAccepted >= strongHit) ? 2 : 3
         let maxN = min(4, histCount)
-        let minAvail = max(2, min(5, maxDraft))
+        let minAvail = max(2, min(5, maxCount))
         if maxN >= minN {
             for n in stride(from: maxN, through: minN, by: -1) {
                 let forwardLo = max(n, min(lookupCursor, srcCount))
@@ -272,10 +272,14 @@ public struct PromptLookupMatcher: Sendable {
                 let localHi = min(srcCount, lookupCursor + 64)
                 // Search at/ahead of `lookupCursor` first so repeated phrases advance monotonically;
                 // restrict 2-gram lookups to the local window so unrelated bigrams don't misfire.
+                // On global 3/4-gram fallback, search strictly forward `[localHi, srcCount)` before
+                // wrapping to `[n, localLo)` so skipped >64-token paragraphs don't snap cursor backward.
                 let matchPos =
                     findMatch(n: n, from: forwardLo, to: localHi)
                     ?? findMatch(n: n, from: localLo, to: forwardLo)
-                    ?? (n >= 3 ? findMatch(n: n, from: n, to: srcCount) : nil)
+                    ?? (n >= 3
+                        ? (findMatch(n: n, from: localHi, to: srcCount) ?? findMatch(n: n, from: n, to: localLo))
+                        : nil)
                 if let pos = matchPos {
                     let (end, hitsEnd) = spanEnd(from: pos)
                     let avail = end - pos

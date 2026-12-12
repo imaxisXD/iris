@@ -539,14 +539,16 @@ import Testing
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 4, lightMode: true, modelBytes: tinyBytes, family: .qwen35) == 1)
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 4, lightMode: true, modelBytes: bestBytes, family: .gemma4) == 0)
 
-        // 8 GB PC: Fast & Tiny keep Fix + top tones resident (2 in light mode, 4 otherwise).
+        // 8 GB PC: Tiny keeps 4 slots (~84 MB) even in light mode; Fast keeps 2 in light mode, 4 otherwise.
+        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 8, lightMode: true, modelBytes: tinyBytes, family: .qwen35) == 4)
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 8, lightMode: true, modelBytes: fastBytes, family: .qwen35) == 2)
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 8, lightMode: false, modelBytes: fastBytes, family: .qwen35) == 4)
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 8, lightMode: true, modelBytes: bestBytes, family: .gemma4) == 0)
 
-        // 16 GB PC: full 6 slots when light mode is off, 2 when light mode is on.
+        // 16 GB PC: full 6 slots when light mode is off; 4 for Tiny / 2 for Fast when light mode is on.
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 16, lightMode: false, modelBytes: fastBytes, family: .qwen35) == 6)
         #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 16, lightMode: true, modelBytes: fastBytes, family: .qwen35) == 2)
+        #expect(LlamaContextPlan.cpuPrefixSlots(memoryGB: 16, lightMode: true, modelBytes: tinyBytes, family: .qwen35) == 4)
 
         // Monotonicity in RAM and non-increasing in lightMode across all tiers.
         for family in LlamaModelFamily.allCases {
@@ -573,23 +575,24 @@ import Testing
         let fastDownload: Int64 = 1_212_055_424
         let bestDownload: Int64 = 4_608_623_680
 
-        // 8 GB x86 PC with 4.2 GB free RAM: Fast upgrades to repacked SIMD weights.
+        // 8 GB x86 PC with 2.5 GB or 4.2 GB free RAM: Fast upgrades to repacked SIMD weights
+        // (~700 MB private delta over mmap + 800 MB headroom).
         #expect(LlamaContextPlan.shouldEnableDynamicRepack(
             baseRepack: false, memoryGB: 8, availableMemoryBytes: 4_200_000_000,
             modelDownloadBytes: fastDownload, isARM64: false))
-
-        // 8 GB x86 PC under memory pressure (2.5 GB free): Fast stays --no-repack.
-        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+        #expect(LlamaContextPlan.shouldEnableDynamicRepack(
             baseRepack: false, memoryGB: 8, availableMemoryBytes: 2_500_000_000,
             modelDownloadBytes: fastDownload, isARM64: false))
 
-        // Never enables on ARM64, <= 4 GB PCs, or multi-GB Gemma 4 models, or when avail is unknown.
+        // 8 GB x86 PC under heavy memory pressure (1.5 GB free): Fast stays --no-repack.
+        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 8, availableMemoryBytes: 1_500_000_000,
+            modelDownloadBytes: fastDownload, isARM64: false))
+
+        // Never enables under x64 emulation on ARM, for multi-GB Gemma 4 models, or when avail is unknown.
         #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
             baseRepack: false, memoryGB: 8, availableMemoryBytes: 6_000_000_000,
             modelDownloadBytes: fastDownload, isARM64: true))
-        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
-            baseRepack: false, memoryGB: 4, availableMemoryBytes: 3_800_000_000,
-            modelDownloadBytes: 471_482_240, isARM64: false))
         #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
             baseRepack: false, memoryGB: 8, availableMemoryBytes: 6_000_000_000,
             modelDownloadBytes: bestDownload, isARM64: false))
@@ -601,6 +604,46 @@ import Testing
         #expect(LlamaContextPlan.shouldEnableDynamicRepack(
             baseRepack: true, memoryGB: 8, availableMemoryBytes: 1_000_000_000,
             modelDownloadBytes: fastDownload, isARM64: false))
+    }
+
+    @Test func fourGBPCsRepackTinyOnlyWhenEnoughRAMIsFree() {
+        let tinyDownload: Int64 = 471_482_240
+        let fastDownload: Int64 = 1_212_055_424
+        let need = UInt64(tinyDownload) + LlamaContextPlan.lowMemoryRepackFreeHeadroomBytes
+
+        // A 4 GB PC with little else open (about 1.6 GB free or more): Tiny repacks, on either
+        // side of the line exactly.
+        #expect(need == 1_571_482_240)
+        #expect(LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 4, availableMemoryBytes: 1_900_000_000,
+            modelDownloadBytes: tinyDownload, isARM64: false))
+        #expect(LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 4, availableMemoryBytes: need,
+            modelDownloadBytes: tinyDownload, isARM64: false))
+        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 4, availableMemoryBytes: need - 1,
+            modelDownloadBytes: tinyDownload, isARM64: false))
+
+        // The same PC already short of memory (a browser open): the plain weights stay.
+        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 4, availableMemoryBytes: 1_200_000_000,
+            modelDownloadBytes: tinyDownload, isARM64: false))
+
+        // Nothing larger than Tiny, however much is free; never without a reading of free RAM;
+        // never under x64 emulation on ARM.
+        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 4, availableMemoryBytes: 3_800_000_000,
+            modelDownloadBytes: fastDownload, isARM64: false))
+        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 4, availableMemoryBytes: nil,
+            modelDownloadBytes: tinyDownload, isARM64: false))
+        #expect(!LlamaContextPlan.shouldEnableDynamicRepack(
+            baseRepack: false, memoryGB: 4, availableMemoryBytes: 3_800_000_000,
+            modelDownloadBytes: tinyDownload, isARM64: true))
+
+        // The 4 GB budget itself is unchanged: one slot, small cache, no repack by default.
+        let budget = LlamaBudget.forMachine(memoryGB: 4, lightMode: true, allowLightRepack: true, isARM64: false)
+        #expect(budget.noRepack && budget.slots == 1 && budget.cacheRamMB == 64)
     }
 
     @Test func promptLookupProposesMidDraftWhenMaxDraftIsFourOnCPU() {
@@ -640,6 +683,7 @@ import Testing
             var stepCalls = 0
             var trimCalls = 0
             let checkTok: Int32 = 77
+            var controlChecks = 0
             let eog: Int32 = 99
 
             func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32] {
@@ -649,7 +693,7 @@ import Testing
                 token == checkTok ? Array("✓".utf8) : [UInt8(65)]
             }
             func isEOG(_ token: Int32) -> Bool { token == eog }
-            func isControl(_ token: Int32) -> Bool { false }
+            func isControl(_ token: Int32) -> Bool { controlChecks += 1; return false }
             func clear() throws { nPast = 0; isDirty = false }
             func trim(to nKeep: Int) throws -> Bool {
                 trimCalls += 1
@@ -687,6 +731,7 @@ import Testing
             onCapturedSnapshot: nil, onEvent: { if case .text(let t) = $0 { output += t } })
         #expect(output == "✓")
         #expect(s1.emittedTokens == 1)
+        #expect(session.controlChecks == 0)
         #expect(session.stepCalls == 0)
         #expect(!session.isDirty)
 
@@ -711,7 +756,7 @@ import Testing
             var isCancelled = false
             let supportsVerify = false
             let supportsPrefixTrim = false
-            let prefixSlotCount = 2
+            let prefixSlotCount = 1
             var snapshotCalls = 0
             var savedSlots: [Int: Int] = [:]
             let eog: Int32 = 99
@@ -768,42 +813,70 @@ import Testing
             onCapturedSnapshot: nil, onEvent: { _ in })
         #expect(s2.prefixSlotHit)
         #expect(loadCalls == 1)
+
+        // The only slot belongs to Professional. The other tone must be captured before
+        // reading the user's message and restored without replacing that slot.
+        let friendly = [PromptTurn(.system, "Make this friendly."), PromptTurn(.user, "private message")]
+        let otherPlan = try #require(try LlamaPrefixPlanner.plan(turns: friendly, family: .qwen35) {
+            try session.tokenize($0, addSpecial: true, parseSpecial: true)
+        })
+        let other = LlamaGenerationRequest(
+            turns: friendly, family: .qwen35, temperature: 0, maxTokens: 8, cacheKey: "friendly:1", pldEnabled: false)
+        let cold = try LlamaGenerationDriver.generate(
+            session: session, request: other, prefixPlan: otherPlan, existingSnapshot: nil,
+            pinPrefix: { false }, onCapturedSnapshot: { blob in
+                #expect(session.nPast == otherPlan.prefixTokens.count)
+                captured = blob
+            }, onEvent: { _ in })
+        #expect(cold.snapshotCaptured)
+        let warm = try LlamaGenerationDriver.generate(
+            session: session, request: other, prefixPlan: otherPlan, existingSnapshot: captured,
+            pinPrefix: { false }, onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(warm.snapshotHit)
+        #expect(session.snapshotCalls == 1)
+        #expect(session.savedSlots == [1: plan.prefixTokens.count])
     }
 
     @Test func tonePLDRunsWithCircuitBreakerAndRespectsCPUvsGPUPolicy() throws {
-        // Policy check: Funny & Concise enabled on CPU; all non-translate tones enabled on GPU.
+        // Policy check: all built-in + custom tones enabled on CPU & GPU; translate/custom-fix/plain off.
         #expect(LlamaGenerationDriver.isTonePLDCacheKey("funny:1", allowAllTones: false))
         #expect(LlamaGenerationDriver.isTonePLDCacheKey("concise:1", allowAllTones: false))
-        #expect(!LlamaGenerationDriver.isTonePLDCacheKey("professional:1", allowAllTones: false))
-        #expect(LlamaGenerationDriver.isTonePLDCacheKey("professional:1", allowAllTones: true))
+        #expect(LlamaGenerationDriver.isTonePLDCacheKey("professional:1", allowAllTones: false))
+        #expect(LlamaGenerationDriver.isTonePLDCacheKey("friendly:1", allowAllTones: false))
+        #expect(LlamaGenerationDriver.isTonePLDCacheKey("clearer:1", allowAllTones: false))
+        #expect(LlamaGenerationDriver.isTonePLDCacheKey("custom-warm:1", allowAllTones: false))
+        #expect(LlamaGenerationDriver.isTonePLDCacheKey("other:1", allowAllTones: true))
         #expect(!LlamaGenerationDriver.isTonePLDCacheKey("translate:es", allowAllTones: true))
         #expect(!LlamaGenerationDriver.isTonePLDCacheKey("custom-fix:1", allowAllTones: true))
+        #expect(!LlamaGenerationDriver.isTonePLDCacheKey("plain:1", allowAllTones: true))
 
-        // Circuit breaker test: a creative rewrite with 0% acceptance disables PLD after 3 rounds.
+        // Sliding-window cooldown & AIMD recovery test:
+        // 1) A short creative rewrite with 0% acceptance pauses after 3 rounds (32-token cooldown).
+        // 2) A long rewrite whose opener diverges (3 bad rounds -> 32-token cooldown) RECOVERS on
+        //    the verbatim body and ramps AIMD draft size from 4 -> 8 -> 16+ on GPU.
         final class FakeToneSession: LlamaTokenSession {
             let nCtx = 512
-            let nVocab = 200
+            let nVocab = 250
             var nPast = 0
             var isDirty = false
             var isCancelled = false
             let supportsVerify = true
-            let eog: Int32 = 199
+            let eog: Int32 = 249
             var stepIdx = 0
-            var verifyMaxDraftSeen = 0
+            var verifyDraftLengths: [Int] = []
             let draftToks: [Int32]
-            let creativeOutputs: [Int32]
+            let targetOutputs: [Int32]
 
-            init(draftToks: [Int32], creativeOutputs: [Int32]) {
+            init(draftToks: [Int32], targetOutputs: [Int32]) {
                 self.draftToks = draftToks
-                self.creativeOutputs = creativeOutputs
+                self.targetOutputs = targetOutputs
             }
 
             func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32] {
-                // Prefix ends at first '|'; user text uses draftToks when it contains "USER_DRAFT".
                 if text.contains("USER_DRAFT") {
                     return Array(1 ... 20) + draftToks + [21, 22]
                 }
-                let tag: Int32 = text.contains("alpha") ? 180 : 181
+                let tag: Int32 = text.contains("alpha") ? 240 : 241
                 return Array(1 ... 20) + [tag] + [21, 22]
             }
             func tokenBytes(_ token: Int32) -> [UInt8] { [65] }
@@ -820,42 +893,381 @@ import Testing
             }
             func nextTok() -> Int32 {
                 defer { stepIdx += 1 }
-                return stepIdx < creativeOutputs.count ? creativeOutputs[stepIdx] : eog
+                return stepIdx < targetOutputs.count ? targetOutputs[stepIdx] : eog
             }
             func step(_ token: Int32) throws -> Int32 {
                 nPast += 1
                 return nextTok()
             }
             func verify(y: Int32, drafts: [Int32]) throws -> (targets: [Int32], accepted: Int) {
-                verifyMaxDraftSeen = max(verifyMaxDraftSeen, drafts.count)
-                // Always reject draft[0] (0% acceptance), advancing by 1 creative token.
-                nPast += 1
-                return ([nextTok()], 0)
+                verifyDraftLengths.append(drafts.count)
+                var targets: [Int32] = []
+                var accepted = 0
+                for d in drafts {
+                    let t = nextTok()
+                    targets.append(t)
+                    if t == d {
+                        accepted += 1
+                    } else {
+                        nPast += accepted + 1
+                        return (targets, accepted)
+                    }
+                }
+                targets.append(nextTok())
+                nPast += accepted + 1
+                return (targets, accepted)
             }
         }
 
+        // Case 1: short 0%-accept rewrite pauses after 3 rounds.
         let draft = Array(Int32(40) ..< Int32(70))
-        // Repeatedly trigger 3-gram matches from draft, then immediately diverge so verify accepts 0/draft.
-        let outputs: [Int32] = [
-            40, 150, 151, 152,   // round 1 (t0=40 matches draft[0], verify rejects -> 150, cooldown 2 -> 151, 152)
-            41, 42, 43, 153, 154, 155, // round 2 (3-gram 41,42,43 matches, verify rejects -> 153, cooldown 2)
-            44, 45, 46, 156, 157, 158, // round 3 (3-gram 44,45,46 matches, verify rejects -> 156 -> circuit breaker trips!)
-            47, 48, 49, 159, 160,      // would match again if circuit breaker hadn't shut PLD off!
+        let shortOutputs: [Int32] = [
+            40, 200, 201, 202,
+            41, 42, 43, 203, 204, 205,
+            44, 45, 46, 206, 207, 208,
+            47, 48, 49, 209, 210,
         ]
-        let session = FakeToneSession(draftToks: draft, creativeOutputs: outputs)
+        let shortSession = FakeToneSession(draftToks: draft, targetOutputs: shortOutputs)
         let turns = [PromptTurn(.system, "Rewrite professionally."), PromptTurn(.user, "USER_DRAFT")]
         let plan = try #require(try LlamaPrefixPlanner.plan(turns: turns, family: .gemma4) {
-            try session.tokenize($0, addSpecial: true, parseSpecial: true)
+            try shortSession.tokenize($0, addSpecial: true, parseSpecial: true)
         })
-        let req = LlamaGenerationRequest(
+        let shortReq = LlamaGenerationRequest(
             turns: turns, family: .gemma4, temperature: 0, maxTokens: 40,
-            cacheKey: "professional:1", allowAllTonesPLD: true, pldEnabled: true, maxDraft: 24)
-        let stats = try LlamaGenerationDriver.generate(
-            session: session, request: req, prefixPlan: plan, existingSnapshot: nil,
+            cacheKey: "professional:1", allowAllTonesPLD: true, usingGPU: true, pldEnabled: true, maxDraft: 24)
+        let shortStats = try LlamaGenerationDriver.generate(
+            session: shortSession, request: shortReq, prefixPlan: plan, existingSnapshot: nil,
             onCapturedSnapshot: nil, onEvent: { _ in })
-        #expect(stats.pldRounds == 3)
-        #expect(stats.pldAccepted == 0)
-        #expect(stats.pldPassthroughReason == "low_accept")
-        #expect(session.verifyMaxDraftSeen <= LlamaGenerationDriver.tonePLDMaxDraft)
+        #expect(shortStats.pldRounds == 3)
+        #expect(shortStats.pldAccepted == 0)
+        #expect(shortStats.pldPassthroughReason == "low_accept_cooldown")
+        #expect(shortSession.verifyDraftLengths == [4, 4, 4])
+
+        // Case 2: long rewrite with 3 early misses -> 32-token cooldown -> recovers on verbatim body & ramps AIMD!
+        let longDraft = Array(Int32(40) ..< Int32(140))
+        let longOutputs: [Int32] =
+            [40, 200, 201, 202, 41, 42, 43, 203, 204, 205, 44, 45, 46, 206] // 3 misses -> 32-tok pause
+            + Array(repeating: Int32(215), count: 34)                       // creative intro during pause
+            + Array(Int32(70) ..< Int32(130))                               // verbatim body (60 tokens!)
+        let longSession = FakeToneSession(draftToks: longDraft, targetOutputs: longOutputs)
+        let longPlan = try #require(try LlamaPrefixPlanner.plan(turns: turns, family: .gemma4) {
+            try longSession.tokenize($0, addSpecial: true, parseSpecial: true)
+        })
+        let gpuReq = LlamaGenerationRequest(
+            turns: turns, family: .gemma4, temperature: 0, maxTokens: 140,
+            cacheKey: "friendly:1", allowAllTonesPLD: true, usingGPU: true, pldEnabled: true, maxDraft: 24)
+        let gpuStats = try LlamaGenerationDriver.generate(
+            session: longSession, request: gpuReq, prefixPlan: longPlan, existingSnapshot: nil,
+            onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(gpuStats.pldRounds > 3)
+        #expect(gpuStats.pldAccepted >= 40)
+        #expect(gpuStats.pldPassthroughReason == nil)
+        // AIMD started at 4 and ramped up past 8 (to 16+) on full accepts!
+        #expect((longSession.verifyDraftLengths.max() ?? 0) >= 16)
+
+        // Case 3: CPU tone PLD also runs on `professional:` with conservative cap (<= 12).
+        let cpuSession = FakeToneSession(draftToks: longDraft, targetOutputs: longOutputs)
+        let cpuReq = LlamaGenerationRequest(
+            turns: turns, family: .qwen35, temperature: 0, maxTokens: 140,
+            cacheKey: "professional:1", allowAllTonesPLD: true, usingGPU: false, pldEnabled: true, maxDraft: 24)
+        let cpuStats = try LlamaGenerationDriver.generate(
+            session: cpuSession, request: cpuReq, prefixPlan: longPlan, existingSnapshot: nil,
+            onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(cpuStats.pldAccepted >= 40)
+        #expect((cpuSession.verifyDraftLengths.max() ?? 0) <= LlamaGenerationDriver.tonePLDCpuMaxDraft)
+    }
+
+    @Test func steppedDynamicContextSizingAndPrePrefillExpansionTrigger() throws {
+        // Stepped sizing: 2048 -> 4096 -> 6144.
+        #expect(LlamaContextPlan.nextContextTokens(current: 2048, maxContext: 6144, required: 1800) == nil)
+        #expect(LlamaContextPlan.nextContextTokens(current: 2048, maxContext: 6144, required: 2048) == nil)
+        #expect(LlamaContextPlan.nextContextTokens(current: 2048, maxContext: 6144, required: 2800) == 4096)
+        #expect(LlamaContextPlan.nextContextTokens(current: 2048, maxContext: 6144, required: 4096) == 4096)
+        #expect(LlamaContextPlan.nextContextTokens(current: 2048, maxContext: 6144, required: 4500) == 6144)
+        #expect(LlamaContextPlan.nextContextTokens(current: 4096, maxContext: 6144, required: 4500) == 6144)
+        #expect(LlamaContextPlan.nextContextTokens(current: 6144, maxContext: 6144, required: 7000) == nil)
+
+        // Verify LlamaGenerationDriver throws `.contextNeedsExpansion` BEFORE prefill when
+        // `prompt + maxTokens > 2048` and `maxExpandableNCtx == 6144` (eliminating silent truncation).
+        final class CountingSession: LlamaTokenSession {
+            let nCtx = 2048
+            let nVocab = 128
+            var nPast = 0
+            var isDirty = false
+            var isCancelled = false
+            let supportsVerify = true
+            var prefillCalls = 0
+            let promptLen: Int
+            init(promptLen: Int) { self.promptLen = promptLen }
+            func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32] {
+                Array(repeating: 7, count: promptLen)
+            }
+            func tokenBytes(_ token: Int32) -> [UInt8] { [65] }
+            func isEOG(_ token: Int32) -> Bool { token == 99 }
+            func isControl(_ token: Int32) -> Bool { false }
+            func clear() throws { nPast = 0 }
+            func restore(snapshot: Data, nPast: Int) throws { self.nPast = nPast }
+            func snapshot() throws -> Data { Data([1]) }
+            func setSampling(temperature: Float, topP: Float, minP: Float, topK: Int, seed: UInt32, logitBiases: [(Int32, Float)]) throws {}
+            func prefill(_ tokens: [Int32], sampleNext: Bool) throws -> Int32? {
+                prefillCalls += 1
+                nPast += tokens.count
+                return sampleNext ? 99 : nil
+            }
+            func step(_ token: Int32) throws -> Int32 { 99 }
+            func verify(y: Int32, drafts: [Int32]) throws -> (targets: [Int32], accepted: Int) { ([99], 0) }
+        }
+
+        // 1,400 prompt tokens + 1,400 maxTokens = 2,800 > 2,048 -> must request expansion BEFORE prefill!
+        let session = CountingSession(promptLen: 1400)
+        let req = LlamaGenerationRequest(
+            turns: [PromptTurn(.user, "long draft")], family: .qwen35, temperature: 0, maxTokens: 1400,
+            maxExpandableNCtx: 6144)
+        var emittedEvents = 0
+        #expect(throws: LlamaSessionError.contextNeedsExpansion(requiredTokens: 2800)) {
+            _ = try LlamaGenerationDriver.generate(
+                session: session, request: req, prefixPlan: nil, existingSnapshot: nil,
+                onCapturedSnapshot: nil, onEvent: { _ in emittedEvents += 1 })
+        }
+        #expect(session.prefillCalls == 0)
+        #expect(emittedEvents == 0)
+    }
+
+    @Test func effectiveUBatchAndExpandedContextSlotsRespectDiscreteVsIntegratedGPU() {
+        // Discrete GPU: 512; Integrated GPU: 256 (Qwen 3.5) / 128 (Gemma 4); CPU: baseUBatch.
+        #expect(LlamaContextPlan.effectiveUBatch(baseUBatch: 256, nCtx: 2048, usingGPU: true, gpuKind: .discrete, family: .qwen35) == 512)
+        #expect(LlamaContextPlan.effectiveUBatch(baseUBatch: 128, nCtx: 2048, usingGPU: true, gpuKind: .discrete, family: .gemma4) == 512)
+        #expect(LlamaContextPlan.effectiveUBatch(baseUBatch: 256, nCtx: 2048, usingGPU: true, gpuKind: .integrated, family: .qwen35) == 256)
+        #expect(LlamaContextPlan.effectiveUBatch(baseUBatch: 128, nCtx: 2048, usingGPU: true, gpuKind: .integrated, family: .gemma4) == 128)
+        #expect(LlamaContextPlan.effectiveUBatch(baseUBatch: 256, nCtx: 2048, usingGPU: false, gpuKind: .none, family: .qwen35) == 256)
+
+        // Expanded-context VRAM slot planning does NOT double-count resident model weights.
+        // 8 GB dGPU with 4.0 GB free after model load & old session free, expanding Gemma 4 swaFull to 4096 (~320 MB KV):
+        let dgpu8 = LlamaGpuDevice(
+            kind: .discrete, vramFreeBytes: 4 * 1024 * 1024 * 1024, vramTotalBytes: 8 * 1024 * 1024 * 1024,
+            name: "Vulkan0", description: "RTX 4060")
+        let dgpuSlots = LlamaGpuPlan.prefixSlotsForExpandedContext(
+            device: dgpu8, expandedKvBytes: 320_000_000, perSlotBytes: 48_000_000,
+            priorSlots: 6, systemMemoryGB: 16)
+        #expect(dgpuSlots == 6)
+
+        // Tight 4 GB dGPU with only 1.1 GB free after model load: gracefully drops slots instead of OOMing.
+        let dgpu4Tight = LlamaGpuDevice(
+            kind: .discrete, vramFreeBytes: 1_100_000_000, vramTotalBytes: 4 * 1024 * 1024 * 1024,
+            name: "Vulkan0", description: "GTX 1650")
+        let tightSlots = LlamaGpuPlan.prefixSlotsForExpandedContext(
+            device: dgpu4Tight, expandedKvBytes: 460_000_000, perSlotBytes: 48_000_000,
+            priorSlots: 6, systemMemoryGB: 16)
+        #expect(tightSlots == 0)
+    }
+
+    @Test func backgroundPrefillChunkLimitSplitsPromptAndStopsBetweenChunks() throws {
+        final class ChunkTrackingSession: LlamaTokenSession {
+            let nCtx = 2048
+            let nVocab = 128
+            var nPast = 0
+            var isDirty = false
+            var isCancelled = false
+            let supportsVerify = true
+            var chunkSizes: [Int] = []
+            var cancelAfterChunk: Int?
+            func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32] {
+                Array(repeating: 5, count: 300)
+            }
+            func tokenBytes(_ token: Int32) -> [UInt8] { [65] }
+            func isEOG(_ token: Int32) -> Bool { token == 99 }
+            func isControl(_ token: Int32) -> Bool { false }
+            func clear() throws { nPast = 0 }
+            func restore(snapshot: Data, nPast: Int) throws { self.nPast = nPast }
+            func snapshot() throws -> Data { Data([1]) }
+            func setSampling(temperature: Float, topP: Float, minP: Float, topK: Int, seed: UInt32, logitBiases: [(Int32, Float)]) throws {}
+            func prefill(_ tokens: [Int32], sampleNext: Bool) throws -> Int32? {
+                chunkSizes.append(tokens.count)
+                nPast += tokens.count
+                if let limit = cancelAfterChunk, chunkSizes.count >= limit {
+                    isCancelled = true
+                }
+                return sampleNext ? 99 : nil
+            }
+            func step(_ token: Int32) throws -> Int32 { 99 }
+            func verify(y: Int32, drafts: [Int32]) throws -> (targets: [Int32], accepted: Int) { ([99], 0) }
+        }
+
+        let s1 = ChunkTrackingSession()
+        let req = LlamaGenerationRequest(
+            turns: [PromptTurn(.user, "draft")], family: .qwen35, temperature: 0, maxTokens: 32,
+            prefillChunkLimit: 128)
+        _ = try LlamaGenerationDriver.generate(
+            session: s1, request: req, prefixPlan: nil, existingSnapshot: nil,
+            onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(s1.chunkSizes == [128, 128, 44])
+
+        // Cancellation after chunk 1 stops immediately before chunk 2!
+        let s2 = ChunkTrackingSession()
+        s2.cancelAfterChunk = 1
+        #expect(throws: LlamaSessionError.cancelled) {
+            _ = try LlamaGenerationDriver.generate(
+                session: s2, request: req, prefixPlan: nil, existingSnapshot: nil,
+                onCapturedSnapshot: nil, onEvent: { _ in })
+        }
+        #expect(s2.chunkSizes == [128])
+    }
+
+    @Test func cpuExpandedContextSlotsStepDownMonotonicallyUnderFreeRamPressure() {
+        let kv6144Fast: Int64 = 180_000_000
+        let slotFast: Int64 = 32_000_000
+        let headroom = LlamaContextPlan.cpuExpandedContextHeadroomBytes // 512 MiB
+
+        // Ample free RAM -> keeps all prior slots (4).
+        let ample = headroom + UInt64(kv6144Fast) + UInt64(4 * slotFast) + 100_000_000
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: ample, expandedKvBytes: kv6144Fast, perSlotBytes: slotFast,
+            priorSlots: 4, memoryGB: 8, lightMode: false) == 4)
+
+        // Medium free RAM (enough for 2 slots, not 4) -> proactively steps 4 -> 2 BEFORE allocation!
+        let medium = headroom + UInt64(kv6144Fast) + UInt64(2 * slotFast) + 10_000_000
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: medium, expandedKvBytes: kv6144Fast, perSlotBytes: slotFast,
+            priorSlots: 4, memoryGB: 8, lightMode: false) == 2)
+
+        // Tight free RAM (cannot safely fit 2 slots + headroom) -> steps down to 0 BEFORE allocation!
+        let tight = headroom + UInt64(kv6144Fast) + UInt64(slotFast)
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: tight, expandedKvBytes: kv6144Fast, perSlotBytes: slotFast,
+            priorSlots: 4, memoryGB: 8, lightMode: false) == 0)
+
+        // 4 GB PC with Tiny (priorSlots = 1): keeps 1 if headroom + KV + 1 slot fits, else 0.
+        let kv6144Tiny: Int64 = 120_000_000
+        let slotTiny: Int64 = 24_000_000
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: headroom + UInt64(kv6144Tiny) + UInt64(slotTiny),
+            expandedKvBytes: kv6144Tiny, perSlotBytes: slotTiny,
+            priorSlots: 1, memoryGB: 4, lightMode: true) == 1)
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: headroom + UInt64(kv6144Tiny),
+            expandedKvBytes: kv6144Tiny, perSlotBytes: slotTiny,
+            priorSlots: 1, memoryGB: 4, lightMode: true) == 0)
+
+        // Unknown free RAM (nil): conservative tier fallback by total RAM & lightMode.
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: nil, expandedKvBytes: kv6144Tiny, perSlotBytes: slotTiny,
+            priorSlots: 1, memoryGB: 4, lightMode: true) == 0)
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: nil, expandedKvBytes: kv6144Fast, perSlotBytes: slotFast,
+            priorSlots: 4, memoryGB: 8, lightMode: true) == 0)
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: nil, expandedKvBytes: kv6144Fast, perSlotBytes: slotFast,
+            priorSlots: 4, memoryGB: 8, lightMode: false) == 2)
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: nil, expandedKvBytes: kv6144Fast, perSlotBytes: slotFast,
+            priorSlots: 6, memoryGB: 16, lightMode: false) == 6)
+
+        // Explicit override honored when priorSlots > 0; 0 priorSlots stays 0.
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: 0, expandedKvBytes: kv6144Fast, perSlotBytes: slotFast,
+            priorSlots: 4, memoryGB: 8, prefixSlotsOverride: 3) == 3)
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: ample, expandedKvBytes: kv6144Fast, perSlotBytes: slotFast,
+            priorSlots: 0, memoryGB: 8) == 0)
+
+        // Monotonicity sweep + overflow safety.
+        var prev = 0
+        for mb in stride(from: 0, through: 2048, by: 32) {
+            let slots = LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+                availableMemoryBytes: UInt64(mb) * 1024 * 1024,
+                expandedKvBytes: 460_000_000, perSlotBytes: 48_000_000,
+                priorSlots: 6, memoryGB: 8, lightMode: false)
+            #expect(slots >= prev && slots <= 6)
+            prev = slots
+        }
+        #expect(LlamaContextPlan.cpuPrefixSlotsForExpandedContext(
+            availableMemoryBytes: UInt64.max, expandedKvBytes: Int64.max, perSlotBytes: Int64.max,
+            priorSlots: 6, memoryGB: 16) == 0)
+    }
+
+    @Test func idleShrinkPolicyAndExplicitModeKindRouting() throws {
+        #expect(LlamaContextPlan.defaultIdleShrinkDelay == .seconds(45))
+        #expect(!LlamaContextPlan.shouldShrinkContext(activeNCtx: 2048, initialNCtx: 2048))
+        #expect(LlamaContextPlan.shouldShrinkContext(activeNCtx: 4096, initialNCtx: 2048))
+        #expect(LlamaContextPlan.shouldShrinkContext(activeNCtx: 6144, initialNCtx: 2048))
+
+        // Explicit `modeKind` drives PLD routing without parsing `cacheKey` string prefixes.
+        final class ModeRoutingSession: LlamaTokenSession {
+            let nCtx = 512
+            let nVocab = 250
+            var nPast = 0
+            var isDirty = false
+            var isCancelled = false
+            let supportsVerify = true
+            let eog: Int32 = 249
+            let draftToks: [Int32] = Array(40 ..< 60)
+            var idx = 0
+            func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32] {
+                if text.contains("USER_DRAFT") {
+                    return Array(1 ... 20) + draftToks + [21, 22]
+                }
+                let tag: Int32 = text.contains("alpha") ? 240 : 241
+                return Array(1 ... 20) + [tag, 21, 22]
+            }
+            func tokenBytes(_ token: Int32) -> [UInt8] { [65] }
+            func isEOG(_ token: Int32) -> Bool { token == eog }
+            func isControl(_ token: Int32) -> Bool { false }
+            func clear() throws { nPast = 0 }
+            func restore(snapshot: Data, nPast: Int) throws { self.nPast = nPast }
+            func snapshot() throws -> Data { Data([1]) }
+            func setSampling(temperature: Float, topP: Float, minP: Float, topK: Int, seed: UInt32, logitBiases: [(Int32, Float)]) throws {}
+            func prefill(_ tokens: [Int32], sampleNext: Bool) throws -> Int32? {
+                nPast += tokens.count
+                guard sampleNext else { return nil }
+                defer { idx += 1 }
+                return idx < draftToks.count ? draftToks[idx] : eog
+            }
+            func step(_ token: Int32) throws -> Int32 {
+                nPast += 1
+                defer { idx += 1 }
+                return idx < draftToks.count ? draftToks[idx] : eog
+            }
+            func verify(y: Int32, drafts: [Int32]) throws -> (targets: [Int32], accepted: Int) {
+                var targets: [Int32] = []
+                var accepted = 0
+                for d in drafts {
+                    let t = idx < draftToks.count ? draftToks[idx] : eog
+                    idx += 1
+                    targets.append(t)
+                    if t == d { accepted += 1 } else { nPast += accepted + 1; return (targets, accepted) }
+                }
+                let extra = idx < draftToks.count ? draftToks[idx] : eog
+                idx += 1
+                targets.append(extra)
+                nPast += accepted + 1
+                return (targets, accepted)
+            }
+        }
+
+        let turns = [PromptTurn(.system, "System."), PromptTurn(.user, "USER_DRAFT")]
+        let sFix = ModeRoutingSession()
+        let plan = try #require(try LlamaPrefixPlanner.plan(turns: turns, family: .gemma4) {
+            try sFix.tokenize($0, addSpecial: true, parseSpecial: true)
+        })
+        // Opaque key with explicit `.editFix` still runs full Fix PLD!
+        let fixStats = try LlamaGenerationDriver.generate(
+            session: sFix,
+            request: LlamaGenerationRequest(
+                turns: turns, family: .gemma4, temperature: 0, maxTokens: 32,
+                cacheKey: "opaque-key", modeKind: .editFix, pldEnabled: true),
+            prefixPlan: plan, existingSnapshot: nil, onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(fixStats.pldRounds > 0)
+        #expect(fixStats.pldAccepted > 0)
+
+        // Tone-looking key with explicit `.translate` skips PLD!
+        let sTr = ModeRoutingSession()
+        let trStats = try LlamaGenerationDriver.generate(
+            session: sTr,
+            request: LlamaGenerationRequest(
+                turns: turns, family: .gemma4, temperature: 0, maxTokens: 32,
+                cacheKey: "professional:1", modeKind: .translate, pldEnabled: true),
+            prefixPlan: plan, existingSnapshot: nil, onCapturedSnapshot: nil, onEvent: { _ in })
+        #expect(trStats.pldRounds == 0)
+        #expect(trStats.pldPassthroughReason == "not_fix")
     }
 }

@@ -8,6 +8,7 @@
 //   and on disk (`PrefixSnapshotStore`): slow once per install, never once per launch, and a
 //   person's draft never goes to disk.
 
+import CIrisLlama
 import Foundation
 #if os(Windows)
 import WinSDK
@@ -85,10 +86,24 @@ public enum LlamaModel: String, CaseIterable, Sendable {
 
     /// Approximate KV + recurrent cache size at `nCtx` (defaulting to the initial dynamic context
     /// of 2048 tokens) for VRAM offload planning. `Q8_0` roughly halves attention KV bytes vs `F16`.
+    /// When `swaFull` is true on Gemma 4 (`best`/`lighter`), all sliding-window layers also scale
+    /// linearly with `nCtx` instead of staying at a fixed SWA floor.
     public func kvEstimateBytes(
         for kvType: LlamaKVType,
-        nCtx: Int = LlamaContextPlan.initialDynamicContextTokens
+        nCtx: Int = LlamaContextPlan.initialDynamicContextTokens,
+        swaFull: Bool = false
     ) -> Int64 {
+        let clampedCtx = max(256, min(nCtx, 6144))
+        if swaFull && family == .gemma4 {
+            let fullSwa6144: Int64 = switch self {
+            case .best: kvType == .q8_0 ? 460_000_000 : 860_000_000
+            case .lighter: kvType == .q8_0 ? 360_000_000 : 680_000_000
+            case .fast, .tiny: kvType == .q8_0 ? 180_000_000 : 300_000_000
+            }
+            let floor: Int64 = kvType == .q8_0 ? 32_000_000 : 56_000_000
+            let variable = max(0, fullSwa6144 - floor)
+            return floor + (variable * Int64(clampedCtx)) / 6144
+        }
         let full6144: Int64 = switch self {
         case .best: kvType == .q8_0 ? 210_000_000 : 380_000_000
         case .fast: kvType == .q8_0 ? 180_000_000 : 300_000_000
@@ -102,7 +117,6 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         case .tiny: kvType == .q8_0 ? 30_000_000 : 35_000_000
         case .lighter: kvType == .q8_0 ? 45_000_000 : 80_000_000
         }
-        let clampedCtx = max(256, min(nCtx, 6144))
         let variable = max(0, full6144 - fixedFloor)
         return fixedFloor + (variable * Int64(clampedCtx)) / 6144
     }
@@ -209,17 +223,25 @@ public enum LlamaModel: String, CaseIterable, Sendable {
     }
 
     /// Hardware-aware recommendation for Windows PCs: also picks `Tiny` on weak CPU-only
-    /// configurations (pre-AVX2 CPUs or <=2-thread budget laptops with <=8 GB RAM) where `Fast`
-    /// would crawl at ~4-6 tok/s while `Tiny` runs ~2.5-3× faster.
-    public static func recommended(memoryGB: Int, logicalCores: Int, hasAVX2: Bool) -> LlamaModel {
+    /// configurations (pre-AVX2 CPUs, <=2 logical threads, or <=2 physical cores on <=8 GB PCs —
+    /// catching common 2C/4T hyperthreaded budget laptops) where `Fast` would crawl at ~4-6 tok/s
+    /// while `Tiny` runs ~2.5-3× faster.
+    public static func recommended(
+        memoryGB: Int, logicalCores: Int, physicalCores: Int? = nil, hasAVX2: Bool
+    ) -> LlamaModel {
         if memoryGB <= 4 { return .tiny }
         if !hasAVX2 { return .tiny }
-        if memoryGB <= LlamaBudget.lightModeMemoryGB && logicalCores <= 2 { return .tiny }
+        if memoryGB <= LlamaBudget.lightModeMemoryGB {
+            if logicalCores <= 2 { return .tiny }
+            if let physicalCores, physicalCores <= 2 { return .tiny }
+        }
         return .fast
     }
 
     public static var recommended: LlamaModel {
-        recommended(memoryGB: memoryGB, logicalCores: hostLogicalCores, hasAVX2: hostHasAVX2)
+        recommended(
+            memoryGB: memoryGB, logicalCores: hostLogicalCores,
+            physicalCores: hostPhysicalCores, hasAVX2: hostHasAVX2)
     }
 
     public static var memoryGB: Int { Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824).rounded()) }
@@ -245,6 +267,9 @@ public enum LlamaModel: String, CaseIterable, Sendable {
 
     public static var hostLogicalCores: Int { max(1, ProcessInfo.processInfo.processorCount) }
 
+    /// Physical CPU core count (catches 2C/4T hyperthreaded budget laptops where `hostLogicalCores == 4`).
+    public static var hostPhysicalCores: Int { max(1, Int(iris_cpu_physical_cores())) }
+
     /// Whether the host CPU exposes AVX2 instructions (`PF_AVX2_INSTRUCTIONS_AVAILABLE == 40` on
     /// Windows). Returns `true` on non-Windows hosts so macOS tests keep the baseline tier.
     public static var hostHasAVX2: Bool {
@@ -267,9 +292,11 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         onDisk: (LlamaModel) -> Bool,
         memoryGB: Int = LlamaModel.memoryGB,
         logicalCores: Int = LlamaModel.hostLogicalCores,
+        physicalCores: Int? = LlamaModel.hostPhysicalCores,
         hasAVX2: Bool = LlamaModel.hostHasAVX2
     ) -> LlamaModel {
-        let rec = recommended(memoryGB: memoryGB, logicalCores: logicalCores, hasAVX2: hasAVX2)
+        let rec = recommended(
+            memoryGB: memoryGB, logicalCores: logicalCores, physicalCores: physicalCores, hasAVX2: hasAVX2)
         if onDisk(rec) { return rec }
         return [LlamaModel.fast, .tiny, .lighter, .best].first(where: onDisk) ?? rec
     }
@@ -330,18 +357,52 @@ public actor LlamaEngine {
 
     public var preferredModel: LlamaModel { preferred }
 
+    /// Active execution backend label for IPC `hello`: `"vulkan"` when GPU offload is active, else `"cpu"`.
+    public var backendKind: String {
+        (runtime?.usingGPU ?? false) ? "vulkan" : "cpu"
+    }
+
+    /// Whether speculative background next-tone prefetching is fast and safe on this machine:
+    /// true only on discrete Vulkan GPUs with light mode off (never on CPU-only, weak iGPU, or light mode).
+    public var supportsFastPrefetch: Bool {
+        guard !lightMode, let runtime else { return false }
+        return runtime.usingGPU && runtime.gpuKind == .discrete
+    }
+
+    /// Runtime capabilities reported in `hello` so `Engines.swift` and the UI transport adapt
+    /// dynamically to discrete Vulkan, integrated Vulkan, CPU-only, and light mode without OS heuristics.
+    public var capabilities: BackendCapabilities {
+        let isAnyGPU = runtime?.usingGPU ?? false
+        let isDiscreteGPU = isAnyGPU && runtime?.gpuKind == .discrete
+        let prewarmSlots: Int
+        if let runtime {
+            let liveSlots = runtime.currentPrefixSlots
+            prewarmSlots = liveSlots > 0 ? liveSlots : (lightMode ? 1 : 2)
+        } else {
+            prewarmSlots = lightMode ? 1 : 2
+        }
+        return BackendCapabilities(
+            backendId: backendKind,
+            supportsFastPrefetch: supportsFastPrefetch,
+            recommendedPartialIntervalMs: isDiscreteGPU && !lightMode ? 16 : (isAnyGPU ? 32 : 45),
+            recommendedPrewarmSlots: prewarmSlots,
+            timeLimitScale: isDiscreteGPU ? 1.0 : 2.0,
+            supportsSelftest: true
+        )
+    }
+
     /// The shim's ABI, llama.cpp's CPU backend and, given `modelPath`, a tokenizer-only load of
     /// that file (the brain's `selftest` request; the Windows installer and CI ask it).
     public static func selftest(forceVariant: String? = nil, modelPath: String? = nil) async -> LlamaSelftest {
         await LlamaRuntime.selftest(forceVariant: forceVariant, modelPath: modelPath)
     }
 
-    /// Host CPU architecture: Windows on ARM running an x64 binary under Prism emulation sets
-    /// `PROCESSOR_ARCHITECTURE=AMD64` for app-compat, so query `IsWow64Process2` for the true
-    /// native machine (`IMAGE_FILE_MACHINE_ARM64 == 0xAA64`) with env-var fallback.
+    /// True only when an x64 binary is running under Windows on ARM Prism emulation (where x86
+    /// AVX2 weight repacking hurts throughput). Native `#if arch(arm64)` binaries use native
+    /// NEON/dotprod/i8mm repacking directly, so they return `false`.
     static var isHostARM64: Bool {
         #if arch(arm64)
-        return true
+        return false
         #else
         #if os(Windows)
         if let kernel32 = GetModuleHandleA("kernel32.dll"),
@@ -574,46 +635,52 @@ public struct LlamaGenerator: TextGenerator {
     /// Guards symmetrically against a mid-flight model switch cross-wiring plain Fix (`fix:`)
     /// and Hybrid Edit-only Fix (`fix-v2:`).
     static func checkProtocol(_ cacheKey: String?, model: LlamaModel) throws {
-        if cacheKey?.hasPrefix("fix-v2:") == true, model.fixProtocol == .plain {
+        try checkProtocol(modeKind: GenerationModeKind.inferred(fromCacheKey: cacheKey), model: model)
+    }
+
+    /// Guards symmetrically against a mid-flight model switch cross-wiring plain Fix (`.fix`)
+    /// and Hybrid Edit-only Fix (`.editFix`) using explicit `GenerationModeKind`.
+    static func checkProtocol(modeKind: GenerationModeKind, model: LlamaModel) throws {
+        if modeKind == .editFix, model.fixProtocol == .plain {
             throw CancellationError()
         }
-        if cacheKey?.hasPrefix("fix:") == true, model.fixProtocol != .plain {
+        if modeKind == .fix, model.fixProtocol != .plain {
             throw CancellationError()
         }
     }
 
-    /// Text as the model writes it, `.truncated` at `maxTokens`. Errors are `CancellationError`
-    /// (cancelled, or the model was switched or unloaded mid-answer), `RewriteError.tooLong`, or
-    /// `LlamaError`. `sectionTokenId` lets prompt lookup step over a Hybrid Edit `§` mark.
-    public func stream(
-        _ turns: [PromptTurn],
-        temperature: Float,
-        maxTokens: Int,
-        cacheKey: String?,
-        logitBiases: [(Int, Float)],
-        sectionTokenId: Int?
-    ) -> AsyncThrowingStream<TextStreamEvent, Error> {
+    /// Text as the model writes it, `.truncated` at `maxTokens`, using explicit `DecodeHints` and
+    /// `GenerationPriority` (no `Task.currentPriority` or `cacheKey` prefix heuristics).
+    public func stream(_ request: GenerationRequest) -> AsyncThrowingStream<TextStreamEvent, Error> {
         AsyncThrowingStream { continuation in
+            let isBackground = request.priority.isBackground
             let task = Task {
                 do {
                     let runtime = try await LlamaEngine.shared.ready()
-                    try Self.checkProtocol(cacheKey, model: runtime.model)
-                    // Hybrid Edit Fix clean-draft fast path: when greedy Fix (`fix-v2:`) allows
-                    // `✓` (not suppressed by Retry's -100 bias), stop synchronously right after
-                    // emitting token 0 (`✓`) with zero trailing `step()` decode and a clean session.
+                    try Self.checkProtocol(modeKind: request.hints.modeKind, model: runtime.model)
+                    // Hybrid Edit Fix clean-draft fast path: honor explicit `stopOnFirstTokenId`
+                    // from `DecodeHints` (with fallback for legacy callers passing `.editFix`).
                     let stopOnFirstTokenId: Int? = {
-                        guard temperature == 0,
-                              cacheKey?.hasPrefix("fix-v2:") == true,
+                        guard request.temperature == 0 else { return nil }
+                        if let explicit = request.hints.stopOnFirstTokenId {
+                            return explicit
+                        }
+                        guard request.hints.modeKind == .editFix,
                               let checkId = runtime.model.fixProtocol.editConfig?.checkTokenId
                         else { return nil }
-                        let hardBanned = logitBiases.contains { $0.0 == checkId && $0.1 <= -50 }
+                        let hardBanned = request.hints.logitBiases.contains { $0.0 == checkId && $0.1 <= -50 }
                         return hardBanned ? nil : checkId
                     }()
                     // Ending this task ends the runtime's stream, which fires the job's token.
+                    // Background speculative checks run at `.background` worker priority with
+                    // 128-token prefill chunks so any foreground Tab switch preempts immediately.
                     for try await event in runtime.stream(
-                        turns: turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
-                        logitBiases: logitBiases, sectionTokenId: sectionTokenId,
-                        stopOnFirstTokenId: stopOnFirstTokenId, chunkDelimiterTokenId: sectionTokenId
+                        turns: request.turns, temperature: request.temperature, maxTokens: request.maxTokens,
+                        cacheKey: request.cacheKey, modeKind: request.hints.modeKind,
+                        logitBiases: request.hints.logitBiases, sectionTokenId: request.hints.sectionTokenId,
+                        stopOnFirstTokenId: stopOnFirstTokenId, chunkDelimiterTokenId: request.hints.sectionTokenId,
+                        priority: isBackground ? .background : .urgent,
+                        prefillChunkLimit: isBackground ? 128 : 0
                     ) {
                         continuation.yield(event)
                     }
@@ -622,6 +689,33 @@ public struct LlamaGenerator: TextGenerator {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    /// Legacy 6-argument streaming API; delegates cleanly to `stream(_ request: GenerationRequest)`.
+    public func stream(
+        _ turns: [PromptTurn],
+        temperature: Float,
+        maxTokens: Int,
+        cacheKey: String?,
+        logitBiases: [(Int, Float)],
+        sectionTokenId: Int?
+    ) -> AsyncThrowingStream<TextStreamEvent, Error> {
+        let modeKind = GenerationModeKind.inferred(fromCacheKey: cacheKey)
+        let priority: GenerationPriority = Task.currentPriority <= .utility ? .background : .foreground
+        let request = GenerationRequest(
+            turns: turns,
+            temperature: temperature,
+            maxTokens: maxTokens,
+            cacheKey: cacheKey,
+            hints: DecodeHints(
+                modeKind: modeKind,
+                logitBiases: logitBiases,
+                sectionTokenId: sectionTokenId,
+                stopOnFirstTokenId: nil
+            ),
+            priority: priority
+        )
+        return stream(request)
     }
 }
 
@@ -771,7 +865,7 @@ extension ProblemNote {
         } else if let session = error as? LlamaSessionError {
             // The runtime maps these before they leave it; read the same way if one slips by.
             switch session {
-            case .contextFull: self.init(RewriteError.tooLong(limit: Rewriter.maxInputCharacters), draft: draft)
+            case .contextFull, .contextNeedsExpansion: self.init(RewriteError.tooLong(limit: Rewriter.maxInputCharacters), draft: draft)
             case .cancelled, .stateError, .decodeFailed, .invalidArgument: self.init(ModelFailure.other)
             }
         } else if error is LlamaError || error is ModelDownloadRoom || ModelFailure.isOffline(error) {

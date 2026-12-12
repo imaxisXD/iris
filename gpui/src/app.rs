@@ -203,7 +203,7 @@ pub fn run() {
         crate::hotkey::start(cx);
         #[cfg(windows)]
         crate::hotkey::listen();
-        // Windows: the flower in the tray, opening Iris's paper slip (and native menu on right click).
+        // Both mouse buttons open Iris's paper menu from the Windows tray.
         #[cfg(windows)]
         crate::tray::install(cx);
         let acx = cx.to_async();

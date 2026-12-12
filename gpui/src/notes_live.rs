@@ -54,6 +54,7 @@ pub(crate) fn fade_out<V: Render + 'static>(handle: WindowHandle<V>, mark_leavin
 thread_local! {
     static SHOWN: std::cell::RefCell<Option<(AnyWindowHandle, u64)>> = const { std::cell::RefCell::new(None) };
     static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
 }
 
 /// The room round the paper (`.padding(14)`), for its shadow.
@@ -81,6 +82,7 @@ thread_local! {
 
 /// Puts away the message showing, if any: it fades out, then goes.
 pub fn dismiss(cx: &mut App) {
+    OPENING.with(crate::winopen::Slot::cancel);
     if let Some(id) = WATCH.with(|w| w.take()) {
         crate::monitor::stop(id);
     }
@@ -155,35 +157,37 @@ pub fn show(message: Message, note: Option<&str>, near: Option<[f64; 4]>, cx: &m
     let stays = message.stays();
     let warning = message.kind == toast::Kind::Warning;
     let options = popup_options(point(px(origin.0 as f32), px(origin.1 as f32)), size(px(ww), px(wh)));
-    let Ok(handle) = cx.open_window(options, |window, cx| {
+    let build = move |window: &mut Window, cx: &mut App| {
         crate::no_system_shadow(window);
         crate::host_level::raise(window, None, near);
         cx.new(|_| NoteView { message, born: Instant::now(), leaving: None })
-    }) else { return };
-    let id = NEXT.with(|n| {
-        n.set(n.get() + 1);
-        n.get()
-    });
-    let any: AnyWindowHandle = handle.into();
-    SHOWN.with(|s| *s.borrow_mut() = Some((any, id)));
-    // A problem stays until the next click or key (watched, never swallowed); never under test,
-    // where those clicks and keys are someone's work.
-    if warning && !crate::textbridge::under_test() {
-        WATCH.with(|w| {
-            w.set(Some(crate::monitor::watch_once(crate::monitor::Watch::ClicksAndKeys, cx, move |cx| {
+    };
+    crate::winopen::open(cx, Some(&OPENING), options, build, move |handle, cx| {
+        let id = NEXT.with(|n| {
+            n.set(n.get() + 1);
+            n.get()
+        });
+        let any: AnyWindowHandle = handle.into();
+        SHOWN.with(|s| *s.borrow_mut() = Some((any, id)));
+        // A problem stays until the next click or key (watched, never swallowed); never under test,
+        // where those clicks and keys are someone's work.
+        if warning && !crate::textbridge::under_test() {
+            WATCH.with(|w| {
+                w.set(Some(crate::monitor::watch_once(crate::monitor::Watch::ClicksAndKeys, cx, move |cx| {
+                    if SHOWN.with(|s| s.borrow().as_ref().map(|x| x.1)) == Some(id) {
+                        dismiss(cx);
+                    }
+                })));
+            });
+        }
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_secs_f32(stays)).await;
+            cx.update(|cx| {
                 if SHOWN.with(|s| s.borrow().as_ref().map(|x| x.1)) == Some(id) {
                     dismiss(cx);
                 }
-            })));
-        });
-    }
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(Duration::from_secs_f32(stays)).await;
-        let _ = cx.update(|cx| {
-            if SHOWN.with(|s| s.borrow().as_ref().map(|x| x.1)) == Some(id) {
-                dismiss(cx);
-            }
-        });
-    })
-    .detach();
+            });
+        })
+        .detach();
+    });
 }

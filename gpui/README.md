@@ -1,7 +1,7 @@
 # Iris in GPUI
 
-Iris's cross-platform desktop interface (macOS and Windows) in [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui),
-pinned at a rev of Zed's main in `Cargo.toml`. The local model runs in the helper process (`gpui/brain` on macOS, `llama-server` on Windows).
+Iris's cross-platform desktop interface (macOS and Windows) in [GPUI](https://github.com/zed-industries/gpui),
+released on crates.io and pinned to an exact version in `Cargo.toml`. The local model runs in the helper process (`gpui/brain` on macOS, `llama-server` on Windows).
 
 ## Key modules (`src/`)
 

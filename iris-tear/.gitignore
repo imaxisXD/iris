@@ -1,0 +1,4 @@
+.build/
+.tear-failures/
+.swiftpm/
+Package.resolved

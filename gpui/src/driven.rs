@@ -141,8 +141,11 @@ pub fn prepare() {
         // The slip hangs from a stand-in flower at the top middle of the screen.
         std::env::set_var("IRIS_SLIP_ANCHOR", format!("{},{},24,24", x + w / 2.0 - 12.0, y));
         std::env::set_var("IRIS_HOME", home());
-        // The slip's garden and General's note demo hold still, so two captures agree.
-        std::env::set_var("IRIS_REDUCE_MOTION", "1");
+        // The slip's garden and General's note demo hold still by default so two verify captures
+        // agree; callers recording full-motion demos can explicitly pass `IRIS_REDUCE_MOTION=0`.
+        if std::env::var_os("IRIS_REDUCE_MOTION").is_none() {
+            std::env::set_var("IRIS_REDUCE_MOTION", "1");
+        }
         std::env::remove_var("IRIS_TAKE_KEYS");
         std::env::remove_var("IRIS_CONTROL");
         #[cfg(unix)]
@@ -253,18 +256,30 @@ fn command(line: &str, cx: &mut App) {
             let before = windows::<SlipView>(cx);
             crate::app::command("slip", cx);
             say("ok slip");
-            // Said once its first frames have drawn in, as the Swift app says it.
-            if let Some(h) = windows::<SlipView>(cx).into_iter().find(|h| !before.contains(h)) {
-                cx.spawn(async move |cx| {
-                    cx.background_executor().timer(Duration::from_millis(800)).await;
-                    let _ = cx.update(|cx| {
-                        if let Some(n) = number(h.into(), cx) {
-                            say(&format!("slip open window {n}"));
-                        }
-                    });
-                })
-                .detach();
+            // Said once its first frames have drawn in, as the Swift app says it. The window
+            // arrives a moment after it's asked for (GPUI opens windows as a task). A press that
+            // put the slip away opens none.
+            if !before.is_empty() {
+                return;
             }
+            cx.spawn(async move |cx| {
+                let mut opened = None;
+                for _ in 0..180 {
+                    opened = cx.update(|cx| windows::<SlipView>(cx).into_iter().find(|h| !before.contains(h)));
+                    if opened.is_some() {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(16)).await;
+                }
+                let Some(h) = opened else { return };
+                cx.background_executor().timer(Duration::from_millis(800)).await;
+                cx.update(|cx| {
+                    if let Some(n) = number(h.into(), cx) {
+                        say(&format!("slip open window {n}"));
+                    }
+                });
+            })
+            .detach();
         }
         "engine" => {
             use crate::brain::Engine;
@@ -566,23 +581,26 @@ pub fn setup_preview(id: String) {
             is_resizable: false,
             ..Default::default()
         };
-        let Ok(handle) = cx.open_window(options, move |window, cx| {
+        let build = move |window: &mut Window, cx: &mut App| {
             crate::color_managed(window);
             cx.new(|_| crate::SetupView { state })
-        }) else { quit_now(2, "setup's window didn't open") };
-        watch(cx);
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(Duration::from_millis(1200)).await;
-            let _ = cx.update(|cx| {
-                if let Ok(path) = std::env::var("IRIS_VERIFY_SNAPSHOT")
-                    && let Err(e) = render(handle.into(), &path, cx)
-                {
-                    say(&format!("error snapshot: {e}"));
-                }
-                say("ready window");
-            });
-        })
-        .detach();
+        };
+        let then = |handle: WindowHandle<crate::SetupView>, cx: &mut App| {
+            watch(cx);
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_millis(1200)).await;
+                cx.update(|cx| {
+                    if let Ok(path) = std::env::var("IRIS_VERIFY_SNAPSHOT")
+                        && let Err(e) = render(handle.into(), &path, cx)
+                    {
+                        say(&format!("error snapshot: {e}"));
+                    }
+                    say("ready window");
+                });
+            })
+            .detach();
+        };
+        crate::winopen::open_or(cx, None, options, build, then, |_| quit_now(2, "setup's window didn't open"));
     });
 }
 

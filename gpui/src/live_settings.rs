@@ -52,6 +52,9 @@ thread_local! {
     static WINDOW: RefCell<Option<WindowHandle<SettingsView>>> = const { RefCell::new(None) };
     /// Active page when the Settings window is open (cleared in `Drop`).
     static OPEN_PAGE: Cell<Option<Page>> = const { Cell::new(None) };
+    /// Settings asked for and not open yet, and the page last asked for meanwhile.
+    static OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
+    static PAGE_ON_ITS_WAY: Cell<Option<Page>> = const { Cell::new(None) };
 }
 
 /// True when the Settings window is open and showing `page`.
@@ -503,6 +506,11 @@ impl Render for SettingsView {
     }
 }
 
+/// True while Settings is asked for and not open yet.
+pub fn on_its_way() -> bool {
+    OPENING.with(crate::winopen::Slot::waiting)
+}
+
 /// Brings the open Settings window forward at `page`, or opens one using `make_bounds` if none is open.
 pub fn open_or_focus(page: Page, make_bounds: impl FnOnce(&mut App) -> Bounds<Pixels>, cx: &mut App) {
     let reused = WINDOW.with(|w| *w.borrow()).is_some_and(|h| {
@@ -513,20 +521,26 @@ pub fn open_or_focus(page: Page, make_bounds: impl FnOnce(&mut App) -> Bounds<Pi
         })
         .is_ok()
     });
-    if !reused {
-        let bounds = make_bounds(cx);
-        let _ = open_bounds(bounds, page, cx);
+    if reused {
+        return;
     }
+    // On its way: it opens at this page instead.
+    if OPENING.with(crate::winopen::Slot::waiting) {
+        PAGE_ON_ITS_WAY.with(|p| p.set(Some(page)));
+        return;
+    }
+    let bounds = make_bounds(cx);
+    open_bounds(bounds, page, cx);
 }
 
 /// Opens Settings at `page`, its top left at `origin` (screen points) at the preferred size.
 #[cfg(feature = "tooling")]
-pub fn open(origin: Point<Pixels>, page: Page, cx: &mut App) -> Option<WindowHandle<SettingsView>> {
+pub fn open(origin: Point<Pixels>, page: Page, cx: &mut App) {
     open_bounds(Bounds { origin, size: size(px(settings::WIDTH), px(settings::TITLE_BAR + settings::LIVE_H)) }, page, cx)
 }
 
 /// Opens Settings at `page` inside `bounds` (screen points), resizable with minimum bounds.
-pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) -> Option<WindowHandle<SettingsView>> {
+pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) {
     let w: f32 = bounds.size.width.into();
     let h: f32 = bounds.size.height.into();
     let options = WindowOptions {
@@ -541,7 +555,7 @@ pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) -> Option<W
         window_min_size: Some(size(px(settings::MIN_WIDTH.min(w)), px(settings::MIN_HEIGHT.min(h)))),
         ..Default::default()
     };
-    let h = cx.open_window(options, |window, cx| {
+    let build = move |window: &mut Window, cx: &mut App| {
         crate::color_managed(window);
         cx.new(|cx| {
             // Back to Settings: Open at login or Accessibility permission may have changed in
@@ -557,6 +571,10 @@ pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) -> Option<W
                     }
                     cx.notify();
                 } else {
+                    #[cfg(windows)]
+                    if crate::pages::shortcuts::is_recording() {
+                        crate::pages::shortcuts::stop(None);
+                    }
                     crate::menu_panel::close_now(window, cx);
                     cx.notify();
                 }
@@ -575,9 +593,21 @@ pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) -> Option<W
             cx.observe(&inst, |_, _, cx| cx.notify()).detach();
             SettingsView::new(page, window, cx)
         })
-    }).ok();
-    WINDOW.with(|w| *w.borrow_mut() = h);
-    h
+    };
+    PAGE_ON_ITS_WAY.with(|p| p.set(None));
+    crate::winopen::open(cx, Some(&OPENING), options, build, |h, cx| {
+        WINDOW.with(|w| *w.borrow_mut() = Some(h));
+        // Iris comes forward with the window, now that it's there (as `open_settings` asked).
+        if !crate::textbridge::under_test() {
+            cx.activate(true);
+        }
+        if let Some(page) = PAGE_ON_ITS_WAY.with(Cell::take) {
+            let _ = h.update(cx, |v, _, cx| {
+                v.page = page;
+                cx.notify();
+            });
+        }
+    });
 }
 
 /// For a test, which can't type into a window that isn't in front: presses `keystroke` (`a`,

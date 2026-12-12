@@ -100,6 +100,21 @@ pub fn start(brain: &Entity<Brain>, cx: &mut App) {
     });
 }
 
+/// The model as loaded (`Engine::Ready`), as the real brain says once a check has woken it: from
+/// then on a new tone writes at once instead of saying it's loading the model.
+fn loaded(cx: &mut App) {
+    let Some(b) = brain::get(cx) else { return };
+    let model = crate::app::settings().model.unwrap_or_else(|| MODEL.into());
+    if matches!(&b.read(cx).engine, Engine::Ready(m) if *m == model) {
+        return;
+    }
+    b.update(cx, |b, cx| {
+        b.engine = Engine::Ready(model);
+        cx.notify();
+    });
+    cx.refresh_windows();
+}
+
 /// Answers check `id` after `DELAY` (unless it's cancelled first: `brain::deliver` finds no one),
 /// a word at a time at `pace()` when that's set.
 pub fn answer_later(id: i64, text: &str, mode: &Mode) {
@@ -108,6 +123,8 @@ pub fn answer_later(id: i64, text: &str, mode: &Mode) {
     let pace = pace();
     acx.clone().foreground_executor().spawn(async move {
         acx.background_executor().timer(DELAY).await;
+        // The model answered, so it's loaded now, as the real brain's is after its first check.
+        acx.update(loaded);
         let failed = failure(&text);
         let foreign = looks_non_english(&text);
         let (a, changed) = answer(&text, &mode, foreign);

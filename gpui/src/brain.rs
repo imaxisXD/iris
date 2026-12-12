@@ -12,7 +12,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
@@ -55,6 +54,7 @@ impl WakeSignal {
 }
 
 use gpui::*;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::model::{Answer, Seg, Verdict};
@@ -166,10 +166,97 @@ pub struct ModelInfo {
 /// What a check sends back.
 #[derive(Clone, Debug)]
 pub enum Event {
+    /// Monotonic prefix stream (`kind == "stream"`, or legacy `"partial"`).
     Partial(String),
+    /// Full-document in-place patch (`kind == "patch"`, e.g. Hybrid/Windowed EditFix).
+    PartialPatch(String),
     /// The answer, and how many words it changed (`changedWords`).
     Finished(Answer, usize),
     Failed(Problem),
+}
+
+/// Plug-and-play transport between GPUI and the inference brain (currently JSON-lines over
+/// child stdio; future Windows in-process FFI swaps cleanly behind this single trait).
+pub trait BrainTransport: Send + Sync {
+    fn send(&self, line: &str) -> bool;
+    fn close(&self);
+}
+
+/// Child-process JSON-lines stdio transport (`iris-brain` stdin + process lifecycle).
+pub struct StdioBrainTransport {
+    stdin: Mutex<Option<ChildStdin>>,
+    child: Mutex<Option<Child>>,
+}
+
+impl StdioBrainTransport {
+    pub fn new(stdin: Option<ChildStdin>, child: Child) -> Self {
+        Self {
+            stdin: Mutex::new(stdin),
+            child: Mutex::new(Some(child)),
+        }
+    }
+}
+
+impl BrainTransport for StdioBrainTransport {
+    fn send(&self, line: &str) -> bool {
+        let mut slot = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stdin) = slot.as_mut() else { return false };
+        let mut buf = Vec::with_capacity(line.len() + 1);
+        buf.extend_from_slice(line.as_bytes());
+        if !line.ends_with('\n') {
+            buf.push(b'\n');
+        }
+        if stdin.write_all(&buf).is_err() || stdin.flush().is_err() {
+            *slot = None;
+            return false;
+        }
+        true
+    }
+
+    fn close(&self) {
+        self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Runtime capabilities reported by the active brain in `hello`, with backward-compatible
+/// fallbacks before the first `hello` arrives or when speaking to an older brain binary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Capabilities {
+    pub backend_id: String,
+    pub supports_fast_prefetch: bool,
+    pub recommended_partial_interval_ms: u64,
+    pub recommended_prewarm_slots: usize,
+    pub time_limit_scale: f64,
+    pub supports_selftest: bool,
+}
+
+impl Capabilities {
+    /// OS-appropriate defaults used before `hello` arrives (or if `capabilities` is omitted).
+    pub fn os_defaults(light_mode: bool) -> Self {
+        if cfg!(windows) {
+            Self {
+                backend_id: String::new(),
+                supports_fast_prefetch: false,
+                recommended_partial_interval_ms: if light_mode { 120 } else { 90 },
+                recommended_prewarm_slots: if light_mode { 2 } else { 6 },
+                time_limit_scale: 2.0,
+                supports_selftest: true,
+            }
+        } else {
+            Self {
+                backend_id: String::new(),
+                supports_fast_prefetch: false,
+                recommended_partial_interval_ms: 16,
+                recommended_prewarm_slots: if light_mode { 1 } else { 6 },
+                time_limit_scale: 1.0,
+                supports_selftest: false,
+            }
+        }
+    }
 }
 
 /// The brain as the app sees it.
@@ -181,6 +268,13 @@ pub struct Brain {
     pub chosen: Option<String>,
     /// The brain is running (false if it couldn't be started).
     pub alive: bool,
+    /// True when the brain reports a fast backend suitable for idle speculative tone prefetch
+    /// (Apple Silicon MLX outside light mode, or Windows discrete Vulkan GPU).
+    pub fast_prefetch: bool,
+    /// Inference backend reported in `hello` ("mlx", "vulkan", "cpu", or empty if legacy).
+    pub backend: String,
+    /// Full self-reported backend capabilities from `hello` (with OS defaults pre-`hello`).
+    pub capabilities: Capabilities,
 }
 
 /// The `Brain` entity, for anything that wants to watch it.
@@ -191,8 +285,8 @@ type OnEvent = Box<dyn FnMut(Event, &mut App)>;
 
 thread_local! {
     static APP: RefCell<Option<AsyncApp>> = const { RefCell::new(None) };
-    static STDIN: RefCell<Option<ChildStdin>> = const { RefCell::new(None) };
-    static CHILD: RefCell<Option<Child>> = const { RefCell::new(None) };
+    static TRANSPORT: RefCell<Option<Arc<dyn BrainTransport>>> = const { RefCell::new(None) };
+    static CAPABILITIES: RefCell<Option<Capabilities>> = const { RefCell::new(None) };
     static CHECKS: RefCell<HashMap<i64, OnEvent>> = RefCell::new(HashMap::new());
     static NEXT: RefCell<i64> = const { RefCell::new(1) };
     /// Tracks a check id currently inside `deliver()` so a re-entrant `cancel(id)` stops it
@@ -376,60 +470,438 @@ fn path() -> Option<PathBuf> {
     None
 }
 
-/// Sends a request in a single buffered write syscall; returns false if the brain isn't running
-/// or the pipe broke.
+/// Sends a request over the active `BrainTransport`; returns false if the brain isn't running
+/// or the transport failed.
 fn send(v: Value) -> bool {
-    let Ok(mut buf) = serde_json::to_vec(&v) else { return false };
-    buf.push(b'\n');
-    STDIN.with(|s| {
-        let mut slot = s.borrow_mut();
-        let Some(stdin) = slot.as_mut() else { return false };
-        if stdin.write_all(&buf).is_err() || stdin.flush().is_err() {
-            *slot = None;
-            return false;
-        }
-        true
-    })
+    let Ok(line) = serde_json::to_string(&v) else { return false };
+    let transport = TRANSPORT.with(|t| t.borrow().clone());
+    let Some(transport) = transport else { return false };
+    transport.send(&line)
 }
 
-/// Drops superseded `"partial"` events for the same check `id` within a drained batch while
-/// preserving relative order of all remaining events (so burst partials never trigger redundant
-/// main-thread notifications or `RevealGate` passes).
-fn coalesce_news(mut news: Vec<Value>) -> Vec<Value> {
-    if news.len() <= 1 {
-        return news;
+#[derive(Debug, Default, Deserialize)]
+struct WireModelFailure {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    sentence: Option<String>,
+    #[serde(default, rename = "canRetry")]
+    can_retry: Option<bool>,
+    #[serde(default)]
+    needed: Option<String>,
+    #[serde(default)]
+    free: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireModelInfo {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, rename = "downloadSize")]
+    download_size: Option<String>,
+    #[serde(default, rename = "downloadBytes")]
+    download_bytes: Option<u64>,
+    #[serde(default, rename = "modelBytes")]
+    model_bytes: Option<u64>,
+    #[serde(default)]
+    downloaded: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireKeep {
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireResult {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    segments: Vec<Vec<String>>,
+    #[serde(default)]
+    verdict: Option<String>,
+    #[serde(default)]
+    translated: Option<bool>,
+    #[serde(default)]
+    keep: Vec<WireKeep>,
+    #[serde(default, rename = "changedWords")]
+    changed_words: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireProblem {
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    lead: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default, rename = "canRetry")]
+    can_retry: Option<bool>,
+    #[serde(default)]
+    circled: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+struct WireCapabilities {
+    #[serde(default)]
+    backend_id: Option<String>,
+    #[serde(default)]
+    supports_fast_prefetch: Option<bool>,
+    #[serde(default)]
+    recommended_partial_interval_ms: Option<u64>,
+    #[serde(default)]
+    recommended_prewarm_slots: Option<usize>,
+    #[serde(default)]
+    time_limit_scale: Option<f64>,
+    #[serde(default)]
+    supports_selftest: Option<bool>,
+}
+
+fn resolve_hello_capabilities(
+    wire: Option<WireCapabilities>,
+    legacy_backend: Option<String>,
+    legacy_fast_prefetch: Option<bool>,
+    light_mode: bool,
+) -> Capabilities {
+    let defaults = Capabilities::os_defaults(light_mode);
+    let backend_id = wire
+        .as_ref()
+        .and_then(|c| c.backend_id.clone())
+        .or(legacy_backend)
+        .unwrap_or(defaults.backend_id);
+    let supports_fast_prefetch = wire
+        .as_ref()
+        .and_then(|c| c.supports_fast_prefetch)
+        .or(legacy_fast_prefetch)
+        .unwrap_or(defaults.supports_fast_prefetch);
+    let is_mlx = backend_id == "mlx";
+    let is_llama = backend_id == "cpu" || backend_id == "vulkan";
+    let fallback_interval = if is_mlx {
+        16
+    } else if is_llama {
+        if light_mode { 120 } else { 90 }
+    } else {
+        defaults.recommended_partial_interval_ms
+    };
+    let fallback_slots = if !light_mode {
+        6
+    } else if is_mlx {
+        1
+    } else if is_llama {
+        2
+    } else {
+        defaults.recommended_prewarm_slots
+    };
+    let fallback_scale = if is_mlx {
+        1.0
+    } else if is_llama {
+        2.0
+    } else {
+        defaults.time_limit_scale
+    };
+    let fallback_selftest = if is_mlx {
+        false
+    } else if is_llama {
+        true
+    } else {
+        defaults.supports_selftest
+    };
+    Capabilities {
+        backend_id,
+        supports_fast_prefetch,
+        recommended_partial_interval_ms: wire
+            .as_ref()
+            .and_then(|c| c.recommended_partial_interval_ms)
+            .unwrap_or(fallback_interval),
+        recommended_prewarm_slots: wire
+            .as_ref()
+            .and_then(|c| c.recommended_prewarm_slots)
+            .unwrap_or(fallback_slots),
+        time_limit_scale: wire
+            .as_ref()
+            .and_then(|c| c.time_limit_scale)
+            .unwrap_or(fallback_scale),
+        supports_selftest: wire
+            .as_ref()
+            .and_then(|c| c.supports_selftest)
+            .unwrap_or(fallback_selftest),
     }
-    let mut keep = vec![true; news.len()];
-    let mut seen_for_id: HashSet<i64> = HashSet::new();
-    for i in (0..news.len()).rev() {
-        let ev = news[i]["event"].as_str().unwrap_or("");
-        if let Some(id) = news[i]["id"].as_i64() {
-            match ev {
-                "partial" => {
-                    if !seen_for_id.insert(id) {
-                        keep[i] = false;
+}
+
+fn active_capabilities(light_mode: bool) -> Capabilities {
+    CAPABILITIES.with(|c| c.borrow().clone().unwrap_or_else(|| Capabilities::os_defaults(light_mode)))
+}
+
+/// Computes the partial-emit interval (ms) for a draft of `text_len` bytes from backend
+/// capabilities, stepping fast backends (<33 ms) up to 33 ms on long (>800 B) drafts.
+pub(crate) fn partial_interval_for_draft(caps: &Capabilities, text_len: usize) -> u64 {
+    let base = caps.recommended_partial_interval_ms;
+    if text_len > 800 && base < 33 { 33 } else { base }
+}
+
+/// Number of secondary tones to prewarm ahead of the starting tone for `caps`.
+pub(crate) fn secondary_prewarm_count(caps: &Capabilities) -> usize {
+    caps.recommended_prewarm_slots.saturating_sub(1)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "event")]
+enum WireEvent {
+    #[serde(rename = "state")]
+    State {
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        fraction: Option<f64>,
+        #[serde(default)]
+        failure: Option<WireModelFailure>,
+    },
+    #[serde(rename = "hello")]
+    Hello {
+        #[serde(default)]
+        models: Vec<WireModelInfo>,
+        #[serde(default)]
+        recommended: Option<String>,
+        #[serde(default)]
+        chosen: Option<String>,
+        #[serde(default, alias = "fastPrefetch")]
+        fast_prefetch: Option<bool>,
+        #[serde(default)]
+        backend: Option<String>,
+        #[serde(default)]
+        capabilities: Option<WireCapabilities>,
+    },
+    #[serde(rename = "partial")]
+    Partial {
+        id: i64,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+    },
+    #[serde(rename = "partial_delta")]
+    PartialDelta {
+        id: i64,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+    },
+    #[serde(rename = "finished")]
+    Finished {
+        id: i64,
+        #[serde(default)]
+        result: WireResult,
+    },
+    #[serde(rename = "failed")]
+    Failed {
+        id: i64,
+        #[serde(default)]
+        problem: WireProblem,
+        #[serde(default, rename = "checkFailed")]
+        check_failed: Option<bool>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug)]
+enum NewsEvent {
+    State(Engine),
+    Hello {
+        models: Vec<ModelInfo>,
+        recommended: Option<String>,
+        chosen: Option<String>,
+        fast_prefetch: bool,
+        backend: String,
+        capabilities: Option<WireCapabilities>,
+    },
+    Partial {
+        id: i64,
+        text: String,
+        is_patch: bool,
+    },
+    Finished {
+        id: i64,
+        answer: Answer,
+        changed_words: usize,
+    },
+    Failed {
+        id: i64,
+        problem: Problem,
+    },
+    Gone,
+}
+
+/// Applies a `partial_delta` `(offset, text)` onto `buf` at a valid UTF-8 char boundary,
+/// clamping out-of-range or mid-codepoint offsets safely without ever panicking.
+pub(crate) fn apply_partial_delta(buf: &mut String, offset: usize, text: &str) {
+    let mut cut = offset.min(buf.len());
+    while cut > 0 && !buf.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    buf.truncate(cut);
+    buf.push_str(text);
+}
+
+/// Pushes a decoded event into `queue`, coalescing any unread earlier partial for the same check
+/// `id` in place (and dropping earlier partials superseded by `Finished` or `Failed`).
+fn push_news_coalesced(queue: &mut Vec<NewsEvent>, event: NewsEvent) {
+    match event {
+        NewsEvent::Partial { id, text, is_patch } => {
+            if let Some(NewsEvent::Partial { text: prev, is_patch: prev_patch, .. }) =
+                queue.iter_mut().rev().find(|e| matches!(e, NewsEvent::Partial { id: qid, .. } if *qid == id))
+            {
+                *prev = text;
+                *prev_patch = is_patch;
+                return;
+            }
+            queue.push(NewsEvent::Partial { id, text, is_patch });
+        }
+        NewsEvent::Finished { id, .. } | NewsEvent::Failed { id, .. } => {
+            queue.retain(|e| !matches!(e, NewsEvent::Partial { id: qid, .. } if *qid == id));
+            queue.push(event);
+        }
+        other => queue.push(other),
+    }
+}
+
+/// Converts a single parsed `WireEvent` into a coalesced `NewsEvent`, maintaining per-check
+/// delta reconstruction buffers on the reader thread.
+fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &mut Vec<NewsEvent>) {
+    match wire {
+        WireEvent::State { state, model, fraction, failure } => {
+            let model = model.unwrap_or_default();
+            let engine = match state.as_deref().unwrap_or("") {
+                "downloading" => Engine::Downloading { model, fraction: fraction.unwrap_or(0.0) },
+                "loading" => Engine::Loading(model),
+                "ready" => Engine::Ready(model),
+                "failed" => {
+                    let f = failure.unwrap_or_default();
+                    Engine::Failed {
+                        model,
+                        failure: ModelFailure {
+                            kind: f.kind.unwrap_or_else(|| "other".into()),
+                            sentence: f.sentence.unwrap_or_default(),
+                            can_retry: f.can_retry.unwrap_or(true),
+                            needed: f.needed.unwrap_or_default(),
+                            free: f.free.unwrap_or_default(),
+                        },
                     }
                 }
-                "finished" | "failed" => {
-                    seen_for_id.insert(id);
-                }
-                _ => {}
+                _ => Engine::Idle,
+            };
+            push_news_coalesced(queue, NewsEvent::State(engine));
+        }
+        WireEvent::Hello { models, recommended, chosen, fast_prefetch, backend, capabilities } => {
+            let models = models
+                .into_iter()
+                .map(|m| ModelInfo {
+                    id: m.id.unwrap_or_default(),
+                    download_size: m.download_size.unwrap_or_default(),
+                    download_bytes: m.download_bytes.unwrap_or(0),
+                    model_bytes: m.model_bytes.unwrap_or(0),
+                    downloaded: m.downloaded.unwrap_or(false),
+                })
+                .collect();
+            let resolved_fast = capabilities
+                .as_ref()
+                .and_then(|c| c.supports_fast_prefetch)
+                .or(fast_prefetch)
+                .unwrap_or(false);
+            let resolved_backend = capabilities
+                .as_ref()
+                .and_then(|c| c.backend_id.clone())
+                .or(backend)
+                .unwrap_or_default();
+            push_news_coalesced(
+                queue,
+                NewsEvent::Hello {
+                    models,
+                    recommended,
+                    chosen,
+                    fast_prefetch: resolved_fast,
+                    backend: resolved_backend,
+                    capabilities,
+                },
+            );
+        }
+        WireEvent::Partial { id, text, kind } => {
+            let text = text.unwrap_or_default();
+            let is_patch = kind.as_deref() == Some("patch");
+            if accum.len() >= 16 && !accum.contains_key(&id) {
+                accum.retain(|&k, _| k + 16 > id);
+            }
+            let buf = accum.entry(id).or_default();
+            buf.clear();
+            buf.push_str(&text);
+            push_news_coalesced(queue, NewsEvent::Partial { id, text, is_patch });
+        }
+        WireEvent::PartialDelta { id, offset, text, kind } => {
+            let delta = text.unwrap_or_default();
+            let is_patch = kind.as_deref() == Some("patch");
+            if accum.len() >= 16 && !accum.contains_key(&id) {
+                accum.retain(|&k, _| k + 16 > id);
+            }
+            let buf = accum.entry(id).or_default();
+            apply_partial_delta(buf, offset, &delta);
+            // Reuse queued String buffer in-place if a partial for `id` is already unread.
+            if let Some(NewsEvent::Partial { text: prev, is_patch: prev_patch, .. }) =
+                queue.iter_mut().rev().find(|e| matches!(e, NewsEvent::Partial { id: qid, .. } if *qid == id))
+            {
+                prev.clear();
+                prev.push_str(buf);
+                *prev_patch = is_patch;
+            } else {
+                queue.push(NewsEvent::Partial { id, text: buf.clone(), is_patch });
             }
         }
+        WireEvent::Finished { id, result } => {
+            accum.remove(&id);
+            let changed_words = result.changed_words.unwrap_or(0) as usize;
+            let answer = answer_from_wire(result);
+            push_news_coalesced(queue, NewsEvent::Finished { id, answer, changed_words });
+        }
+        WireEvent::Failed { id, problem, check_failed } => {
+            accum.remove(&id);
+            let p = Problem {
+                note: problem.note.unwrap_or_default(),
+                lead: problem.lead.unwrap_or_default(),
+                detail: problem.detail.unwrap_or_default(),
+                can_retry: problem.can_retry.unwrap_or(false),
+                circled: problem.circled.unwrap_or(false),
+                check_failed: check_failed.unwrap_or(false),
+            };
+            push_news_coalesced(queue, NewsEvent::Failed { id, problem: p });
+        }
+        WireEvent::Unknown => {}
     }
-    let mut idx = 0;
-    news.retain(|_| {
-        let k = keep[idx];
-        idx += 1;
-        k
-    });
-    news
 }
 
 /// Starts the brain and listens to it. The `Brain` entity goes in a global.
 pub fn start(cx: &mut App) {
     APP.with(|a| *a.borrow_mut() = Some(cx.to_async()));
-    let brain = cx.new(|_| Brain { engine: Engine::Idle, models: vec![], recommended: None, chosen: None, alive: false });
+    let light_mode = crate::app::with_settings(|s| s.light_mode_active());
+    let brain = cx.new(|_| Brain {
+        engine: Engine::Idle,
+        models: vec![],
+        recommended: None,
+        chosen: None,
+        alive: false,
+        fast_prefetch: false,
+        backend: String::new(),
+        capabilities: Capabilities::os_defaults(light_mode),
+    });
     cx.set_global(BrainHandle(brain.clone()));
     // `--mock-answers`: no brain, canned answers (`mock.rs`).
     if crate::mock::on() {
@@ -487,8 +959,9 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
     #[cfg(windows)]
     windows_job::hold(&child);
     let stdout = child.stdout.take().unwrap();
-    STDIN.with(|s| *s.borrow_mut() = child.stdin.take());
-    CHILD.with(|c| *c.borrow_mut() = Some(child));
+    let stdin = child.stdin.take();
+    let transport: Arc<dyn BrainTransport> = Arc::new(StdioBrainTransport::new(stdin, child));
+    TRANSPORT.with(|t| *t.borrow_mut() = Some(transport));
     let generation = LAUNCHED.with(|g| {
         g.set(g.get() + 1);
         g.get()
@@ -497,22 +970,36 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
         b.alive = true;
         cx.notify();
     });
-    let (tx, rx) = channel::<Value>();
+    let queue: Arc<Mutex<Vec<NewsEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let queue_reader = queue.clone();
     let signal = Arc::new(WakeSignal::new());
     let signal_reader = signal.clone();
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            match serde_json::from_str::<Value>(&line) {
-                Ok(v) => {
-                    if tx.send(v).is_err() {
-                        return;
+        let mut accum: HashMap<i64, String> = HashMap::new();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        continue;
                     }
-                    signal_reader.notify();
+                    match serde_json::from_str::<WireEvent>(trimmed) {
+                        Ok(wire) => {
+                            let mut q = queue_reader.lock().unwrap_or_else(|e| e.into_inner());
+                            decode_wire_event(wire, &mut accum, &mut q);
+                            drop(q);
+                            signal_reader.notify();
+                        }
+                        Err(_) => eprintln!("brain: not JSON: {trimmed}"),
+                    }
                 }
-                Err(_) => eprintln!("brain: not JSON: {line}"),
             }
         }
-        let _ = tx.send(json!({"event": "gone"}));
+        queue_reader.lock().unwrap_or_else(|e| e.into_inner()).push(NewsEvent::Gone);
         signal_reader.notify();
     });
     // Event-driven wakeup on the main thread: 0ms polling delay and zero idle wakeups.
@@ -520,12 +1007,11 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
     cx.spawn(async move |cx| {
         loop {
             signal.wait().await;
-            let mut news = vec![];
-            while let Ok(v) = rx.try_recv() {
-                news.push(v);
-            }
+            let news = {
+                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *q)
+            };
             if !news.is_empty() {
-                let news = coalesce_news(news);
                 let mut gone = false;
                 let mut stale = false;
                 let _ = cx.update(|cx| {
@@ -533,8 +1019,8 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
                         stale = true;
                         return;
                     }
-                    for v in news {
-                        gone |= handle(v, &brain_for_pump, cx);
+                    for ev in news {
+                        gone |= handle_news(ev, &brain_for_pump, cx);
                     }
                     if gone {
                         stopped(generation, &brain_for_pump, cx);
@@ -559,15 +1045,11 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
     true
 }
 
-/// Lets go of the brain's pipe and ends its program, if it's still there.
+/// Closes the active `BrainTransport` (its pipe and child process, if any).
 fn release() {
-    STDIN.with(|s| s.borrow_mut().take());
-    CHILD.with(|c| {
-        if let Some(mut child) = c.borrow_mut().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    });
+    if let Some(transport) = TRANSPORT.with(|t| t.borrow_mut().take()) {
+        transport.close();
+    }
 }
 
 /// The brain started as number `generation` has gone: it crashed, was ended, or Iris stopped it.
@@ -587,6 +1069,7 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
     PREWARM_PENDING.with(|p| p.set(false));
     READY_MODEL.with(|m| *m.borrow_mut() = None);
     WARMED_KEYS.with(|w| w.borrow_mut().clear());
+    CAPABILITIES.with(|c| *c.borrow_mut() = None);
     // Decided before the checks hear: the stop that trips the limit says to reopen Iris, not to
     // try again.
     let decision = RESPAWN.with(|p| p.borrow_mut().crashed(Instant::now()));
@@ -688,15 +1171,11 @@ fn prewarm_shown_tones() {
     let first = tones.iter().find(|m| m.id == starting).cloned().unwrap_or_else(Mode::fix);
     // Prewarm secondary tones FIRST and `first` (Fix / starting tone) LAST so `first` is always
     // the most-recently-used resident prefix slot and is never LRU-evicted by later tones.
-    // Under light mode on Windows, hydrate only the top secondary tone + `first` (2 slots).
-    if !s.light_mode_active() {
-        for m in tones.iter().filter(|m| m.id != first.id).take(5) {
-            prewarm(m);
-        }
-    } else if cfg!(windows) {
-        if let Some(second) = tones.iter().find(|m| m.id != first.id) {
-            prewarm(second);
-        }
+    // Slot budget comes from the active backend's reported `capabilities.recommended_prewarm_slots`.
+    let caps = active_capabilities(s.light_mode_active());
+    let secondary_slots = secondary_prewarm_count(&caps);
+    for m in tones.iter().filter(|m| m.id != first.id).take(secondary_slots) {
+        prewarm(m);
     }
     prewarm(&first);
 }
@@ -715,26 +1194,9 @@ fn flush_pending_prewarms(cx: &App) {
 }
 
 /// One piece of news. True when the brain has gone (its caller then calls `stopped`).
-fn handle(v: Value, brain: &Entity<Brain>, cx: &mut App) -> bool {
-    match v["event"].as_str().unwrap_or("") {
-        "state" => {
-            let model = v["model"].as_str().unwrap_or("").to_string();
-            let engine = match v["state"].as_str().unwrap_or("") {
-                "downloading" => Engine::Downloading { model, fraction: v["fraction"].as_f64().unwrap_or(0.0) },
-                "loading" => Engine::Loading(model),
-                "ready" => Engine::Ready(model),
-                "failed" => Engine::Failed {
-                    model,
-                    failure: ModelFailure {
-                        kind: v["failure"]["kind"].as_str().unwrap_or("other").into(),
-                        sentence: v["failure"]["sentence"].as_str().unwrap_or("").into(),
-                        can_retry: v["failure"]["canRetry"].as_bool().unwrap_or(true),
-                        needed: v["failure"]["needed"].as_str().unwrap_or("").into(),
-                        free: v["failure"]["free"].as_str().unwrap_or("").into(),
-                    },
-                },
-                _ => Engine::Idle,
-            };
+fn handle_news(ev: NewsEvent, brain: &Entity<Brain>, cx: &mut App) -> bool {
+    match ev {
+        NewsEvent::State(engine) => {
             // Ready: fill in the fixed part of the prompt for the tone the panel opens on, as the
             // Swift app does, so the first check doesn't pay for it. If a cold check is already
             // generating, defer until it finishes so Engine.prewarm doesn't bail on activeGenerations > 0.
@@ -765,33 +1227,37 @@ fn handle(v: Value, brain: &Entity<Brain>, cx: &mut App) -> bool {
                 }
             }
         }
-        "hello" => {
-            let models = v["models"].as_array().cloned().unwrap_or_default().iter().map(|m| ModelInfo {
-                id: m["id"].as_str().unwrap_or("").into(),
-                download_size: m["downloadSize"].as_str().unwrap_or("").into(),
-                download_bytes: m["downloadBytes"].as_u64().unwrap_or(0),
-                model_bytes: m["modelBytes"].as_u64().unwrap_or(0),
-                downloaded: m["downloaded"].as_bool().unwrap_or(false),
-            }).collect();
+        NewsEvent::Hello { models, recommended, chosen, fast_prefetch, backend, capabilities } => {
+            let light = crate::app::with_settings(|s| s.light_mode_active());
+            let caps = resolve_hello_capabilities(
+                capabilities,
+                if backend.is_empty() { None } else { Some(backend) },
+                Some(fast_prefetch),
+                light,
+            );
+            CAPABILITIES.with(|c| *c.borrow_mut() = Some(caps.clone()));
             brain.update(cx, |b, cx| {
                 b.models = models;
-                b.recommended = v["recommended"].as_str().map(Into::into);
-                b.chosen = v["chosen"].as_str().map(Into::into);
+                b.recommended = recommended;
+                b.chosen = chosen;
+                b.fast_prefetch = caps.supports_fast_prefetch;
+                b.backend = caps.backend_id.clone();
+                b.capabilities = caps;
                 cx.notify();
             });
         }
-        "partial" | "finished" | "failed" => {
-            let Some(id) = v["id"].as_i64() else { return false };
-            let event = match v["event"].as_str() {
-                Some("partial") => Event::Partial(v["text"].as_str().unwrap_or("").into()),
-                Some("finished") => Event::Finished(answer(&v["result"]), v["result"]["changedWords"].as_u64().unwrap_or(0) as usize),
-                _ => Event::Failed(Problem { check_failed: v["checkFailed"].as_bool().unwrap_or(false), ..problem(&v["problem"]) }),
-            };
+        NewsEvent::Partial { id, text, is_patch } => {
+            let event = if is_patch { Event::PartialPatch(text) } else { Event::Partial(text) };
             deliver(id, event, cx);
         }
+        NewsEvent::Finished { id, answer, changed_words } => {
+            deliver(id, Event::Finished(answer, changed_words), cx);
+        }
+        NewsEvent::Failed { id, problem } => {
+            deliver(id, Event::Failed(problem), cx);
+        }
         // Its reader thread's last word (the pipe closed): `stopped` takes it from there.
-        "gone" => return true,
-        _ => {}
+        NewsEvent::Gone => return true,
     }
     false
 }
@@ -803,7 +1269,7 @@ pub fn waiting(id: i64) -> bool {
 
 /// Hands check `id`'s news to whoever asked (nobody, once it's finished or cancelled).
 pub fn deliver(id: i64, event: Event, cx: &mut App) {
-    let last = !matches!(event, Event::Partial(_));
+    let last = !matches!(event, Event::Partial(_) | Event::PartialPatch(_));
     let cb = CHECKS.with(|c| c.borrow_mut().remove(&id));
     if let Some(mut cb) = cb {
         let prev = DELIVERING.with(|d| d.replace(Some((id, false))));
@@ -821,34 +1287,41 @@ pub fn deliver(id: i64, event: Event, cx: &mut App) {
     }
 }
 
-fn answer(r: &Value) -> Answer {
-    let segments = r["segments"].as_array().cloned().unwrap_or_default().iter().filter_map(|s| {
-        let kind = s.get(0)?.as_str()?;
-        let text = s.get(1)?.as_str()?.to_string();
-        Some(match kind {
-            "added" => Seg::Added(text),
-            "removed" => Seg::Removed(text),
-            _ => Seg::Same(text),
+fn answer_from_wire(r: WireResult) -> Answer {
+    let segments = r
+        .segments
+        .into_iter()
+        .filter_map(|mut pair| {
+            if pair.len() < 2 {
+                return None;
+            }
+            let text = pair.swap_remove(1);
+            let kind = pair.swap_remove(0);
+            Some(match kind.as_str() {
+                "added" => Seg::Added(text),
+                "removed" => Seg::Removed(text),
+                _ => Seg::Same(text),
+            })
         })
-    }).collect();
-    let verdict = match r["verdict"].as_str() {
+        .collect();
+    let verdict = match r.verdict.as_deref() {
         Some("unchanged") => Some(Verdict::Unchanged),
         Some("minor") => Some(Verdict::Minor),
         Some("heavy") => Some(Verdict::Heavy),
         _ => None,
     };
-    let keep = r["keep"].as_array().map(|a| a.iter().filter_map(|c| Some((c["from"].as_str()?.to_string(), c["to"].as_str()?.to_string()))).collect()).unwrap_or_default();
-    Answer { fix: r["mode"].as_str() == Some("fix"), text: r["text"].as_str().unwrap_or("").into(), segments, verdict, translated: r["translated"].as_bool().unwrap_or(false), keep }
-}
-
-fn problem(p: &Value) -> Problem {
-    Problem {
-        note: p["note"].as_str().unwrap_or("").into(),
-        lead: p["lead"].as_str().unwrap_or("").into(),
-        detail: p["detail"].as_str().unwrap_or("").into(),
-        can_retry: p["canRetry"].as_bool().unwrap_or(false),
-        circled: p["circled"].as_bool().unwrap_or(false),
-        check_failed: false,
+    let keep = r
+        .keep
+        .into_iter()
+        .filter_map(|c| Some((c.from?, c.to?)))
+        .collect();
+    Answer {
+        fix: r.mode.as_deref() == Some("fix"),
+        text: r.text.unwrap_or_default(),
+        segments,
+        verdict,
+        translated: r.translated.unwrap_or(false),
+        keep,
     }
 }
 
@@ -974,8 +1447,8 @@ impl Drop for EarlyCheck {
 
 fn push_early_event(events: &mut Vec<Event>, event: Event) {
     match event {
-        Event::Partial(_) => {
-            if matches!(events.last(), Some(Event::Partial(_))) {
+        Event::Partial(_) | Event::PartialPatch(_) => {
+            if matches!(events.last(), Some(Event::Partial(_) | Event::PartialPatch(_))) {
                 *events.last_mut().unwrap() = event;
             } else {
                 events.push(event);
@@ -983,7 +1456,7 @@ fn push_early_event(events: &mut Vec<Event>, event: Event) {
         }
         Event::Finished(..) | Event::Failed(_) => {
             // Terminal event supersedes any buffered partial that was never rendered yet.
-            events.retain(|e| !matches!(e, Event::Partial(_)));
+            events.retain(|e| !matches!(e, Event::Partial(_) | Event::PartialPatch(_)));
             events.push(event);
         }
     }
@@ -1015,6 +1488,16 @@ fn fail_check_async(id: i64) {
 /// Checks `text` in `mode`; `on` hears its answers as they stream, then the end. Returns its
 /// number, for `cancel`.
 pub fn check(text: &str, mode: &Mode, retry: bool, on: impl FnMut(Event, &mut App) + 'static) -> i64 {
+    check_inner(text, mode, retry, false, on)
+}
+
+/// Low-priority speculative background check (`background: true` on IPC). Preempted immediately by
+/// `iris-brain` whenever any foreground check arrives.
+pub fn check_background(text: &str, mode: &Mode, on: impl FnMut(Event, &mut App) + 'static) -> i64 {
+    check_inner(text, mode, false, true, on)
+}
+
+fn check_inner(text: &str, mode: &Mode, retry: bool, background: bool, on: impl FnMut(Event, &mut App) + 'static) -> i64 {
     let id = NEXT.with(|n| {
         let mut n = n.borrow_mut();
         *n += 1;
@@ -1025,12 +1508,10 @@ pub fn check(text: &str, mode: &Mode, retry: bool, on: impl FnMut(Event, &mut Ap
         crate::mock::answer_later(id, text, mode);
         return id;
     }
-    #[cfg(windows)]
-    const PARTIAL_INTERVAL_MS: u64 = 90;
-    #[cfg(not(windows))]
-    const PARTIAL_INTERVAL_MS: u64 = 16;
 
     let s = crate::app::settings();
+    let caps = active_capabilities(s.light_mode_active());
+    let partial_interval_ms = partial_interval_for_draft(&caps, text.len());
     #[allow(unused_mut)]
     let mut req = json!({
         "op": "check",
@@ -1038,9 +1519,10 @@ pub fn check(text: &str, mode: &Mode, retry: bool, on: impl FnMut(Event, &mut Ap
         "text": text,
         "mode": mode.json(),
         "retry": retry,
+        "background": background,
         "glossary": s.glossary,
         "styleRules": s.style_rules,
-        "partialIntervalMs": PARTIAL_INTERVAL_MS,
+        "partialIntervalMs": partial_interval_ms,
     });
     // Windows: run fast pure-Rust pre-check (<0.05 ms) first; never block GPUI's STA main thread
     // with COM `ISpellChecker`. Tone requests never wait on COM; Hinglish Fix drafts run COM
@@ -1197,11 +1679,15 @@ mod windows_job {
 mod tests {
     // Named one by one: `super::*` would bring in GPUI's own `test` attribute over the standard one.
     use super::{
-        Engine, Event, Mode, RESPAWN_BACKOFF, RESPAWN_WINDOW, RespawnDecision, RespawnPolicy,
-        coalesce_news, gone_problem, keeps_stopping_failure, prewarm_key, push_early_event,
+        BrainTransport, Capabilities, Engine, Event, Mode, NewsEvent, RESPAWN_BACKOFF, RESPAWN_WINDOW,
+        RespawnDecision, RespawnPolicy, WireEvent, apply_partial_delta, decode_wire_event, gone_problem,
+        keeps_stopping_failure, partial_interval_for_draft, prewarm_key, push_early_event,
+        resolve_hello_capabilities, secondary_prewarm_count,
     };
     use crate::model::Answer;
-    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     const S: Duration = Duration::from_secs(1);
@@ -1412,33 +1898,50 @@ mod tests {
     }
 
     #[test]
-    fn coalesce_news_drops_superseded_partials_and_preserves_order() {
-        let batch = vec![
-            json!({"event": "partial", "id": 1, "text": "a"}),
-            json!({"event": "state", "state": "ready", "model": "fast"}),
-            json!({"event": "partial", "id": 2, "text": "x"}),
-            json!({"event": "partial", "id": 1, "text": "ab"}),
-            json!({"event": "partial", "id": 2, "text": "xy"}),
-            json!({"event": "finished", "id": 2, "result": {"text": "xyz"}}),
-            json!({"event": "partial", "id": 1, "text": "abc"}),
+    fn wire_decode_coalesces_partials_and_reconstructs_deltas_with_utf8_and_patch() {
+        let lines = [
+            r#"{"event":"partial","id":1,"text":"a"}"#,
+            r#"{"event":"state","state":"ready","model":"fast"}"#,
+            r#"{"event":"partial_delta","id":2,"offset":0,"text":"नमस्ते","kind":"stream"}"#,
+            r#"{"event":"partial_delta","id":1,"offset":1,"text":"bc","kind":"stream"}"#,
+            r#"{"event":"partial_delta","id":2,"offset":18,"text":" दुनिया","kind":"stream"}"#,
+            r#"{"event":"finished","id":2,"result":{"text":"नमस्ते दुनिया","segments":[["same","नमस्ते दुनिया"]],"changedWords":0}}"#,
+            r#"{"event":"partial_delta","id":1,"offset":3,"text":"d","kind":"stream"}"#,
+            r#"{"event":"partial_delta","id":3,"offset":0,"text":"First sentence. Second bad.","kind":"patch"}"#,
+            r#"{"event":"partial_delta","id":3,"offset":16,"text":"Second fixed.","kind":"patch"}"#,
+            r#"{"event":"hello","models":[],"recommended":"fast","chosen":"fast","fast_prefetch":true,"backend":"mlx"}"#,
         ];
-        let out = coalesce_news(batch);
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0]["event"], "state");
-        assert_eq!(out[1]["event"], "finished");
-        assert_eq!(out[1]["id"], 2);
-        assert_eq!(out[2]["event"], "partial");
-        assert_eq!(out[2]["id"], 1);
-        assert_eq!(out[2]["text"], "abc");
+        let mut accum = HashMap::new();
+        let mut queue = Vec::new();
+        for line in lines {
+            let wire: WireEvent = serde_json::from_str(line).unwrap();
+            decode_wire_event(wire, &mut accum, &mut queue);
+        }
+        assert_eq!(queue.len(), 5);
+        assert!(matches!(&queue[0], NewsEvent::Partial { id: 1, text, is_patch: false } if text == "abcd"));
+        assert!(matches!(&queue[1], NewsEvent::State(Engine::Ready(m)) if m == "fast"));
+        assert!(matches!(&queue[2], NewsEvent::Finished { id: 2, answer, .. } if answer.text == "नमस्ते दुनिया"));
+        assert!(matches!(&queue[3], NewsEvent::Partial { id: 3, text, is_patch: true } if text == "First sentence. Second fixed."));
+        assert!(matches!(&queue[4], NewsEvent::Hello { fast_prefetch: true, backend, .. } if backend == "mlx"));
 
-        // A failed event also supersedes earlier partials for the same check id.
-        let batch2 = vec![
-            json!({"event": "partial", "id": 5, "text": "half"}),
-            json!({"event": "failed", "id": 5, "problem": {"note": "oops"}}),
-        ];
-        let out2 = coalesce_news(batch2);
-        assert_eq!(out2.len(), 1);
-        assert_eq!(out2[0]["event"], "failed");
+        // Failed event supersedes earlier unread partials for the same id and cleans accum.
+        let mut q2 = Vec::new();
+        for line in [
+            r#"{"event":"partial_delta","id":5,"offset":0,"text":"half"}"#,
+            r#"{"event":"failed","id":5,"problem":{"note":"oops"}}"#,
+        ] {
+            decode_wire_event(serde_json::from_str(line).unwrap(), &mut accum, &mut q2);
+        }
+        assert_eq!(q2.len(), 1);
+        assert!(matches!(&q2[0], NewsEvent::Failed { id: 5, .. }));
+        assert!(!accum.contains_key(&5));
+
+        // Mid-UTF-8 and out-of-range offsets clamp safely without panicking.
+        let mut buf = "aé🚀".to_string(); // 'a'(1) + 'é'(2) + '🚀'(4) = 7 bytes
+        apply_partial_delta(&mut buf, 2, "!"); // byte 2 is inside 'é' -> clamps to byte 1
+        assert_eq!(buf, "a!");
+        apply_partial_delta(&mut buf, 999, "?"); // clamps to len
+        assert_eq!(buf, "a!?");
     }
 
     #[test]
@@ -1470,5 +1973,81 @@ mod tests {
         push_early_event(&mut buf, Event::Finished(ans, 1));
         assert_eq!(buf.len(), 1);
         assert!(matches!(&buf[0], Event::Finished(a, 1) if a.text == "abc"));
+    }
+
+    #[test]
+    fn hello_capabilities_parse_and_drive_prewarm_slots_and_partial_interval() {
+        let mut accum = HashMap::new();
+        let mut queue = Vec::new();
+        let line = r#"{"event":"hello","models":[],"recommended":"best","chosen":"best","backend":"mlx","fast_prefetch":true,"capabilities":{"backend_id":"mlx","supports_fast_prefetch":true,"recommended_partial_interval_ms":16,"recommended_prewarm_slots":6,"time_limit_scale":1.0,"supports_selftest":false}}"#;
+        decode_wire_event(serde_json::from_str::<WireEvent>(line).unwrap(), &mut accum, &mut queue);
+        assert_eq!(queue.len(), 1);
+        let NewsEvent::Hello { fast_prefetch, backend, capabilities, .. } = queue.pop().unwrap() else {
+            panic!("expected Hello");
+        };
+        assert!(fast_prefetch);
+        assert_eq!(backend, "mlx");
+        let caps = resolve_hello_capabilities(capabilities, Some(backend), Some(fast_prefetch), false);
+        assert_eq!(caps.backend_id, "mlx");
+        assert!(caps.supports_fast_prefetch);
+        assert_eq!(caps.recommended_partial_interval_ms, 16);
+        assert_eq!(caps.recommended_prewarm_slots, 6);
+        assert_eq!(secondary_prewarm_count(&caps), 5);
+        assert_eq!(partial_interval_for_draft(&caps, 120), 16);
+        assert_eq!(partial_interval_for_draft(&caps, 1200), 33);
+
+        // Windows light-mode capabilities (90/120 ms interval, 2 slots).
+        let win_line = r#"{"event":"hello","models":[],"backend":"cpu","fast_prefetch":false,"capabilities":{"backend_id":"cpu","supports_fast_prefetch":false,"recommended_partial_interval_ms":120,"recommended_prewarm_slots":2,"time_limit_scale":2.0,"supports_selftest":true}}"#;
+        decode_wire_event(serde_json::from_str::<WireEvent>(win_line).unwrap(), &mut accum, &mut queue);
+        let NewsEvent::Hello { fast_prefetch, backend, capabilities, .. } = queue.pop().unwrap() else {
+            panic!("expected Hello");
+        };
+        let win_caps = resolve_hello_capabilities(capabilities, Some(backend), Some(fast_prefetch), true);
+        assert_eq!(win_caps.backend_id, "cpu");
+        assert!(!win_caps.supports_fast_prefetch);
+        assert_eq!(secondary_prewarm_count(&win_caps), 1);
+        assert_eq!(partial_interval_for_draft(&win_caps, 120), 120);
+        assert_eq!(partial_interval_for_draft(&win_caps, 1200), 120);
+
+        // Legacy hello without `capabilities` falls back cleanly using flat `backend`/`fast_prefetch`.
+        let legacy_caps = resolve_hello_capabilities(None, Some("vulkan".into()), Some(true), true);
+        assert_eq!(legacy_caps.backend_id, "vulkan");
+        assert!(legacy_caps.supports_fast_prefetch);
+        assert_eq!(legacy_caps.recommended_partial_interval_ms, 120);
+        assert_eq!(legacy_caps.recommended_prewarm_slots, 2);
+
+        // Pre-hello defaults return sensible values.
+        let def = Capabilities::os_defaults(false);
+        assert!(def.recommended_prewarm_slots >= 1);
+        assert!(def.recommended_partial_interval_ms >= 16);
+    }
+
+    #[test]
+    fn custom_brain_transport_trait_is_send_sync_and_swappable() {
+        struct MockTransport {
+            lines: Mutex<Vec<String>>,
+            closed: AtomicBool,
+        }
+        impl BrainTransport for MockTransport {
+            fn send(&self, line: &str) -> bool {
+                if self.closed.load(Ordering::SeqCst) {
+                    return false;
+                }
+                self.lines.lock().unwrap().push(line.to_string());
+                true
+            }
+            fn close(&self) {
+                self.closed.store(true, Ordering::SeqCst);
+            }
+        }
+        let mock = std::sync::Arc::new(MockTransport {
+            lines: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        });
+        let transport: std::sync::Arc<dyn BrainTransport> = mock.clone();
+        assert!(transport.send(r#"{"op":"hello"}"#));
+        assert_eq!(mock.lines.lock().unwrap().as_slice(), &[r#"{"op":"hello"}"#]);
+        transport.close();
+        assert!(!transport.send(r#"{"op":"hello"}"#));
     }
 }

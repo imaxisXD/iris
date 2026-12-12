@@ -220,6 +220,9 @@ pub struct SlipView {
     /// Periodic garden/progress timer (strictly `None` when static under Reduce Motion or light mode).
     tick_task: Option<Task<()>>,
     tick_interval_ms: u64,
+    /// It arrived as the slip wanted (`arrived`), not one put away while it was on its way: only
+    /// then does its going count as the slip closing.
+    counted: bool,
 }
 
 thread_local! {
@@ -233,14 +236,40 @@ pub fn is_open() -> bool {
 
 impl Drop for SlipView {
     fn drop(&mut self) {
-        SLIP_OPEN.with(|o| o.set(false));
         #[cfg(target_os = "macos")]
         if let Some(id) = self.monitor_id.take() {
             crate::monitor::stop(id);
         }
+        // One put away on its way never counted as open: its going mustn't close the slip that
+        // was asked for after it.
+        if !self.counted {
+            return;
+        }
+        SLIP_OPEN.with(|o| o.set(false));
         #[cfg(windows)]
         crate::tray::note_slip_closed();
     }
+}
+
+/// Puts the slip away once the window its row asked for is there (`coming` says it's still on
+/// its way, for up to a second): on Windows the foreground then passes from the slip to that
+/// window, never to the app behind for a moment.
+fn leave_when_there(window: &mut Window, cx: &mut Context<SlipView>, coming: fn() -> bool) {
+    if !coming() {
+        window.remove_window();
+        return;
+    }
+    let me = window.window_handle();
+    cx.spawn(async move |_, cx| {
+        for _ in 0..60 {
+            if !coming() {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+        }
+        let _ = cx.update_window(me, |_, window, _| window.remove_window());
+    })
+    .detach();
 }
 
 /// Projects the brain's model-scoped engine state onto the menu bar slip for `chosen`,
@@ -275,7 +304,6 @@ fn project_brain_engine(engine: &crate::brain::Engine, chosen: Option<&str>, cho
 
 impl SlipView {
     pub fn new(cx: &mut Context<Self>) -> SlipView {
-        SLIP_OPEN.with(|o| o.set(true));
         let mut v = SlipView {
             start: Instant::now(),
             opened: Instant::now(),
@@ -373,6 +401,7 @@ impl SlipView {
             monitor_id: None,
             tick_task: None,
             tick_interval_ms: 0,
+            counted: false,
         };
         v.sync(cx);
         v
@@ -587,17 +616,17 @@ impl SlipView {
             }
             "shortcut" => {
                 crate::open_settings(crate::settings::Page::Shortcuts, cx);
-                window.remove_window();
+                leave_when_there(window, cx, crate::live_settings::on_its_way);
             }
             "setup" if crate::brain::get(cx).is_some() => {
                 crate::live_setup::show(cx);
-                window.remove_window();
+                leave_when_there(window, cx, crate::live_setup::on_its_way);
             }
             "settings" => {
                 if let Some(open) = self.on_settings.clone() {
                     open(window, cx);
                 }
-                window.remove_window();
+                leave_when_there(window, cx, crate::live_settings::on_its_way);
             }
             _ => window.remove_window(),
         }
@@ -1105,19 +1134,22 @@ pub fn options_for(placement: Placement) -> WindowOptions {
 
 /// Opens the slip at `origin` (top-anchored, as under the Mac menu bar).
 #[cfg(feature = "tooling")]
-pub fn open(origin: Point<Pixels>, on_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>, cx: &mut App) -> Option<WindowHandle<SlipView>> {
-    open_placed(Placement::top_at(origin), on_settings, None, cx)
+pub fn open(origin: Point<Pixels>, on_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>, cx: &mut App) {
+    open_placed(Placement::top_at(origin), on_settings, None, None, cx, |_, _| {})
 }
 
 /// Opens the slip at `placement`. Clicking outside closes it: on macOS via global mouse monitor
 /// (keeping the front app active), on Windows via window deactivation (`WM_ACTIVATE`, avoiding
-/// low-level hooks). Never under test on macOS, where clicks belong to the user.
+/// low-level hooks). Never under test on macOS, where clicks belong to the user. `then` gets the
+/// slip once it's open; a `slot` keeps it the only one.
 pub fn open_placed(
     placement: Placement,
     on_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
     return_target: Option<isize>,
+    slot: Option<&'static std::thread::LocalKey<crate::winopen::Slot>>,
     cx: &mut App,
-) -> Option<WindowHandle<SlipView>> {
+    then: impl FnOnce(WindowHandle<SlipView>, &mut App) + 'static,
+) {
     #[cfg(not(windows))]
     let _ = return_target;
     crate::slip::set_solid_paper(true);
@@ -1127,7 +1159,7 @@ pub fn open_placed(
     let opened_raw = std::rc::Rc::new(std::cell::Cell::new(None::<isize>));
     #[cfg(windows)]
     let opened_raw_cb = opened_raw.clone();
-    let handle = cx.open_window(options_for(placement), move |window, cx| {
+    let build = move |window: &mut Window, cx: &mut App| {
         crate::no_system_shadow(window);
         #[cfg(windows)]
         let fg_now = is_win32_foreground(window);
@@ -1174,17 +1206,29 @@ pub fn open_placed(
             });
         }
         view
-    })
-    .map_err(|e| {
-        eprintln!("slip: open_window failed: {e:?}");
-        e
-    })
-    .ok();
-    #[cfg(windows)]
-    if handle.is_none() {
+    };
+    let failed = |_: &mut App| {
+        eprintln!("slip: open_window failed");
+        #[cfg(windows)]
         crate::tray::note_slip_closed();
-    }
-    let handle = handle?;
+    };
+    #[cfg(not(windows))]
+    let opened_raw = ();
+    crate::winopen::open_or(cx, slot, options_for(placement), build, move |handle, cx| arrived(handle, placement, opened_raw, then, cx), failed);
+}
+
+/// The slip is open: placed and shown on Windows, and watched for a click outside on macOS.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn arrived(
+    handle: WindowHandle<SlipView>,
+    placement: Placement,
+    #[cfg(windows)] opened_raw: std::rc::Rc<std::cell::Cell<Option<isize>>>,
+    #[cfg(not(windows))] opened_raw: (),
+    then: impl FnOnce(WindowHandle<SlipView>, &mut App),
+    cx: &mut App,
+) {
+    let _ = handle.update(cx, |v, _, _| v.counted = true);
+    SLIP_OPEN.with(|o| o.set(true));
     // Now that `no_system_shadow` has run on the hidden HWND and `Window` is no longer borrowed,
     // place it on the physical anchor and show it (triggering synchronous WM_SHOWWINDOW paint)
     // so there is never a 1-frame hollow DWM border outline before the paper appears.
@@ -1222,7 +1266,7 @@ pub fn open_placed(
         });
         let _ = handle.update(cx, |v, _, _| v.monitor_id = Some(id));
     }
-    Some(handle)
+    then(handle, cx);
 }
 
 /// The Updates page for where the check stands (`UpdateCheck.Words`, the slip's page).

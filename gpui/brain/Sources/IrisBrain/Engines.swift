@@ -46,6 +46,13 @@ protocol BrainEngine: Sendable {
     func chooseStarting(setUpBefore: Bool) async
     func setIdleUnload(minutes: Int) async
     func setLightMode(_ on: Bool) async
+    func isLightMode() async -> Bool
+    /// Active inference backend for `hello`: `"mlx"`, `"vulkan"`, or `"cpu"`.
+    func backendKind() async -> String
+    /// Whether idle speculative next-tone prefetch is fast enough on this hardware/mode.
+    func supportsFastPrefetch() async -> Bool
+    /// Full runtime capability snapshot emitted in `hello` so UI/transport avoid hardcoded OS checks.
+    func capabilities() async -> BackendCapabilities
     /// Multiplier for Rewriter's per-attempt timeouts (higher on CPU-only inference).
     var timeLimitScale: Double { get }
     func load(_ id: String?, allowDownload: Bool) async throws
@@ -63,17 +70,65 @@ protocol BrainEngine: Sendable {
     func looksForeign(_ text: String) async -> Bool
 }
 
+/// Plug-and-play registry of compiled-in inference backends. Future backends (`coreml-ane`,
+/// custom Metal/Vulkan) register one `(id, factory)` entry here instead of scattering `#if`
+/// checks across `main.swift`.
+struct BackendRegistry: Sendable {
+    typealias Factory = @Sendable () -> any BrainEngine
+
+    private struct Entry: Sendable {
+        let id: String
+        let factory: Factory
+    }
+
+    private var entries: [Entry] = []
+
+    mutating func register(id: String, factory: @escaping Factory) {
+        if let idx = entries.firstIndex(where: { $0.id == id }) {
+            entries[idx] = Entry(id: id, factory: factory)
+        } else {
+            entries.append(Entry(id: id, factory: factory))
+        }
+    }
+
+    var registeredIds: [String] { entries.map(\.id) }
+
+    func activeBackend(
+        requestedId: String? = ProcessInfo.processInfo.environment["IRIS_ENGINE"],
+        allowOverride: Bool = {
+            #if DEBUG
+            true
+            #else
+            false
+            #endif
+        }()
+    ) -> any BrainEngine {
+        if allowOverride,
+           let requestedId,
+           !requestedId.isEmpty,
+           let match = entries.first(where: { $0.id == requestedId }) {
+            return match.factory()
+        }
+        guard let primary = entries.first else {
+            fatalError("BackendRegistry: no inference backend registered")
+        }
+        return primary.factory()
+    }
+
+    static let `default`: BackendRegistry = {
+        var registry = BackendRegistry()
+        #if canImport(IrisEngine)
+        registry.register(id: "mlx") { MLXBrainEngine() }
+        #endif
+        #if !canImport(IrisEngine) || (DEBUG && canImport(IrisLlama))
+        registry.register(id: "llama") { LlamaBrainEngine() }
+        #endif
+        return registry
+    }()
+}
+
 /// The engine this brain runs.
-let engine: any BrainEngine = {
-    #if canImport(IrisEngine)
-    #if DEBUG && canImport(IrisLlama)
-    if ProcessInfo.processInfo.environment["IRIS_ENGINE"] == "llama" { return LlamaBrainEngine() }
-    #endif
-    return MLXBrainEngine()
-    #else
-    return LlamaBrainEngine()
-    #endif
-}()
+let engine: any BrainEngine = BackendRegistry.default.activeBackend()
 
 /// The brain's `selftest` answer: llama.cpp's shim and CPU backend (and a model file's tokenizer,
 /// given `modelPath`). On a brain without IrisLlama, a plain "no".
@@ -91,10 +146,23 @@ func engineSelftest(forceVariant: String?, modelPath: String?) async -> [String:
     #endif
 }
 
+/// Lock-protected boolean shared by `MLXBrainEngine` / `LlamaBrainEngine` to track configured `lightMode`.
+final class LightModeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ initial: Bool) { self.value = initial }
+
+    func get() -> Bool { lock.withLock { value } }
+    func set(_ newValue: Bool) { lock.withLock { value = newValue } }
+}
+
 // MARK: - The Mac: Gemma on MLX
 
 #if canImport(IrisEngine)
 struct MLXBrainEngine: BrainEngine {
+    private let lightModeBox = LightModeBox(LlamaBudget.recommendedLightMode(memoryGB: ModelChoice.macMemoryGB))
+
     var generator: any TextGenerator { Engine.shared }
 
     func fixProtocol() async -> FixProtocol { await Engine.shared.preferredChoice.fixProtocol }
@@ -113,7 +181,28 @@ struct MLXBrainEngine: BrainEngine {
 
     func setIdleUnload(minutes: Int) async { await Engine.shared.setIdleUnload(minutes: minutes) }
 
-    func setLightMode(_ on: Bool) async { await Engine.shared.setLightMode(on) }
+    func setLightMode(_ on: Bool) async {
+        lightModeBox.set(on)
+        await Engine.shared.setLightMode(on)
+    }
+
+    func isLightMode() async -> Bool { lightModeBox.get() }
+
+    func backendKind() async -> String { "mlx" }
+
+    func supportsFastPrefetch() async -> Bool { !lightModeBox.get() }
+
+    func capabilities() async -> BackendCapabilities {
+        let light = lightModeBox.get()
+        return BackendCapabilities(
+            backendId: "mlx",
+            supportsFastPrefetch: !light,
+            recommendedPartialIntervalMs: 16,
+            recommendedPrewarmSlots: light ? 1 : 6,
+            timeLimitScale: timeLimitScale,
+            supportsSelftest: false
+        )
+    }
 
     var timeLimitScale: Double { 1.0 }
 
@@ -185,6 +274,8 @@ struct MLXBrainEngine: BrainEngine {
 
 #if !canImport(IrisEngine) || (DEBUG && canImport(IrisLlama))
 struct LlamaBrainEngine: BrainEngine {
+    private let lightModeBox = LightModeBox(LlamaBudget.recommendedLightMode(memoryGB: LlamaModel.memoryGB))
+
     var generator: any TextGenerator { LlamaGenerator() }
 
     func fixProtocol() async -> FixProtocol { await LlamaEngine.shared.preferredModel.fixProtocol }
@@ -203,7 +294,20 @@ struct LlamaBrainEngine: BrainEngine {
 
     func setIdleUnload(minutes: Int) async { await LlamaEngine.shared.setIdleUnload(minutes: minutes) }
 
-    func setLightMode(_ on: Bool) async { await LlamaEngine.shared.setLightMode(on) }
+    func setLightMode(_ on: Bool) async {
+        lightModeBox.set(on)
+        await LlamaEngine.shared.setLightMode(on)
+    }
+
+    func isLightMode() async -> Bool { lightModeBox.get() }
+
+    func backendKind() async -> String { await LlamaEngine.shared.backendKind }
+
+    func supportsFastPrefetch() async -> Bool { await LlamaEngine.shared.supportsFastPrefetch }
+
+    func capabilities() async -> BackendCapabilities {
+        await LlamaEngine.shared.capabilities
+    }
 
     var timeLimitScale: Double { 2.0 }
 

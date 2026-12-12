@@ -279,11 +279,63 @@ public struct Protector: Sendable {
     public struct StreamRestorer: Sendable {
         private let masked: Masked
         private var lastSource = ""
+        private var lastSourceValid = true
         private var committedUTF8Count = 0
         private var committedRestored = ""
+        private var pendingTail = ""
+        private var pendingRestored = ""
 
         public init(masked: Masked) {
             self.masked = masked
+        }
+
+        /// O(delta) append-only restoration for monotonically growing streams (zero byte-0 prefix scan).
+        public mutating func appendDelta(_ delta: String) -> String {
+            lastSourceValid = false
+            guard !masked.originals.isEmpty else {
+                committedRestored += delta
+                return committedRestored
+            }
+            guard !delta.isEmpty else {
+                return pendingTail.isEmpty ? committedRestored : committedRestored + pendingRestored
+            }
+            pendingTail += delta
+            let (safeLen, restoredTail) = Self.restoreIncrementalTail(pendingTail, masked: masked)
+            if safeLen == pendingTail.utf8.count {
+                committedRestored += restoredTail
+                committedUTF8Count += pendingTail.utf8.count
+                pendingTail = ""
+                pendingRestored = ""
+                return committedRestored
+            }
+            if safeLen > 0 {
+                let splitIdx = pendingTail.utf8.index(pendingTail.utf8.startIndex, offsetBy: safeLen)
+                let safePrefix = String(pendingTail[..<splitIdx])
+                let remainder = String(pendingTail[splitIdx...])
+                committedRestored += Protector.substitute(
+                    safePrefix, originals: masked.originals,
+                    maxIndex: masked.originals.count, allowed: masked.shownIndices)
+                committedUTF8Count += safeLen
+                pendingTail = remainder
+                pendingRestored = Protector.substitute(
+                    remainder, originals: masked.originals,
+                    maxIndex: masked.originals.count, allowed: masked.shownIndices)
+                return committedRestored + pendingRestored
+            }
+            pendingRestored = restoredTail
+            return committedRestored + pendingRestored
+        }
+
+        /// Rebuilds incremental state from a full string after a non-monotonic prefix rewrite
+        /// (e.g. stripped preamble or closing tag), keeping subsequent `appendDelta` calls O(delta).
+        public mutating func reset(to full: String) -> String {
+            committedRestored = ""
+            committedUTF8Count = 0
+            pendingTail = ""
+            pendingRestored = ""
+            lastSource = ""
+            lastSourceValid = false
+            return appendDelta(full)
         }
 
         public mutating func restore(_ current: String) -> String {
@@ -294,6 +346,9 @@ public struct Protector: Sendable {
                 let count = current.utf8.count
                 let safeLen = current.utf8.last == 0x7B ? max(0, count - 1) : count
                 lastSource = current
+                lastSourceValid = true
+                pendingTail = ""
+                pendingRestored = ""
                 committedUTF8Count = safeLen
                 if safeLen == count {
                     committedRestored = current
@@ -303,7 +358,7 @@ public struct Protector: Sendable {
                 return current
             }
             // Fast path: `current` extends `lastSource` monotonically past the committed cursor.
-            if committedUTF8Count > 0, current.utf8.count >= committedUTF8Count,
+            if lastSourceValid, committedUTF8Count > 0, current.utf8.count >= committedUTF8Count,
                 Self.utf8PrefixMatches(current, lastSource, count: committedUTF8Count)
             {
                 let utf8 = current.utf8
@@ -329,6 +384,8 @@ public struct Protector: Sendable {
             }
 
             // Prefix changed (e.g. preamble stripped or closing tag removed): rebuild cursor cleanly.
+            pendingTail = ""
+            pendingRestored = ""
             let (safeLen, restoredAll) = Self.restoreIncrementalTail(current, masked: masked)
             if safeLen == current.utf8.count {
                 committedRestored = restoredAll
@@ -341,6 +398,7 @@ public struct Protector: Sendable {
                 committedUTF8Count = safeLen
             }
             lastSource = current
+            lastSourceValid = true
             return restoredAll
         }
 
@@ -388,10 +446,47 @@ public struct Protector: Sendable {
                 scan = prev
                 steps += 1
             }
+            safeLen = Self.backOffPlaceholderStart(utf8, safeLen)
             let restored = Protector.substitute(
                 tail, originals: masked.originals,
                 maxIndex: masked.originals.count, allowed: masked.shownIndices)
             return (safeLen, restored)
+        }
+
+        /// Moves a commit point back past any unfinished placeholder it ends in (`{`, `{{`,
+        /// `{{12`, `{{12}`), however many digits, so committed text never ends partway into one.
+        /// Committed text is reused whenever the next text starts with the same bytes, including
+        /// a rewritten one, so a placeholder the next text completes across that point would
+        /// otherwise stay raw ("{" committed, then "{{1}}" shown as "{{1}}").
+        private static func backOffPlaceholderStart(_ utf8: String.UTF8View, _ length: Int) -> Int {
+            var end = utf8.index(utf8.startIndex, offsetBy: length)
+            while end > utf8.startIndex {
+                var i = end
+                var closed = false
+                if utf8[utf8.index(before: i)] == 0x7D {  // "{{12}"
+                    i = utf8.index(before: i)
+                    closed = true
+                }
+                var digits = i
+                while digits > utf8.startIndex {
+                    let b = utf8[utf8.index(before: digits)]
+                    guard b >= 0x30 && b <= 0x39 else { break }
+                    digits = utf8.index(before: digits)
+                }
+                if digits < i {
+                    // "{{12" or "{{12}": back to before its "{{", if it has one.
+                    guard utf8.distance(from: utf8.startIndex, to: digits) >= 2,
+                        utf8[utf8.index(before: digits)] == 0x7B,
+                        utf8[utf8.index(digits, offsetBy: -2)] == 0x7B
+                    else { break }
+                    end = utf8.index(digits, offsetBy: -2)
+                } else if !closed, utf8[utf8.index(before: end)] == 0x7B {
+                    end = utf8.index(before: end)  // "{" or "{{"
+                } else {
+                    break
+                }
+            }
+            return utf8.distance(from: utf8.startIndex, to: end)
         }
     }
 
@@ -462,13 +557,37 @@ public struct Protector: Sendable {
         return out
     }
 
-    private static func placeholderIndices(in text: String, maxIndex: Int) -> Set<Int> {
+    static func placeholderIndices(in text: String, maxIndex: Int) -> Set<Int> {
         guard containsTwoBytes(text.utf8, 0x7B, 0x7B) else { return [] }
         var out: Set<Int> = []
         forEachPlaceholderUTF8(in: text, maxIndex: maxIndex) { _, _, n in
             out.insert(n)
         }
         return out
+    }
+
+    /// Returns true iff every expected placeholder index appears exactly once in `output` and no
+    /// unexpected placeholder index in `1...maxIndex` was hallucinated.
+    static func preservesPlaceholders(_ output: String, expected: Set<Int>, maxIndex: Int) -> Bool {
+        guard maxIndex > 0 else { return true }
+        if !containsTwoBytes(output.utf8, 0x7B, 0x7B) {
+            return expected.isEmpty
+        }
+        var counts: [Int: Int] = [:]
+        counts.reserveCapacity(expected.count)
+        var unexpected = false
+        forEachPlaceholderUTF8(in: output, maxIndex: maxIndex) { _, _, n in
+            if !expected.contains(n) {
+                unexpected = true
+            } else {
+                counts[n, default: 0] += 1
+            }
+        }
+        if unexpected { return false }
+        for index in expected where counts[index] != 1 {
+            return false
+        }
+        return true
     }
 
     private static func substitute(

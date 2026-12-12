@@ -1,11 +1,27 @@
 ; Iris for Windows: a per-user installer (no administrator prompt), as Zed's. Built by CI with
-;   ISCC.exe /DBundle=<folder> /DVersion=<x.y.z> /DOut=<folder> iris.iss
+;   ISCC.exe /DBundle=<folder> /DVersion=<x.y.z> /DOut=<folder> [/DArch=arm64] iris.iss
+; Arch is x64 (the default: Iris-Setup-x64.exe, which Windows on ARM also runs, emulated) or
+; arm64 (Iris-Setup-arm64.exe, native, for Windows 11 on ARM only). The bundle must be of the
+; same architecture throughout (bundle.ps1 -Arch checks every file).
 ; The bundle is iris.exe beside the helper (bundle.ps1), all in one folder: iris-brain.exe,
 ; Swift's runtime, llama.cpp's DLLs (it runs inside iris-brain.exe) and Microsoft's C++ runtime.
 ; Updates run this silently from Iris (update_win.rs), which opens Iris again itself afterwards.
 
 #ifndef Version
   #define Version "0.0.0"
+#endif
+#ifndef Arch
+  #define Arch "x64"
+#endif
+#if Arch == "arm64"
+  #define Allowed "arm64"
+  ; Windows 11: the first Windows on ARM this build is for.
+  #define MinWindows "10.0.22000"
+#elif Arch == "x64"
+  #define Allowed "x64compatible"
+  #define MinWindows "10.0.17763"
+#else
+  #error Arch must be x64 or arm64
 #endif
 
 [Setup]
@@ -22,11 +38,11 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.17763
+ArchitecturesAllowed={#Allowed}
+ArchitecturesInstallIn64BitMode={#Allowed}
+MinVersion={#MinWindows}
 OutputDir={#Out}
-OutputBaseFilename=Iris-Setup-x64
+OutputBaseFilename=Iris-Setup-{#Arch}
 SetupIconFile=..\res\iris.ico
 UninstallDisplayIcon={app}\iris.exe
 UninstallDisplayName=Iris
@@ -41,7 +57,12 @@ SolidCompression=yes
 [InstallDelete]
 ; Installing over an Iris from before llama.cpp ran inside the brain: its llama\ folder
 ; (llama-server.exe and a second copy of every DLL) is no longer used, and goes.
+; Every DLL beside Iris comes from this installer, so the ones already there go first: a
+; llama.cpp pin that drops a CPU variant leaves none behind, and installing the ARM build over
+; the x64 one (or back) leaves no DLL of the other architecture, which would stop Iris from
+; starting.
 Type: filesandordirs; Name: "{app}\llama"
+Type: files; Name: "{app}\*.dll"
 
 [Files]
 Source: "{#Bundle}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
@@ -62,6 +83,19 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM iris.exe /T"; Flags: runhidden; RunOnceId: "StopIris"
 
 [Code]
+// Iris and its brain are closed before anything is deleted or replaced. CloseApplications does
+// it when it can, but it can't reach an Iris in another session (a remote install), and then
+// [InstallDelete] would clear the DLLs around a running Iris and the install would stop
+// halfway, leaving an Iris that can't start. An update has quit Iris already: nothing to close.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM iris.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM iris-brain.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Result := '';
+end;
+
 // Uninstalling: the update download and its log always go; the model (2.8-4.6 GB, in
 // %LOCALAPPDATA%\Iris\models, downloaded by setup) goes too unless the person says keep it (its size as setup gave it). Yes is
 // the default, and a silent uninstall removes it. Settings (%APPDATA%\Iris) stay, as an update

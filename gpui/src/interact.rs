@@ -146,21 +146,10 @@ struct BodySwap {
     current: Rc<crate::model::Panel>,
     outgoing: Option<Rc<crate::model::Panel>>,
     since: Instant,
-}
-
-fn panel_body_eq(a: &crate::model::Panel, b: &crate::model::Panel) -> bool {
-    if a.selected != b.selected || a.original != b.original {
-        return false;
-    }
-    match (&a.phase, &b.phase) {
-        (crate::model::Phase::Preparing, crate::model::Phase::Preparing) => true,
-        (crate::model::Phase::Generating(x), crate::model::Phase::Generating(y)) => x == y,
-        (crate::model::Phase::Done(x), crate::model::Phase::Done(y)) => {
-            x.fix == y.fix && x.text == y.text && x.verdict == y.verdict && x.segments == y.segments
-        }
-        (crate::model::Phase::Failed(x), crate::model::Phase::Failed(y)) => x.note == y.note,
-        _ => false,
-    }
+    /// Last streaming snapshot time & partial byte length, throttling `Panel::clone()` during
+    /// high-rate streaming so 60–120 Hz frames never deep-clone 10 KB+ strings.
+    last_snap: Instant,
+    last_gen_len: usize,
 }
 
 /// Paced tick interval for subtle breathing pulses (`WaitingText`, `ink_dots`): 8 Hz on Windows
@@ -213,6 +202,12 @@ pub struct Anim {
 }
 
 impl Anim {
+    /// True while a coalesced pulse timer task is already scheduled for this view, letting
+    /// `OpeningView` avoid scheduling a duplicate out-of-phase waiting tick.
+    pub fn has_pulse_timer(&self) -> bool {
+        self.pulse_timer
+    }
+
     /// Forgets every tracked value (a page turned), so the next page starts at rest.
     pub fn reset(&mut self) {
         self.tracks.clear();
@@ -495,9 +490,20 @@ impl Live {
     pub fn body_swap(&self, panel: &crate::model::Panel, key: String, duration: f32) -> Option<(Rc<crate::model::Panel>, f32)> {
         let mut a = self.anim.borrow_mut();
         let slow = crate::parts::slow().max(1e-3);
+        let gen_len = match &panel.phase {
+            crate::model::Phase::Generating(s) => s.len(),
+            _ => 0,
+        };
         match &mut a.body_swap {
             None => {
-                a.body_swap = Some(BodySwap { key, current: Rc::new(panel.clone()), outgoing: None, since: self.now });
+                a.body_swap = Some(BodySwap {
+                    key,
+                    current: Rc::new(panel.clone()),
+                    outgoing: None,
+                    since: self.now,
+                    last_snap: self.now,
+                    last_gen_len: gen_len,
+                });
                 None
             }
             Some(s) => {
@@ -506,8 +512,19 @@ impl Live {
                     s.key = key;
                     s.outgoing = Some(prev);
                     s.since = self.now;
-                } else if !panel_body_eq(&s.current, panel) {
-                    s.current = Rc::new(panel.clone());
+                    s.last_snap = self.now;
+                    s.last_gen_len = gen_len;
+                } else if matches!(panel.phase, crate::model::Phase::Generating(_)) {
+                    // Snapshot the latest generating text on first non-empty arrival and at most
+                    // every 150 ms thereafter, avoiding 10 KB+ deep clones at 60–120 Hz.
+                    let first_text = s.last_gen_len == 0 && gen_len > 0;
+                    let interval_due = gen_len != s.last_gen_len
+                        && self.now.duration_since(s.last_snap) >= std::time::Duration::from_millis(150);
+                    if first_text || interval_due {
+                        s.current = Rc::new(panel.clone());
+                        s.last_snap = self.now;
+                        s.last_gen_len = gen_len;
+                    }
                 }
                 let elapsed = self.now.duration_since(s.since).as_secs_f32() / slow;
                 if elapsed < duration {

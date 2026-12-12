@@ -498,7 +498,7 @@ pub fn on_replace_finished(cx: &mut App) {
         cx.background_executor().timer(Duration::from_secs_f32(3.2 * crate::parts::slow())).await;
         let _ = cx.update(|cx| {
             // Skip if the user opened the panel or entered fullscreen meanwhile.
-            if crate::live::open_panel().is_none() && !crate::flow::is_busy() {
+            if !crate::live::panel_up() && !crate::flow::is_busy() {
                 show_ambient_nudge(hard, cx);
             }
         });
@@ -565,21 +565,20 @@ fn show_ambient_nudge(hard: bool, cx: &mut App) {
         return;
     }
 
-    if !crate::update_gate::open_card(crate::update_gate::CardMode::Proactive, None, cx) {
-        return;
-    }
-
+    let version = v.target().map(ToString::to_string);
     // Record version-scoped nudge timestamp only after the card actually opened.
-    let mut local = LocalUpdateState::load();
-    let now = update_feed::now_epoch();
-    local.last_nudged_version = v.target().map(ToString::to_string);
-    if hard {
-        local.last_hard_nudge_epoch = Some(now);
-    } else {
-        local.last_soft_nudge_epoch = Some(now);
-    }
-    let _ = local.save();
-    recompute_now(cx);
+    crate::update_gate::open_card_then(crate::update_gate::CardMode::Proactive, None, cx, move |cx| {
+        let mut local = LocalUpdateState::load();
+        let now = update_feed::now_epoch();
+        local.last_nudged_version = version;
+        if hard {
+            local.last_hard_nudge_epoch = Some(now);
+        } else {
+            local.last_soft_nudge_epoch = Some(now);
+        }
+        let _ = local.save();
+        recompute_now(cx);
+    });
 }
 
 /// Records an explicit "Later" snooze for the currently pending version so the Update Card stays

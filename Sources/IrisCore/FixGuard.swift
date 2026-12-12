@@ -59,6 +59,8 @@ public enum FixGuard {
     /// Drops emoji the model added that the writer didn't use. Tone prompts ask for no emoji,
     /// but small models still add them; the writer's own emoji (and :shortcodes:) stay.
     public static func removingAddedEmoji(from output: String, keeping input: String) -> String {
+        // Every emoji presentation scalar, FE0F, and 20E3 is non-ASCII, so pure ASCII output can skip scanning.
+        if output.utf8.allSatisfy({ $0 < 0x80 }) { return output }
         func isEmoji(_ c: Character) -> Bool {
             let scalars = c.unicodeScalars
             guard let first = scalars.first, first.properties.isEmoji else { return false }
@@ -191,29 +193,69 @@ public enum FixGuard {
         return String(text[range.upperBound...])
     }
 
+    /// Fast whitespace/newline trim avoiding Foundation `NSString` bridging on ASCII text.
+    static func fastTrimWhitespace(_ s: String) -> String {
+        let utf8 = s.utf8
+        guard !utf8.isEmpty else { return s }
+        @inline(__always)
+        func isASCIIWS(_ b: UInt8) -> Bool {
+            b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
+        }
+        var start = utf8.startIndex
+        while start < utf8.endIndex && isASCIIWS(utf8[start]) {
+            start = utf8.index(after: start)
+        }
+        if start == utf8.endIndex { return "" }
+        var end = utf8.endIndex
+        while end > start {
+            let prev = utf8.index(before: end)
+            if isASCIIWS(utf8[prev]) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        // Only fall back to Foundation Unicode whitespace trimming if boundary byte is non-ASCII.
+        if utf8[start] >= 0x80 || utf8[utf8.index(before: end)] >= 0x80 {
+            return s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if start == utf8.startIndex && end == utf8.endIndex { return s }
+        return String(s[start..<end])
+    }
+
     /// Strips wrappers small models like to add: "Corrected:", Fix's own tags, the spell
     /// checker's line, code fences and surrounding quotes. A lead-in or quotes the writer put
     /// on their own draft stay.
     public static func clean(_ text: String, keeping input: String) -> String {
-        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let draft = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean(text, keepingTrimmedDraft: fastTrimWhitespace(input))
+    }
+
+    static func clean(_ text: String, keepingTrimmedDraft draft: String) -> String {
+        var t = fastTrimWhitespace(text)
         // A draft that starts "Output: …" is the writer's word, not the model's wrapper.
-        for p in preambles
-        where t.range(of: p, options: [.anchored, .caseInsensitive]) != nil
-            && draft.range(of: p, options: [.anchored, .caseInsensitive]) == nil
-        {
-            t = String(t.dropFirst(p.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let firstByte = t.utf8.first {
+            let lower = firstByte | 0x20
+            if lower == 0x63 || lower == 0x68 || lower == 0x6F || lower == 0x72 {  // c, h, o, r
+                for p in preambles
+                where t.range(of: p, options: [.anchored, .caseInsensitive]) != nil
+                    && draft.range(of: p, options: [.anchored, .caseInsensitive]) == nil
+                {
+                    t = fastTrimWhitespace(String(t.dropFirst(p.count)))
+                }
+            }
         }
         let tags = Prompts.messageTags
-        if t.hasPrefix(tags.open) { t = String(t.dropFirst(tags.open.count)).trimmingCharacters(in: .whitespacesAndNewlines) }
-        if t.hasSuffix(tags.close) { t = String(t.dropLast(tags.close.count)).trimmingCharacters(in: .whitespacesAndNewlines) }
+        if t.hasPrefix(tags.open) { t = fastTrimWhitespace(String(t.dropFirst(tags.open.count))) }
+        if t.hasSuffix(tags.close) { t = fastTrimWhitespace(String(t.dropLast(tags.close.count))) }
         if t.hasPrefix("```"), t.hasSuffix("```"), t.count >= 6 {
-            t = String(t.dropFirst(3).dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            t = fastTrimWhitespace(String(t.dropFirst(3).dropLast(3)))
         }
-        for (open, close) in [("\"", "\""), ("“", "”")] where t.hasPrefix(open) && t.hasSuffix(close) && t.count >= 2
-            && !(draft.hasPrefix(open) && draft.hasSuffix(close)) {
-            let inner = String(t.dropFirst().dropLast())
-            if !inner.contains(open) { t = inner }
+        if let first = t.utf8.first, first == 0x22 || first == 0xE2 {  // '"' or UTF-8 lead of '“'
+            for (open, close) in [("\"", "\""), ("“", "”")] where t.hasPrefix(open) && t.hasSuffix(close) && t.count >= 2
+                && !(draft.hasPrefix(open) && draft.hasSuffix(close)) {
+                let inner = String(t.dropFirst().dropLast())
+                if !inner.contains(open) { t = inner }
+            }
         }
         return t
     }

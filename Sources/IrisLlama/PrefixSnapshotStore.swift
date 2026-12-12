@@ -69,12 +69,17 @@ final class PrefixSnapshotStore: @unchecked Sendable {
         return "\(siblingPrefix(model: model))\(safe(String(modelSHA256.prefix(8))))-\(kv)-\(back)-\(safe(String(llamaCommit.prefix(8))))\(suffix)"
     }
 
-    /// A cache key as a file name: letters and digits kept (at most 80), anything else `-`, then
-    /// 8 hex characters of the whole key's SHA-256, so keys that differ only in punctuation never
-    /// share a file.
-    static func fileName(_ key: String) -> String {
-        let readable = safe(String(key.prefix(80)))
+    /// A cache key as a file name: letters and digits kept (at most 80, or 72 when suffixed with
+    /// `-c<nCtx>`), anything else `-`, then optional `-c<nCtx>` (so stepped `2048`/`4096`/`6144`
+    /// snapshots coexist without deleting each other), then 8 hex characters of the whole key's
+    /// SHA-256, so keys that differ only in punctuation never share a file.
+    static func fileName(_ key: String, nCtx: UInt32? = nil) -> String {
+        let maxReadable = nCtx == nil ? 80 : 72
+        let readable = safe(String(key.prefix(maxReadable)))
         let digest = IrisSHA256.hex(IrisSHA256.hash(Array(key.utf8))).prefix(8)
+        if let nCtx {
+            return "\(readable)-c\(nCtx)-\(digest).\(fileExtension)"
+        }
         return "\(readable)-\(digest).\(fileExtension)"
     }
 
@@ -82,7 +87,9 @@ final class PrefixSnapshotStore: @unchecked Sendable {
         String(s.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" })
     }
 
-    func fileURL(for key: String) -> URL { directory.appendingPathComponent(Self.fileName(key)) }
+    func fileURL(for key: String, nCtx: UInt32? = nil) -> URL {
+        directory.appendingPathComponent(Self.fileName(key, nCtx: nCtx))
+    }
 
     // MARK: Setup and cleanup
 
@@ -128,10 +135,11 @@ final class PrefixSnapshotStore: @unchecked Sendable {
 
     // MARK: Reading
 
-    /// The state saved under `key`, or nil. A file that isn't exactly what `expected` describes is
-    /// deleted. A hit marks the file as just used.
+    /// The state saved under `key` for `expected.nCtx`, or nil. A file that isn't exactly what
+    /// `expected` describes is deleted (snapshots for OTHER `nCtx` tiers live at separate filenames
+    /// and remain untouched). A hit marks the file as just used.
     func load(key: String, expected: LlamaSnapshotMetadata) -> Data? {
-        let url = fileURL(for: key)
+        let url = fileURL(for: key, nCtx: expected.nCtx)
         // Use mmap on POSIX for zero-copy reading; on Windows read into a single buffer so a
         // cached zero-copy slice never holds a file-mapping handle open across delete/prune.
         #if os(Windows)
@@ -155,19 +163,20 @@ final class PrefixSnapshotStore: @unchecked Sendable {
         return blob
     }
 
-    /// Forgets the state saved under `key` (it was refused when restored).
-    func remove(key: String) {
-        let url = fileURL(for: key)
+    /// Forgets the state saved under `key` (optionally scoped to `nCtx`, or removing the legacy
+    /// un-suffixed file when `nCtx` is nil).
+    func remove(key: String, nCtx: UInt32? = nil) {
+        let url = fileURL(for: key, nCtx: nCtx)
         queue.async { try? FileManager.default.removeItem(at: url) }
     }
 
     // MARK: Writing
 
-    /// Saves `blob` under `key`, on the store's queue: the envelope goes to a temporary file that
-    /// is then renamed over the old one (`Data.write(options: .atomic)`), so a reader sees the old
-    /// file or the new one, never half of one. Then the folder is pruned.
+    /// Saves `blob` under `key` + `metadata.nCtx`, on the store's queue: the envelope goes to a
+    /// temporary file that is then renamed over the old one (`Data.write(options: .atomic)`), so
+    /// a reader sees the old file or the new one, never half of one. Then the folder is pruned.
     func save(key: String, metadata: LlamaSnapshotMetadata, blob: Data) {
-        let url = fileURL(for: key)
+        let url = fileURL(for: key, nCtx: metadata.nCtx)
         queue.async { [self] in
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

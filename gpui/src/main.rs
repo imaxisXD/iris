@@ -77,10 +77,13 @@ mod update_install;
 mod update_policy;
 mod update_watch;
 mod updater;
+mod winopen;
 #[cfg(test)]
 mod property_tests;
 #[cfg(test)]
 mod invariant_tests;
+#[cfg(test)]
+mod tear_props;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -378,6 +381,8 @@ impl Render for SetupView {
 thread_local! {
     /// The slip hanging from the menu bar flower, while it's up.
     static SLIP: RefCell<Option<WindowHandle<live_slip::SlipView>>> = const { RefCell::new(None) };
+    /// The slip asked for and not open yet.
+    static SLIP_OPENING: winopen::Slot = const { winopen::Slot::new() };
 }
 
 /// Settings at `page`: on the test display when `IRIS_TEST_DISPLAY` says where it is (tests
@@ -441,6 +446,13 @@ pub fn fit_window_bounds(work: [f64; 4], pref_w: f32, pref_h: f32, min_w: f32, m
 /// Closes the open slip if there is one; returns whether one was open.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn close_slip(cx: &mut App) -> bool {
+    // On its way: it's removed as it arrives (and on Windows, its going tells the tray).
+    if SLIP_OPENING.with(winopen::Slot::cancel) {
+        // It never showed: the tray hears it went (the one put away doesn't say so itself).
+        #[cfg(windows)]
+        tray::note_slip_closed();
+        return true;
+    }
     let closed = SLIP
         .with(|s| s.borrow_mut().take())
         .is_some_and(|h| h.update(cx, |_, window, _| window.remove_window()).is_ok());
@@ -462,13 +474,14 @@ pub fn toggle_slip(frame: [f64; 4], cx: &mut App) {
     slip::set_max_width(slip::max_width_for_screen(visible[2] as f32));
     let slip_w = live_slip::current_slip_width(cx);
     let placement = live_slip::place_under_menubar(frame, visible, slip_w);
-    let h = live_slip::open_placed(
+    live_slip::open_placed(
         placement,
         Some(std::rc::Rc::new(|_: &mut Window, cx: &mut App| open_settings(settings::Page::General, cx))),
         None,
+        Some(&SLIP_OPENING),
         cx,
+        |h, _| SLIP.with(|s| *s.borrow_mut() = Some(h)),
     );
-    SLIP.with(|s| *s.borrow_mut() = h);
 }
 
 /// Windows: toggles the slip from a computed tray placement (anchored above/beside the taskbar).
@@ -477,13 +490,14 @@ pub fn toggle_slip_placed(placement: live_slip::Placement, return_target: Option
     if close_slip(cx) {
         return;
     }
-    let h = live_slip::open_placed(
+    live_slip::open_placed(
         placement,
         Some(std::rc::Rc::new(|_: &mut Window, cx: &mut App| open_settings(settings::Page::General, cx))),
         return_target,
+        Some(&SLIP_OPENING),
         cx,
+        |h, _| SLIP.with(|s| *s.borrow_mut() = Some(h)),
     );
-    SLIP.with(|s| *s.borrow_mut() = h);
 }
 
 /// Calls the panel as the shortcut does: the text box's corner at the pointer (on the test
@@ -495,25 +509,30 @@ pub fn call_panel(cx: &mut App) {
 }
 
 /// The live moment's window at `origin`, its view made by `make`.
-pub fn open_opening_with(origin: Point<Pixels>, cx: &mut App, make: impl FnOnce(&mut Context<live::OpeningView>) -> live::OpeningView + 'static) -> Option<WindowHandle<live::OpeningView>> {
+pub fn open_opening_with(origin: Point<Pixels>, cx: &mut App, make: impl FnOnce(&mut Context<live::OpeningView>) -> live::OpeningView + 'static) {
     open_opening_keys(origin, takes_keys(), cx, make)
 }
 
 /// The moment's window, taking the keyboard or not (the flower wilting after a Replace never
 /// does: the paste's keys must reach the app).
-pub fn open_opening_keys(origin: Point<Pixels>, keys: bool, cx: &mut App, make: impl FnOnce(&mut Context<live::OpeningView>) -> live::OpeningView + 'static) -> Option<WindowHandle<live::OpeningView>> {
-    open_opening_sized(origin, opening::SCENE.1, keys, cx, make)
+pub fn open_opening_keys(origin: Point<Pixels>, keys: bool, cx: &mut App, make: impl FnOnce(&mut Context<live::OpeningView>) -> live::OpeningView + 'static) {
+    open_opening_sized(origin, opening::SCENE.1, keys, None, |_| {}, cx, make, |_, _| {})
 }
 
 /// The moment's window pre-sized to `height` (so `flow.rs` can size from `paper_guess` up front
-/// without an extra frame-1 resize), taking the keyboard or not.
+/// without an extra frame-1 resize), taking the keyboard or not. `dress` sees the window before
+/// its first frame; `then` gets it once it's open (a `slot` keeps it the only one).
+#[allow(clippy::too_many_arguments)]
 pub fn open_opening_sized(
     origin: Point<Pixels>,
     height: f32,
     keys: bool,
+    slot: Option<&'static std::thread::LocalKey<winopen::Slot>>,
+    dress: impl FnOnce(&mut Window) + 'static,
     cx: &mut App,
     make: impl FnOnce(&mut Context<live::OpeningView>) -> live::OpeningView + 'static,
-) -> Option<WindowHandle<live::OpeningView>> {
+    then: impl FnOnce(WindowHandle<live::OpeningView>, &mut App) + 'static,
+) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size: size(px(opening::SCENE.0), px(height)) })),
         titlebar: None,
@@ -526,8 +545,9 @@ pub fn open_opening_sized(
         inactive_frame_interval: None,
         ..Default::default()
     };
-    cx.open_window(options, move |window, cx| {
+    let build = move |window: &mut Window, cx: &mut App| {
         no_system_shadow(window);
+        dress(window);
         let view = cx.new(make);
         if keys {
             let focus = view.read(cx).focus.clone();
@@ -537,8 +557,8 @@ pub fn open_opening_sized(
             window.on_next_frame(|window, _| take_keyboard(window));
         }
         view
-    })
-    .ok()
+    };
+    winopen::open(cx, slot, options, build, then);
 }
 
 /// macOS: the `NSView` backing `window`.
@@ -1021,10 +1041,11 @@ fn main() {
                     is_resizable: false,
                     ..Default::default()
                 };
-                let _ = cx.open_window(options, move |window, cx| {
+                let build = move |window: &mut Window, cx: &mut App| {
                     color_managed(window);
                     cx.new(|_| SetupView { state })
-                });
+                };
+                winopen::open(cx, None, options, build, |_, _| {});
                 cx.on_window_closed(|cx, _| cx.quit()).detach();
             });
             return;

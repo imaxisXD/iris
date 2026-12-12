@@ -6,8 +6,10 @@
 #   pwsh gpui/windows/build-brain.ps1 [-Configuration release] [-LlamaDir <dir>]
 #     -LlamaDir  llama.cpp as fetch-llama.ps1 or build-llama.ps1 lays it out (lib\llama.lib,
 #                lib\ggml.lib, lib\ggml-base.lib; bin\ the DLLs). Default $env:IRIS_LLAMA_DIR, else
-#                Vendor\llama.cpp\<tag>-win-vulkan-x64 (the tag from scripts/llama/PIN: b12110). When
+#                Vendor\llama.cpp\<tag>-win-vulkan-<arch> (the tag from scripts/llama/PIN: b12110). When
 #                it has no lib\llama.lib, fetch-llama.ps1 fills it first.
+# Swift builds for the PC it runs on: on Windows on ARM this makes the native ARM64 brain, with
+# no flag, and llama.cpp must be the ARM64 one (fetch-llama.ps1's default there).
 # The brain links llama.dll, ggml.dll and ggml-base.dll delay-loaded (/DELAYLOAD): it starts and
 # answers hello with none of them beside it, and loads them from its own folder when a model is
 # first needed (bundle.ps1 puts them there).
@@ -62,7 +64,8 @@ if (-not $LlamaDir) {
   $tag = (Get-Content -LiteralPath (Join-Path $root "scripts/llama/PIN") | Where-Object { $_ -match '^LLAMA_TAG=(.+)$' } |
     Select-Object -First 1) -replace '^LLAMA_TAG=', ''
   if (-not $tag) { throw "scripts/llama/PIN has no LLAMA_TAG" }
-  $LlamaDir = Join-Path $root "Vendor\llama.cpp\$($tag.Trim())-win-vulkan-x64"
+  $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) { "arm64" } else { "x64" }
+  $LlamaDir = Join-Path $root "Vendor\llama.cpp\$($tag.Trim())-win-vulkan-$arch"
 }
 $LlamaDir = [System.IO.Path]::GetFullPath($LlamaDir, (Get-Location).Path)
 $libDir = Join-Path $LlamaDir "lib"

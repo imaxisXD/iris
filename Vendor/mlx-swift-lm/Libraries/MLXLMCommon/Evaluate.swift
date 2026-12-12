@@ -2827,7 +2827,11 @@ public func generateTokenBatchesTask(
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     promptLookupTokens: [Int]? = nil,
     promptLookupMaxDraft: Int = 16,
-    promptLookupSkipFirstTokenId: Int? = nil
+    promptLookupInitialDraft: Int? = nil,
+    promptLookupAdaptiveDraft: Bool = false,
+    promptLookupSkipFirstTokenId: Int? = nil,
+    promptLookupChunkDelimiterTokenId: Int? = nil,
+    rewindOnCancel: Bool = true
 ) throws -> (AsyncStream<TokenBatchGeneration>, Task<Void, Never>) {
     let iterator = try MTPSpeculativeTokenIterator(
         input: input,
@@ -2839,7 +2843,11 @@ public func generateTokenBatchesTask(
         components: components,
         promptLookupTokens: promptLookupTokens,
         promptLookupMaxDraft: promptLookupMaxDraft,
-        promptLookupSkipFirstTokenId: promptLookupSkipFirstTokenId
+        promptLookupInitialDraft: promptLookupInitialDraft,
+        promptLookupAdaptiveDraft: promptLookupAdaptiveDraft,
+        promptLookupSkipFirstTokenId: promptLookupSkipFirstTokenId,
+        promptLookupChunkDelimiterTokenId: promptLookupChunkDelimiterTokenId,
+        skipRestorePoints: !rewindOnCancel
     )
     return generateLoopTask(
         promptTokenCount: input.text.tokens.size,
@@ -2847,6 +2855,7 @@ public func generateTokenBatchesTask(
         tokenizer: context.tokenizer,
         iterator: iterator,
         wiredMemoryTicket: wiredMemoryTicket,
+        rewindOnCancel: rewindOnCancel,
         handler: BatchRawTokenLoopHandler()
     )
 }
@@ -2863,7 +2872,11 @@ public func generateTokenBatchesTask(
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     promptLookupTokens: [Int],
     promptLookupMaxDraft: Int = 31,
-    promptLookupSkipFirstTokenId: Int? = nil
+    promptLookupInitialDraft: Int? = nil,
+    promptLookupAdaptiveDraft: Bool = false,
+    promptLookupSkipFirstTokenId: Int? = nil,
+    promptLookupChunkDelimiterTokenId: Int? = nil,
+    rewindOnCancel: Bool = true
 ) throws -> (AsyncStream<TokenBatchGeneration>, Task<Void, Never>) {
     let iterator = try PromptLookupTokenIterator(
         input: input,
@@ -2874,7 +2887,11 @@ public func generateTokenBatchesTask(
         components: components,
         promptLookupTokens: promptLookupTokens,
         promptLookupMaxDraft: promptLookupMaxDraft,
-        skipFirstTokenId: promptLookupSkipFirstTokenId
+        promptLookupInitialDraft: promptLookupInitialDraft,
+        promptLookupAdaptiveDraft: promptLookupAdaptiveDraft,
+        skipFirstTokenId: promptLookupSkipFirstTokenId,
+        chunkDelimiterTokenId: promptLookupChunkDelimiterTokenId,
+        allowUnrewoundCooldownPipeline: !rewindOnCancel
     )
     return generateLoopTask(
         promptTokenCount: input.text.tokens.size,
@@ -2882,6 +2899,7 @@ public func generateTokenBatchesTask(
         tokenizer: context.tokenizer,
         iterator: iterator,
         wiredMemoryTicket: wiredMemoryTicket,
+        rewindOnCancel: rewindOnCancel,
         handler: BatchRawTokenLoopHandler()
     )
 }
@@ -2895,7 +2913,8 @@ public func generateTokenBatchesTask(
     context: ModelContext,
     includeStopToken: Bool = false,
     components: GenerationComponents = .init(),
-    wiredMemoryTicket: WiredMemoryTicket? = nil
+    wiredMemoryTicket: WiredMemoryTicket? = nil,
+    rewindOnCancel: Bool = true
 ) throws -> (AsyncStream<TokenBatchGeneration>, Task<Void, Never>) {
     let iterator = try TokenIterator(
         input: input, model: context.model, cache: cache, state: state,
@@ -2907,6 +2926,7 @@ public func generateTokenBatchesTask(
         iterator: iterator,
         wiredMemoryTicket: wiredMemoryTicket,
         includeStopToken: includeStopToken,
+        rewindOnCancel: rewindOnCancel,
         handler: BatchRawTokenLoopHandler()
     )
 }
@@ -3063,6 +3083,7 @@ public func generateLoopTask<Handler: TokenLoopHandler>(
     iterator: consuming any TokenIteratorProtocol,
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     includeStopToken: Bool = false,
+    rewindOnCancel: Bool = true,
     handler: consuming Handler
 ) -> (AsyncStream<Handler.Output>, Task<Void, Never>) {
     generateLoopTask(
@@ -3072,6 +3093,7 @@ public func generateLoopTask<Handler: TokenLoopHandler>(
         iterator: iterator,
         wiredMemoryTicket: wiredMemoryTicket,
         includeStopToken: includeStopToken,
+        rewindOnCancel: rewindOnCancel,
         tokenCollector: IgnoringGeneratedTokens(),
         handler: handler)
 }
@@ -3085,6 +3107,7 @@ private func generateLoopTask<
     iterator: consuming any TokenIteratorProtocol,
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     includeStopToken: Bool = false,
+    rewindOnCancel: Bool = true,
     tokenCollector: consuming Collector,
     handler: consuming Handler
 ) -> (AsyncStream<Handler.Output>, Task<Collector.Result, Never>) {
@@ -3219,8 +3242,11 @@ private func generateLoopTask<
             // Speculative iterators verify several candidates at once. A stop
             // token, consumer termination, or token limit can leave verified
             // but unreturned candidates in their shared caches. Remove that
-            // lookahead before ChatSession reconciles its token ledger.
-            if var finalizing = iterator as? any GenerationFinalizingTokenIterator {
+            // lookahead before ChatSession reconciles its token ledger — unless
+            // this one-shot stream was cancelled (`!rewindOnCancel`) and its cache
+            // is being discarded immediately.
+            let skipCancelRewind = !rewindOnCancel && (stopReason == .cancelled || Task.isCancelled)
+            if !skipCancelRewind, var finalizing = iterator as? any GenerationFinalizingTokenIterator {
                 finalizing.finalizeGeneration()
                 // Write back: the cast copies the iterator, and the trim also
                 // updates state held inline by the iterator (not just the
@@ -3260,8 +3286,11 @@ private func generateLoopTask<
             )
             _ = continuation.yield(handler.infoEvent(info))
 
-            // Synchronize with the stream to ensure tasks are completed
-            Stream.defaultStream.synchronize()
+            // Synchronize with the stream to ensure tasks are completed (skipped on cancelled
+            // one-shot streams so the next tone can immediately tokenize & queue on the FIFO GPU stream).
+            if !skipCancelRewind {
+                Stream.defaultStream.synchronize()
+            }
 
             let result = tokenCollector.result(iterator: iterator)
 

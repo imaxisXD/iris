@@ -418,8 +418,29 @@ impl Settings {
 
     /// The settings in a file's bytes. A file saved by another editor may start with a byte
     /// order mark (Notepad and PowerShell write one): the settings after it are still yours.
-    fn parse(bytes: &[u8]) -> serde_json::Result<Settings> {
-        serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
+    ///
+    /// One value this build can't read (a choice a newer Iris saved, say) costs only that
+    /// setting, which goes back to its default: never the glossary, tones and shortcuts beside it.
+    pub(crate) fn parse(bytes: &[u8]) -> serde_json::Result<Settings> {
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        let whole = serde_json::from_slice(bytes);
+        if whole.is_ok() {
+            return whole;
+        }
+        let Ok(serde_json::Value::Object(file)) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return whole;
+        };
+        let mut kept = serde_json::Map::new();
+        for (key, value) in file {
+            let mut trial = kept.clone();
+            trial.insert(key.clone(), value.clone());
+            if serde_json::from_value::<Settings>(serde_json::Value::Object(trial)).is_ok() {
+                kept.insert(key, value);
+            } else {
+                eprintln!("settings: can't read {key}; using its default");
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(kept))
     }
 
     /// Saves them: written beside the file (PID-scoped `.tmp.<pid>`), then moved over it, so a
@@ -687,6 +708,35 @@ pub fn file() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Found by a Tear property: one value an older Iris doesn't know cost every setting.
+    #[test]
+    fn one_unknown_value_keeps_the_rest() {
+        let mut s = Settings::default();
+        s.glossary = vec!["Northwind".into()];
+        s.idle_minutes = 7;
+        for (key, value) in [
+            ("placement", serde_json::json!("besideField")),
+            ("answerCache", serde_json::json!("forever")),
+            ("quickFixShortcut", serde_json::json!({"kind": "tapTwice", "key": "capsLock"})),
+            ("idleMinutes", serde_json::json!(-1)),
+        ] {
+            let mut json = serde_json::to_value(&s).unwrap();
+            json[key] = value;
+            let back = Settings::parse(&serde_json::to_vec(&json).unwrap()).expect(key);
+            assert_eq!(back.glossary, s.glossary, "{key}");
+            let mut want = s.clone();
+            match key {
+                "placement" => want.placement = Settings::default().placement,
+                "answerCache" => want.answer_cache = Settings::default().answer_cache,
+                "quickFixShortcut" => want.quick_fix_shortcut = Settings::default().quick_fix_shortcut,
+                _ => want.idle_minutes = Settings::default().idle_minutes,
+            }
+            assert_eq!(back, want, "{key} goes back to its default and nothing else changes");
+        }
+        assert!(Settings::parse(b"not json").is_err());
+        assert!(Settings::parse(b"[1, 2]").is_err());
+    }
 
     #[test]
     fn defaults_round_trip_and_read_swift_shapes() {

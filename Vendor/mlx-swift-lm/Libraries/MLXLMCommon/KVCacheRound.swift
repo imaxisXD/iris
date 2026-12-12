@@ -114,6 +114,7 @@ final class RotatingRoundStrategy: KVCacheRoundStrategy {
     let slot: Int
     let live: RotatingKVCache
     let staged: RotatingStagedKVCache
+    var recordRestorePoint: Bool = true
 
     init(slot: Int, live: RotatingKVCache) {
         self.slot = slot
@@ -131,6 +132,7 @@ final class RotatingRoundStrategy: KVCacheRoundStrategy {
     }
 
     func makeRestorePoint(retaining: Int) -> (any KVCacheLeafRestorePoint)? {
+        guard recordRestorePoint else { return nil }
         // Below the window a trim is exact bookkeeping, so a snapshot would be dead weight on
         // every round of every short generation. Ask about the post-commit position, since that
         // is the state a later rewind would be undoing.
@@ -230,6 +232,14 @@ package final class KVCacheRound {
         self.strategies = strategies
         self.caches = strategies.map(\.presented)
         self.maximumPositions = maximumPositions
+    }
+
+    /// Iris: one-shot streams that never reuse a wrapped rotating cache after generation ends
+    /// can skip per-round restore-point snapshots so MLX can donate ring buffers on commit.
+    package func disableRestorePoints() {
+        for strategy in strategies {
+            (strategy as? RotatingRoundStrategy)?.recordRestorePoint = false
+        }
     }
 
     /// Positions this round wrote, which every leaf must agree on.

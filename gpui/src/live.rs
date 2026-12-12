@@ -241,7 +241,9 @@ fn use_light_waiting_cadence() -> bool {
 }
 
 fn waiting_cadence_secs() -> f64 {
-    if use_light_waiting_cadence() { 0.125 } else { 0.033 }
+    // Slightly below `waiting_tick_duration` / `interact::pulse_tick_duration` (33 ms / 125 ms)
+    // so sub-millisecond timer jitter never skips a beat and halves the waiting flower FPS.
+    if use_light_waiting_cadence() { 0.115 } else { 0.028 }
 }
 
 fn waiting_tick_duration() -> Duration {
@@ -259,6 +261,40 @@ const CLAUSE_MIN_DELTA_BYTES: usize = 16;
 const PHRASE_MIN_DELTA_BYTES: usize = 36;
 const PHRASE_MIN_INTERVAL_SECS: f64 = 0.16;
 const SLOW_WORD_FALLBACK_SECS: f64 = 0.35;
+/// Debounce window (ms) on keyboard `Tab`/`Shift-Tab`/`Left`/`Right` before cancelling prior
+/// in-flight work and dispatching an uncached check. Visual tab selection, cached results, and
+/// promoting an already-running check remain 0 ms.
+const TAB_DEBOUNCE_MS: u64 = 150;
+/// Quiet settle window (ms) after the active tone finishes before starting a low-priority
+/// speculative prefetch for the next uncached tone on fast backends.
+const PREFETCH_DELAY_MS: u64 = 250;
+/// Maximum number of tones ahead of `selected` (in Tab order) to speculatively prefetch while
+/// the panel stays open and idle on fast backends.
+const PREFETCH_LOOKAHEAD: usize = 2;
+
+/// Picks the next uncached tone within `1..=PREFETCH_LOOKAHEAD` steps ahead of `selected`
+/// (wrapping in Tab order, never selecting `selected` itself). Returns `None` once up to
+/// `min(PREFETCH_LOOKAHEAD, mode_count - 1)` tones ahead are already cached.
+pub(crate) fn next_prefetch_target<F>(
+    selected: usize,
+    mode_count: usize,
+    mut is_cached: F,
+) -> Option<usize>
+where
+    F: FnMut(usize) -> bool,
+{
+    if mode_count <= 1 {
+        return None;
+    }
+    let horizon = PREFETCH_LOOKAHEAD.min(mode_count - 1);
+    for offset in 1..=horizon {
+        let idx = (selected + offset) % mode_count;
+        if !is_cached(idx) {
+            return Some(idx);
+        }
+    }
+    None
+}
 
 #[derive(Debug, PartialEq)]
 enum RevealAction {
@@ -301,6 +337,22 @@ impl RevealGate {
         self.timer_scheduled = false;
     }
 
+    /// Attaches to an already-accumulated partial (e.g. when promoting a parked or prefetched
+    /// in-flight check) so existing progress renders immediately without re-holding.
+    fn attach_existing(&mut self, text: String, t: f64) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.ask_started_t = t;
+        self.last_commit_t = t;
+        self.timer_scheduled = false;
+        if self.enabled {
+            self.shown = text.clone();
+            self.latest_raw = text;
+        } else {
+            self.shown.clear();
+            self.latest_raw.clear();
+        }
+    }
+
     fn clear_pending(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.latest_raw.clear();
@@ -308,14 +360,26 @@ impl RevealGate {
         self.timer_scheduled = false;
     }
 
-    fn on_partial(&mut self, raw: String, t: f64, already_bloomed: bool) -> RevealAction {
+    fn on_partial(&mut self, raw: String, t: f64, already_bloomed: bool, is_patch: bool) -> RevealAction {
         if raw.is_empty() {
             return RevealAction::NoChange;
         }
         if !self.enabled {
+            // Zero-copy pass-through on macOS / mock: never hold or clone `raw` twice.
+            self.last_commit_t = t;
+            return RevealAction::Update(raw);
+        }
+        // Full-document EditFix patch (`kind == "patch"`): commit immediately without holding or
+        // scanning 5,000+ chars from byte 0 for clause boundaries.
+        if is_patch {
+            if raw == self.shown {
+                self.latest_raw = raw;
+                return RevealAction::NoChange;
+            }
             self.shown = raw.clone();
             self.latest_raw = raw;
             self.last_commit_t = t;
+            self.timer_scheduled = false;
             return RevealAction::Update(self.shown.clone());
         }
         self.latest_raw = raw;
@@ -347,7 +411,7 @@ impl RevealGate {
         if raw.is_empty() || raw == self.shown {
             return None;
         }
-        // Non-prefix update (Hybrid Edit `§k` patching an interior sentence inside the full draft):
+        // Non-prefix update (fallback patch when legacy partial mutates an interior sentence):
         // show the completed sentence edit immediately without re-buffering from byte 0.
         if !self.shown.is_empty() && !raw.starts_with(&self.shown) {
             self.shown = raw.to_string();
@@ -358,8 +422,9 @@ impl RevealGate {
         let shown_len = self.shown.len();
         let since = (t - self.last_commit_t).max(0.0);
 
+        // Scan only the newly arrived suffix `&raw[shown_len..]` (`O(delta)` instead of `O(N)`).
         let min_clause = if shown_len == 0 { 12 } else { shown_len + CLAUSE_MIN_DELTA_BYTES };
-        if let Some(end) = last_clause_boundary(raw)
+        if let Some(end) = last_clause_boundary_from(raw, shown_len)
             && end >= min_clause
             && end > shown_len
         {
@@ -372,7 +437,7 @@ impl RevealGate {
         }
 
         if force_first || shown_len == 0 {
-            if let Some(end) = last_word_boundary(raw)
+            if let Some(end) = last_word_boundary_from(raw, shown_len)
                 && end > shown_len
             {
                 let slice = raw[..end].trim_end();
@@ -393,7 +458,7 @@ impl RevealGate {
         let want_phrase = since >= PHRASE_MIN_INTERVAL_SECS && raw.len() >= shown_len + PHRASE_MIN_DELTA_BYTES;
         let want_slow_word = since >= SLOW_WORD_FALLBACK_SECS;
         if (want_phrase || want_slow_word)
-            && let Some(end) = last_word_boundary(raw)
+            && let Some(end) = last_word_boundary_from(raw, shown_len)
             && end > shown_len
         {
             let slice = raw[..end].trim_end();
@@ -411,35 +476,52 @@ fn is_clause_punct(c: char) -> bool {
     matches!(c, '.' | '!' | '?' | ',' | ';' | ':' | '\u{2014}' | '\u{2013}' | '\u{0964}' | '\u{0965}')
 }
 
-/// Byte index of the last natural clause/sentence boundary in `s` (never splitting UTF-8).
-fn last_clause_boundary(s: &str) -> Option<usize> {
+/// Byte index of the last natural clause/sentence boundary in `s` at or after `from_byte`
+/// (`O(delta)` over newly arrived bytes, never splitting UTF-8).
+fn last_clause_boundary_from(s: &str, from_byte: usize) -> Option<usize> {
+    let mut start = from_byte.min(s.len());
+    while start > 0 && !s.is_char_boundary(start) {
+        start -= 1;
+    }
+    // Step back one char if possible so punctuation right at `from_byte` followed by newly arrived
+    // whitespace is still recognized as a boundary.
+    if start > 0 {
+        if let Some((prev_idx, _)) = s[..start].char_indices().next_back() {
+            start = prev_idx;
+        }
+    }
+    let tail = &s[start..];
     let mut best = None;
-    let mut iter = s.char_indices().peekable();
-    while let Some((idx, ch)) = iter.next() {
-        let next_idx = idx + ch.len_utf8();
+    let mut iter = tail.char_indices().peekable();
+    while let Some((rel, ch)) = iter.next() {
+        let next_abs = start + rel + ch.len_utf8();
         if ch == '\n' {
-            best = Some(next_idx);
+            best = Some(next_abs);
         } else if is_clause_punct(ch) {
             if let Some(&(_, next_ch)) = iter.peek() {
                 if next_ch.is_whitespace() {
-                    best = Some(next_idx);
+                    best = Some(next_abs);
                 }
             } else if matches!(ch, '.' | '!' | '?' | '\u{0964}' | '\u{0965}') {
-                best = Some(next_idx);
+                best = Some(next_abs);
             }
         }
     }
     best
 }
 
-/// Byte index of the last complete word boundary (just before trailing whitespace) in `s`.
-fn last_word_boundary(s: &str) -> Option<usize> {
+/// Byte index of the last complete word boundary in `s` at or after `from_byte` (`O(delta)`).
+fn last_word_boundary_from(s: &str, from_byte: usize) -> Option<usize> {
+    let mut start = from_byte.min(s.len());
+    while start > 0 && !s.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut prev_non_ws = start > 0 && s[..start].chars().next_back().is_some_and(|c| !c.is_whitespace());
     let mut best = None;
-    let mut prev_non_ws = false;
-    for (idx, ch) in s.char_indices() {
+    for (rel, ch) in s[start..].char_indices() {
         if ch.is_whitespace() {
             if prev_non_ws {
-                best = Some(idx);
+                best = Some(start + rel);
             }
             prev_non_ws = false;
         } else {
@@ -447,6 +529,50 @@ fn last_word_boundary(s: &str) -> Option<usize> {
         }
     }
     best
+}
+
+/// One in-flight check owned by the open panel (foreground, parked in background while viewing a
+/// cached tone, or idle-time speculative prefetch for the next tone).
+pub(crate) struct InFlightCheck {
+    pub(crate) token: u64,
+    pub(crate) check_id: i64,
+    pub(crate) mode_id: String,
+    pub(crate) partial: String,
+    pub(crate) is_patch: bool,
+    pub(crate) is_prefetch: bool,
+    pub(crate) prev_retry_text: Option<String>,
+}
+
+/// Decision for a tone switch given cache state and any active `InFlightCheck`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ToneSwitchDecision {
+    /// Target tone is already cached: display at 0 ms and keep any in-flight check running.
+    UseCached,
+    /// Target tone matches the currently running `in_flight` check: promote/attach at 0 ms!
+    PromoteInFlight,
+    /// Target tone is uncached and differs from `in_flight`: wait `TAB_DEBOUNCE_MS` before
+    /// cancelling `in_flight` and dispatching (keyboard Tab/arrow navigation).
+    DebounceDispatch,
+    /// Target tone is uncached and differs from `in_flight`: cancel & dispatch immediately
+    /// (direct click or number key).
+    ImmediateDispatch,
+}
+
+pub(crate) fn plan_tone_switch(
+    has_cached: bool,
+    in_flight_mode_id: Option<&str>,
+    target_mode_id: &str,
+    debounced: bool,
+) -> ToneSwitchDecision {
+    if has_cached {
+        ToneSwitchDecision::UseCached
+    } else if in_flight_mode_id == Some(target_mode_id) {
+        ToneSwitchDecision::PromoteInFlight
+    } else if debounced {
+        ToneSwitchDecision::DebounceDispatch
+    } else {
+        ToneSwitchDecision::ImmediateDispatch
+    }
 }
 
 /// The live moment.
@@ -465,8 +591,15 @@ pub struct OpeningView {
     pub focus: FocusHandle,
     pub paper_h: Rc<Cell<f32>>,
     pub feed: RigFeed,
-    /// The check under way with the brain, when it's running (made-up answers otherwise).
-    pub check: Option<i64>,
+    /// Active check under way with the brain (foreground, parked in background while viewing a
+    /// cached tone, or speculative prefetch for the next tone).
+    pub(crate) in_flight: Option<InFlightCheck>,
+    /// Monotonic token distinguishing each spawned check callback.
+    pub(crate) check_token: u64,
+    /// Generation counter for 150 ms keyboard Tab debounce timers.
+    pub(crate) tab_debounce_gen: u64,
+    /// Generation counter for 250 ms idle-time speculative prefetch timers.
+    pub(crate) prefetch_gen: u64,
     /// The text box the panel is for (none: the stand-in draft).
     pub captured: Option<crate::textbridge::Captured>,
     /// Its controls' hover and press, as they move.
@@ -502,26 +635,52 @@ pub struct OpeningView {
     pub _watch_brain: Option<Subscription>,
 }
 
-const MEMO_LIMIT: usize = 32;
+const MEMO_LIMIT: usize = 64;
+const MEMO_LIMIT_LIGHT: usize = 24;
 
-/// In-memory LRU of recent answers (`PanelModel.memo`), kept only while Iris runs and never
-/// written to disk. Keyed by everything an answer depends on (`memo_key`).
+pub(crate) fn memo_limit(light_mode: bool) -> usize {
+    if light_mode { MEMO_LIMIT_LIGHT } else { MEMO_LIMIT }
+}
+
+/// In-memory true-LRU of recent answers (`PanelModel.memo`), kept only while Iris runs and never
+/// written to disk. Keyed by everything an answer depends on (`memo_key`) using a single shared
+/// `Rc<str>` allocation across `entries` and `order` (zero duplicate key clones).
 #[derive(Default)]
 struct AnswerMemo {
-    entries: HashMap<String, model::Answer>,
-    order: VecDeque<String>,
+    entries: HashMap<Rc<str>, model::Answer>,
+    order: VecDeque<Rc<str>>,
 }
 
 impl AnswerMemo {
-    fn get(&self, key: &str) -> Option<model::Answer> {
-        self.entries.get(key).cloned()
+    fn get(&mut self, key: &str) -> Option<model::Answer> {
+        let (stored_key, val) = self.entries.get_key_value(key)?;
+        let key_rc = Rc::clone(stored_key);
+        let val = val.clone();
+        // True LRU: bump recency on hit without allocating a new String key.
+        if let Some(pos) = self.order.iter().position(|k| k.as_ref() == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key_rc);
+        Some(val)
     }
 
+    fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
     fn put(&mut self, key: String, answer: model::Answer) {
-        self.order.retain(|k| k != &key);
-        self.order.push_back(key.clone());
-        self.entries.insert(key, answer);
-        while self.order.len() > MEMO_LIMIT {
+        self.put_with_limit(key, answer, MEMO_LIMIT);
+    }
+
+    fn put_with_limit(&mut self, key: String, answer: model::Answer, limit: usize) {
+        let key_rc: Rc<str> = Rc::from(key);
+        if let Some(pos) = self.order.iter().position(|k| k.as_ref() == key_rc.as_ref()) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(Rc::clone(&key_rc));
+        self.entries.insert(key_rc, answer);
+        while self.order.len() > limit {
             if let Some(old) = self.order.pop_front() {
                 self.entries.remove(&old);
             }
@@ -530,13 +689,24 @@ impl AnswerMemo {
 
     fn remove(&mut self, key: &str) {
         self.entries.remove(key);
-        self.order.retain(|k| k != key);
+        if let Some(pos) = self.order.iter().position(|k| k.as_ref() == key) {
+            self.order.remove(pos);
+        }
     }
 
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
     }
+}
+
+/// Resolves the canonical active model id for `memo_key`: prefers explicit `Settings.model`
+/// (never stale right after a Settings switch) and falls back to `Brain.chosen`.
+fn resolved_model_id(s_model: Option<String>, brain: Option<&crate::brain::Brain>) -> String {
+    s_model
+        .filter(|m| !m.is_empty())
+        .or_else(|| brain.and_then(|b| b.chosen.clone()))
+        .unwrap_or_default()
 }
 
 /// Names one answer (`CheckSetup.key`): this draft, in this tone (with its instruction), under
@@ -558,21 +728,46 @@ pub fn clear_memo() {
     MEMO.with(|m| m.borrow_mut().clear());
 }
 
-/// True when `(text, mode)` is already cached in `MEMO` under current settings and model,
-/// letting `flow::show` skip dispatching a speculative `brain::check_early`.
-pub fn has_cached_answer(text: &str, mode: &crate::brain::Mode, cx: &App) -> bool {
+/// Computes the current `MEMO` key for `(text, mode)` under live settings and resolved model.
+fn current_memo_key(text: &str, mode: &crate::brain::Mode, cx: &App) -> (AnswerCache, String) {
     let (policy, glossary, style_rules, s_model) = crate::app::with_settings(|s| {
         (s.answer_cache, s.glossary.clone(), s.style_rules.clone(), s.model.clone())
     });
+    let brain_ref = crate::brain::get(cx);
+    let model_id = resolved_model_id(s_model, brain_ref.as_ref().map(|b| b.read(cx)));
+    let key = memo_key(text, mode, &glossary, &style_rules, &model_id);
+    (policy, key)
+}
+
+/// True when `(text, mode)` is already cached in `MEMO` under current settings and model,
+/// letting `flow::show` skip dispatching a speculative `brain::check_early`.
+pub fn has_cached_answer(text: &str, mode: &crate::brain::Mode, cx: &App) -> bool {
+    let (policy, key) = current_memo_key(text, mode, cx);
     if policy != AnswerCache::Recent {
         return false;
     }
-    let model_id = crate::brain::get(cx)
-        .and_then(|b| b.read(cx).chosen.clone())
-        .or(s_model)
-        .unwrap_or_default();
-    let key = memo_key(text, mode, &glossary, &style_rules, &model_id);
-    MEMO.with(|m| m.borrow().entries.contains_key(&key))
+    MEMO.with(|m| m.borrow().contains(&key))
+}
+
+/// Looks up `(text, mode)` in `MEMO` (bumping LRU recency on hit) when `AnswerCache::Recent` is active.
+/// Shared with Quick Fix (`flow.rs`) so Quick Fix and the panel reuse each other's completed answers.
+pub fn get_cached_answer(text: &str, mode: &crate::brain::Mode, cx: &App) -> Option<model::Answer> {
+    let (policy, key) = current_memo_key(text, mode, cx);
+    if policy != AnswerCache::Recent {
+        return None;
+    }
+    MEMO.with(|m| m.borrow_mut().get(&key))
+}
+
+/// Stores `(text, mode) -> answer` in `MEMO` when `AnswerCache::Recent` is active,
+/// respecting the light-mode cap (`24`) vs normal cap (`64`).
+pub fn put_cached_answer(text: &str, mode: &crate::brain::Mode, answer: model::Answer, cx: &App) {
+    let (policy, key) = current_memo_key(text, mode, cx);
+    if policy != AnswerCache::Recent {
+        return;
+    }
+    let limit = memo_limit(crate::app::with_settings(|s| s.light_mode_active()));
+    MEMO.with(|m| m.borrow_mut().put_with_limit(key, answer, limit));
 }
 
 thread_local! {
@@ -580,6 +775,8 @@ thread_local! {
     static PRESSED: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The panel that's open, for a second press of the shortcut and for tests' keys.
     static OPEN: std::cell::RefCell<Option<WindowHandle<OpeningView>>> = const { std::cell::RefCell::new(None) };
+    /// The panel asked for and not there yet (GPUI opens a window a moment after it's asked for).
+    pub(crate) static PANEL_OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
     /// Recent answers across panels (up to 32), used when `Settings.answer_cache == Recent`.
     static MEMO: RefCell<AnswerMemo> = RefCell::new(AnswerMemo::default());
 }
@@ -623,6 +820,16 @@ pub fn pressed() {
 /// The open panel, if there is one.
 pub fn open_panel() -> Option<WindowHandle<OpeningView>> {
     OPEN.with(|o| o.borrow().clone())
+}
+
+/// A panel open, or asked for and on its way.
+pub fn panel_up() -> bool {
+    open_panel().is_some() || panel_on_its_way()
+}
+
+/// True while the panel is asked for but not open yet.
+pub fn panel_on_its_way() -> bool {
+    PANEL_OPENING.with(crate::winopen::Slot::waiting)
 }
 
 pub fn set_open_panel(h: Option<WindowHandle<OpeningView>>) {
@@ -693,7 +900,10 @@ impl OpeningView {
             focus: cx.focus_handle(),
             paper_h: Rc::new(Cell::new(173.0)),
             feed,
-            check: None,
+            in_flight: None,
+            check_token: 0,
+            tab_debounce_gen: 0,
+            prefetch_gen: 0,
             captured: None,
             anim: Default::default(),
             shift: (0.0, 0.0),
@@ -773,24 +983,24 @@ impl OpeningView {
         v.panel.app_bundle = captured.bundle_id.clone();
         v.panel.can_replace = captured.can_replace;
         v.panel.selected = 0;
-        let (policy, s_model, glossary, style_rules) = crate::app::with_settings(|s| {
-            (s.answer_cache, s.model.clone(), s.glossary.clone(), s.style_rules.clone())
+        let (policy, light, s_model, glossary, style_rules) = crate::app::with_settings(|s| {
+            (s.answer_cache, s.light_mode_active(), s.model.clone(), s.glossary.clone(), s.style_rules.clone())
         });
         if policy != AnswerCache::Off {
             v.results.insert("fix".into(), answer.clone());
             if policy == AnswerCache::Recent {
-                let model_id = crate::brain::get(cx)
-                    .and_then(|b| b.read(cx).chosen.clone())
-                    .or(s_model)
-                    .unwrap_or_default();
+                let brain_ref = crate::brain::get(cx);
+                let model_id = resolved_model_id(s_model, brain_ref.as_ref().map(|b| b.read(cx)));
                 let key = memo_key(&captured.text, &crate::brain::Mode::fix(), &glossary, &style_rules, &model_id);
-                MEMO.with(|m| m.borrow_mut().put(key, answer.clone()));
+                MEMO.with(|m| m.borrow_mut().put_with_limit(key, answer.clone(), memo_limit(light)));
             }
         }
+        v.panel.streaming_patch = false;
         v.panel.phase = Phase::Done(answer);
         v.captured = Some(captured);
         v.full = next_arrival();
         v.bloomed = Some(0.0);
+        v.schedule_prefetch(cx);
         v
     }
 
@@ -813,8 +1023,304 @@ impl OpeningView {
         v
     }
 
-    /// Asks the brain for tone `tone` on the draft; uses the per-panel or recent memory cache
-    /// when enabled (bypassed on `retry` / ⌘R), otherwise waits while the answer streams in.
+    fn selected_mode_id(&self) -> Option<&str> {
+        self.modes.get(self.panel.selected).map(|m| m.id.as_str())
+    }
+
+    fn is_tone_cached(&self, mode: &crate::brain::Mode, cx: &App) -> bool {
+        let (policy, key) = current_memo_key(&self.panel.original, mode, cx);
+        match policy {
+            AnswerCache::Off => false,
+            AnswerCache::WhileOpen => self.results.contains_key(&mode.id),
+            AnswerCache::Recent => {
+                self.results.contains_key(&mode.id) || MEMO.with(|m| m.borrow().contains(&key))
+            }
+        }
+    }
+
+    fn lookup_cached(&self, mode: &crate::brain::Mode, cx: &App) -> (AnswerCache, String, Option<model::Answer>) {
+        let (policy, key) = current_memo_key(&self.panel.original, mode, cx);
+        let cached = match policy {
+            AnswerCache::Off => None,
+            AnswerCache::WhileOpen => self.results.get(&mode.id).cloned(),
+            AnswerCache::Recent => self
+                .results
+                .get(&mode.id)
+                .cloned()
+                .or_else(|| MEMO.with(|m| m.borrow_mut().get(&key))),
+        };
+        (policy, key, cached)
+    }
+
+    fn engine_ready_for_chosen(&self, brain: &Entity<crate::brain::Brain>, cx: &App) -> bool {
+        let s_model = crate::app::with_settings(|s| s.model.clone());
+        let b = brain.read(cx);
+        let model_id = resolved_model_id(s_model, Some(b));
+        matches!(&b.engine, crate::brain::Engine::Ready(m) if model_id.is_empty() || m == &model_id)
+    }
+
+    fn cancel_in_flight(&mut self) {
+        if let Some(old) = self.in_flight.take() {
+            crate::brain::cancel(old.check_id);
+        }
+    }
+
+    /// Promotes an already-running `in_flight` check whose `mode_id` matches the currently selected
+    /// tone, surfacing its accumulated partial immediately at 0 ms with zero cancel or restart.
+    fn promote_in_flight(&mut self, ready_for_chosen: bool) {
+        let Some(f) = self.in_flight.as_mut() else { return };
+        f.is_prefetch = false;
+        let partial = f.partial.clone();
+        let is_patch = f.is_patch;
+        let now = self.t();
+        self.last_partial_notify = None;
+        self.partial_flush_scheduled = false;
+        self.panel.streaming_patch = is_patch;
+        if partial.is_empty() {
+            self.reveal.reset(now);
+            self.panel.phase = if ready_for_chosen { Phase::Generating(String::new()) } else { Phase::Preparing };
+            if matches!(self.panel.phase, Phase::Preparing) {
+                self.read_immediately();
+            }
+        } else {
+            self.reveal.attach_existing(partial.clone(), now);
+            if self.bloomed.is_none() {
+                self.read_now();
+            }
+            self.panel.phase = Phase::Generating(partial);
+        }
+    }
+
+    /// Builds the unified brain-event callback for `token` + `mode` (foreground, parked in
+    /// background, or speculative prefetch). Always keeps `in_flight.partial` up to date and
+    /// populates `results`/`MEMO` on completion; only touches `panel.phase` / notifies when this
+    /// check matches the currently selected tone.
+    fn make_check_handler(
+        &mut self,
+        token: u64,
+        mode: crate::brain::Mode,
+        cx: &mut Context<Self>,
+    ) -> impl FnMut(crate::brain::Event, &mut App) + 'static {
+        let mode_id = mode.id.clone();
+        let this = cx.entity().downgrade();
+        move |event: crate::brain::Event, cx: &mut App| {
+            let _ = this.update(cx, |v, cx| {
+                if !v.in_flight.as_ref().is_some_and(|f| f.token == token) {
+                    return;
+                }
+                let is_visible = v.selected_mode_id() == Some(mode_id.as_str());
+                let mut notify = false;
+                let (p_opt, is_patch_val) = match event {
+                    crate::brain::Event::Partial(p) => (Some(p), false),
+                    crate::brain::Event::PartialPatch(p) => (Some(p), true),
+                    other => {
+                        match other {
+                            crate::brain::Event::Finished(a, _) => {
+                                let finished = v.in_flight.take();
+                                let prev_retry_text = finished.as_ref().and_then(|f| f.prev_retry_text.clone());
+                                // Recompute `memo_key` at completion using the resolved active model id so
+                                // pre-`hello` checks never store under an empty `model_id` and miss later.
+                                let (policy, fresh_key) = current_memo_key(&v.panel.original, &mode, cx);
+                                if policy != AnswerCache::Off {
+                                    v.results.insert(mode_id.clone(), a.clone());
+                                }
+                                if policy == AnswerCache::Recent {
+                                    let limit = memo_limit(crate::app::with_settings(|s| s.light_mode_active()));
+                                    MEMO.with(|m| m.borrow_mut().put_with_limit(fresh_key, a.clone(), limit));
+                                }
+                                if is_visible {
+                                    v.reveal.clear_pending();
+                                    v.panel.streaming_patch = false;
+                                    v.panel.retry_note = prev_retry_text
+                                        .as_deref()
+                                        .filter(|prev| *prev == a.text.as_str())
+                                        .map(|_| "Came out the same".into());
+                                    v.panel.phase = Phase::Done(a);
+                                    // The answer is in: the flower opens (once: a later tone doesn't open
+                                    // it again), and the panel follows.
+                                    if v.bloomed.is_none() {
+                                        v.bloomed = Some(v.t());
+                                    }
+                                    v.schedule_prefetch(cx);
+                                    cx.notify();
+                                } else if v.went.is_none() && matches!(v.panel.phase, Phase::Done(_)) {
+                                    // Chain idle speculative prefetch up to `PREFETCH_LOOKAHEAD` (2) uncached
+                                    // tones ahead while the panel remains open and quiet.
+                                    v.schedule_prefetch(cx);
+                                }
+                            }
+                            crate::brain::Event::Failed(p) => {
+                                let _ = v.in_flight.take();
+                                if is_visible {
+                                    v.reveal.clear_pending();
+                                    v.panel.streaming_patch = false;
+                                    v.panel.phase = Phase::Failed(model::Failure { note: p.note.into(), can_retry: p.can_retry });
+                                    // A failed check leaves the flower shut; the panel says what's wrong.
+                                    v.read_now();
+                                    cx.notify();
+                                }
+                            }
+                            crate::brain::Event::Partial(_) | crate::brain::Event::PartialPatch(_) => {}
+                        }
+                        return;
+                    }
+                };
+                if let Some(p) = p_opt {
+                    let is_patch = is_patch_val;
+                    if let Some(f) = v.in_flight.as_mut() {
+                        f.partial = p.clone();
+                        f.is_patch = is_patch;
+                    }
+                    if !is_visible {
+                        return;
+                    }
+                    notify = true;
+                    let now = v.t();
+                    let already_bloomed = v.bloomed.is_some();
+                    match v.reveal.on_partial(p, now, already_bloomed, is_patch) {
+                        RevealAction::HoldUntil(until) => {
+                            notify = false;
+                            if !v.reveal.timer_scheduled {
+                                v.reveal.timer_scheduled = true;
+                                let expected_epoch = v.reveal.epoch;
+                                let wait = Duration::from_secs_f64((until - now).max(0.01));
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(wait).await;
+                                    let _ = this.update(cx, |v, cx| {
+                                        if v.reveal.epoch != expected_epoch
+                                            || !matches!(v.panel.phase, Phase::Generating(_) | Phase::Preparing)
+                                        {
+                                            return;
+                                        }
+                                        let t_now = v.t();
+                                        let bloomed = v.bloomed.is_some();
+                                        if let Some(text) = v.reveal.flush_hold(t_now, bloomed) {
+                                            if v.bloomed.is_none() {
+                                                v.read_now();
+                                            }
+                                            v.panel.streaming_patch = false;
+                                            v.panel.phase = Phase::Generating(text);
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
+                        }
+                        RevealAction::Update(text) => {
+                            let was_readable = v.readable.is_some();
+                            if !text.is_empty() && v.bloomed.is_none() {
+                                // First revealed clause (or immediate on macOS/mock): open the
+                                // panel after `bud_moment` instead of waiting to UNFOLD_ANYWAY.
+                                v.read_now();
+                            }
+                            v.panel.streaming_patch = is_patch;
+                            v.panel.phase = Phase::Generating(text);
+                            let folded = v.went.is_none() && opening::unroll(now, &v.script()).0 <= 0.0;
+                            if folded {
+                                // Panel is still folded: only notify once when `readable` first
+                                // flips so `render` arms the earlier unfold timer; subsequent
+                                // tokens accumulate silently until the paper unrolls.
+                                notify = !was_readable && v.readable.is_some();
+                            } else if !v.reveal.enabled {
+                                // Coalesce high-rate macOS streaming tokens to <=60 Hz (16 ms).
+                                let gap = Duration::from_millis(16);
+                                if let Some(last) = v.last_partial_notify
+                                    && last.elapsed() < gap
+                                {
+                                    notify = false;
+                                    if !v.partial_flush_scheduled {
+                                        v.partial_flush_scheduled = true;
+                                        let wait = gap - last.elapsed();
+                                        cx.spawn(async move |this, cx| {
+                                            cx.background_executor().timer(wait).await;
+                                            let _ = this.update(cx, |v, cx| {
+                                                v.partial_flush_scheduled = false;
+                                                v.last_partial_notify = Some(Instant::now());
+                                                if matches!(v.panel.phase, Phase::Generating(_)) && v.went.is_none() {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                    }
+                                } else {
+                                    v.last_partial_notify = Some(Instant::now());
+                                }
+                            }
+                        }
+                        RevealAction::NoChange => {
+                            notify = false;
+                        }
+                    }
+                }
+                if notify {
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    /// 250 ms after the active (or prefetched) tone finishes, speculatively prefetches the next
+    /// uncached tone up to `PREFETCH_LOOKAHEAD` (2) tones ahead in Tab order on fast backends
+    /// (`brain.fast_prefetch && !light_mode_active() && answer_cache != Off && !mock::on()`).
+    fn schedule_prefetch(&mut self, cx: &mut Context<Self>) {
+        if self.went.is_some() || crate::mock::on() || self.in_flight.is_some() || self.modes.len() <= 1 {
+            return;
+        }
+        let (policy, light) = crate::app::with_settings(|s| (s.answer_cache, s.light_mode_active()));
+        if policy == AnswerCache::Off || light {
+            return;
+        }
+        let Some(brain) = crate::brain::get(cx) else { return };
+        if !brain.read(cx).fast_prefetch {
+            return;
+        }
+        if next_prefetch_target(self.panel.selected, self.modes.len(), |idx| self.is_tone_cached(&self.modes[idx], cx)).is_none() {
+            return;
+        }
+        self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
+        let epoch = self.prefetch_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(PREFETCH_DELAY_MS)).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.went.is_some() || v.prefetch_gen != epoch || v.in_flight.is_some() {
+                    return;
+                }
+                let (policy, light) = crate::app::with_settings(|s| (s.answer_cache, s.light_mode_active()));
+                if policy == AnswerCache::Off || light {
+                    return;
+                }
+                let Some(brain) = crate::brain::get(cx) else { return };
+                if !brain.read(cx).fast_prefetch {
+                    return;
+                }
+                let Some(next_idx) = next_prefetch_target(v.panel.selected, v.modes.len(), |idx| {
+                    v.is_tone_cached(&v.modes[idx], cx)
+                }) else {
+                    return;
+                };
+                let next_mode = v.modes[next_idx].clone();
+                v.check_token = v.check_token.wrapping_add(1);
+                let token = v.check_token;
+                let on_event = v.make_check_handler(token, next_mode.clone(), cx);
+                let id = crate::brain::check_background(&v.panel.original, &next_mode, on_event);
+                v.in_flight = Some(InFlightCheck {
+                    token,
+                    check_id: id,
+                    mode_id: next_mode.id.clone(),
+                    partial: String::new(),
+                    is_patch: false,
+                    is_prefetch: true,
+                    prev_retry_text: None,
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Asks the brain for tone `tone` on the draft; checks per-panel/recent cache AND any matching
+    /// in-flight check BEFORE cancelling anything (bypassed on `retry` / ⌘R).
     fn ask(&mut self, tone: usize, retry: bool, cx: &mut Context<Self>) {
         self.ask_with_early(tone, retry, None, cx);
     }
@@ -823,6 +1329,7 @@ impl OpeningView {
         // A new answer coming: "copied" was about the last one (`clearCopiedFlash`).
         self.panel.copied = false;
         self.panel.retry_note = None;
+        self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
         let prev_retry_text = if retry {
             match &self.panel.phase {
                 Phase::Done(a) => Some(a.text.clone()),
@@ -832,6 +1339,7 @@ impl OpeningView {
             None
         };
         let Some(brain) = crate::brain::get(cx) else {
+            self.panel.streaming_patch = false;
             self.panel.phase = Phase::Failed(model::Failure {
                 note: "iris isn't running. reopen iris and try again.".into(),
                 can_retry: false,
@@ -839,172 +1347,68 @@ impl OpeningView {
             self.read_immediately();
             return;
         };
-        if let Some(old) = self.check.take() {
-            crate::brain::cancel(old);
-        }
         let mode = self.modes.get(tone).cloned().unwrap_or_else(crate::brain::Mode::fix);
-        let (policy, s_model, glossary, style_rules) = crate::app::with_settings(|s| {
-            (s.answer_cache, s.model.clone(), s.glossary.clone(), s.style_rules.clone())
-        });
-        let (model_id, ready_for_chosen) = {
-            let b = brain.read(cx);
-            let model_id = b.chosen.clone().or(s_model).unwrap_or_default();
-            let ready = matches!(&b.engine, crate::brain::Engine::Ready(m) if model_id.is_empty() || m == &model_id);
-            (model_id, ready)
-        };
-        let key = memo_key(&self.panel.original, &mode, &glossary, &style_rules, &model_id);
+        let ready_for_chosen = self.engine_ready_for_chosen(&brain, cx);
+
         if retry {
+            self.cancel_in_flight();
+            let (_, key) = current_memo_key(&self.panel.original, &mode, cx);
             self.results.remove(&mode.id);
             MEMO.with(|m| m.borrow_mut().remove(&key));
         } else {
-            let cached = match policy {
-                AnswerCache::Off => None,
-                AnswerCache::WhileOpen => self.results.get(&mode.id).cloned(),
-                AnswerCache::Recent => self.results.get(&mode.id).cloned().or_else(|| MEMO.with(|m| m.borrow().get(&key))),
-            };
+            // 1) Check cache BEFORE cancelling any in-flight check so glancing at a cached tone
+            //    (e.g. Fix) never kills an in-flight tone stream (e.g. Professional)!
+            let (policy, _, cached) = self.lookup_cached(&mode, cx);
             if let Some(answer) = cached {
                 if policy != AnswerCache::Off {
                     self.results.insert(mode.id.clone(), answer.clone());
                 }
+                self.panel.streaming_patch = false;
                 self.panel.phase = Phase::Done(answer);
                 if self.bloomed.is_none() {
                     self.bloomed = Some(self.t());
                 }
+                if self.in_flight.is_none() {
+                    self.schedule_prefetch(cx);
+                }
                 return;
             }
+            // 2) If `in_flight` is ALREADY running for this exact tone (parked or prefetched),
+            //    promote/attach at 0 ms with zero cancel or restart!
+            if self.in_flight.as_ref().is_some_and(|f| f.mode_id == mode.id) {
+                self.promote_in_flight(ready_for_chosen);
+                return;
+            }
+            // 3) Switching to a different uncached tone: now cancel prior in-flight work.
+            self.cancel_in_flight();
         }
+
         self.reveal.reset(self.t());
         self.last_partial_notify = None;
         self.partial_flush_scheduled = false;
+        self.panel.streaming_patch = false;
         self.panel.phase = if ready_for_chosen { Phase::Generating(String::new()) } else { Phase::Preparing };
         if matches!(self.panel.phase, Phase::Preparing) {
             // The model is waking up: unroll at once (even on first-of-day full arrival) so the
             // panel can explain the wait right away.
             self.read_immediately();
         }
-        let mode_id = mode.id.clone();
-        let this = cx.entity().downgrade();
-        let on_event = move |event: crate::brain::Event, cx: &mut App| {
-            let _ = this.update(cx, |v, cx| {
-                let mut notify = true;
-                match event {
-                    crate::brain::Event::Partial(p) => {
-                        let now = v.t();
-                        let already_bloomed = v.bloomed.is_some();
-                        match v.reveal.on_partial(p, now, already_bloomed) {
-                            RevealAction::HoldUntil(until) => {
-                                notify = false;
-                                if !v.reveal.timer_scheduled {
-                                    v.reveal.timer_scheduled = true;
-                                    let expected_epoch = v.reveal.epoch;
-                                    let wait = Duration::from_secs_f64((until - now).max(0.01));
-                                    cx.spawn(async move |this, cx| {
-                                        cx.background_executor().timer(wait).await;
-                                        let _ = this.update(cx, |v, cx| {
-                                            if v.reveal.epoch != expected_epoch
-                                                || !matches!(v.panel.phase, Phase::Generating(_) | Phase::Preparing)
-                                            {
-                                                return;
-                                            }
-                                            let t_now = v.t();
-                                            let bloomed = v.bloomed.is_some();
-                                            if let Some(text) = v.reveal.flush_hold(t_now, bloomed) {
-                                                if v.bloomed.is_none() {
-                                                    v.read_now();
-                                                }
-                                                v.panel.phase = Phase::Generating(text);
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
-                                    .detach();
-                                }
-                            }
-                            RevealAction::Update(text) => {
-                                let was_readable = v.readable.is_some();
-                                if !text.is_empty() && v.bloomed.is_none() {
-                                    // First revealed clause (or immediate on macOS/mock): open the
-                                    // panel after `bud_moment` instead of waiting to UNFOLD_ANYWAY.
-                                    v.read_now();
-                                }
-                                v.panel.phase = Phase::Generating(text);
-                                let folded = v.went.is_none() && opening::unroll(now, &v.script()).0 <= 0.0;
-                                if folded {
-                                    // Panel is still folded: only notify once when `readable` first
-                                    // flips so `render` arms the earlier unfold timer; subsequent
-                                    // tokens accumulate silently until the paper unrolls.
-                                    notify = !was_readable && v.readable.is_some();
-                                } else if !v.reveal.enabled {
-                                    // Coalesce high-rate macOS streaming tokens to <=60 Hz (16 ms).
-                                    let gap = Duration::from_millis(16);
-                                    if let Some(last) = v.last_partial_notify
-                                        && last.elapsed() < gap
-                                    {
-                                        notify = false;
-                                        if !v.partial_flush_scheduled {
-                                            v.partial_flush_scheduled = true;
-                                            let wait = gap - last.elapsed();
-                                            cx.spawn(async move |this, cx| {
-                                                cx.background_executor().timer(wait).await;
-                                                let _ = this.update(cx, |v, cx| {
-                                                    v.partial_flush_scheduled = false;
-                                                    v.last_partial_notify = Some(Instant::now());
-                                                    if matches!(v.panel.phase, Phase::Generating(_)) && v.went.is_none() {
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .detach();
-                                        }
-                                    } else {
-                                        v.last_partial_notify = Some(Instant::now());
-                                    }
-                                }
-                            }
-                            RevealAction::NoChange => {
-                                notify = false;
-                            }
-                        }
-                    }
-                    crate::brain::Event::Finished(a, _) => {
-                        v.reveal.clear_pending();
-                        let policy = crate::app::with_settings(|s| s.answer_cache);
-                        if policy != AnswerCache::Off {
-                            v.results.insert(mode_id.clone(), a.clone());
-                        }
-                        if policy == AnswerCache::Recent {
-                            MEMO.with(|m| m.borrow_mut().put(key.clone(), a.clone()));
-                        }
-                        v.panel.retry_note = prev_retry_text
-                            .as_deref()
-                            .filter(|prev| *prev == a.text.as_str())
-                            .map(|_| "Came out the same".into());
-                        v.panel.phase = Phase::Done(a);
-                        v.check = None;
-                        // The answer is in: the flower opens (once: a later tone doesn't open
-                        // it again), and the panel follows.
-                        if v.bloomed.is_none() {
-                            v.bloomed = Some(v.t());
-                        }
-                    }
-                    crate::brain::Event::Failed(p) => {
-                        v.reveal.clear_pending();
-                        v.panel.phase = Phase::Failed(model::Failure { note: p.note.into(), can_retry: p.can_retry });
-                        v.check = None;
-                        // A failed check leaves the flower shut; the panel says what's wrong.
-                        v.read_now();
-                    }
-                }
-                if notify {
-                    cx.notify();
-                }
-            });
-        };
+        self.check_token = self.check_token.wrapping_add(1);
+        let token = self.check_token;
+        let on_event = self.make_check_handler(token, mode.clone(), cx);
         let id = match early {
             Some(e) => e.attach(on_event, cx),
             None => crate::brain::check(&self.panel.original, &mode, retry, on_event),
         };
-        self.check = Some(id);
+        self.in_flight = Some(InFlightCheck {
+            token,
+            check_id: id,
+            mode_id: mode.id.clone(),
+            partial: String::new(),
+            is_patch: false,
+            is_prefetch: false,
+            prev_retry_text,
+        });
     }
 
     fn t(&self) -> f64 {
@@ -1045,12 +1449,51 @@ impl OpeningView {
     }
 
     fn pick(&mut self, tone: usize, cx: &mut Context<Self>) {
+        self.pick_with_debounce(tone, false, cx);
+    }
+
+    fn pick_with_debounce(&mut self, tone: usize, debounced: bool, cx: &mut Context<Self>) {
         if !self.open() || tone >= self.panel.tones.len().max(1) || (tone == self.panel.selected && self.due.is_none()) {
             return;
         }
         self.panel.selected = tone;
-        if crate::brain::get(cx).is_some() {
-            self.ask(tone, false, cx);
+        self.tab_debounce_gen = self.tab_debounce_gen.wrapping_add(1);
+        self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
+        if let Some(brain) = crate::brain::get(cx) {
+            let mode = self.modes.get(tone).cloned().unwrap_or_else(crate::brain::Mode::fix);
+            let (_, _, cached) = self.lookup_cached(&mode, cx);
+            let decision = plan_tone_switch(
+                cached.is_some(),
+                self.in_flight.as_ref().map(|f| f.mode_id.as_str()),
+                &mode.id,
+                debounced,
+            );
+            match decision {
+                ToneSwitchDecision::UseCached | ToneSwitchDecision::PromoteInFlight | ToneSwitchDecision::ImmediateDispatch => {
+                    self.ask(tone, false, cx);
+                }
+                ToneSwitchDecision::DebounceDispatch => {
+                    // Keyboard Tab/arrow onto an uncached tone: show waiting state immediately
+                    // while delaying cancellation of prior work & new check dispatch by 150 ms so
+                    // multi-Tab jumps never waste LLM calls or destroy in-flight work.
+                    self.panel.copied = false;
+                    self.panel.retry_note = None;
+                    self.panel.streaming_patch = false;
+                    let ready = self.engine_ready_for_chosen(&brain, cx);
+                    self.panel.phase = if ready { Phase::Generating(String::new()) } else { Phase::Preparing };
+                    let epoch = self.tab_debounce_gen;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(TAB_DEBOUNCE_MS)).await;
+                        let _ = this.update(cx, |v, cx| {
+                            if v.went.is_none() && v.tab_debounce_gen == epoch && v.panel.selected == tone {
+                                v.ask(tone, false, cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
             cx.notify();
             return;
         }
@@ -1059,10 +1502,12 @@ impl OpeningView {
             && let Some(cached) = self.results.get(&key).cloned()
         {
             self.due = None;
+            self.panel.streaming_patch = false;
             self.panel.phase = Phase::Done(cached);
             cx.notify();
             return;
         }
+        self.panel.streaming_patch = false;
         self.panel.phase = Phase::Generating(String::new());
         let due = Instant::now() + Duration::from_millis(350);
         self.due = Some(due);
@@ -1098,9 +1543,9 @@ impl OpeningView {
         if open_panel().is_some_and(|h| h.window_id() == window.window_handle().window_id()) {
             set_open_panel(None);
         }
-        if let Some(c) = self.check.take() {
-            crate::brain::cancel(c);
-        }
+        self.tab_debounce_gen = self.tab_debounce_gen.wrapping_add(1);
+        self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
+        self.cancel_in_flight();
         if replaced
             && let (Some(captured), Phase::Done(answer)) = (self.captured.clone(), &self.panel.phase)
         {
@@ -1125,7 +1570,12 @@ impl OpeningView {
         };
         cx.spawn_in(window, async move |_, cx| {
             cx.background_executor().timer(Duration::from_secs_f64(wait)).await;
-            let _ = cx.update(|window, _| window.remove_window());
+            let _ = cx.update(|window, _| {
+                if open_panel().is_none() {
+                    crate::panel::clear_para_cache();
+                }
+                window.remove_window();
+            });
         })
         .detach();
         cx.notify();
@@ -1192,8 +1642,8 @@ impl OpeningView {
         }
         let n = self.panel.tones.len().max(1);
         match name {
-            "tab" | "right" => self.pick((self.panel.selected + 1) % n, cx),
-            "shift-tab" | "left" => self.pick((self.panel.selected + n - 1) % n, cx),
+            "tab" | "right" => self.pick_with_debounce((self.panel.selected + 1) % n, true, cx),
+            "shift-tab" | "left" => self.pick_with_debounce((self.panel.selected + n - 1) % n, true, cx),
             "1" | "2" | "3" | "4" | "5" | "6" => {
                 let idx = name.parse::<usize>().unwrap() - 1;
                 if idx < n {
@@ -1311,7 +1761,16 @@ impl Render for OpeningView {
                 .detach();
             }
         }
-        if !actively_unrolling && !folding_away && show_flower && working && !quiet && self.went.is_none() && !opening::rig_active(t, &script) && !self.tick_scheduled {
+        if !actively_unrolling
+            && !folding_away
+            && show_flower
+            && working
+            && !quiet
+            && self.went.is_none()
+            && !opening::rig_active(t, &script)
+            && !self.tick_scheduled
+            && !self.anim.borrow().has_pulse_timer()
+        {
             self.tick_scheduled = true;
             let tick = waiting_tick_duration();
             cx.spawn(async move |this, cx| {
@@ -1421,8 +1880,9 @@ fn put_on_clipboard(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AnswerMemo, INITIAL_BLOOM_HOLD_SECS, MEMO_LIMIT, RevealAction, RevealGate,
-        TAB_SWITCH_HOLD_SECS, memo_key,
+        AnswerMemo, INITIAL_BLOOM_HOLD_SECS, MEMO_LIMIT, MEMO_LIMIT_LIGHT, RevealAction, RevealGate,
+        TAB_SWITCH_HOLD_SECS, ToneSwitchDecision, memo_key, memo_limit, next_prefetch_target,
+        plan_tone_switch,
     };
     use crate::brain::Mode;
     use crate::model::Answer;
@@ -1431,8 +1891,8 @@ mod tests {
     fn reveal_gate_disabled_passes_every_partial_immediately() {
         let mut gate = RevealGate::new(false);
         gate.reset(0.0);
-        assert_eq!(gate.on_partial("Hey".into(), 0.05, false), RevealAction::Update("Hey".into()));
-        assert_eq!(gate.on_partial("Hey,".into(), 0.07, false), RevealAction::Update("Hey,".into()));
+        assert_eq!(gate.on_partial("Hey".into(), 0.05, false, false), RevealAction::Update("Hey".into()));
+        assert_eq!(gate.on_partial("Hey,".into(), 0.07, false, false), RevealAction::Update("Hey,".into()));
     }
 
     #[test]
@@ -1441,13 +1901,13 @@ mod tests {
         gate.reset(0.10);
         // Inside the initial 0.80 s bloom hold: never snaps panel open on token #1.
         assert_eq!(
-            gate.on_partial("Hey".into(), 0.25, false),
+            gate.on_partial("Hey".into(), 0.25, false, false),
             RevealAction::HoldUntil(0.10 + INITIAL_BLOOM_HOLD_SECS)
         );
         assert_eq!(gate.flush_hold(0.50, false), None);
         // More tokens arrive while still inside hold.
         assert_eq!(
-            gate.on_partial("Hey, I checked the PR and it looks good. Just one".into(), 0.70, false),
+            gate.on_partial("Hey, I checked the PR and it looks good. Just one".into(), 0.70, false, false),
             RevealAction::HoldUntil(0.10 + INITIAL_BLOOM_HOLD_SECS)
         );
         // When the hold window elapses, flush commits up to the clean sentence boundary (never mid-clause).
@@ -1457,12 +1917,12 @@ mod tests {
         );
         // A tiny subword trickle afterward doesn't spam repaints.
         assert_eq!(
-            gate.on_partial("Hey, I checked the PR and it looks good. Just one sm".into(), 1.00, false),
+            gate.on_partial("Hey, I checked the PR and it looks good. Just one sm".into(), 1.00, false, false),
             RevealAction::NoChange
         );
         // Completing the next sentence commits cleanly in one burst.
         assert_eq!(
-            gate.on_partial("Hey, I checked the PR and it looks good. Just one small fix needed.".into(), 1.15, false),
+            gate.on_partial("Hey, I checked the PR and it looks good. Just one small fix needed.".into(), 1.15, false, false),
             RevealAction::Update("Hey, I checked the PR and it looks good. Just one small fix needed.".into())
         );
     }
@@ -1473,7 +1933,7 @@ mod tests {
         gate.reset(2.0);
         // Tab switch uses shorter 0.45 s hold.
         assert_eq!(
-            gate.on_partial("नमस्ते दुनिया, यह परीक्षण है। आगे का भाग".into(), 2.20, true),
+            gate.on_partial("नमस्ते दुनिया, यह परीक्षण है। आगे का भाग".into(), 2.20, true, false),
             RevealAction::HoldUntil(2.0 + TAB_SWITCH_HOLD_SECS)
         );
         // UTF-8 Devanagari danda (।) commits safely on a char boundary without panicking.
@@ -1482,30 +1942,65 @@ mod tests {
     }
 
     #[test]
-    fn reveal_gate_hybrid_edit_full_doc_patch_commits_immediately_after_hold() {
+    fn reveal_gate_hybrid_edit_full_doc_patch_commits_immediately_without_hold_or_rescan() {
         let mut gate = RevealGate::new(true);
         gate.reset(0.0);
         let patched1 = "First sentence has no errors at all. Second sentence has a typo here. Third sentence is fine too.";
         let patched2 = "First sentence has no errors at all. Second sentence has a typo here. Third sentence is great too.";
-        assert_eq!(gate.on_partial(patched1.into(), 0.85, false), RevealAction::Update(patched1.into()));
-        assert_eq!(gate.on_partial(patched2.into(), 0.90, false), RevealAction::Update(patched2.into()));
+        // Even inside the initial hold window (t = 0.15 < 0.80), `is_patch = true` commits immediately.
+        assert_eq!(gate.on_partial(patched1.into(), 0.15, false, true), RevealAction::Update(patched1.into()));
+        // Duplicate patch is a no-op.
+        assert_eq!(gate.on_partial(patched1.into(), 0.20, false, true), RevealAction::NoChange);
+        // Interior chunk patch commits immediately.
+        assert_eq!(gate.on_partial(patched2.into(), 0.25, false, true), RevealAction::Update(patched2.into()));
+        // Promoting an already-accumulated partial via `attach_existing` skips the hold window.
+        let mut gate2 = RevealGate::new(true);
+        gate2.attach_existing("Already streamed first clause.".into(), 3.0);
+        assert_eq!(
+            gate2.on_partial("Already streamed first clause. Second clause done.".into(), 3.05, true, false),
+            RevealAction::Update("Already streamed first clause. Second clause done.".into())
+        );
     }
 
     #[test]
-    fn answer_memo_lru_cap_and_remove() {
+    fn tone_switch_plan_preserves_in_flight_on_cache_hit_promotes_and_debounces_tab() {
+        // Switching to a cached tone (e.g. Fix while Professional is in flight) uses cache without cancelling.
+        assert_eq!(
+            plan_tone_switch(true, Some("professional"), "fix", true),
+            ToneSwitchDecision::UseCached
+        );
+        // Switching back to the in-flight tone promotes it at 0 ms (even on keyboard Tab).
+        assert_eq!(
+            plan_tone_switch(false, Some("professional"), "professional", true),
+            ToneSwitchDecision::PromoteInFlight
+        );
+        // Keyboard Tab to a different uncached tone debounces before cancelling prior work.
+        assert_eq!(
+            plan_tone_switch(false, Some("fix"), "friendly", true),
+            ToneSwitchDecision::DebounceDispatch
+        );
+        // Direct click / number key to a different uncached tone dispatches immediately.
+        assert_eq!(
+            plan_tone_switch(false, Some("fix"), "friendly", false),
+            ToneSwitchDecision::ImmediateDispatch
+        );
+    }
+
+    #[test]
+    fn answer_memo_true_lru_cap_and_remove() {
+        assert_eq!(MEMO_LIMIT, 64);
         let mut memo = AnswerMemo::default();
         for i in 0..(MEMO_LIMIT + 4) {
             memo.put(format!("k{i}"), Answer::tone("a", &format!("v{i}"), false));
         }
         assert_eq!(memo.entries.len(), MEMO_LIMIT);
         assert!(memo.get("k0").is_none() && memo.get("k3").is_none());
+        // Reading k4 bumps its LRU recency so the next insert evicts k5, NOT k4!
         assert_eq!(memo.get("k4").unwrap().text, "v4");
-        // Re-putting an existing key refreshes its recency without growing past the cap.
-        memo.put("k4".into(), Answer::tone("a", "v4-fresh", false));
-        memo.put("k-new".into(), Answer::tone("a", "v-new", false));
+        memo.put("k-after-read".into(), Answer::tone("a", "v-new", false));
         assert_eq!(memo.entries.len(), MEMO_LIMIT);
-        assert_eq!(memo.get("k4").unwrap().text, "v4-fresh");
-        assert!(memo.get("k5").is_none());
+        assert!(memo.get("k4").is_some(), "LRU read must protect k4 from eviction");
+        assert!(memo.get("k5").is_none(), "oldest untouched entry k5 should be evicted");
         memo.remove("k4");
         assert!(memo.get("k4").is_none());
         memo.clear();
@@ -1524,5 +2019,41 @@ mod tests {
         assert_ne!(base, memo_key("hello", &fix, &["Iris".into()], &[], "best"));
         assert_ne!(base, memo_key("hello", &fix, &[], &["keep it brief".into()], "best"));
         assert_ne!(base, memo_key("hello", &fix, &[], &[], "lighter"));
+    }
+
+    #[test]
+    fn answer_memo_light_mode_cap_and_rc_key_dedup() {
+        assert_eq!(memo_limit(false), MEMO_LIMIT);
+        assert_eq!(memo_limit(true), MEMO_LIMIT_LIGHT);
+        assert_eq!(MEMO_LIMIT_LIGHT, 24);
+        let mut memo = AnswerMemo::default();
+        for i in 0..30 {
+            memo.put_with_limit(format!("k{i}"), Answer::tone("a", &format!("v{i}"), false), memo_limit(true));
+        }
+        assert_eq!(memo.entries.len(), 24);
+        assert_eq!(memo.order.len(), 24);
+        assert!(memo.get("k0").is_none() && memo.get("k5").is_none());
+        assert!(memo.get("k6").is_some());
+        // Verify entries & order share the exact same `Rc<str>` allocation (refcount == 2).
+        for key in &memo.order {
+            assert_eq!(std::rc::Rc::strong_count(key), 2);
+        }
+    }
+
+    #[test]
+    fn next_prefetch_target_chains_up_to_two_uncached_tones_ahead_and_wraps() {
+        // 6 tones, selected=0: picks +1 first, then +2 once +1 is cached, then stops at None.
+        assert_eq!(next_prefetch_target(0, 6, |_| false), Some(1));
+        assert_eq!(next_prefetch_target(0, 6, |i| i == 1), Some(2));
+        assert_eq!(next_prefetch_target(0, 6, |i| i == 1 || i == 2), None);
+        // Wraps cleanly near the end of the tab strip.
+        assert_eq!(next_prefetch_target(5, 6, |_| false), Some(0));
+        assert_eq!(next_prefetch_target(5, 6, |i| i == 0), Some(1));
+        assert_eq!(next_prefetch_target(5, 6, |i| i == 0 || i == 1), None);
+        // 2-tone panel never wraps back to `selected`.
+        assert_eq!(next_prefetch_target(0, 2, |_| false), Some(1));
+        assert_eq!(next_prefetch_target(0, 2, |i| i == 1), None);
+        // 1-tone panel never prefetches.
+        assert_eq!(next_prefetch_target(0, 1, |_| false), None);
     }
 }

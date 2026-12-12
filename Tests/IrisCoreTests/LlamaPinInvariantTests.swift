@@ -87,6 +87,18 @@ import Testing
         #expect(!list.contains { $0.hasSuffix(".exe") })
     }
 
+    /// The ARM64 installer's DLLs: the four core ones and the one CPU backend upstream's ARM64
+    /// build has. No x64 CPU variant may be named (a DLL of the other architecture beside the
+    /// brain stops it from starting), and no Vulkan until it has been measured on a Snapdragon.
+    @Test func windowsArm64RuntimeAllowlistIsExactlyTheFiveDLLs() throws {
+        let pin = try Self.pin()
+        let list = try #require(pin["WIN_RUNTIME_ALLOWLIST_ARM64"]).split(separator: " ").map(String.init)
+        #expect(Set(list).count == list.count, "a DLL is listed twice")
+        #expect(Set(list) == ["llama.dll", "ggml.dll", "ggml-base.dll", "libomp.dll", "ggml-cpu.dll"])
+        #expect(!list.contains { $0.hasPrefix("ggml-cpu-") })
+        #expect(!list.contains { $0.hasSuffix(".exe") })
+    }
+
     @Test func windowsZipsArePinnedByTagAndHash() throws {
         let pin = try Self.pin()
         let tag = try #require(pin["LLAMA_TAG"])
@@ -98,5 +110,10 @@ import Testing
         let vkSha = try #require(pin["WIN_VULKAN_X64_SHA256"])
         #expect(vkSha.count == 64)
         #expect(vkSha.allSatisfy { $0.isHexDigit && !$0.isUppercase })
+        #expect(pin["WIN_VULKAN_ARM64_ZIP"] == "llama-\(tag)-bin-win-vulkan-arm64.zip")
+        let armSha = try #require(pin["WIN_VULKAN_ARM64_SHA256"])
+        #expect(armSha.count == 64)
+        #expect(armSha.allSatisfy { $0.isHexDigit && !$0.isUppercase })
+        #expect(armSha != vkSha, "the ARM64 zip is pinned with the x64 zip's hash")
     }
 }

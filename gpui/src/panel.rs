@@ -3,7 +3,7 @@
 //! bottom row: what you need to know, the app Replace types into, and the one button.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -26,6 +26,13 @@ const LINE_GAP: f32 = 5.0;
 /// The paper without its answer: the tones, the rules and the bottom row (measured live as
 /// `panel_chrome_h`; this is its usual height).
 pub const CHROME: f32 = 137.0;
+/// Share of usable display height the paper may occupy before scrolling internally (`DESIGN.md`).
+pub const MAX_HEIGHT_SCREEN_FRACTION: f32 = 0.5;
+/// Small-screen floor so 768p / 200%-DPI displays still show at least seven readable lines.
+pub const MIN_PAPER_HEIGHT: f32 = 308.0;
+/// Tall-monitor ceiling so giant 4K / portrait displays never open an unwieldy wall of paper
+/// (matches `1440 pt * 0.5`, leaving normal laptops and 1080p/1440p screens untouched).
+pub const MAX_PAPER_HEIGHT: f32 = 720.0;
 /// How far the words fade into the paper at a scrolling answer's edge.
 const FADE: f32 = 26.0;
 /// The paper under the answer, above the rule over the bottom row.
@@ -81,7 +88,7 @@ fn viewport() -> f32 {
 /// scrolls inside it.
 pub fn max_body(screen_h: f32) -> f32 {
     // Always ending halfway through a line, so the cut line says there's more on any screen.
-    let room = (screen_h * 0.5).max(308.0) - CHROME;
+    let room = (screen_h * MAX_HEIGHT_SCREEN_FRACTION).clamp(MIN_PAPER_HEIGHT, MAX_PAPER_HEIGHT) - CHROME;
     let lines = ((room - LINE / 2.0) / (LINE + LINE_GAP)).floor().max(1.0);
     lines * (LINE + LINE_GAP) + LINE / 2.0
 }
@@ -214,18 +221,20 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
 
     // Critically damped body height (`240 ms`, `0.0` bounce — never wobbles reading text) paired
     // with a calm in-place simultaneous dissolve (`95 ms` out / `160 ms` in, `0 ms` queue).
+    let nat_h = natural_height(p);
     let (cur_h, height_moving) = match body_h_override {
         Some(v) => v,
-        None if l.view.is_some() => l.spring("panel-body-h", body_height(p), body_spring(p), 0.0),
-        None => (body_height(p), false),
+        None if l.view.is_some() => l.spring("panel-body-h", nat_h.min(MAX_BODY.get()), body_spring(p), 0.0),
+        None => (nat_h.min(MAX_BODY.get()), false),
     };
+    let swap_key = body_swap_key(p, selected);
     let swap_dur = if l.reduce_motion { 0.14 } else { 0.16 };
     let swap = if l.view.is_some() {
-        l.body_swap(p, body_swap_key(p, selected), swap_dur)
+        l.body_swap(p, swap_key.clone(), swap_dur)
     } else {
         None
     };
-    let scrolls = !(height_moving || swap.is_some()) && natural_height(p) > MAX_BODY.get() + 0.5;
+    let scrolls = !(height_moving || swap.is_some()) && nat_h > MAX_BODY.get() + 0.5;
     let body = if height_moving || swap.is_some() {
         let mut stage = div().relative().w(z(tw)).h(z(cur_h.max(0.0))).overflow_hidden();
         let vis_in = Some((0.0, cur_h.max(0.0) + 44.0));
@@ -258,13 +267,13 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
         };
         stage.child(at(incoming, 0.0, in_dy)).into_any_element()
     } else if scrolls {
-        let handle = answer_scroll(p, selected, &l);
+        let handle = answer_scroll(p, &swap_key, nat_h, &l);
         let room = viewport();
         // The words fade into the paper at an edge with more past it: the bottom while there's
         // more below, the top once some has scrolled up out of view; each fades in over its
         // first line of travel. Paper over the words, so the grain printed over the paper keeps
         // its tooth through it.
-        let travel = (natural_height(p) - room).max(0.0);
+        let travel = (nat_h - room).max(0.0);
         let y = (-f32::from(handle.offset().y) / zoom()).clamp(0.0, travel);
         let fade = |a: f32, down: bool| {
             let (clear, paper) = (gpui::Rgba { a: 0.0, ..col(ink::PAPER) }, gpui::Rgba { a: 0.95 * a, ..col(ink::PAPER) });
@@ -286,7 +295,7 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
         .child(div().pl(z(16.0)).pr(z(16.0)).pt(z(14.0)).pb(z(10.0)).child(tabs))
         .child(div().pl(z(6.0)).child(pen_rule(11, pw - 12.0, over(hue::I12, 0.85, ink::PAPER), 1.2)))
         .child(div().relative().pl(z(16.0)).pr(z(16.0)).pt(z(14.0)).pb(z(if scrolls { 0.0 } else { BELOW_ANSWER })).child(div().id("answer").role(Role::Label).aria_label(spoken(p)).child(body))
-            .children(scrollbar(p, selected, &l, scale).map(|bar| at(bar, 16.0 + tw + 3.0, 14.0))))
+            .children(scrollbar(&swap_key, nat_h, &l, scale).map(|bar| at(bar, 16.0 + tw + 3.0, 14.0))))
         .child(div().pl(z(16.0)).child(pen_rule(29, tw, over(hue::I12, 0.3, ink::PAPER), 1.0)))
         .child(footer(p, look))
         .children(look.update_strip.as_ref().map(|(lead, action, on_click)| {
@@ -309,9 +318,30 @@ pub fn body_spring(p: &Panel) -> f32 {
     if matches!(p.phase, Phase::Generating(_)) { 0.16 } else { 0.24 }
 }
 
+struct ScrollState {
+    handle: ScrollHandle,
+    key: String,
+    /// True once the user manually scrolls up during streaming (disengages auto-follow until they
+    /// scroll back near the bottom or switch tone/phase).
+    user_detached: bool,
+    /// Last programmatic scroll-down offset (points >= 0), used to detect user wheel/drag scroll-up.
+    last_auto_y: f32,
+}
+
+impl ScrollState {
+    fn new() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            key: String::new(),
+            user_detached: false,
+            last_auto_y: 0.0,
+        }
+    }
+}
+
 thread_local! {
     /// The answer's scroll position, and what it was showing (`answer_scroll`).
-    static SCROLL: std::cell::RefCell<(ScrollHandle, String)> = std::cell::RefCell::new((ScrollHandle::new(), String::new()));
+    static SCROLL: std::cell::RefCell<ScrollState> = std::cell::RefCell::new(ScrollState::new());
 }
 
 /// The answer's scrollbar, in the paper's right margin, when the answer scrolls: a faint pen
@@ -319,9 +349,8 @@ thread_local! {
 /// is of the whole, where it is. Always there while the answer scrolls (you read the panel once:
 /// the sign of more can't wait to be found). The grey pen wash under the pointer; drag the stroke,
 /// or press the line to jump there. Drawn the same on the Mac and on Windows.
-fn scrollbar(p: &Panel, selected: usize, _l: &crate::interact::Live, scale: f32) -> Option<AnyElement> {
+fn scrollbar(swap_key: &str, whole: f32, _l: &crate::interact::Live, scale: f32) -> Option<AnyElement> {
     let room = viewport();
-    let whole = natural_height(p);
     if !room.is_finite() || whole <= room + 0.5 {
         return None;
     }
@@ -330,8 +359,8 @@ fn scrollbar(p: &Panel, selected: usize, _l: &crate::interact::Live, scale: f32)
     // new answer coming in).
     let (handle, shown) = SCROLL.with(|s| {
         let s = s.borrow();
-        let shown = (s.1 == body_swap_key(p, selected)).then(|| (-f32::from(s.0.offset().y) / zoom()).clamp(0.0, travel)).unwrap_or(0.0);
-        (s.0.clone(), shown)
+        let shown = (s.key == swap_key).then(|| (-f32::from(s.handle.offset().y) / zoom()).clamp(0.0, travel)).unwrap_or(0.0);
+        (s.handle.clone(), shown)
     });
     ink_scrollbar_at("answer-scrollbar", "Scroll the answer", &handle, room, travel, shown, scale)
 }
@@ -343,9 +372,14 @@ pub fn scroll_answer(p: &Panel, dy: f32) {
         return;
     }
     SCROLL.with(|s| {
-        let s = s.borrow();
-        let y = (-f32::from(s.0.offset().y) / zoom() + dy).clamp(0.0, travel);
-        s.0.set_offset(point(z(0.0), z(-y)));
+        let mut s = s.borrow_mut();
+        let y = (-f32::from(s.handle.offset().y) / zoom() + dy).clamp(0.0, travel);
+        if dy < 0.0 {
+            s.user_detached = true;
+        } else if y + 24.0 >= travel {
+            s.user_detached = false;
+        }
+        s.handle.set_offset(point(z(0.0), z(-y)));
     });
 }
 
@@ -355,50 +389,73 @@ fn scrolled(p: &Panel) -> f32 {
     if natural_height(p) <= MAX_BODY.get() + 0.5 {
         return 0.0;
     }
-    SCROLL.with(|s| f32::from(s.borrow().0.offset().y) / zoom())
+    SCROLL.with(|s| f32::from(s.borrow().handle.offset().y) / zoom())
 }
 
-/// The answer's scroll position, kept while the panel shows the same thing: while it streams
-/// (or the model wakes) the newest line stays in sight; a new tone or a finished answer starts
-/// at the top.
-fn answer_scroll(p: &Panel, selected: usize, l: &crate::interact::Live) -> ScrollHandle {
+/// The answer's scroll position, kept while the panel shows the same thing: while a prefix stream
+/// grows (or the model wakes) the newest line stays in sight unless the user manually scrolled up;
+/// full-document EditFix patches (`streaming_patch`) never yank scroll to the bottom; a new tone
+/// or finished answer starts at the top.
+fn answer_scroll(p: &Panel, swap_key: &str, nat_h: f32, l: &crate::interact::Live) -> ScrollHandle {
     SCROLL.with(|s| {
         let mut s = s.borrow_mut();
-        let key = body_swap_key(p, selected);
-        if s.1 != key {
-            s.1 = key;
-            s.0.set_offset(point(z(0.0), z(0.0)));
+        if s.key != swap_key {
+            s.key.clear();
+            s.key.push_str(swap_key);
+            s.user_detached = false;
+            s.last_auto_y = 0.0;
+            s.handle.set_offset(point(z(0.0), z(0.0)));
             // A new answer follows from the top, at rest.
             l.spring_reset("panel-scroll");
             if l.view.is_some() {
                 l.spring("panel-scroll", 0.0, 0.16, 0.0);
             }
         }
+        // Full-document EditFix patches update sentences in place: keep scroll anchored where the
+        // user is reading (y = 0 initially) instead of rocketing to the bottom on chunk #1.
+        if p.streaming_patch {
+            return s.handle.clone();
+        }
         // Down to the last streamed line (not the bottom of the draft holding the height).
+        // `Phase::Preparing` stays at the top (`0.0`) so long drafts never scroll away from line 1
+        // while the model wakes up only to snap back when generation starts.
         let shown = match &p.phase {
             Phase::Generating(partial) => para_height(&[(partial.as_str(), Ink::Plain)]),
-            Phase::Preparing => natural_height(p),
             _ => 0.0,
         };
         let room = viewport();
         if shown > room {
-            // Eased up a line at a time as the words arrive (snapped under Reduce Motion).
-            let target = room - shown;
-            let y = if l.view.is_some() {
-                l.spring("panel-scroll", target, 0.16, 0.0).0
-            } else {
-                target
-            };
-            s.0.set_offset(point(z(0.0), z(y)));
+            let cur_y = (-f32::from(s.handle.offset().y) / zoom()).max(0.0);
+            if s.last_auto_y > 0.5 && cur_y + 12.0 < s.last_auto_y {
+                // User manually scrolled up (wheel / trackpad / scrollbar drag): stop fighting them.
+                s.user_detached = true;
+            } else if s.user_detached && cur_y + 24.0 >= (shown - room).max(0.0) {
+                s.user_detached = false;
+            }
+            if !s.user_detached {
+                let target = room - shown;
+                // Under Reduce Motion or light mode (8 GB / low-end PCs), snap scroll per commit
+                // instead of spinning 60–144 Hz RAF while local inference needs CPU cores.
+                let snap_scroll = l.reduce_motion || crate::app::with_settings(|st| st.light_mode_active());
+                let y = if l.view.is_some() && !snap_scroll {
+                    l.spring("panel-scroll", target, 0.16, 0.0).0
+                } else {
+                    target
+                };
+                s.last_auto_y = (-y).max(0.0);
+                s.handle.set_offset(point(z(0.0), z(y)));
+            }
         }
-        s.0.clone()
+        s.handle.clone()
     })
 }
 
 /// Caps oversized raw drafts to `MAX_DRAFT_GRAPHEMES` graphemes so a huge document waiting on
 /// `TOO_LONG` never renders hundreds of unvirtualized rows on the main thread.
 fn display_draft(s: &str) -> Cow<'_, str> {
-    if s.len() <= MAX_DRAFT_GRAPHEMES {
+    // Check UTF-8 byte length first (O(1)), then char count (zero-alloc) so 2k–6k char
+    // Hindi/CJK/Arabic drafts (>6 KB UTF-8) never allocate & discard a String on every frame.
+    if s.len() <= MAX_DRAFT_GRAPHEMES || s.chars().nth(MAX_DRAFT_GRAPHEMES).is_none() {
         return Cow::Borrowed(s);
     }
     let mut it = s.graphemes(true);
@@ -413,9 +470,23 @@ fn display_draft(s: &str) -> Cow<'_, str> {
 /// How tall the paper for a draft of `text` is likely to stand on a screen `screen_h` points
 /// tall: as tall as the draft and a line (an answer often runs a line longer), within what the
 /// answer may take (`max_body`), for choosing above or below its box.
+/// Stops wrapping early once the draft already exceeds `max_body` so opening a 6,000-char
+/// non-ASCII draft never shapes off-screen lines 25..150 synchronously before window creation.
 pub fn paper_guess(text: &str, screen_h: f32) -> f32 {
+    let cap = max_body(screen_h);
     let draft = display_draft(text);
-    CHROME + (para_height(&[(draft.as_ref(), Ink::Plain)]) + LINE + LINE_GAP).min(max_body(screen_h))
+    let max_lines = if cap.is_finite() {
+        ((cap / (LINE + LINE_GAP)).ceil().max(1.0) as usize) + 2
+    } else {
+        usize::MAX
+    };
+    let n = count_plain_lines_capped(draft.as_ref(), text_w(), subtitle(), max_lines);
+    let h = if n == 0 {
+        0.0
+    } else {
+        n as f32 * LINE + (n - 1) as f32 * LINE_GAP
+    };
+    CHROME + (h + LINE + LINE_GAP).min(cap)
 }
 
 /// Deterministic height of the answer's room (`content`, up to where it scrolls) in points,
@@ -457,6 +528,53 @@ fn you_wrote_lines(original: &str) -> (Vec<String>, bool) {
     (kept, true)
 }
 
+/// Returns the untouched trailing paragraphs of `draft` below the paragraph currently being
+/// streamed in `partial`, handling both LF (`\n\n`) and Windows CRLF (`\r\n\r\n`) breaks.
+/// Returns `None` for single-paragraph drafts or once `partial` reaches the final paragraph.
+fn remaining_draft_tail<'a>(draft: &'a str, partial: &str) -> Option<&'a str> {
+    if partial.is_empty() {
+        return None;
+    }
+    let para_starts = |s: &str| -> Vec<usize> {
+        let bytes = s.as_bytes();
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if i + 3 < bytes.len() && &bytes[i..i + 4] == b"\r\n\r\n" {
+                i += 4;
+                while i < bytes.len() && (bytes[i] == b'\r' || bytes[i] == b'\n') {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    starts.push(i);
+                }
+            } else if i + 1 < bytes.len() && &bytes[i..i + 2] == b"\n\n" {
+                i += 2;
+                while i < bytes.len() && (bytes[i] == b'\r' || bytes[i] == b'\n') {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    starts.push(i);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        starts
+    };
+    let draft_breaks = para_starts(draft);
+    if draft_breaks.is_empty() {
+        return None;
+    }
+    let done_breaks = para_starts(partial).len();
+    let start = *draft_breaks.get(done_breaks)?;
+    let tail = draft[start..].trim_start_matches(['\r', '\n']);
+    (!tail.is_empty()).then_some(tail)
+}
+
+/// Gap between live streamed paragraphs and dimmed untouched paragraphs on long scrolling drafts.
+const STREAM_TAIL_GAP: f32 = 10.0;
+
 /// How tall `content(p, ...)` lays out, all of it.
 fn natural_height(p: &Panel) -> f32 {
     match &p.phase {
@@ -466,9 +584,24 @@ fn natural_height(p: &Panel) -> f32 {
         }
         // The draft holds the height while the answer streams in; an answer that runs past it
         // grows the paper a line at a time (Swift's `ZStack` is as tall as the taller of the two).
+        // While `partial` is empty (`WaitingText`), `content_view` renders the full draft — report
+        // its unclamped height so long drafts (`> MAX_BODY`) stay inside the scroll viewport
+        // instead of falling out of `scrolls` and exploding the paper height.
         Phase::Generating(partial) => {
             let draft = display_draft(&p.original);
-            para_height(&[(draft.as_ref(), Ink::Plain)]).min(MAX_BODY.get()).max(para_height(&[(partial.as_str(), Ink::Plain)]))
+            let draft_h = para_height(&[(draft.as_ref(), Ink::Plain)]);
+            if partial.is_empty() {
+                draft_h
+            } else {
+                let partial_h = para_height(&[(partial.as_str(), Ink::Plain)]);
+                let tail_h = if !p.streaming_patch && draft_h > MAX_BODY.get() {
+                    remaining_draft_tail(draft.as_ref(), partial)
+                        .map_or(0.0, |tail| STREAM_TAIL_GAP + para_height(&[(tail, Ink::Plain)]))
+                } else {
+                    0.0
+                };
+                draft_h.min(MAX_BODY.get()).max(partial_h + tail_h)
+            }
         }
         Phase::Failed(_) => {
             let draft = display_draft(&p.original);
@@ -495,11 +628,19 @@ fn para_height(runs: &[(&str, Ink)]) -> f32 {
 }
 
 /// Key for body cross-fade: changes on tone switch or phase boundary, never per streamed token.
+/// Hashes `Done` text instead of cloning a 5 KB string into the key on every render frame.
 fn body_swap_key(p: &Panel, selected: usize) -> String {
     match &p.phase {
         Phase::Preparing => format!("{selected}:prep"),
         Phase::Generating(_) => format!("{selected}:gen"),
-        Phase::Done(a) => format!("{selected}:done:{}:{}", a.translated as u8, a.text),
+        Phase::Done(a) => {
+            let mut h = DefaultHasher::new();
+            a.text.hash(&mut h);
+            a.fix.hash(&mut h);
+            a.translated.hash(&mut h);
+            a.segments.len().hash(&mut h);
+            format!("{selected}:done:{}:{:016x}:{}", a.translated as u8, h.finish(), a.text.len())
+        }
         Phase::Failed(f) => format!("{selected}:fail:{}", f.note),
     }
 }
@@ -545,6 +686,30 @@ struct WrappedLine {
     text: String,
     struck: Vec<std::ops::Range<usize>>,
     markers: Vec<(f32, f32)>,
+    /// Non-ASCII `Ink::Added` byte ranges deferred until this line enters the visible viewport.
+    lazy_added: Vec<(usize, usize)>,
+    lazy_markers: OnceCell<Vec<(f32, f32)>>,
+}
+
+impl WrappedLine {
+    fn plain(text: String) -> Self {
+        Self {
+            text,
+            struck: Vec::new(),
+            markers: Vec::new(),
+            lazy_added: Vec::new(),
+            lazy_markers: OnceCell::new(),
+        }
+    }
+
+    fn marker_spans(&self, max_w: f32) -> &[(f32, f32)] {
+        if self.lazy_added.is_empty() {
+            &self.markers
+        } else {
+            self.lazy_markers
+                .get_or_init(|| shaped_marker_spans(&self.text, &self.lazy_added, max_w))
+        }
+    }
 }
 
 struct WrappedPara {
@@ -558,6 +723,196 @@ struct WrapCacheEntry {
     mono: bool,
     runs: Vec<(String, Ink)>,
     wrapped: Rc<WrappedPara>,
+}
+
+struct SingleParaCacheEntry {
+    hash: u64,
+    max_w_bits: u32,
+    size_bits: u32,
+    mono: bool,
+    text: String,
+    lines: Rc<Vec<WrappedLine>>,
+    /// Byte offset inside `text` where each line in `lines` starts, enabling O(1) prefix append.
+    line_starts: Vec<usize>,
+}
+
+const PARA_CACHE_LIMIT: usize = 256;
+
+thread_local! {
+    static PARA_CACHE: RefCell<Vec<SingleParaCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Drops cached per-paragraph wrap entries once the panel closes so idle RSS stays minimal on
+/// constrained 4–8 GB machines.
+pub fn clear_para_cache() {
+    PARA_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// Splits `s` into newline-free paragraphs matching `wrap_lines_raw`'s exact `\r\n` / `\r` / `\n`
+/// semantics (including empty lines and trailing newlines).
+fn split_paragraphs_exact(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let n = bytes.len();
+    while start < n {
+        if bytes[start] == b'\n' {
+            out.push("");
+            start += 1;
+            continue;
+        }
+        if bytes[start] == b'\r' {
+            out.push("");
+            start += if start + 1 < n && bytes[start + 1] == b'\n' { 2 } else { 1 };
+            continue;
+        }
+        let mut end = start;
+        while end < n && bytes[end] != b'\n' && bytes[end] != b'\r' {
+            end += 1;
+        }
+        out.push(&s[start..end]);
+        if end < n {
+            start = if bytes[end] == b'\r' && end + 1 < n && bytes[end + 1] == b'\n' {
+                end + 2
+            } else {
+                end + 1
+            };
+        } else {
+            start = n;
+        }
+    }
+    out
+}
+
+/// Wraps a single newline-free plain paragraph with per-paragraph MRU caching and O(1) incremental
+/// tail re-wrapping when `para` is a prefix extension of a recently wrapped streaming paragraph.
+fn cached_wrap_plain_para(para: &str, max_w: f32, ts: Ts) -> Rc<Vec<WrappedLine>> {
+    if para.is_empty() {
+        return Rc::new(vec![WrappedLine::plain(String::new())]);
+    }
+    let max_w_bits = max_w.to_bits();
+    let size_bits = ts.size.to_bits();
+    let mut h = DefaultHasher::new();
+    max_w_bits.hash(&mut h);
+    size_bits.hash(&mut h);
+    ts.mono.hash(&mut h);
+    para.hash(&mut h);
+    let hash = h.finish();
+
+    // 1) Exact cache hit + check recent entries for incremental prefix-append reuse.
+    // When a prefix seed matches, capture its index so we replace that obsolete prefix snapshot in
+    // place instead of filling PARA_CACHE with 100+ superseded streaming frames.
+    let prefix_seed: Option<(Vec<WrappedLine>, Vec<usize>, usize, usize)> = PARA_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(pos) = c.iter().position(|e| {
+            e.hash == hash
+                && e.max_w_bits == max_w_bits
+                && e.size_bits == size_bits
+                && e.mono == ts.mono
+                && e.text == para
+        }) {
+            if pos > 0 {
+                let entry = c.remove(pos);
+                c.insert(0, entry);
+            }
+            return Some((Vec::new(), Vec::new(), usize::MAX, usize::MAX)); // sentinel for exact hit
+        }
+        // Check top 4 MRU entries for a streaming prefix match (single long paragraph growing).
+        for (idx, e) in c.iter().take(4).enumerate() {
+            if e.max_w_bits == max_w_bits
+                && e.size_bits == size_bits
+                && e.mono == ts.mono
+                && e.lines.len() >= 3
+                && para.len() > e.text.len()
+                && para.starts_with(&e.text)
+            {
+                let keep = e.lines.len() - 2;
+                let tail_byte = e.line_starts[keep];
+                return Some((e.lines[..keep].to_vec(), e.line_starts[..keep].to_vec(), tail_byte, idx));
+            }
+        }
+        None
+    });
+
+    if let Some((_, _, usize::MAX, _)) = prefix_seed {
+        return PARA_CACHE.with(|c| c.borrow()[0].lines.clone());
+    }
+
+    let replace_idx = prefix_seed.as_ref().map(|s| s.3);
+    let (mut lines, mut line_starts) = if let Some((kept_lines, kept_starts, tail_byte, _)) = prefix_seed {
+        let tail_runs = [(&para[tail_byte..], Ink::Plain)];
+        let raw_tail = wrap_lines_raw(&tail_runs, max_w, ts);
+        let mut lines = kept_lines;
+        let mut starts = kept_starts;
+        let mut byte_off = tail_byte;
+        for line in &raw_tail {
+            starts.push(byte_off);
+            let cap: usize = line.iter().map(|(g, _)| g.len()).sum();
+            let mut text = String::with_capacity(cap);
+            for &(g, _) in line {
+                text.push_str(g);
+            }
+            byte_off += text.len();
+            lines.push(WrappedLine::plain(text));
+        }
+        (lines, starts)
+    } else {
+        let para_runs = [(para, Ink::Plain)];
+        let raw_lines = wrap_lines_raw(&para_runs, max_w, ts);
+        let mut lines = Vec::with_capacity(raw_lines.len());
+        let mut starts = Vec::with_capacity(raw_lines.len());
+        let mut byte_off = 0usize;
+        for line in &raw_lines {
+            starts.push(byte_off);
+            let cap: usize = line.iter().map(|(g, _)| g.len()).sum();
+            let mut text = String::with_capacity(cap);
+            for &(g, _) in line {
+                text.push_str(g);
+            }
+            byte_off += text.len();
+            lines.push(WrappedLine::plain(text));
+        }
+        (lines, starts)
+    };
+    if lines.is_empty() {
+        lines.push(WrappedLine::plain(String::new()));
+        line_starts.push(0);
+    }
+    let wrapped = Rc::new(lines);
+    let entry = SingleParaCacheEntry {
+        hash,
+        max_w_bits,
+        size_bits,
+        mono: ts.mono,
+        text: para.to_string(),
+        lines: wrapped.clone(),
+        line_starts,
+    };
+    PARA_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(idx) = replace_idx
+            && idx < c.len()
+        {
+            c.remove(idx);
+        }
+        c.insert(0, entry);
+        if c.len() > PARA_CACHE_LIMIT {
+            c.truncate(PARA_CACHE_LIMIT);
+        }
+    });
+    wrapped
+}
+
+/// Counts wrapped lines for a plain text string, stopping early once `max_lines` is reached.
+fn count_plain_lines_capped(s: &str, max_w: f32, ts: Ts, max_lines: usize) -> usize {
+    let mut total = 0usize;
+    for para in split_paragraphs_exact(s) {
+        total += cached_wrap_plain_para(para, max_w, ts).len();
+        if total >= max_lines {
+            return total;
+        }
+    }
+    total
 }
 
 fn is_printable_ascii_grapheme(g: &str) -> bool {
@@ -787,45 +1142,62 @@ fn cached_wrap(runs: &[(&str, Ink)], max_w: f32, ts: Ts) -> Rc<WrappedPara> {
         return hit;
     }
 
-    let raw_lines = wrap_lines_raw(runs, max_w, ts);
-    let adv = ts.size * MONO_ADVANCE;
-    let mut lines = Vec::with_capacity(raw_lines.len());
-    for line in &raw_lines {
-        let cap: usize = line.iter().map(|(g, _)| g.len()).sum();
-        let mut text = String::with_capacity(cap);
-        for &(g, _) in line {
-            text.push_str(g);
+    let lines = if runs.len() == 1 && runs[0].1 == Ink::Plain {
+        // Plain-text fast path: wrap paragraph-by-paragraph through `PARA_CACHE` so prefix
+        // streaming and EditFix single-paragraph patches only wrap the changed trailing/edited
+        // paragraph (`O(1)` per frame) instead of re-wrapping the entire 6,000-char document.
+        let paras = split_paragraphs_exact(runs[0].0);
+        let mut out = Vec::with_capacity(paras.len() * 2);
+        for para in paras {
+            let wrapped_para = cached_wrap_plain_para(para, max_w, ts);
+            out.extend(wrapped_para.iter().cloned());
         }
-        let ascii_fast = text.bytes().all(|b| (0x20..=0x7E).contains(&b));
-        let mut struck = Vec::new();
-        let mut markers = Vec::new();
-        let mut added_bytes = Vec::new();
-        let mut byte = 0usize;
-        let mut i = 0usize;
-        while i < line.len() {
-            let kind = line[i].1;
-            let (start_col, start_byte) = (i, byte);
-            while i < line.len() && line[i].1 == kind {
-                byte += line[i].0.len();
-                i += 1;
+        out
+    } else {
+        let raw_lines = wrap_lines_raw(runs, max_w, ts);
+        let adv = ts.size * MONO_ADVANCE;
+        let mut lines = Vec::with_capacity(raw_lines.len());
+        for line in &raw_lines {
+            let cap: usize = line.iter().map(|(g, _)| g.len()).sum();
+            let mut text = String::with_capacity(cap);
+            for &(g, _) in line {
+                text.push_str(g);
             }
-            match kind {
-                Ink::Struck => struck.push(start_byte..byte),
-                Ink::Added => {
-                    if ascii_fast {
-                        markers.push((start_col as f32 * adv, i as f32 * adv));
-                    } else {
-                        added_bytes.push((start_byte, byte));
-                    }
+            let ascii_fast = text.bytes().all(|b| (0x20..=0x7E).contains(&b));
+            let mut struck = Vec::new();
+            let mut markers = Vec::new();
+            let mut lazy_added = Vec::new();
+            let mut byte = 0usize;
+            let mut i = 0usize;
+            while i < line.len() {
+                let kind = line[i].1;
+                let (start_col, start_byte) = (i, byte);
+                while i < line.len() && line[i].1 == kind {
+                    byte += line[i].0.len();
+                    i += 1;
                 }
-                Ink::Plain => {}
+                match kind {
+                    Ink::Struck => struck.push(start_byte..byte),
+                    Ink::Added => {
+                        if ascii_fast {
+                            markers.push((start_col as f32 * adv, i as f32 * adv));
+                        } else {
+                            lazy_added.push((start_byte, byte));
+                        }
+                    }
+                    Ink::Plain => {}
+                }
             }
+            lines.push(WrappedLine {
+                text,
+                struck,
+                markers,
+                lazy_added,
+                lazy_markers: OnceCell::new(),
+            });
         }
-        if !added_bytes.is_empty() {
-            markers.extend(shaped_marker_spans(&text, &added_bytes, max_w));
-        }
-        lines.push(WrappedLine { text, struck, markers });
-    }
+        lines
+    };
     let wrapped = Rc::new(WrappedPara { lines });
     let entry = WrapCacheEntry {
         hash,
@@ -960,7 +1332,7 @@ fn paragraph_view(runs: &[(&str, Ink)], color: Rgb8, scale: f32, visible: Option
                 )
             })
             .collect();
-        for &(x0, x1) in &line.markers {
+        for &(x0, x1) in line.marker_spans(tw) {
             let x = x0 - 1.5;
             let y = line_idx as f32 * pitch + 1.0;
             let w = (x1 - x0) + 3.0;
@@ -1086,10 +1458,11 @@ fn content_view(p: &Panel, scale: f32, visible: Option<(f32, f32)>) -> Div {
         }
         Phase::Generating(partial) => {
             let draft = display_draft(&p.original);
+            let draft_h = para_height(&[(draft.as_ref(), Ink::Plain)]);
             // The draft's height is held while the answer streams in (up to what the paper shows,
             // so a long draft leaves nothing blank to scroll into); once the answer runs past it,
             // the answer so far holds it (as `body_height` says).
-            let held = para_height(&[(draft.as_ref(), Ink::Plain)]).min(MAX_BODY.get());
+            let held = draft_h.min(MAX_BODY.get());
             let shown = if partial.is_empty() {
                 // `WaitingText`: breathe gently (1.0 ↔ 0.45 over 0.8 s each way) while waiting
                 // for the first word; still in snapshots and under Reduce Motion.
@@ -1101,6 +1474,18 @@ fn content_view(p: &Panel, scale: f32, visible: Option<(f32, f32)>) -> Div {
                 } else {
                     waiting
                 }
+            } else if !p.streaming_patch
+                && draft_h > MAX_BODY.get()
+                && let Some(tail) = remaining_draft_tail(draft.as_ref(), partial)
+            {
+                // Multi-paragraph long draft streaming a tone: keep untouched trailing paragraphs
+                // visible in calm muted ink below the live rewrite instead of wiping the sheet blank.
+                let partial_h = para_height(&[(partial.as_str(), Ink::Plain)]);
+                let tail_y = partial_h + STREAM_TAIL_GAP;
+                let tail_vis = visible.map(|(v0, v1)| ((v0 - tail_y).max(0.0), (v1 - tail_y).max(0.0)));
+                div().flex().flex_col().gap(z(STREAM_TAIL_GAP))
+                    .child(paragraph_view(&[(partial.as_str(), Ink::Plain)], hue::I12, scale, visible))
+                    .child(paragraph_view(&[(tail, Ink::Plain)], hue::I9, scale, tail_vis).opacity(0.45))
             } else {
                 paragraph_view(&[(partial.as_str(), Ink::Plain)], hue::I12, scale, visible)
             };
@@ -1489,12 +1874,14 @@ fn update_strip_row(
 }
 
 
-/// What VoiceOver reads for the answer: the text as it stands (or the draft and the note).
+/// What VoiceOver reads for the answer: the completed answer, a concise working status while
+/// streaming (avoiding 5 KB Accessibility/UIA tree mutations 60×/sec), or the draft on failure.
 fn spoken(p: &Panel) -> String {
     match &p.phase {
         Phase::Done(a) => a.text.clone(),
-        Phase::Generating(partial) if !partial.is_empty() => partial.clone(),
-        _ => p.original.clone(),
+        Phase::Generating(_) => if p.fix_selected() { "Checking…".into() } else { "Writing…".into() },
+        Phase::Preparing => "Loading the model…".into(),
+        Phase::Failed(_) => p.original.clone(),
     }
 }
 
@@ -1559,6 +1946,7 @@ mod tests {
             assert!(((r - LINE / 2.0) / (LINE + LINE_GAP)).fract().abs() < 1e-3, "{screen}: {r}");
         }
         assert!(super::max_body(400.0) >= 7.0 * (LINE + LINE_GAP), "never less than seven lines");
+        assert!((super::max_body(2160.0) - super::max_body(1440.0)).abs() < 1e-3, "tall 4K/portrait screens clamp at MAX_PAPER_HEIGHT");
         super::set_max_body(room);
         assert!((body_height(&s) - room).abs() < 1e-3);
         s.phase = Phase::Done(Answer::tone(&s.original, &long, false));
@@ -1633,5 +2021,100 @@ mod tests {
         let huge = "a".repeat(20_000);
         let capped = super::display_draft(&huge);
         assert!(capped.ends_with('…') && capped.len() < 7_000);
+    }
+
+    #[test]
+    fn per_paragraph_and_incremental_wrap_cache_matches_raw_wrapper() {
+        let tw = super::text_w();
+        let ts = crate::parts::subtitle();
+        let raw_texts = |s: &str| -> Vec<String> {
+            super::wrap_lines_raw(&[(s, super::Ink::Plain)], tw, ts)
+                .into_iter()
+                .map(|line| line.into_iter().map(|(g, _)| g).collect())
+                .collect()
+        };
+        let cached_texts = |s: &str| -> Vec<String> {
+            super::cached_wrap(&[(s, super::Ink::Plain)], tw, ts)
+                .lines
+                .iter()
+                .map(|l| l.text.clone())
+                .collect()
+        };
+
+        // Multi-paragraph edge cases (\n, \r\n, \r, empty lines, trailing newline, smart quotes, Hindi/CJK).
+        for sample in [
+            "",
+            "\n",
+            "\n\n",
+            "hello\n",
+            "hello\n\n",
+            "first para\r\n\r\nsecond para with “smart quotes” and it’s fine\rthird",
+            "नमस्ते दुनिया यह एक लंबा परीक्षण वाक्य है जो कई पंक्तियों में टूटेगा।\n\n第二段中文测试文本继续在这里换行显示。",
+        ] {
+            assert_eq!(cached_texts(sample), raw_texts(sample), "mismatch for {sample:?}");
+        }
+
+        // Incremental prefix-append on a long single paragraph (no newlines) matches raw wrap at every step.
+        let mut growing = String::new();
+        for i in 0..35 {
+            growing.push_str(&format!("sentence number {i} keeps growing smoothly across multiple wrapped lines, "));
+            assert_eq!(cached_texts(&growing), raw_texts(&growing), "incremental mismatch at step {i}");
+        }
+    }
+
+    #[test]
+    fn display_draft_avoids_allocation_on_multibyte_within_limit_and_patch_scroll_stays_at_top() {
+        // 3,000 Devanagari chars = 9,000 UTF-8 bytes (> 6,000 bytes, <= 6,000 graphemes): must borrow!
+        let hindi = "नमस्ते ".repeat(400);
+        assert!(hindi.len() > super::MAX_DRAFT_GRAPHEMES);
+        assert!(matches!(super::display_draft(&hindi), std::borrow::Cow::Borrowed(_)));
+
+        // `body_swap_key` stays compact even on a 6,000-char Done answer.
+        let mut p = crate::opening::panel_state();
+        let long = "word ".repeat(1200);
+        p.phase = Phase::Done(Answer::tone(&long, &long, false));
+        let key = body_swap_key(&p, 1);
+        assert!(key.len() < 64, "body_swap_key should hash text, got len {}", key.len());
+
+        // `streaming_patch = true` keeps scroll at 0 even when full doc exceeds viewport.
+        let room = super::max_body(900.0);
+        super::set_max_body(room);
+        p.original = long.clone();
+        p.streaming_patch = false;
+
+        // Long draft in `Generating("")` must report unclamped `natural_height > MAX_BODY + 0.5`
+        // so `scrolls` stays true (no height explosion), while `body_height` stays clamped to `room`.
+        p.phase = Phase::Generating(String::new());
+        assert!(super::natural_height(&p) > room + 0.5, "empty Generating on long draft must stay scrollable");
+        assert!((body_height(&p) - room).abs() < 1e-3, "empty Generating body_height must stay clamped to room");
+        // Short prefix on a long single-paragraph draft holds `room` without creating blank scroll room below it.
+        p.phase = Phase::Generating("First sentence.".into());
+        assert!((super::natural_height(&p) - room).abs() < 1e-3);
+        // Multi-paragraph long draft keeps untouched trailing paragraphs dimmed below live stream
+        // (both LF and Windows CRLF) while staying scrollable with zero height shift.
+        assert_eq!(super::remaining_draft_tail("single para", "Hi"), None);
+        let multi_crlf = "Para one.\r\n\r\nPara two.\r\n\r\nPara three.";
+        assert_eq!(super::remaining_draft_tail(multi_crlf, "Rewritten one"), Some("Para two.\r\n\r\nPara three."));
+        assert_eq!(super::remaining_draft_tail(multi_crlf, "Rewritten one\n\nRewritten two"), Some("Para three."));
+        assert_eq!(super::remaining_draft_tail(multi_crlf, "One\n\nTwo\n\nThree"), None);
+        let long_multi = format!("{0}\r\n\r\n{0}\r\n\r\n{0}\r\n\r\n{0}", "word ".repeat(140));
+        p.original = long_multi;
+        p.phase = Phase::Generating("Opening words".into());
+        assert!(super::natural_height(&p) > room + 0.5, "multi-paragraph long stream with dimmed tail stays inside scroll viewport");
+        assert!((body_height(&p) - room).abs() < 1e-3);
+        p.original = long.clone();
+        // `Phase::Preparing` on a long draft stays anchored at top (y = 0), never scrolling down.
+        p.phase = Phase::Preparing;
+        let prep_nat = super::natural_height(&p);
+        let live = crate::interact::Live::still();
+        let prep_handle = super::answer_scroll(&p, "0:prep-test", prep_nat, &live);
+        assert_eq!(f32::from(prep_handle.offset().y), 0.0, "Preparing on long draft must stay scrolled to top");
+
+        p.streaming_patch = true;
+        p.phase = Phase::Generating(long.clone());
+        let nat = super::natural_height(&p);
+        let handle = super::answer_scroll(&p, "0:patch-test", nat, &live);
+        assert_eq!(f32::from(handle.offset().y), 0.0, "EditFix patch must never auto-scroll to bottom");
+        super::set_max_body(f32::INFINITY);
     }
 }

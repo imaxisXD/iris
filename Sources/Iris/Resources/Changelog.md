@@ -12,6 +12,33 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.9.13 · Long drafts, short waits
+date: 2026-12-12
+
+## Best quality opens and answers reliably on Mac
+The Best quality and earlier Lighter models now load cleanly on Mac and return consistent, complete fixes and tone rewrites on every check.
+
+## Long drafts finish in a fraction of the time
+Multi-paragraph emails, bullet lists, and longer drafts now fix and switch tones several times faster on both Mac and Windows, updating only what changed instead of writing the whole message over again.
+
+## Windows writes answers much faster
+Fixes and tone rewrites on Windows PCs without a dedicated graphics card now appear much sooner, on older two- and four-core PCs too.
+
+## A native Iris for Windows on ARM
+PCs with Snapdragon and other ARM chips get their own Iris download, which answers much faster than the regular one did there; install it over the Iris you have and your settings and model stay.
+
+## Tones stay ready when you move between them
+Glancing back at a finished tone no longer cancels the one still working, stepping quickly across tabs waits until you land, and the next tones get a head start while you read.
+
+- Long fixes keep your place on screen instead of jumping to the bottom while updates arrive.
+- While a fix or a tone is still arriving, the names, links, code and spacing in it already read exactly as they will land.
+- Older and lighter Windows PCs stay responsive on long drafts, finish the entire message cleanly, and return extra memory once idle.
+- Windows PCs with 4 GB of memory read long drafts faster and remember your usual tones between messages when there's room.
+- Opening an older copy of Iris keeps your glossary, tones and shortcuts; only a choice it doesn't know yet goes back to its default.
+- On Windows, you can set a shortcut by tapping the same Ctrl or Alt key twice in Settings.
+- Left-click or right-click the white flower by the Windows clock to open the same light menu.
+- In Notepad on Windows, the shortcut reads your text and Replace lands in it every time, even when letting go of the keys selects Notepad's File menu.
+
 # 0.9.12 · Light on its feet
 date: 2026-12-10
 

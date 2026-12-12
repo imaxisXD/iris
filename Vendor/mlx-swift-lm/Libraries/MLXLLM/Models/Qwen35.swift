@@ -1263,6 +1263,69 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         }
     }
 
+    /// Iris: balanced-tail prefill (P0-1 parity with Gemma 4) — skips intermediate `lm_head`
+    /// graphs, reserves a balanced final chunk `<= stepSize` instead of a 1-token extra 24-layer
+    /// weight sweep, and projects only `hidden[:, -1:, :]` (1 row vs up to 66 rows × 248K vocab).
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        let emitDrafterState = state?[mtpEmitFlagKey] ?? false
+        let rawTokens = input.text.tokens
+        let isSingleUnmasked =
+            input.text.mask == nil && (rawTokens.ndim == 1 || (rawTokens.ndim == 2 && rawTokens.dim(0) == 1))
+        guard isSingleUnmasked, !emitDrafterState else {
+            let stepSize = prefill.resolvedStepSize()
+            let y = input.text
+            let total = y.tokens.size
+            guard total > stepSize else { return .tokens(y) }
+            var processed = 0
+            try withPreparedCache(cache, lengths: y.sequenceLengths) {
+                var state = state
+                processed = try prefill.forEachChunk(
+                    total: total, reserving: prefill.chunking == .remainder ? stepSize : 1
+                ) { range in
+                    let chunkInput = y[.newAxis, range]
+                    let output = self(chunkInput, cache: cache.isEmpty ? nil : cache, state: state)
+                    state = output.state
+                    asyncEval(cache)
+                }
+                if processed > 0 { eval(cache) }
+            }
+            return .tokens(y[processed...])
+        }
+
+        let y = rawTokens.ndim == 1 ? rawTokens.expandedDimensions(axis: 0) : rawTokens
+        let totalPositions = y.dim(1)
+        guard totalPositions > 0 else { return .tokens(input.text) }
+        let stepSize = prefill.resolvedStepSize()
+        let optCache: [KVCache?]? = cache.isEmpty ? nil : cache
+
+        let processed: Int
+        if totalPositions <= stepSize || prefill.chunking == .unchunked {
+            processed = 0
+        } else {
+            let numChunks = (totalPositions + stepSize - 1) / stepSize
+            let reserving = Swift.max(1, Swift.min(stepSize, totalPositions / numChunks))
+            processed = try prefill.forEachChunk(total: totalPositions, reserving: reserving) { range in
+                _ = model(y[0..., range], cache: optCache)
+                asyncEval(cache)
+            }
+        }
+        try Task.checkCancellation()
+        let tailInput = processed == 0 ? y : y[0..., processed...]
+        let hiddenStates = model(tailInput, cache: optCache)
+        let logitsHidden =
+            hiddenStates.dim(1) > 1 ? hiddenStates[0..., (-1)..., 0...] : hiddenStates
+        let logits: MLXArray
+        if let lmHead {
+            logits = lmHead(logitsHidden)
+        } else {
+            logits = model.embedTokens.asLinear(logitsHidden)
+        }
+        prefill.progress?(totalPositions, totalPositions)
+        return .logits(LMOutput(logits: logits))
+    }
+
     /// Iris: prefill prompt tokens into `cache` without projecting the 248K-vocab `lm_head`
     /// (used by `PrefixStore` prefix caching).
     public func prefillOnly(_ tokens: MLXArray, cache: [any KVCache], stepSize: Int = 512) {
@@ -1409,6 +1472,12 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         try languageModel.newCache(parameters: parameters)
+    }
+
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        try languageModel.prepare(input, cache: cache, state: state, prefill: prefill)
     }
 
     /// Iris: prefill prompt tokens into `cache` without projecting `lm_head`.

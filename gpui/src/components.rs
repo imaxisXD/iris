@@ -187,7 +187,7 @@ pub fn open(origin: Point<Pixels>, cx: &mut App) {
         kind: WindowKind::Normal,
         ..Default::default()
     };
-    let _ = cx.open_window(options, |window, cx| {
+    let build = |window: &mut Window, cx: &mut App| {
         crate::color_managed(window);
         cx.new(|cx| {
             cx.observe_window_activation(window, |_, window, cx| {
@@ -197,5 +197,6 @@ pub fn open(origin: Point<Pixels>, cx: &mut App) {
             }).detach();
             Workbench { anim: Default::default(), on: true, checked: false, choice: 0, picked: 0, pressed: 0 }
         })
-    });
+    };
+    crate::winopen::open(cx, None, options, build, |_, _| {});
 }

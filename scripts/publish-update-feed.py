@@ -52,9 +52,12 @@ WINDOWS_RELEASE_PUB_HEXES = [
     "89fe729fc6e8bf9edb745aae5bd5709eba2bc1495238c07c541562a61939df4a",
 ]
 
-PLATFORMS = ("macos-arm64", "windows-x64")
-DEFAULT_MIN_OS = {"macos-arm64": "14.0", "windows-x64": "10.0.19041"}
-EVAL_OS = {"macos-arm64": "15.2", "windows-x64": "10.0.22631"}
+PLATFORMS = ("macos-arm64", "windows-x64", "windows-arm64")
+# Windows on ARM: Windows 11 only (the native ARM installer refuses anything older).
+DEFAULT_MIN_OS = {"macos-arm64": "14.0", "windows-x64": "10.0.19041", "windows-arm64": "10.0.22000"}
+EVAL_OS = {"macos-arm64": "15.2", "windows-x64": "10.0.22631", "windows-arm64": "10.0.22631"}
+# Each Windows platform's installer on a release (its .manifest and .manifest.sig sit beside it).
+WINDOWS_SETUP = {"windows-x64": "Iris-Setup-x64", "windows-arm64": "Iris-Setup-arm64"}
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 FORBIDDEN_COPY_RE = re.compile(r"(https?://|www\.|://|[<>])", re.IGNORECASE)
 
@@ -160,10 +163,11 @@ def verify_live_assets(platform: str, version: str) -> None:
         if length < 1_000_000:
             fail(f"macOS asset looks too small ({length} bytes): {url}")
         print(f"  ✓ verified live macOS asset: {url} ({length / 1_000_000:.1f} MB)")
-    elif platform == "windows-x64":
-        exe_url = f"{DOWNLOADS_BASE}{tag}/Iris-Setup-x64.exe"
-        man_url = f"{DOWNLOADS_BASE}{tag}/Iris-Setup-x64.manifest"
-        sig_url = f"{DOWNLOADS_BASE}{tag}/Iris-Setup-x64.manifest.sig"
+    elif platform in WINDOWS_SETUP:
+        setup = WINDOWS_SETUP[platform]
+        exe_url = f"{DOWNLOADS_BASE}{tag}/{setup}.exe"
+        man_url = f"{DOWNLOADS_BASE}{tag}/{setup}.manifest"
+        sig_url = f"{DOWNLOADS_BASE}{tag}/{setup}.manifest.sig"
         length = http_head_length(exe_url)
         if length < 1_000_000:
             fail(f"Windows installer looks too small ({length} bytes): {exe_url}")
@@ -185,7 +189,7 @@ def verify_live_assets(platform: str, version: str) -> None:
         lines = manifest.decode("utf-8", errors="replace").splitlines()
         if len(lines) < 3 or lines[0].strip() != "iris windows release v1" or lines[1].strip() != f"version {version}":
             fail(f"Windows manifest version mismatch (expected {version}): {lines!r}")
-        print(f"  ✓ verified live Windows installer + signed manifest: {exe_url} ({length / 1_000_000:.1f} MB)")
+        print(f"  ✓ verified live Windows installer + signed manifest ({platform}): {exe_url} ({length / 1_000_000:.1f} MB)")
 
 
 def find_iris_binary(explicit: str | None) -> Path:
@@ -315,7 +319,7 @@ def push_to_updates_branch(envelope_bytes: bytes, seq: int, summary: str, remote
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Sign and publish Iris's update policy feed.")
-    p.add_argument("--platform", choices=["macos-arm64", "windows-x64", "all"], required=True)
+    p.add_argument("--platform", choices=[*PLATFORMS, "all"], required=True)
     p.add_argument("--latest", help="Latest release version (e.g. 0.8.0)")
     p.add_argument("--level", "--tier", dest="level", choices=["soft", "recommended", "required", "unsafe"], default="soft")
     p.add_argument("--min-version", help="Minimum allowed version (optional; defaults to --latest for required/unsafe unless --block is used)")

@@ -515,10 +515,10 @@ private struct MLXReferenceLookup {
             return nil
         }
 
-        let strongHit = Swift.max(4, Swift.min(6, promptLookupMaxDraft))
+        let strongHit = Swift.max(4, Swift.min(6, maxCount))
         let minN = (lookupMissStreak == 0 && lookupLastAccepted >= strongHit) ? 2 : 3
         let maxN = Swift.min(4, histCount)
-        let minAvail = Swift.max(2, Swift.min(5, promptLookupMaxDraft))
+        let minAvail = Swift.max(2, Swift.min(5, maxCount))
         if maxN >= minN {
             for n in stride(from: maxN, through: minN, by: -1) {
                 let forwardLo = Swift.max(n, Swift.min(lookupCursor, srcCount))
@@ -527,7 +527,7 @@ private struct MLXReferenceLookup {
                 let matchPos =
                     findMatch(n: n, from: forwardLo, to: localHi)
                     ?? findMatch(n: n, from: localLo, to: forwardLo)
-                    ?? (n >= 3 ? findMatch(n: n, from: n, to: srcCount) : nil)
+                    ?? (n >= 3 ? (findMatch(n: n, from: localHi, to: srcCount) ?? findMatch(n: n, from: n, to: localLo)) : nil)
                 if let pos = matchPos {
                     let avail = Swift.min(maxCount, srcCount - pos)
                     if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {
@@ -1291,13 +1291,13 @@ private struct MLXReferenceLookup {
             #expect(threeGram.propose(maxCount: 31)?.matchEnd == 3)
             #expect(threeGram.propose(maxCount: 31)?.drafts.first == 900)
 
-            // A 4-gram that matches but has too little after it gives way to a 3-gram that has.
-            let tail: [Int32] = [1, 2, 3] + seq(900, 8) + [0, 1, 2, 3, 700, 701, 702, 703, 44]
+            // A 4-gram that matches at the very end (< 2 tokens after it) gives way to a 3-gram with room.
+            let tail: [Int32] = [1, 2, 3] + seq(900, 8) + [0, 1, 2, 3, 700]
             var fallback = PromptLookupMatcher(sourceTokens: tail)
             for token in [0, 1, 2, 3] as [Int32] { fallback.recordEmitted(token) }
-            // maxCount 4 keeps the 4-gram's span short of both five tokens and the end.
-            #expect(fallback.propose(maxCount: 4) == nil)
-            #expect(fallback.propose(maxCount: 5)?.matchEnd == 15)
+            // 4-gram at index 15 only has 1 token after it (< 2), so the 3-gram at index 3 wins.
+            #expect(fallback.propose(maxCount: 4)?.matchEnd == 3)
+            #expect(fallback.propose(maxCount: 5)?.matchEnd == 3)
         }
 
         @Test func twoGramsOnlyCountAfterAStrongRound() {
@@ -1372,10 +1372,10 @@ private struct MLXReferenceLookup {
             #expect(matchEnd(ahead: 63, behind: 5) == 163)
             // At 64 it is out of the window, and the one just behind is taken.
             #expect(matchEnd(ahead: 64, behind: 5) == 95)
-            // Behind counts up to eight tokens back; past that, a 3-gram falls to the search of
-            // the whole draft, which finds the earlier one first anyway.
+            // Behind counts up to eight tokens back; past that, a 3-gram falls to forward-first
+            // global search (`[localHi, srcCount)` before wrapping to `[n, localLo)`).
             #expect(matchEnd(ahead: 64, behind: 8) == 92)
-            #expect(matchEnd(ahead: 64, behind: 9) == 91)
+            #expect(matchEnd(ahead: 64, behind: 9) == 164)
             // 2-grams have no whole-draft search, so the windows are all there is.
             #expect(matchEnd(ahead: 63, behind: 50, gram: [1, 2]) == 163)
             #expect(matchEnd(ahead: 64, behind: 50, gram: [1, 2]) == nil)
@@ -1496,16 +1496,18 @@ private struct MLXReferenceLookup {
                 for token in history { matcher.recordEmitted(token) }
                 return matcher.propose(maxCount: maxCount)
             }
-            // Plenty left: capped by maxCount, five is the least worth verifying.
+            // Plenty left: `minAvail` scales with `min(5, maxCount)` (matching MLX AIMD), so
+            // maxCount 4/5 propose 4/5 tokens while maxCount < 2 returns nil.
             #expect(proposal(history: [100, 101, 102], maxCount: 5)?.drafts == seq(103, 5))
-            #expect(proposal(history: [100, 101, 102], maxCount: 4) == nil)
+            #expect(proposal(history: [100, 101, 102], maxCount: 4)?.drafts == seq(103, 4))
+            #expect(proposal(history: [100, 101, 102], maxCount: 1) == nil)
             // Four left, and they run to the end of the draft: taken.
             #expect(proposal(history: [113, 114, 115], maxCount: 31) == PromptLookupProposal(drafts: seq(116, 4), matchEnd: 16))
             // Two left at the end: taken. One left: not worth it.
             #expect(proposal(history: [115, 116, 117], maxCount: 31)?.drafts == [118, 119])
             #expect(proposal(history: [116, 117, 118], maxCount: 31) == nil)
-            // The end-of-draft rule needs the span to really reach the end.
-            #expect(proposal(history: [113, 114, 115], maxCount: 3) == nil)
+            // Short AIMD probe `maxCount = 3` proposes 3 tokens when 4 remain.
+            #expect(proposal(history: [113, 114, 115], maxCount: 3)?.drafts == seq(116, 3))
             // Nothing after the last token.
             #expect(proposal(history: [117, 118, 119], maxCount: 31) == nil)
         }
@@ -2213,10 +2215,11 @@ private struct MLXReferenceLookup {
             // A floor above the cap can't raise the cap.
             #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 1, decodeTokPerSec: 1000, minDraft: 40, maxDraft: 31) == 31)
 
-            // GPU ridge-point curve (`usingGPU: true`): 16...24 across realistic Vulkan speed ratios.
+            // GPU ridge-point curve (`usingGPU: true`): 16...31 across realistic Vulkan speed ratios.
             #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 400, decodeTokPerSec: 100, usingGPU: true) == 16)
             #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 800, decodeTokPerSec: 100, usingGPU: true) == 20)
-            #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 1600, decodeTokPerSec: 100, usingGPU: true) == 24)
+            #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 1600, decodeTokPerSec: 100, usingGPU: true) == 28)
+            #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 2500, decodeTokPerSec: 100, usingGPU: true) == 31)
             #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 200, decodeTokPerSec: 100, usingGPU: true) == 8)
             #expect(LlamaContextPlan.adaptiveMaxDraft(prefillTokPerSec: 50, decodeTokPerSec: 100, usingGPU: true) == 4)
         }
@@ -2731,7 +2734,7 @@ private struct MLXReferenceLookup {
             let baseline = try generate(scenario.session(answer: scenario.draft), scenario.request(pld: false), plan: scenario.plan)
 
             let off: [(LlamaGenerationRequest, String)] = [
-                (scenario.request(cacheKey: "professional:1f"), "not_fix"),
+                (scenario.request(cacheKey: "plain:1f"), "not_fix"),
                 (scenario.request(cacheKey: "translate:1f"), "not_fix"),
                 (scenario.request(cacheKey: "custom-fix:1f"), "not_fix"),
                 (scenario.request(cacheKey: nil), "not_fix"),

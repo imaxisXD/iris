@@ -283,7 +283,7 @@ impl QuitBlocker {
 /// Single safe-to-quit invariant: never quit while a capture/paste clipboard lease is held, an
 /// answer panel is open, a shortcut recorder is listening, or a model download is running.
 pub fn safe_to_quit(cx: &App) -> Result<(), QuitBlocker> {
-    if crate::flow::is_busy() || crate::live::open_panel().is_some() || crate::pages::shortcuts::is_recording() {
+    if crate::flow::is_busy() || crate::live::panel_up() || crate::pages::shortcuts::is_recording() {
         return Err(QuitBlocker::ActiveInteraction);
     }
     if crate::brain::get(cx).is_some_and(|b| b.read(cx).engine.is_downloading()) {

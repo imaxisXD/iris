@@ -96,6 +96,12 @@ fn start_replace(captured: Captured, text: String, cx: &mut App, then: impl FnOn
                     textbridge::put_on_clipboard(&text, false);
                     return Err((borrow, false, "paste: target app never regained keyboard"));
                 }
+                // Windows: the app's menu bar may have taken the keyboard from the box.
+                #[cfg(windows)]
+                if !textbridge::leave_menu(&captured) {
+                    textbridge::put_on_clipboard(&text, false);
+                    return Err((borrow, true, "paste: a menu has the keyboard"));
+                }
                 if !textbridge::select_all_and_paste(pid, whole) {
                     textbridge::put_on_clipboard(&text, false);
                     return Err((borrow, true, "paste: focus lost before paste"));

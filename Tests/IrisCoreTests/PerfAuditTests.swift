@@ -7,6 +7,7 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 import MLXNN
+@testable import MLXVLM
 
 @Suite(.serialized) struct PerfAuditTests {
 
@@ -239,6 +240,360 @@ import MLXNN
         }
     }
 
+    private static func makeSmallGemma4Config(
+        kvHeads: Int,
+        slidingWindow: Int = 512
+    ) throws -> MLXVLM.Gemma4Configuration {
+        let json: [String: Any] = [
+            "model_type": "gemma4",
+            "tie_word_embeddings": true,
+            "text_config": [
+                "model_type": "gemma4_text",
+                "hidden_size": 128,
+                "num_hidden_layers": 4,
+                "num_kv_shared_layers": 2,
+                "intermediate_size": 256,
+                "num_attention_heads": 8,
+                "num_key_value_heads": kvHeads,
+                "head_dim": 256,
+                "global_head_dim": 512,
+                "vocab_size": 128,
+                "vocab_size_per_layer_input": 128,
+                "hidden_size_per_layer_input": 16,
+                "sliding_window": slidingWindow,
+                "sliding_window_pattern": 2,
+                "max_position_embeddings": 2048,
+                "rms_norm_eps": 1e-6,
+                "final_logit_softcapping": 30.0,
+                "use_double_wide_mlp": false,
+                "enable_moe_block": false,
+                "attention_k_eq_v": false,
+                "tie_word_embeddings": true,
+                "layer_types": [
+                    "sliding_attention",
+                    "full_attention",
+                    "sliding_attention",
+                    "full_attention",
+                ],
+                "rope_parameters": [
+                    "full_attention": [
+                        "partial_rotary_factor": 0.25,
+                        "rope_theta": 1_000_000.0,
+                        "rope_type": "proportional",
+                    ],
+                    "sliding_attention": [
+                        "rope_theta": 10_000.0,
+                        "rope_type": "default",
+                    ],
+                ],
+            ],
+            "vision_config": [
+                "model_type": "gemma4_vision",
+                "num_hidden_layers": 0,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "patch_size": 16,
+                "rms_norm_eps": 1e-6,
+                "default_output_length": 4,
+                "position_embedding_size": 64,
+                "pooling_kernel_size": 2,
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        return try JSONDecoder().decode(MLXVLM.Gemma4Configuration.self, from: data)
+    }
+
+    private static func makeSmallGemma4AssistantConfig(
+        kvHeads: Int = 2
+    ) throws -> MLXVLM.Gemma4AssistantConfiguration {
+        let json: [String: Any] = [
+            "model_type": "gemma4_assistant",
+            "backbone_hidden_size": 128,
+            "tie_word_embeddings": true,
+            "use_ordered_embeddings": true,
+            "num_centroids": 16,
+            "centroid_intermediate_top_k": 4,
+            "block_size": 4,
+            "target_layer_ids": [],
+            "text_config": [
+                "model_type": "gemma4_text",
+                "hidden_size": 128,
+                "num_hidden_layers": 2,
+                "num_kv_shared_layers": 2,
+                "intermediate_size": 256,
+                "num_attention_heads": 8,
+                "num_key_value_heads": kvHeads,
+                "head_dim": 256,
+                "global_head_dim": 512,
+                "vocab_size": 128,
+                "vocab_size_per_layer_input": 0,
+                "hidden_size_per_layer_input": 0,
+                "sliding_window": 512,
+                "sliding_window_pattern": 2,
+                "max_position_embeddings": 2048,
+                "rms_norm_eps": 1e-6,
+                "final_logit_softcapping": 30.0,
+                "use_double_wide_mlp": false,
+                "enable_moe_block": false,
+                "attention_k_eq_v": false,
+                "tie_word_embeddings": true,
+                "layer_types": ["sliding_attention", "full_attention"],
+                "rope_parameters": [
+                    "full_attention": [
+                        "partial_rotary_factor": 0.25,
+                        "rope_theta": 1_000_000.0,
+                        "rope_type": "proportional",
+                    ],
+                    "sliding_attention": [
+                        "rope_theta": 10_000.0,
+                        "rope_type": "default",
+                    ],
+                ],
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        return try JSONDecoder().decode(MLXVLM.Gemma4AssistantConfiguration.self, from: data)
+    }
+
+    /// Regression for 0.9.12 load failure (`Key language_model.model.tailUpIdx not found`):
+    /// non-checkpoint `MLXArray` helpers must be `_`-prefixed and non-checkpoint `Module` helpers
+    /// must live inside non-`Module` boxes so `parameters()`, `children()`, and strict
+    /// `update(parameters:verify: .all)` stay clean even after `prepareFusedProjections()` and a
+    /// forced `Module` cache rebuild (`update(modules:)`).
+    @Test func gemma4StrictWeightUpdateHasNoUnexpectedHelperKeys() async throws {
+        let config = try Self.makeSmallGemma4Config(kvHeads: 2)
+        let model = await Gemma4TextOnly.withTextOnly(wordTableFile: nil) {
+            Gemma4(config)
+        }
+        let flat = model.parameters().flattened()
+        let allowedBackboneChildren: Set<String> = [
+            "embed_tokens", "embed_tokens_per_layer", "layers", "norm",
+            "per_layer_model_projection", "per_layer_projection_norm",
+        ]
+        for (key, _) in flat {
+            if key.hasPrefix("language_model.model.") {
+                let sub = String(key.dropFirst("language_model.model.".count))
+                let child = String(sub.prefix { $0 != "." })
+                #expect(
+                    allowedBackboneChildren.contains(child),
+                    "Unexpected non-checkpoint parameter key on Gemma4TextBackbone: \(key)")
+            }
+            #expect(!key.contains("tailGateIdx") && !key.contains("tailUpIdx"))
+            #expect(!key.contains("fusedDenseGateUp"))
+        }
+
+        // Strict round-trip through `sanitize` + `update(parameters:verify: .all)`.
+        let checkpointWeights = Dictionary<String, MLXArray>(uniqueKeysWithValues: flat)
+        let sanitized = model.sanitize(weights: checkpointWeights)
+        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+
+        // Fusing dense projections + forcing `Module._items` cache rebuild must keep `parameters()`,
+        // `children()`, and a subsequent strict `update(parameters:verify: .all)` completely clean.
+        model.train(false)
+        model.prepareFusedProjections()
+        for layer in model.languageModel.model.layers {
+            try layer.mlp.update(modules: ModuleChildren(), verify: [])
+        }
+        try model.update(modules: ModuleChildren(), verify: [])
+        for (key, _) in model.parameters().flattened() {
+            #expect(!key.contains("fusedDenseGateUp"), "Fused helper leaked into parameters: \(key)")
+        }
+        for (key, _) in model.children().flattened() {
+            #expect(!key.contains("fusedDenseGateUp"), "Fused helper leaked into children: \(key)")
+        }
+        for layer in model.languageModel.model.layers {
+            for (key, _) in layer.mlp.children().flattened() {
+                #expect(!key.contains("fusedDenseGateUp"), "Fused helper leaked into MLP children: \(key)")
+            }
+        }
+        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+
+        // Also verify the dense BF16 MTP drafter (`Gemma4AssistantDraftModel`) strict load and
+        // post-fusion `Gemma4TextMLP` reflection hygiene.
+        let draftConfig = try Self.makeSmallGemma4AssistantConfig(kvHeads: 2)
+        let drafter = Gemma4AssistantDraftModel(draftConfig)
+        let draftFlat = drafter.parameters().flattened()
+        let draftWeights = Dictionary<String, MLXArray>(uniqueKeysWithValues: draftFlat)
+        try drafter.update(parameters: ModuleParameters.unflattened(draftWeights), verify: .all)
+        drafter.train(false)
+        for layer in drafter.model.layers {
+            layer.prepareFusedProjections()
+            try layer.mlp.update(modules: ModuleChildren(), verify: [])
+            for (key, _) in layer.mlp.children().flattened() {
+                #expect(!key.contains("fusedDenseGateUp"), "Drafter fused helper leaked into MLP children: \(key)")
+            }
+        }
+        try drafter.update(parameters: ModuleParameters.unflattened(draftWeights), verify: .all)
+    }
+
+    /// Regression for 0.9.12 `compiledKVSharedTail` corruption on real Gemma 4 head dims (`head_dim=256`,
+    /// `global_head_dim=512`): MLX's unfused SDPA fallback bakes `k.shape(-2)` when `.causal` is traced
+    /// under `compile(shapeless: true)`, so every subsequent KV length diverges wildly unless explicit
+    /// dynamic causal masks are passed. Covers E4B (`kvHeads=2`, GQA=4), E2B (`kvHeads=1`, GQA=8),
+    /// MHA (`kvHeads=8`, GQA=1 / squeezed-mask path), all compiled `seqLen` widths (`1...6, 32`),
+    /// `kvLen >= 1024`, explicit `.causal` at `seqLen == 1`, `bfloat16`, 4-bit quantized weights,
+    /// `RotatingKVCache` past `slidingWindow`, and CPU fallback.
+    @Test func gemma4CompiledKVSharedTailMatchesEagerOnRealHeadDimsAndDynamicKVLengths() async throws {
+        MLXRandom.seed(2026)
+
+        func assertTailParity(
+            model: Gemma4,
+            seqLen: Int,
+            kvLen: Int,
+            explicitMask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
+            expectCompiledTail: Bool = true,
+            tolerance: Float = 1e-2,
+            label: String
+        ) throws {
+            let prefixLen = kvLen - seqLen
+            let prefixTokens = MLXArray((0 ..< prefixLen).map { Int32(($0 * 7 + 3) % 128) })
+                .reshaped(1, prefixLen)
+            let stepTokens = MLXArray((0 ..< seqLen).map { Int32(($0 * 13 + 5) % 128) })
+                .reshaped(1, seqLen)
+
+            let baseCache = try model.newCache(parameters: nil)
+            model.train(true)
+            var prefilled = 0
+            while prefilled < prefixLen {
+                let end = min(prefilled + 512, prefixLen)
+                _ = model.languageModel.model(
+                    prefixTokens[0..., prefilled ..< end],
+                    cache: baseCache.map { $0 as KVCache? })
+                prefilled = end
+            }
+            eval(baseCache)
+
+            let compiledCache = baseCache.map { $0.copy(preservingCapacity: true) }
+            let eagerCache = baseCache.map { $0.copy(preservingCapacity: true) }
+
+            let runsBefore = model.languageModel.model.compiledKVSharedTailRunCount
+            model.train(false)
+            let compiledHidden = model.languageModel.model(
+                stepTokens, mask: explicitMask, cache: compiledCache.map { $0 as KVCache? }
+            ).hidden
+            let runsAfter = model.languageModel.model.compiledKVSharedTailRunCount
+            if expectCompiledTail {
+                #expect(
+                    runsAfter == runsBefore + 1,
+                    "Expected compiled KV-shared tail to execute (\(label) seqLen=\(seqLen) kvLen=\(kvLen))")
+            } else {
+                #expect(
+                    runsAfter == runsBefore,
+                    "Expected compiled KV-shared tail to bypass to eager (\(label) seqLen=\(seqLen) kvLen=\(kvLen))")
+            }
+
+            model.train(true)
+            let eagerHidden = model.languageModel.model(
+                stepTokens, mask: explicitMask, cache: eagerCache.map { $0 as KVCache? }
+            ).hidden
+
+            eval(compiledHidden, eagerHidden)
+            let maxDiff = abs(compiledHidden.asType(.float32) - eagerHidden.asType(.float32))
+                .max().item(Float.self)
+            #expect(
+                maxDiff < tolerance,
+                "Gemma4 compiled tail diverged (\(label) seqLen=\(seqLen) kvLen=\(kvLen)): maxDiff=\(maxDiff)")
+        }
+
+        // 1. Float32 across E4B (`kvHeads=2`), E2B (`kvHeads=1`), and MHA (`kvHeads=8`, GQA=1).
+        // Use `slidingWindow: 2048` so the `kvLen = 1040` causal cases stay on `.causal` and truly
+        // execute inside `compiledKVSharedTail` (exercising both `sdpa_vector_2pass` and
+        // `MLX_SDPA_D512_MIN_KL = 1024`).
+        for kvHeads in [2, 1, 8] {
+            let config = try Self.makeSmallGemma4Config(kvHeads: kvHeads, slidingWindow: 2048)
+            let model = await Gemma4TextOnly.withTextOnly(wordTableFile: nil) {
+                Gemma4(config)
+            }
+            model.train(false)
+            model.prepareFusedProjections()
+            eval(model)
+
+            let seqLens = kvHeads == 2 ? [1, 2, 3, 4, 5, 6, 8, 16, 32] : [1, 5, 8, 16, 32]
+            for seqLen in seqLens {
+                let kvLens = (kvHeads != 8 && (seqLen == 1 || seqLen == 5))
+                    ? [40, 64, 99, 160, 1040]
+                    : [40, 64, 99, 160]
+                for kvLen in kvLens {
+                    try assertTailParity(
+                        model: model, seqLen: seqLen, kvLen: kvLen,
+                        label: "f32 kvHeads=\(kvHeads)")
+                }
+            }
+
+            // Explicit `.causal` at `seqLen == 1` must never bake `k.shape(-2)` into the trace.
+            for kvLen in [40, 64, 160] {
+                try assertTailParity(
+                    model: model, seqLen: 1, kvLen: kvLen, explicitMask: .causal,
+                    label: "f32-seq1-causal kvHeads=\(kvHeads)")
+            }
+        }
+
+        // 2. BFloat16 + 4-bit quantized weights (`prepareFusedProjections()` fuses QuantizedLinear).
+        for quantized in [false, true] {
+            let config = try Self.makeSmallGemma4Config(kvHeads: 2)
+            let model = await Gemma4TextOnly.withTextOnly(wordTableFile: nil) {
+                Gemma4(config)
+            }
+            model.update(parameters: model.parameters().mapValues { $0.asType(.bfloat16) })
+            if quantized {
+                quantize(model: model, groupSize: 64, bits: 4) { _, module in
+                    (module as? Linear).map { $0.weight.dim(-1) % 64 == 0 } ?? false
+                }
+            }
+            model.train(false)
+            model.prepareFusedProjections()
+            eval(model)
+
+            for seqLen in [1, 5, 32] {
+                for kvLen in [40, 99, 160] {
+                    try assertTailParity(
+                        model: model, seqLen: seqLen, kvLen: kvLen,
+                        tolerance: 1e-1,
+                        label: quantized ? "bf16-q4" : "bf16")
+                }
+            }
+        }
+
+        // 3. Sliding cache past `slidingWindow` (falls back to eager cleanly when mask is `.array`).
+        do {
+            let config = try Self.makeSmallGemma4Config(kvHeads: 2, slidingWindow: 64)
+            let model = await Gemma4TextOnly.withTextOnly(wordTableFile: nil) {
+                Gemma4(config)
+            }
+            model.train(false)
+            model.prepareFusedProjections()
+            eval(model)
+            try assertTailParity(
+                model: model, seqLen: 5, kvLen: 40, expectCompiledTail: true,
+                label: "slidingWindow=64 in-window")
+            for kvLen in [80, 120] {
+                try assertTailParity(
+                    model: model, seqLen: 5, kvLen: kvLen, expectCompiledTail: false,
+                    label: "slidingWindow=64 overflow")
+            }
+        }
+
+        // 4. CPU device path (`RoPE::use_fallback` emits `Slice` on CPU, which cannot run inside
+        // `compile(shapeless: true)`, so the tail must bypass shapeless compilation cleanly on CPU).
+        try await Device.withDefaultDevice(.cpu) {
+            let config = try Self.makeSmallGemma4Config(kvHeads: 2)
+            let model = await Gemma4TextOnly.withTextOnly(wordTableFile: nil) {
+                Gemma4(config)
+            }
+            model.train(false)
+            model.prepareFusedProjections()
+            eval(model)
+            for kvLen in [40, 64, 99] {
+                try assertTailParity(
+                    model: model, seqLen: 5, kvLen: kvLen, expectCompiledTail: false,
+                    label: "cpu")
+            }
+        }
+    }
+
     // MARK: - P1-6: KVCache Preserving-Capacity Copy & Isolation + PrefixStore Last-Prompt Reuse
 
     @Test func kvCacheCopyPreservingCapacityAvoidsReallocAndIsolatesSource() {
@@ -449,5 +804,295 @@ import MLXNN
         #expect(!WordWatch.contains("visit cafés, please", word: "café"))
         #expect(WordWatch.contains("word at start", word: "word"))
         #expect(WordWatch.contains("at end word", word: "word"))
+    }
+
+    // MARK: - Large-Text Performance & Delta Streaming Invariants
+
+    @Test func protectorStreamRestorerAppendDeltaMatchesFullRestore() throws {
+        let protector = Protector(glossary: ["Opentaps CRM", "Northwind"])
+        let draft = "Hi @ravi, check `npm test` at https://example.com/a for Opentaps CRM and Northwind {{5}}!"
+        let masked = protector.mask(draft)
+
+        var restorer = Protector.StreamRestorer(masked: masked)
+        var acc = ""
+        for ch in masked.text {
+            let piece = String(ch)
+            acc += piece
+            let inc = restorer.appendDelta(piece)
+            let ref = protector.restoringWhatsThere(acc, from: masked)
+            #expect(inc == ref, "appendDelta diverged at: \(acc)")
+        }
+        // Reset after non-monotonic prefix strip, then continue with appendDelta.
+        let half = String(masked.text.prefix(masked.text.count / 2))
+        let rest = String(masked.text.dropFirst(masked.text.count / 2))
+        #expect(restorer.reset(to: half) == protector.restoringWhatsThere(half, from: masked))
+        #expect(restorer.appendDelta(rest) == draft)
+    }
+
+    @Test func commonPrefixUTF8OffsetAlwaysLandsOnValidScalarBoundary() {
+        let pairs: [(String, String)] = [
+            ("", "hello"),
+            ("hello", "hello world"),
+            ("café", "cafè"),
+            ("emoji 😀 here", "emoji 😁 here"),
+            ("मीटिंग कल है", "मीटिंग आज है"),
+            ("a\u{0301}b", "a\u{0302}b"),
+            ("Line 1.\nLine 2.\nLine 3.", "Line 1.\nLine two.\nLine 3."),
+        ]
+        for (prev, next) in pairs {
+            let offset = Rewriter.commonPrefixUTF8Offset(prev, next)
+            #expect(offset >= 0 && offset <= min(prev.utf8.count, next.utf8.count))
+            let prevIdx = prev.utf8.index(prev.utf8.startIndex, offsetBy: offset)
+            let nextIdx = next.utf8.index(next.utf8.startIndex, offsetBy: offset)
+            // Verify valid scalar boundary in both strings and exact reconstruction!
+            #expect(prevIdx.samePosition(in: prev.unicodeScalars) != nil)
+            #expect(nextIdx.samePosition(in: next.unicodeScalars) != nil)
+            let rebuilt = String(prev[..<prevIdx]) + String(next[nextIdx...])
+            #expect(rebuilt == next, "UTF-8 delta mismatch for \(prev.debugDescription) -> \(next.debugDescription)")
+        }
+    }
+
+    @Test func wordDiffLargeToneStaysAccurateAndFastWithoutDPFallbackDump() {
+        // 1) 6-paragraph ~5,800-char Tone rewrite (>2,000 tokens, previously overflowed 4M DP cap!).
+        var oldParas: [String] = []
+        var newParas: [String] = []
+        for p in 1...6 {
+            var oWords: [String] = []
+            var nWords: [String] = []
+            for s in 1...12 {
+                oWords.append("Paragraph\(p) item\(s) really super needs your quick review before Friday \(p * 10 + s).")
+                nWords.append("Paragraph\(p) item\(s) requires your prompt review before Friday \(p * 10 + s).")
+            }
+            oldParas.append(oWords.joined(separator: " "))
+            newParas.append(nWords.joined(separator: " "))
+        }
+        let oldDoc = oldParas.joined(separator: "\n\n")
+        let newDoc = newParas.joined(separator: "\n\n")
+        #expect(oldDoc.count > 5000)
+
+        let segs = WordDiff.diff(oldDoc, newDoc)
+        let recOld = segs.compactMap { switch $0 { case .same(let s), .removed(let s): s; case .added: nil } }.joined()
+        let recNew = segs.compactMap { switch $0 { case .same(let s), .added(let s): s; case .removed: nil } }.joined()
+        #expect(recOld == oldDoc)
+        #expect(recNew == newDoc)
+        // Must have many `.same` anchors (NOT a whole-doc `.removed` + `.added` fallback!).
+        let sameChars = segs.reduce(0) { acc, seg in
+            if case .same(let s) = seg { return acc + s.count }
+            return acc
+        }
+        #expect(Double(sameChars) / Double(oldDoc.count) > 0.6)
+
+        // 2) Single giant ~5,000-char paragraph (zero `\n\n` breaks) exercises Patience unique-word anchoring.
+        let singleOld = oldParas.joined(separator: " ")
+        let singleNew = newParas.joined(separator: " ")
+        let singleSegs = WordDiff.diff(singleOld, singleNew)
+        let singleRecOld = singleSegs.compactMap { switch $0 { case .same(let s), .removed(let s): s; case .added: nil } }.joined()
+        let singleRecNew = singleSegs.compactMap { switch $0 { case .same(let s), .added(let s): s; case .removed: nil } }.joined()
+        #expect(singleRecOld == singleOld)
+        #expect(singleRecNew == singleNew)
+        let singleSameChars = singleSegs.reduce(0) { acc, seg in
+            if case .same(let s) = seg { return acc + s.count }
+            return acc
+        }
+        #expect(Double(singleSameChars) / Double(singleOld.count) > 0.6)
+    }
+
+    @Test func promptsMaxTokensConciseAndMarkedEditFixCaps() {
+        let text3000 = String(repeating: "a", count: 3000)  // approxTokens = 1000
+        #expect(Prompts.maxTokens(for: text3000, mode: .concise) == 1398)
+        #expect(Prompts.maxTokens(for: text3000, mode: .professional) == 2048)
+        #expect(Prompts.maxTokens(for: text3000, mode: .fix) == 1648)
+        #expect(Prompts.maxTokens(for: text3000, mode: .fix, markedEditFix: true) == 1280)
+    }
+
+    @Test func promptLookupForwardFirstGlobalFallbackAvoidsBackwardSnap() {
+        // Place repeated trigram [7, 8, 9] at pos 10 (early) and pos 130 (after skipped 80-token gap).
+        var src = (0..<180).map { Int32(1000 + $0) }
+        src[7] = 7; src[8] = 8; src[9] = 9
+        src[127] = 7; src[128] = 8; src[129] = 9
+
+        var matcher = PromptLookupMatcher(sourceTokens: src, maxDraft: 16)
+        // Advance cursor to 40 (past pos 10, more than 64 tokens before pos 130).
+        matcher.recordEmitted(src[0])
+        for _ in 0..<40 { matcher.recordSingleStep() }
+        matcher.recordEmitted(7)
+        matcher.recordEmitted(8)
+        matcher.recordEmitted(9)
+
+        let proposal = matcher.propose(maxCount: 16)
+        #expect(proposal != nil)
+        // Must jump forward to pos 130 (NOT snap backward to pos 10!).
+        #expect(proposal?.matchEnd == 130)
+    }
+
+    @Test func wordDiffShiftedEqualCountParagraphsKeepMiddleContentAligned() {
+        // Reproduces a real Friendly rewrite that drops a Subject header and adds a sign-off
+        // paragraph (keeping paragraph count equal while shifting every middle paragraph by 1).
+        let body = (1...8).map { i in
+            "Section \(i): Streaming CSV uploads directly to object storage cut staging latency from 1.8s to 140ms for tenant \(i)."
+        }
+        let oldDoc = (["Subject: Q3 Infrastructure Update"] + body).joined(separator: "\n\n")
+        var editedBody = body
+        editedBody[0] = editedBody[0].replacingOccurrences(of: "140ms", with: "120ms")
+        let newDoc = (editedBody + ["Thanks everyone, have a great weekend!"]).joined(separator: "\n\n")
+
+        let segs = WordDiff.diff(oldDoc, newDoc)
+        let sameChars = segs.reduce(0) { acc, seg in
+            if case .same(let s) = seg { return acc + s.count }
+            return acc
+        }
+        let addedChars = segs.reduce(0) { acc, seg in
+            if case .added(let s) = seg { return acc + s.count }
+            return acc
+        }
+        // Almost the entire shared body (~95%+) must stay `.same`, not cross-diffed as garbage!
+        #expect(sameChars > oldDoc.count * 80 / 100)
+        #expect(addedChars < 120)
+    }
+
+    // MARK: - Plug-and-Play Engine Abstraction (`GenerationRequest`, `BackendCapabilities`, `ModelCatalog`)
+
+    @Test func generationRequestCapabilitiesAndModelCatalogContracts() {
+        #expect(GenerationPriority.background < GenerationPriority.foreground)
+        #expect(GenerationPriority.background.isBackground)
+        #expect(!GenerationPriority.foreground.isBackground)
+
+        #expect(ModelCatalog.builtInIds == ["best", "fast", "tiny", "lighter"])
+        #expect(ModelCatalog.offered.map(\.id) == ["best", "fast", "tiny"])
+        #expect(ModelCatalog.fixProtocol(for: "best") == .hybridEdit(.gemma4Best))
+        #expect(ModelCatalog.fixProtocol(for: "fast") == .hybridEdit(.qwen35Fast))
+        #expect(ModelCatalog.fixProtocol(for: "tiny") == .hybridEdit(.qwen35Tiny))
+        #expect(ModelCatalog.fixProtocol(for: "lighter") == .plain)
+        #expect(ModelCatalog.fixProtocol(for: "unknown-future-model") == .plain)
+
+        let caps = BackendCapabilities(
+            backendId: "mlx",
+            supportsFastPrefetch: true,
+            recommendedPartialIntervalMs: 16,
+            recommendedPrewarmSlots: 6,
+            timeLimitScale: 1.0,
+            supportsSelftest: false
+        )
+        let json = caps.toJSON()
+        #expect(json["backend_id"] as? String == "mlx")
+        #expect(json["supports_fast_prefetch"] as? Bool == true)
+        #expect(json["recommended_partial_interval_ms"] as? Int == 16)
+        #expect(json["recommended_prewarm_slots"] as? Int == 6)
+        #expect(json["time_limit_scale"] as? Double == 1.0)
+        #expect(json["supports_selftest"] as? Bool == false)
+
+        let h1 = DecodeHints(modeKind: .editFix, logitBiases: [(1, -4.0), (2, -100.0)], sectionTokenId: 17317, stopOnFirstTokenId: 169361)
+        let h2 = DecodeHints(modeKind: .editFix, logitBiases: [(1, -4.0), (2, -100.0)], sectionTokenId: 17317, stopOnFirstTokenId: 169361)
+        let h3 = DecodeHints(modeKind: .editFix, logitBiases: [(1, -5.0), (2, -100.0)], sectionTokenId: 17317, stopOnFirstTokenId: 169361)
+        #expect(h1 == h2)
+        #expect(h1 != h3)
+
+        #expect(GenerationModeKind.inferred(fromCacheKey: "fix-v2:abc") == .editFix)
+        #expect(GenerationModeKind.inferred(fromCacheKey: "fix:abc") == .fix)
+        #expect(GenerationModeKind.inferred(fromCacheKey: "translate:abc") == .translate)
+        #expect(GenerationModeKind.inferred(fromCacheKey: "professional:abc") == .tone)
+    }
+
+    @Test func rewriterEmitsExplicitDecodeHintsStopTokenAndPriority() async throws {
+        final class RecordingGenerator: TextGenerator, @unchecked Sendable {
+            private let lock = NSLock()
+            private var answers: [String]
+            private(set) var requests: [GenerationRequest] = []
+
+            init(answers: [String]) { self.answers = answers }
+
+            func stream(
+                _ turns: [PromptTurn], temperature: Float, maxTokens: Int,
+                cacheKey: String?, logitBiases: [(Int, Float)], sectionTokenId: Int?
+            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
+                fatalError("Rewriter should invoke stream(_ request:) directly")
+            }
+
+            func stream(_ request: GenerationRequest) -> AsyncThrowingStream<TextStreamEvent, Error> {
+                let reply: String = lock.withLock {
+                    requests.append(request)
+                    return answers.isEmpty ? "ok" : answers.removeFirst()
+                }
+                return AsyncThrowingStream { cont in
+                    cont.yield(.text(reply))
+                    cont.finish()
+                }
+            }
+        }
+
+        // 1) Background tone request carries explicit `.background` priority and `.tone` modeKind.
+        let toneGen = RecordingGenerator(answers: ["Please review the draft before Friday."])
+        let toneRw = Rewriter(generator: toneGen, fixProtocol: .hybridEdit(.qwen35Fast))
+        var finishedTone: RewriteResult?
+        for try await ev in toneRw.run("pls review draft before friday", mode: .professional, priority: .background) {
+            if case .finished(let r) = ev { finishedTone = r }
+        }
+        #expect(finishedTone != nil)
+        #expect(toneGen.requests.count == 1)
+        #expect(toneGen.requests[0].priority == .background)
+        #expect(toneGen.requests[0].hints.modeKind == .tone)
+        #expect(toneGen.requests[0].hints.stopOnFirstTokenId == nil)
+        #expect(toneGen.requests[0].hints.sectionTokenId == nil)
+
+        // 2) Hybrid EditFix multi-chunk: Attempt 0 sets stopOnFirstTokenId=✓ & sectionTokenId=§;
+        //    Attempt 1 fallback (after malformed § output) hard-bans both -> both IDs become nil.
+        let editGen = RecordingGenerator(answers: [
+            "§99 bogus out of range",
+            "First sentence is fine. Second sentence is fixed.",
+        ])
+        let editRw = Rewriter(generator: editGen, fixProtocol: .hybridEdit(.qwen35Fast))
+        let res = try await editRw.perform(
+            "First sentence is fine. Second sentence are broken.",
+            mode: .fix,
+            retry: false,
+            priority: .foreground
+        ) { _ in }
+        #expect(res.text == "First sentence is fine. Second sentence is fixed.")
+        #expect(editGen.requests.count == 2)
+        #expect(editGen.requests[0].hints.modeKind == .editFix)
+        #expect(editGen.requests[0].hints.sectionTokenId == EditFixConfig.qwen35Fast.sectionTokenId)
+        #expect(editGen.requests[0].hints.stopOnFirstTokenId == EditFixConfig.qwen35Fast.checkTokenId)
+        #expect(editGen.requests[1].hints.modeKind == .editFix)
+        #expect(editGen.requests[1].hints.sectionTokenId == nil)
+        #expect(editGen.requests[1].hints.stopOnFirstTokenId == nil)
+
+        // 3) Retry on Hybrid EditFix suppresses ✓ so stopOnFirstTokenId is nil on Attempt 0.
+        let retryGen = RecordingGenerator(answers: ["§2 Second sentence is fixed."])
+        let retryRw = Rewriter(generator: retryGen, fixProtocol: .hybridEdit(.qwen35Fast))
+        let retryRes = try await retryRw.perform("First sentence is fine. Second sentence are broken.", mode: .fix, retry: true) { _ in }
+        #expect(retryRes.text == "First sentence is fine. Second sentence is fixed.")
+        #expect(retryGen.requests.count == 1)
+        #expect(retryGen.requests[0].hints.modeKind == .editFix)
+        #expect(retryGen.requests[0].hints.sectionTokenId == EditFixConfig.qwen35Fast.sectionTokenId)
+        #expect(retryGen.requests[0].hints.stopOnFirstTokenId == nil)
+
+        // 4) Foreign Fix sets `.translate` modeKind and nil EditFix hints.
+        let transGen = RecordingGenerator(answers: ["Hello everyone, let's meet tomorrow."])
+        let transRw = Rewriter(generator: transGen, isForeign: { _ in true }, fixProtocol: .hybridEdit(.qwen35Fast))
+        _ = try await transRw.perform("नमस्ते सबको कल मिलते हैं", mode: .fix) { _ in }
+        #expect(transGen.requests.count == 1)
+        #expect(transGen.requests[0].hints.modeKind == .translate)
+        #expect(transGen.requests[0].hints.stopOnFirstTokenId == nil)
+
+        // 5) Legacy 6-arg TextGenerator mock stays 100% source-compatible via default extension.
+        final class LegacyOnlyGenerator: TextGenerator, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var legacyCalls = 0
+            func stream(
+                _ turns: [PromptTurn], temperature: Float, maxTokens: Int,
+                cacheKey: String?, logitBiases: [(Int, Float)], sectionTokenId: Int?
+            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
+                lock.withLock { legacyCalls += 1 }
+                return AsyncThrowingStream { cont in
+                    cont.yield(.text("Hello world."))
+                    cont.finish()
+                }
+            }
+        }
+        let legacyGen = LegacyOnlyGenerator()
+        let legacyRw = Rewriter(generator: legacyGen)
+        let legacyRes = try await legacyRw.check("helo world", mode: .fix)
+        #expect(legacyRes.text == "Hello world.")
+        #expect(legacyGen.legacyCalls == 1)
     }
 }

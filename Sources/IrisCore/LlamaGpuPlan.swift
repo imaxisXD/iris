@@ -271,6 +271,28 @@ public struct LlamaGpuPlan: Equatable, Sendable {
             reason: "only \(fitLayers)/\(layers) layers fit in VRAM (\(formatGB(usable)) usable)")
     }
 
+    /// Computes VRAM-safe persistent prefix slots when dynamically expanding `n_ctx` (`2048 -> 4096 -> 6144`)
+    /// while model weights are ALREADY resident in VRAM. Call AFTER freeing the old session so
+    /// `device.vramFreeBytes` reflects live remaining VRAM without double-counting model weights.
+    public static func prefixSlotsForExpandedContext(
+        device: LlamaGpuDevice,
+        expandedKvBytes: Int64,
+        perSlotBytes: Int64,
+        priorSlots: Int,
+        systemMemoryGB: Int,
+        prefixSlotsOverride: Int? = nil
+    ) -> Int {
+        guard priorSlots > 0 else { return 0 }
+        if let explicit = prefixSlotsOverride {
+            return max(0, min(explicit, 16))
+        }
+        guard device.vramFreeBytes > 0, device.vramTotalBytes > 0 else { return 0 }
+        let usable = usableVRAM(device: device, systemMemoryGB: systemMemoryGB)
+        let required = saturatingAdd(computeOverheadBytes, UInt64(max(0, expandedKvBytes)))
+        let fits = computePrefixSlots(usable: usable, required: required, perSlotBytes: perSlotBytes)
+        return min(priorSlots, fits)
+    }
+
     private static func usableVRAM(device: LlamaGpuDevice, systemMemoryGB: Int) -> UInt64 {
         guard device.vramFreeBytes > 0, device.vramTotalBytes > 0 else { return 0 }
         let rawFree = device.vramFreeBytes

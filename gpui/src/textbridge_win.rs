@@ -37,8 +37,8 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic, SendMessageTimeoutW,
@@ -346,24 +346,48 @@ pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) ->
     let ask = || on_uia(move |ua, cr| read_focused(ua, cr, pid)).flatten();
     let mut read = ask();
     if !read.as_ref().is_some_and(settled) {
-        if chromium {
-            let schedule: &[u64] = if chromium_known_ready && read.as_ref().is_some_and(|r| r.tree_ready) {
+        // The hook sees the second Alt release before the editor processes it. Notepad
+        // can still have focus on File from the first tap. Let focus return to the editor.
+        let menu = read.as_ref().is_some_and(|r| r.menu.is_some());
+        let schedule: &[u64] = if menu {
+            &MENU_LEAVES_MS
+        } else if chromium {
+            if chromium_known_ready && read.as_ref().is_some_and(|r| r.tree_ready) {
                 &[15, 25, 40]
             } else {
                 &[15, 25, 40, 60, 100, 150, 200, 200, 250, 250]
-            };
-            for &delay_ms in schedule {
+            }
+        } else if read.is_none() {
+            &[20] // Focus was transiently absent.
+        } else {
+            &[] // An editor without a text pattern needs an immediate copy fallback.
+        };
+        for &delay_ms in schedule {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            if menu && unsafe { GetForegroundWindow() } != window {
+                return Err(CaptureError::NothingToCheck);
+            }
+            read = ask();
+            if read.as_ref().is_some_and(|r| settled(r) || (menu && r.menu.is_none() && !chromium)) {
+                break;
+            }
+        }
+        // A menu bar that keeps the keyboard: Windows 11 Notepad moves it to File when Alt comes
+        // up before Ctrl after Ctrl+Alt+G, and nothing moves it back. Iris leaves the menu bar,
+        // as Escape does, and reads the box the keyboard returns to.
+        if read.as_ref().is_some_and(|r| r.menu == Some(Menu::Bar)) && escape_menu_bar(pid) {
+            // The keyboard lands back in the box a moment after it leaves the menu.
+            for delay_ms in [0u64, 20, 40] {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 read = ask();
-                if read.as_ref().is_some_and(settled) {
+                if read.as_ref().is_some_and(|r| r.menu.is_none() && r.text.is_some()) {
                     break;
                 }
             }
-        } else if read.is_none() {
-            // Brief single retry only when focus was transiently absent (never when an element was
-            // already read with no text pattern, which needs immediate Ctrl+C fallback).
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            read = ask();
+        }
+        // Never send Ctrl+C to a menu or to a window that lost focus during the gesture.
+        if read.as_ref().is_some_and(|r| r.menu.is_some()) || (menu && read.is_none()) {
+            return Err(CaptureError::NothingToCheck);
         }
     }
     if chromium && read.as_ref().is_some_and(|r| settled(r) || r.tree_ready) {
@@ -401,9 +425,110 @@ pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) ->
     Err(CaptureError::NothingToCheck)
 }
 
+/// How long a menu is given to hand the keyboard back, in steps (250 ms in all).
+const MENU_LEAVES_MS: [u64; 5] = [10, 20, 40, 80, 100];
+
+fn menu_of(ua: &IUIAutomation, el: &IUIAutomationElement, kind: i32) -> Option<Menu> {
+    super::menu_kind(kind, || {
+        unsafe { ua.ControlViewWalker().and_then(|w| w.GetParentElement(el)).and_then(|p| p.CurrentControlType()) }.ok().map(|t| t.0)
+    })
+}
+
+/// What has the keyboard, for a paste into `expected`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Keyboard {
+    /// The box Iris read.
+    Box,
+    Menu(Menu),
+    /// Something else, or nothing yet (an app just back in front).
+    Elsewhere,
+}
+
+fn keyboard_now(ua: &IUIAutomation, expected: Option<&Element>) -> Keyboard {
+    unsafe {
+        let Ok(now) = ua.GetFocusedElement() else { return Keyboard::Elsewhere };
+        let kind = now.CurrentControlType().map(|t| t.0).unwrap_or(0);
+        if let Some(menu) = menu_of(ua, &now, kind) {
+            return Keyboard::Menu(menu);
+        }
+        let in_box = expected.is_some_and(|el| {
+            ua.CompareElements(&now, el.raw()).map(|x| x.as_bool()).unwrap_or(false)
+                || (kind == 50030 /* Document */ && el.raw().CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false))
+        });
+        if in_box { Keyboard::Box } else { Keyboard::Elsewhere }
+    }
+}
+
+/// Waits for the app's menu to let go of the keyboard; whether it did.
+fn menu_left(pid: i32) -> bool {
+    for delay_ms in MENU_LEAVES_MS {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        if !has_keyboard(pid) {
+            return false;
+        }
+        if !matches!(on_uia(|ua, _| keyboard_now(ua, None)), Some(Keyboard::Menu(_))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Leaves the app's menu bar the way a person does, with Escape, once the shortcut's own keys
+/// are up (Ctrl+Escape opens Start, Alt+Escape switches windows). Only while the menu bar still
+/// has the keyboard in the app in front; whether the keyboard left the menu.
+fn escape_menu_bar(pid: i32) -> bool {
+    if !wait_for_keys_up() || !has_keyboard(pid) || on_uia(|ua, _| keyboard_now(ua, None)) != Some(Keyboard::Menu(Menu::Bar)) {
+        return false;
+    }
+    let inputs = [key(VK_ESCAPE, false), key(VK_ESCAPE, true)];
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    menu_left(pid)
+}
+
+/// Before a paste: takes the keyboard back from the app's menu bar to the box Iris read.
+/// Windows 11 Notepad moves the keyboard to File when Alt comes up before Ctrl after
+/// Ctrl+Alt+G, and keeps it there while Iris's panel is open: Ctrl+A and Ctrl+V would go to the
+/// menu, and nothing would be replaced. False when a menu keeps the keyboard (one the person
+/// has opened is left alone), so the answer stays on the clipboard instead.
+pub fn leave_menu(c: &Captured) -> bool {
+    let expected = c.element.clone();
+    // An app just back in front puts its focus back a moment later: a few looks, unless the
+    // box already has the keyboard (the usual case, one look).
+    let looks: &[u64] = if expected.is_some() { &[0, 10, 20, 30, 40] } else { &[0] };
+    let mut on_bar = false;
+    for &delay_ms in looks {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        let el = expected.clone();
+        match on_uia(move |ua, _| keyboard_now(ua, el.as_ref())) {
+            Some(Keyboard::Box) => return true,
+            Some(Keyboard::Menu(Menu::Open)) => return false,
+            Some(Keyboard::Menu(Menu::Bar)) => {
+                on_bar = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if !on_bar {
+        return true;
+    }
+    crate::live::news("paste: the menu bar has the keyboard");
+    if let Some(el) = expected {
+        let focused = on_uia(move |_, _| unsafe { el.raw().SetFocus() }.is_ok()).unwrap_or(false);
+        if focused && menu_left(c.pid) {
+            return true;
+        }
+    }
+    escape_menu_bar(c.pid)
+}
+
 #[derive(Clone)]
 struct Read {
     element: Option<Element>,
+    /// The keyboard is on a menu rather than in a box.
+    menu: Option<Menu>,
     /// A text box (an edit control, or anything with a value to set), not a document or a page.
     is_input: bool,
     /// True once UIA returned a real control rather than an uninitialized blank Pane/Window.
@@ -464,6 +589,7 @@ fn read_focused(ua: &IUIAutomation, cache_req: Option<&IUIAutomationCacheRequest
         let tree_ready = kind != 0 && kind != 50033 /* Pane */ && kind != 50032 /* Window */;
         let mut read = Read {
             element: Some(Element(el.clone())),
+            menu: menu_of(ua, &el, kind),
             is_input,
             tree_ready,
             text: None,
@@ -472,7 +598,7 @@ fn read_focused(ua: &IUIAutomation, cache_req: Option<&IUIAutomationCacheRequest
             editable: true,
             secure,
         };
-        if secure {
+        if secure || read.menu.is_some() {
             return Some(read);
         }
         let mut sel_range: Option<IUIAutomationTextRange> = None;
@@ -815,15 +941,16 @@ pub fn has_keyboard(pid: i32) -> bool {
 }
 
 /// Waits (up to a second) until Ctrl, Alt, Shift and Win are all up: keys sent while the
-/// shortcut is still held would combine with it.
-fn wait_for_keys_up() {
+/// shortcut is still held would combine with it. Whether they came up.
+fn wait_for_keys_up() -> bool {
     for _ in 0..200 {
         let down = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0);
         if !down {
-            return;
+            return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    false
 }
 
 fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {

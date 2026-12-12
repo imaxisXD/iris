@@ -1,8 +1,5 @@
-//! Windows: Iris in the notification area (the tray), with the same hand-cut paper slip that
-//! hangs from the Mac's menu bar flower. Left-clicking the flower opens or closes the slip
-//! anchored above the taskbar (or beside it on a side taskbar, and cleanly above the taskbar when
-//! clicked from Windows 11's overflow flyout); right-clicking gives the system's small menu
-//! (`Open Iris`, `Quit Iris`) as an always-available native fallback.
+//! Both clicks on the Windows tray flower toggle the same light paper menu, anchored
+//! to the taskbar even when the flower is inside Windows 11's overflow flyout.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -10,13 +7,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{App, AsyncApp, DisplayId, point, px, size};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, Rect as TrayRect, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 
 use crate::live_slip::{PhysicalAnchor, Placement};
-use crate::slip::{self, Tail, TailEdge};
+use crate::slip::{Tail, TailEdge};
 
 thread_local! {
     /// The icon lives as long as Iris: dropping it takes it out of the tray.
@@ -24,8 +20,6 @@ thread_local! {
     /// Foreground window hook so "Check text" / "Quick Fix" from the slip know which app you
     /// were typing in before the taskbar click stole focus.
     static FG_HOOK: RefCell<Option<HWINEVENTHOOK>> = const { RefCell::new(None) };
-    /// Last observed taskbar theme (`true` = light taskbar), to refresh the tray icon on change.
-    static LAST_LIGHT_BAR: RefCell<Option<bool>> = const { RefCell::new(None) };
 }
 
 /// Last real non-Iris, non-taskbar foreground window observed before a tray click.
@@ -75,15 +69,15 @@ impl ToggleGuard {
         }
     }
 
-    /// Left button pressed (or double-clicked) on the tray icon. Returns `true` if the open
+    /// Either button pressed (or double-clicked) on the tray icon. Returns `true` if the open
     /// slip should be closed immediately.
-    fn on_tray_left_down(&mut self, now: Instant) -> bool {
+    fn on_tray_down(&mut self, now: Instant) -> bool {
         if self.slip_open {
             self.suppress_next_up = true;
             self.closed_by_tray_at = Some(now);
             return true;
         }
-        // Windows 11's XAML taskbar delays delivering WM_LBUTTONDOWN + WM_LBUTTONUP until
+        // Windows 11's XAML taskbar delays delivering button-down and button-up until
         // release even on a long press-and-hold (e.g. 650 ms). If deactivation while cursor
         // was over the tray icon already armed `suppress_next_up` and the cursor never left
         // the icon (`on_tray_leave`), keep `suppress_next_up` armed so the release doesn't reopen!
@@ -113,8 +107,8 @@ impl ToggleGuard {
         self.clear_stale_suppression();
     }
 
-    /// Left button released on the tray icon. Returns `true` if this release should toggle open.
-    fn on_tray_left_up(&mut self, now: Instant) -> bool {
+    /// Either button released on the tray icon. Returns `true` if this release should toggle open.
+    fn on_tray_up(&mut self, now: Instant) -> bool {
         if self.suppress_next_up {
             self.suppress_next_up = false;
             self.closed_by_tray_at = None;
@@ -125,13 +119,6 @@ impl ToggleGuard {
             return false;
         }
         true
-    }
-
-    /// Right click on the tray icon: close any open slip so the native menu doesn't overlap it.
-    fn on_tray_right_click(&mut self) -> bool {
-        self.suppress_next_up = false;
-        self.closed_by_tray_at = None;
-        self.slip_open
     }
 }
 
@@ -187,18 +174,20 @@ pub fn note_slip_deactivated() {
         g.on_slip_deactivated(over_tray, now);
     }
     if over_tray {
-        // Watch until the physical left mouse button releases:
+        // Watch until the physical mouse button releases:
         // - If released OFF the tray icon (drag-off), clear suppression immediately so the next click opens.
         // - If released ON the tray icon (even after a long press-and-hold), keep suppression armed
-        //   just long enough (~150 ms) for Windows 11's XAML taskbar to deliver WM_LBUTTONUP, then clear.
+        //   just long enough (~150 ms) for Windows 11's XAML taskbar to deliver the release, then clear.
         let rect = TRAY.with(|t| t.borrow().as_ref().and_then(|t| t.rect()));
         std::thread::spawn(move || {
             use windows::Win32::Foundation::POINT;
-            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
             use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
-                let down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+                let down = unsafe {
+                    GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+                };
                 if !down {
                     break;
                 }
@@ -248,8 +237,6 @@ enum Ask {
         target: Option<isize>,
     },
     CloseSlip,
-    OpenSettings,
-    Quit,
 }
 
 // MARK: - Foreground window tracking
@@ -392,54 +379,12 @@ pub fn restore_target(raw: isize) -> bool {
 
 // MARK: - Tray icon & tooltip
 
-/// The flower at the tray's size: 16 pixels at 100% scaling, more on a sharper screen.
-fn icon_for(light_bar: bool) -> Option<tray_icon::Icon> {
+/// Always use the white-ink flower, scaled to the taskbar DPI.
+fn tray_icon() -> Option<tray_icon::Icon> {
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
     let dpi = unsafe { GetDpiForSystem() }.max(96) as f32;
-    let px = (16.0 * dpi / 96.0).round();
-    let dark = !light_bar;
-    let (w, h, rgba) = crate::menubar::rgba(dark, px / 18.0);
-    tray_icon::Icon::from_rgba(rgba, w, h).ok()
-}
-
-fn light_taskbar() -> bool {
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-    use windows::core::w;
-    let mut value: u32 = 0;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    let ok = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("SystemUsesLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut value as *mut u32 as *mut _),
-            Some(&mut size),
-        )
-    };
-    ok.is_ok() && value == 1
-}
-
-/// Refreshes the tray icon if Windows' taskbar light/dark theme changed since launch.
-fn refresh_icon_theme() {
-    let light = light_taskbar();
-    let changed = LAST_LIGHT_BAR.with(|b| {
-        let prev = *b.borrow();
-        if prev != Some(light) {
-            *b.borrow_mut() = Some(light);
-            true
-        } else {
-            false
-        }
-    });
-    if changed && let Some(ic) = icon_for(light) {
-        TRAY.with(|t| {
-            if let Some(t) = t.borrow().as_ref() {
-                let _ = t.set_icon(Some(ic));
-            }
-        });
-    }
+    let px = (16.0 * dpi / 96.0).round() as u32;
+    tray_icon::Icon::from_rgba(crate::menubar::tray_rgba(px), px, px).ok()
 }
 
 /// The tooltip: Iris, how the model stands, and any available or urgent update.
@@ -627,19 +572,9 @@ pub fn install(cx: &mut App) {
 
     let (tx, rx) = async_channel::unbounded::<Ask>();
     let _ = ASK_TX.set(tx.clone());
-    let open = MenuItem::with_id("open", "Open Iris", true, None);
-    let quit = MenuItem::with_id("quit", "Quit Iris", true, None);
-    let menu = Menu::new();
-    let _ = menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit]);
-
-    let light = light_taskbar();
-    LAST_LIGHT_BAR.with(|b| *b.borrow_mut() = Some(light));
     let built = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        // Left click opens Iris's paper slip; right click keeps the native Open / Quit menu.
-        .with_menu_on_left_click(false)
         .with_tooltip(tooltip(cx))
-        .with_icon(match icon_for(light) {
+        .with_icon(match tray_icon() {
             Some(i) => i,
             None => return eprintln!("tray: no icon"),
         })
@@ -650,32 +585,26 @@ pub fn install(cx: &mut App) {
     };
     TRAY.with(|t| *t.borrow_mut() = Some(tray));
 
-    // Both handlers run inside the tray window's procedure, on the main thread but outside
-    // GPUI: they only pass the ask on.
-    let menu_tx = tx.clone();
-    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        let ask = if e.id.0 == "quit" { Ask::Quit } else { Ask::OpenSettings };
-        let _ = menu_tx.try_send(ask);
-    }));
+    // The tray window procedure hands clicks to GPUI's main loop.
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
         let now = Instant::now();
         match e {
-            TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Down, .. }
-            | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
+            TrayIconEvent::Click { button: MouseButton::Left | MouseButton::Right, button_state: MouseButtonState::Down, .. }
+            | TrayIconEvent::DoubleClick { button: MouseButton::Left | MouseButton::Right, .. } => {
                 let close = TOGGLE.lock().is_ok_and(|mut g| {
                     // Self-heal if a slip closed without running Drop or failed to show:
-                    // never let a stale `slip_open = true` trap future left-clicks.
+                    // never let a stale `slip_open = true` trap future clicks.
                     if g.slip_open && !slip_hwnd_alive() {
                         g.on_slip_closed();
                     }
-                    g.on_tray_left_down(now)
+                    g.on_tray_down(now)
                 });
                 if close {
                     let _ = tx.try_send(Ask::CloseSlip);
                 }
             }
-            TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, position, .. } => {
-                let should_toggle = TOGGLE.lock().is_ok_and(|mut g| g.on_tray_left_up(now));
+            TrayIconEvent::Click { button: MouseButton::Left | MouseButton::Right, button_state: MouseButtonState::Up, rect, position, .. } => {
+                let should_toggle = TOGGLE.lock().is_ok_and(|mut g| g.on_tray_up(now));
                 if should_toggle {
                     let target = capture_target_for_slip();
                     let _ = tx.try_send(Ask::ToggleSlip {
@@ -683,12 +612,6 @@ pub fn install(cx: &mut App) {
                         cursor: (position.x.round() as i32, position.y.round() as i32),
                         target,
                     });
-                }
-            }
-            TrayIconEvent::Click { button: MouseButton::Right, .. } => {
-                let close = TOGGLE.lock().is_ok_and(|mut g| g.on_tray_right_click());
-                if close {
-                    let _ = tx.try_send(Ask::CloseSlip);
                 }
             }
             TrayIconEvent::Leave { .. } => {
@@ -704,7 +627,6 @@ pub fn install(cx: &mut App) {
         while let Ok(ask) = rx.recv().await {
             let _ = cx.update(|cx| match ask {
                 Ask::ToggleSlip { rect, cursor, target } => {
-                    refresh_icon_theme();
                     let placement = place_for_tray(rect, cursor, cx);
                     crate::toggle_slip_placed(placement, target, cx);
                 }
@@ -713,11 +635,6 @@ pub fn install(cx: &mut App) {
                         note_slip_closed();
                     }
                 }
-                Ask::OpenSettings => {
-                    crate::close_slip(cx);
-                    crate::app::reopen_default_window(cx);
-                }
-                Ask::Quit => cx.quit(),
             });
         }
     })
@@ -756,50 +673,50 @@ mod tests {
         let mut g = ToggleGuard::new();
 
         // 1. Click while closed -> opens.
-        assert!(!g.on_tray_left_down(t0));
-        assert!(g.on_tray_left_up(t0 + Duration::from_millis(40)));
+        assert!(!g.on_tray_down(t0));
+        assert!(g.on_tray_up(t0 + Duration::from_millis(40)));
         g.on_slip_opened();
 
         // 2. Fast re-click while open (Down before WM_ACTIVATE) -> closes and suppresses Up.
-        assert!(g.on_tray_left_down(t0 + Duration::from_millis(500)));
+        assert!(g.on_tray_down(t0 + Duration::from_millis(500)));
         g.on_slip_deactivated(true, t0 + Duration::from_millis(505));
-        assert!(!g.on_tray_left_up(t0 + Duration::from_millis(540)));
+        assert!(!g.on_tray_up(t0 + Duration::from_millis(540)));
 
         // 3. Slow 1-second hold click while open -> still stays closed on release.
         g.on_slip_opened();
-        assert!(g.on_tray_left_down(t0 + Duration::from_millis(1000)));
+        assert!(g.on_tray_down(t0 + Duration::from_millis(1000)));
         g.on_slip_deactivated(true, t0 + Duration::from_millis(1005));
-        assert!(!g.on_tray_left_up(t0 + Duration::from_millis(2000)));
+        assert!(!g.on_tray_up(t0 + Duration::from_millis(2000)));
 
         // 4. WM_ACTIVATE arrives BEFORE WM_LBUTTONDOWN on the same click -> stays closed.
         g.on_slip_opened();
         g.on_slip_deactivated(true, t0 + Duration::from_millis(3000));
-        assert!(!g.on_tray_left_down(t0 + Duration::from_millis(3010)));
-        assert!(!g.on_tray_left_up(t0 + Duration::from_millis(3050)));
+        assert!(!g.on_tray_down(t0 + Duration::from_millis(3010)));
+        assert!(!g.on_tray_up(t0 + Duration::from_millis(3050)));
 
         // 5. Press on tray while open, drag off (Leave fires) and release outside -> next click opens!
         g.on_slip_opened();
-        assert!(g.on_tray_left_down(t0 + Duration::from_millis(4000)));
+        assert!(g.on_tray_down(t0 + Duration::from_millis(4000)));
         g.on_slip_closed();
         g.on_tray_leave();
         // No Up ever arrives; user clicks again 500ms later.
-        assert!(!g.on_tray_left_down(t0 + Duration::from_millis(4500)));
-        assert!(g.on_tray_left_up(t0 + Duration::from_millis(4540)));
+        assert!(!g.on_tray_down(t0 + Duration::from_millis(4500)));
+        assert!(g.on_tray_up(t0 + Duration::from_millis(4540)));
 
         // 5b. Windows 11 XAML slow 650ms hold-click: deactivation happens at press, Down+Up arrive at release.
         g.on_slip_opened();
         g.on_slip_deactivated(true, t0 + Duration::from_millis(6000));
-        assert!(!g.on_tray_left_down(t0 + Duration::from_millis(6650)));
-        assert!(!g.on_tray_left_up(t0 + Duration::from_millis(6652)));
+        assert!(!g.on_tray_down(t0 + Duration::from_millis(6650)));
+        assert!(!g.on_tray_up(t0 + Duration::from_millis(6652)));
         // Next normal click opens immediately without moving off the icon.
-        assert!(!g.on_tray_left_down(t0 + Duration::from_millis(7000)));
-        assert!(g.on_tray_left_up(t0 + Duration::from_millis(7040)));
+        assert!(!g.on_tray_down(t0 + Duration::from_millis(7000)));
+        assert!(g.on_tray_up(t0 + Duration::from_millis(7040)));
 
         // 6. Click outside (Notepad), then click tray 60ms later -> opens immediately.
         g.on_slip_opened();
         g.on_slip_deactivated(false, t0 + Duration::from_millis(5000));
-        assert!(!g.on_tray_left_down(t0 + Duration::from_millis(5060)));
-        assert!(g.on_tray_left_up(t0 + Duration::from_millis(5100)));
+        assert!(!g.on_tray_down(t0 + Duration::from_millis(5060)));
+        assert!(g.on_tray_up(t0 + Duration::from_millis(5100)));
     }
 
     #[test]

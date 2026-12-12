@@ -72,51 +72,39 @@ public enum WordDiff {
             for k in prefixLen ..< (prefixLen + aMidCount) {
                 raw.append(.removed(a[k]))
             }
-        } else if (aMidCount + 1) > Self.maxDPTableCells / (bMidCount + 1) {
-            // Very long draft exceeding DP table cap: try bounded Myers O(ND) first so sparse edits
-            // (e.g. two typos at opposite ends of a 1,000-word draft) still produce an exact minimal diff.
-            if let myers = myersDiff(
-                a[prefixLen ..< (prefixLen + aMidCount)],
-                b[prefixLen ..< (prefixLen + bMidCount)],
-                maxD: Self.maxMyersEditDistance
-            ) {
-                raw.append(contentsOf: myers)
-            } else {
-                for k in prefixLen ..< (prefixLen + aMidCount) { raw.append(.removed(a[k])) }
-                for k in prefixLen ..< (prefixLen + bMidCount) { raw.append(.added(b[k])) }
-            }
         } else {
-            // Flat contiguous Int32 LCS table (instead of array-of-arrays) for cache locality.
-            let strideM = bMidCount + 1
-            var lcs = [Int32](repeating: 0, count: (aMidCount + 1) * strideM)
-            for i in stride(from: aMidCount - 1, through: 0, by: -1) {
-                let rowOff = i * strideM
-                let nextRowOff = rowOff + strideM
-                let ai = a[prefixLen + i]
-                for j in stride(from: bMidCount - 1, through: 0, by: -1) {
-                    if ai == b[prefixLen + j] {
-                        lcs[rowOff + j] = lcs[nextRowOff + j + 1] + 1
-                    } else {
-                        let down = lcs[nextRowOff + j]
-                        let right = lcs[rowOff + j + 1]
-                        lcs[rowOff + j] = down >= right ? down : right
-                    }
-                }
+            // Intern changed middle tokens to Int32 IDs so every inner-loop comparison is a
+            // 1-cycle integer compare instead of Swift canonical Unicode String equality.
+            var vocab: [String: Int32] = [:]
+            vocab.reserveCapacity(aMidCount + bMidCount)
+            var isWhitespaceID: [Bool] = []
+            isWhitespaceID.reserveCapacity(aMidCount + bMidCount)
+            var aIds = [Int32]()
+            aIds.reserveCapacity(aMidCount)
+            var bIds = [Int32]()
+            bIds.reserveCapacity(bMidCount)
+
+            @inline(__always)
+            func intern(_ tok: String) -> Int32 {
+                if let existing = vocab[tok] { return existing }
+                let id = Int32(isWhitespaceID.count)
+                vocab[tok] = id
+                isWhitespaceID.append(tok.utf8.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D })
+                return id
             }
 
-            var i = 0
-            var j = 0
-            while i < aMidCount && j < bMidCount {
-                if a[prefixLen + i] == b[prefixLen + j] {
-                    raw.append(.same(a[prefixLen + i])); i += 1; j += 1
-                } else if lcs[(i + 1) * strideM + j] >= lcs[i * strideM + j + 1] {
-                    raw.append(.removed(a[prefixLen + i])); i += 1
-                } else {
-                    raw.append(.added(b[prefixLen + j])); j += 1
-                }
-            }
-            while i < aMidCount { raw.append(.removed(a[prefixLen + i])); i += 1 }
-            while j < bMidCount { raw.append(.added(b[prefixLen + j])); j += 1 }
+            let aMid = Array(a[prefixLen ..< (prefixLen + aMidCount)])
+            let bMid = Array(b[prefixLen ..< (prefixLen + bMidCount)])
+            for tok in aMid { aIds.append(intern(tok)) }
+            for tok in bMid { bIds.append(intern(tok)) }
+
+            diffParagraphsOrAnchored(
+                a: aMid, aIds: aIds,
+                b: bMid, bIds: bIds,
+                vocabCount: isWhitespaceID.count,
+                isWhitespaceID: isWhitespaceID,
+                into: &raw
+            )
         }
 
         for k in (a.count - suffixLen) ..< a.count {
@@ -245,10 +233,351 @@ public enum WordDiff {
         return out
     }
 
-    /// Bounded Myers O(ND) shortest edit script over token slices; returns `nil` if edit distance exceeds `maxD`.
-    private static func myersDiff(_ aSlice: ArraySlice<String>, _ bSlice: ArraySlice<String>, maxD: Int) -> [Segment]? {
-        let a = Array(aSlice), b = Array(bSlice)
+    private static func hasParagraphBreakToken(_ s: String) -> Bool {
+        var breaks = 0
+        let bytes = Array(s.utf8)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x0D {
+                breaks += 1
+                if i + 1 < bytes.count && bytes[i + 1] == 0x0A { i += 2 } else { i += 1 }
+            } else if bytes[i] == 0x0A {
+                breaks += 1
+                i += 1
+            } else {
+                return false
+            }
+            if breaks >= 2 { return true }
+        }
+        return false
+    }
+
+    private struct ParaSpan {
+        let body: Range<Int>
+        let sep: Int?  // index of `\n\n` whitespace token immediately after `body`, if any
+        let hash: UInt64
+    }
+
+    private static func splitParagraphSpans(tokens: [String], ids: [Int32]) -> [ParaSpan] {
+        var spans: [ParaSpan] = []
+        var start = 0
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for i in 0 ..< tokens.count {
+            if hasParagraphBreakToken(tokens[i]) {
+                spans.append(ParaSpan(body: start..<i, sep: i, hash: h))
+                start = i + 1
+                h = 0xcbf2_9ce4_8422_2325
+            } else {
+                h = (h ^ UInt64(bitPattern: Int64(ids[i]))) &* 0x100_0000_01b3
+            }
+        }
+        spans.append(ParaSpan(body: start..<tokens.count, sep: nil, hash: h))
+        return spans
+    }
+
+    /// Splits large multi-paragraph diffs on identical `\n\n` paragraph anchors (or 1:1 paragraphs
+    /// when counts match), then uses Patience unique-word anchoring before running Int32 LCS/Myers.
+    private static func diffParagraphsOrAnchored(
+        a: [String], aIds: [Int32],
+        b: [String], bIds: [Int32],
+        vocabCount: Int,
+        isWhitespaceID: [Bool],
+        into raw: inout [Segment]
+    ) {
         let n = a.count, m = b.count
+        // Small/medium diffs go straight to Int32 LCS without paragraph/anchor overhead.
+        if (n + 1) <= 65_536 / (m + 1) {
+            diffCoreInt32(
+                a: a, aIds: aIds, aRange: 0..<n,
+                b: b, bIds: bIds, bRange: 0..<m,
+                into: &raw
+            )
+            return
+        }
+
+        let parasA = splitParagraphSpans(tokens: a, ids: aIds)
+        let parasB = splitParagraphSpans(tokens: b, ids: bIds)
+
+        if parasA.count >= 2 && parasB.count >= 2 {
+            // Anchor strictly on verified identical paragraphs via tiny paragraph-level LCS.
+            // Never assume equal paragraph counts mean 1:1 alignment (a tone can drop a Subject
+            // line and add a sign-off, shifting every intermediate paragraph by one).
+            let paCount = parasA.count, pbCount = parasB.count
+            if (paCount + 1) * (pbCount + 1) <= 4096 {
+                let strideP = pbCount + 1
+                var pLcs = [Int32](repeating: 0, count: (paCount + 1) * strideP)
+                for i in stride(from: paCount - 1, through: 0, by: -1) {
+                    let row = i * strideP, next = row + strideP
+                    let pa = parasA[i]
+                    for j in stride(from: pbCount - 1, through: 0, by: -1) {
+                        let pb = parasB[j]
+                        if pa.hash == pb.hash && aIds[pa.body].elementsEqual(bIds[pb.body]) {
+                            pLcs[row + j] = pLcs[next + j + 1] + 1
+                        } else {
+                            let down = pLcs[next + j], right = pLcs[row + j + 1]
+                            pLcs[row + j] = down >= right ? down : right
+                        }
+                    }
+                }
+                var anchors: [(Int, Int)] = []
+                var pi = 0, pj = 0
+                while pi < paCount && pj < pbCount {
+                    let pa = parasA[pi], pb = parasB[pj]
+                    if pa.hash == pb.hash && aIds[pa.body].elementsEqual(bIds[pb.body]) {
+                        anchors.append((pi, pj))
+                        pi += 1; pj += 1
+                    } else if pLcs[(pi + 1) * strideP + pj] >= pLcs[pi * strideP + pj + 1] {
+                        pi += 1
+                    } else {
+                        pj += 1
+                    }
+                }
+                if !anchors.isEmpty {
+                    var aCur = 0, bCur = 0
+                    for (ai, bi) in anchors {
+                        let pa = parasA[ai], pb = parasB[bi]
+                        if aCur < pa.body.lowerBound || bCur < pb.body.lowerBound {
+                            diffAnchoredInt32(
+                                a: a, aIds: aIds, aRange: aCur..<pa.body.lowerBound,
+                                b: b, bIds: bIds, bRange: bCur..<pb.body.lowerBound,
+                                vocabCount: vocabCount, isWhitespaceID: isWhitespaceID,
+                                into: &raw
+                            )
+                        }
+                        for idx in pa.body { raw.append(.same(a[idx])) }
+                        aCur = pa.body.upperBound
+                        bCur = pb.body.upperBound
+                    }
+                    if aCur < n || bCur < m {
+                        diffAnchoredInt32(
+                            a: a, aIds: aIds, aRange: aCur..<n,
+                            b: b, bIds: bIds, bRange: bCur..<m,
+                            vocabCount: vocabCount, isWhitespaceID: isWhitespaceID,
+                            into: &raw
+                        )
+                    }
+                    return
+                }
+            }
+        }
+
+        diffAnchoredInt32(
+            a: a, aIds: aIds, aRange: 0..<n,
+            b: b, bIds: bIds, bRange: 0..<m,
+            vocabCount: vocabCount, isWhitespaceID: isWhitespaceID,
+            into: &raw
+        )
+    }
+
+    /// Splits a large token range using Patience unique-word LIS anchors before Int32 LCS/Myers so
+    /// even a single giant 6,000-char paragraph with zero `\n\n` breaks stays fast and never
+    /// overflows `maxDPTableCells`.
+    private static func diffAnchoredInt32(
+        a: [String], aIds: [Int32], aRange: Range<Int>,
+        b: [String], bIds: [Int32], bRange: Range<Int>,
+        vocabCount: Int,
+        isWhitespaceID: [Bool],
+        into raw: inout [Segment]
+    ) {
+        var aLo = aRange.lowerBound, aHi = aRange.upperBound
+        var bLo = bRange.lowerBound, bHi = bRange.upperBound
+        while aLo < aHi && bLo < bHi && aIds[aLo] == bIds[bLo] {
+            raw.append(.same(a[aLo]))
+            aLo += 1; bLo += 1
+        }
+        var suffixCount = 0
+        while (aHi - suffixCount) > aLo && (bHi - suffixCount) > bLo
+            && aIds[aHi - 1 - suffixCount] == bIds[bHi - 1 - suffixCount]
+        {
+            suffixCount += 1
+        }
+        let aMidHi = aHi - suffixCount
+        let bMidHi = bHi - suffixCount
+        let n = aMidHi - aLo
+        let m = bMidHi - bLo
+
+        if n == 0 {
+            for k in bLo..<bMidHi { raw.append(.added(b[k])) }
+        } else if m == 0 {
+            for k in aLo..<aMidHi { raw.append(.removed(a[k])) }
+        } else if (n + 1) <= 250_000 / (m + 1) {
+            diffCoreInt32(
+                a: a, aIds: aIds, aRange: aLo..<aMidHi,
+                b: b, bIds: bIds, bRange: bLo..<bMidHi,
+                into: &raw
+            )
+        } else {
+            // Find unique non-whitespace tokens present once in aLo..<aMidHi and once in bLo..<bMidHi.
+            var aCount = [Int32](repeating: 0, count: vocabCount)
+            var aPos = [Int](repeating: 0, count: vocabCount)
+            var bCount = [Int32](repeating: 0, count: vocabCount)
+            var bPos = [Int](repeating: 0, count: vocabCount)
+            for idx in aLo..<aMidHi {
+                let id = Int(aIds[idx])
+                if !isWhitespaceID[id] {
+                    aCount[id] += 1
+                    aPos[id] = idx
+                }
+            }
+            for idx in bLo..<bMidHi {
+                let id = Int(bIds[idx])
+                if !isWhitespaceID[id] {
+                    bCount[id] += 1
+                    bPos[id] = idx
+                }
+            }
+            var pairs: [(a: Int, b: Int)] = []
+            for idx in aLo..<aMidHi {
+                let id = Int(aIds[idx])
+                if aCount[id] == 1 && bCount[id] == 1 {
+                    pairs.append((idx, bPos[id]))
+                }
+            }
+            let anchors = patienceLIS(pairs)
+            if anchors.isEmpty {
+                diffCoreInt32(
+                    a: a, aIds: aIds, aRange: aLo..<aMidHi,
+                    b: b, bIds: bIds, bRange: bLo..<bMidHi,
+                    into: &raw
+                )
+            } else {
+                var ca = aLo, cb = bLo
+                for anchor in anchors {
+                    if ca < anchor.a || cb < anchor.b {
+                        diffCoreInt32(
+                            a: a, aIds: aIds, aRange: ca..<anchor.a,
+                            b: b, bIds: bIds, bRange: cb..<anchor.b,
+                            into: &raw
+                        )
+                    }
+                    raw.append(.same(a[anchor.a]))
+                    ca = anchor.a + 1
+                    cb = anchor.b + 1
+                }
+                if ca < aMidHi || cb < bMidHi {
+                    diffCoreInt32(
+                        a: a, aIds: aIds, aRange: ca..<aMidHi,
+                        b: b, bIds: bIds, bRange: cb..<bMidHi,
+                        into: &raw
+                    )
+                }
+            }
+        }
+
+        for k in aMidHi..<aHi { raw.append(.same(a[k])) }
+    }
+
+    /// O(K log K) Longest Increasing Subsequence over `b` indices of unique-token anchor pairs.
+    private static func patienceLIS(_ pairs: [(a: Int, b: Int)]) -> [(a: Int, b: Int)] {
+        guard !pairs.isEmpty else { return [] }
+        var tails: [Int] = []  // indices into `pairs`
+        var prev = [Int](repeating: -1, count: pairs.count)
+        tails.reserveCapacity(pairs.count)
+        for i in 0 ..< pairs.count {
+            let bVal = pairs[i].b
+            var lo = 0, hi = tails.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if pairs[tails[mid]].b < bVal { lo = mid + 1 } else { hi = mid }
+            }
+            if lo > 0 { prev[i] = tails[lo - 1] }
+            if lo == tails.count {
+                tails.append(i)
+            } else {
+                tails[lo] = i
+            }
+        }
+        var out: [(a: Int, b: Int)] = []
+        out.reserveCapacity(tails.count)
+        var cur = tails[tails.count - 1]
+        while cur >= 0 {
+            out.append(pairs[cur])
+            cur = prev[cur]
+        }
+        return out.reversed()
+    }
+
+    /// Exact Int32 LCS (with bounded Myers O(ND) fallback when exceeding `maxDPTableCells`).
+    private static func diffCoreInt32(
+        a: [String], aIds: [Int32], aRange: Range<Int>,
+        b: [String], bIds: [Int32], bRange: Range<Int>,
+        into raw: inout [Segment]
+    ) {
+        var aLo = aRange.lowerBound, aHi = aRange.upperBound
+        var bLo = bRange.lowerBound, bHi = bRange.upperBound
+        while aLo < aHi && bLo < bHi && aIds[aLo] == bIds[bLo] {
+            raw.append(.same(a[aLo]))
+            aLo += 1; bLo += 1
+        }
+        var suffixCount = 0
+        while (aHi - suffixCount) > aLo && (bHi - suffixCount) > bLo
+            && aIds[aHi - 1 - suffixCount] == bIds[bHi - 1 - suffixCount]
+        {
+            suffixCount += 1
+        }
+        let aMidHi = aHi - suffixCount
+        let bMidHi = bHi - suffixCount
+        let n = aMidHi - aLo
+        let m = bMidHi - bLo
+
+        if n == 0 {
+            for k in bLo..<bMidHi { raw.append(.added(b[k])) }
+        } else if m == 0 {
+            for k in aLo..<aMidHi { raw.append(.removed(a[k])) }
+        } else if (n + 1) > Self.maxDPTableCells / (m + 1) {
+            if let myers = myersDiffInt32(
+                a: a, aIds: aIds, aRange: aLo..<aMidHi,
+                b: b, bIds: bIds, bRange: bLo..<bMidHi,
+                maxD: Self.maxMyersEditDistance
+            ) {
+                raw.append(contentsOf: myers)
+            } else {
+                for k in aLo..<aMidHi { raw.append(.removed(a[k])) }
+                for k in bLo..<bMidHi { raw.append(.added(b[k])) }
+            }
+        } else {
+            let strideM = m + 1
+            var lcs = [Int32](repeating: 0, count: (n + 1) * strideM)
+            for i in stride(from: n - 1, through: 0, by: -1) {
+                let rowOff = i * strideM
+                let nextRowOff = rowOff + strideM
+                let ai = aIds[aLo + i]
+                for j in stride(from: m - 1, through: 0, by: -1) {
+                    if ai == bIds[bLo + j] {
+                        lcs[rowOff + j] = lcs[nextRowOff + j + 1] + 1
+                    } else {
+                        let down = lcs[nextRowOff + j]
+                        let right = lcs[rowOff + j + 1]
+                        lcs[rowOff + j] = down >= right ? down : right
+                    }
+                }
+            }
+
+            var i = 0, j = 0
+            while i < n && j < m {
+                if aIds[aLo + i] == bIds[bLo + j] {
+                    raw.append(.same(a[aLo + i])); i += 1; j += 1
+                } else if lcs[(i + 1) * strideM + j] >= lcs[i * strideM + j + 1] {
+                    raw.append(.removed(a[aLo + i])); i += 1
+                } else {
+                    raw.append(.added(b[bLo + j])); j += 1
+                }
+            }
+            while i < n { raw.append(.removed(a[aLo + i])); i += 1 }
+            while j < m { raw.append(.added(b[bLo + j])); j += 1 }
+        }
+
+        for k in aMidHi..<aHi { raw.append(.same(a[k])) }
+    }
+
+    /// Bounded Myers O(ND) shortest edit script over Int32 token IDs; returns `nil` if edit distance exceeds `maxD`.
+    private static func myersDiffInt32(
+        a: [String], aIds: [Int32], aRange: Range<Int>,
+        b: [String], bIds: [Int32], bRange: Range<Int>,
+        maxD: Int
+    ) -> [Segment]? {
+        let aBase = aRange.lowerBound, bBase = bRange.lowerBound
+        let n = aRange.count, m = bRange.count
         let limit = min(maxD, n + m)
         let offset = limit
         var v = [Int](repeating: 0, count: 2 * limit + 1)
@@ -267,7 +596,7 @@ public enum WordDiff {
                     x = v[ki - 1] + 1
                 }
                 var y = x - k
-                while x < n && y < m && a[x] == b[y] {
+                while x < n && y < m && aIds[aBase + x] == bIds[bBase + y] {
                     x += 1
                     y += 1
                 }
@@ -295,19 +624,19 @@ public enum WordDiff {
             let prevY = prevX - prevK
             while x > prevX && y > prevY {
                 x -= 1; y -= 1
-                reversed.append(.same(a[x]))
+                reversed.append(.same(a[aBase + x]))
             }
             if x == prevX {
                 y -= 1
-                reversed.append(.added(b[y]))
+                reversed.append(.added(b[bBase + y]))
             } else {
                 x -= 1
-                reversed.append(.removed(a[x]))
+                reversed.append(.removed(a[aBase + x]))
             }
         }
         while x > 0 && y > 0 {
             x -= 1; y -= 1
-            reversed.append(.same(a[x]))
+            reversed.append(.same(a[aBase + x]))
         }
         return reversed.reversed()
     }

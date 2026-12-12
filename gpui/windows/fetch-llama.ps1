@@ -1,8 +1,9 @@
 #Requires -Version 7.0
 # Fetches upstream's prebuilt llama.cpp for Windows x64 (Vulkan GPU + all 14 CPU ISA variants;
-# clang, /MD, LLVM OpenMP) at the pin in scripts/llama/PIN, checks it, and lays out only what
-# the brain loads:
-#   <Out>\bin  the 19 DLLs of WIN_RUNTIME_ALLOWLIST (4 core + 14 CPU variants + ggml-vulkan.dll),
+# clang, /MD, LLVM OpenMP) or, with -Arch arm64, for Windows on ARM (one NEON CPU backend) at the
+# pin in scripts/llama/PIN, checks it, and lays out only what the brain loads:
+#   <Out>\bin  the 19 DLLs of WIN_RUNTIME_ALLOWLIST (4 core + 14 CPU variants + ggml-vulkan.dll;
+#              arm64: the 5 of WIN_RUNTIME_ALLOWLIST_ARM64),
 #              LICENSE (llama.cpp's MIT licence: the zip has none, so it comes from
 #              Sources/CIrisLlama/llama-include, hash-checked against PIN) and
 #              LICENSE-LLVM-OpenMP (from the zip)
@@ -11,12 +12,15 @@
 #   <Out>\FETCH-INFO  tag, commit, zip and file hashes
 # gpui/windows/build-llama.ps1 builds the same layout from source.
 #
-#   pwsh gpui/windows/fetch-llama.ps1 [-Out <dir>] [-Zip <a local copy of the zip>] [-Cache <dir>] [-LlvmBin <dir>]
-#     -Out    default $env:RUNNER_TEMP\llama on CI, else Vendor/llama.cpp/<tag>-win-vulkan-x64
+#   pwsh gpui/windows/fetch-llama.ps1 [-Arch x64|arm64] [-Out <dir>] [-Zip <a local copy of the zip>] [-Cache <dir>] [-LlvmBin <dir>]
+#     -Arch   which Windows the brain is built for. Default: this PC's own (arm64 on Windows on ARM,
+#             x64 everywhere else), so a build on either kind of PC needs no flag.
+#     -Out    default $env:RUNNER_TEMP\llama on CI, else Vendor/llama.cpp/<tag>-win-vulkan-<arch>
 #     -Zip    use this file instead of downloading (still hash-checked)
 #     -Cache  where a downloaded zip is kept and reused (default $env:RUNNER_TEMP, else Vendor/llama.cpp)
 #     -LlvmBin  folder with llvm-readobj / llvm-lib / llvm-dlltool, when not on PATH
 param(
+  [ValidateSet("", "x64", "arm64")][string]$Arch = "",
   [string]$Out = "",
   [string]$Zip = "",
   [string]$Cache = "",
@@ -25,6 +29,13 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version 3.0
 $root = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
+if (-not $Arch) {
+  $Arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) { "arm64" } else { "x64" }
+}
+# PIN's keys for this architecture, and what the tools call it.
+$zipKey = if ($Arch -eq "arm64") { "WIN_VULKAN_ARM64_ZIP" } else { "WIN_VULKAN_X64_ZIP" }
+$shaKey = if ($Arch -eq "arm64") { "WIN_VULKAN_ARM64_SHA256" } else { "WIN_VULKAN_X64_SHA256" }
+$allowKey = if ($Arch -eq "arm64") { "WIN_RUNTIME_ALLOWLIST_ARM64" } else { "WIN_RUNTIME_ALLOWLIST" }
 
 # ---- PIN (key=value, read as data) -------------------------------------------------------------
 function Read-Pin([string]$path) {
@@ -34,7 +45,7 @@ function Read-Pin([string]$path) {
     if ($line -notmatch '^([A-Za-z0-9_]+)=(.*)$') { throw "PIN: unreadable line: $line" }
     $pin[$Matches[1]] = $Matches[2].Trim()
   }
-  foreach ($k in 'LLAMA_TAG', 'LLAMA_COMMIT', 'WIN_VULKAN_X64_ZIP', 'WIN_VULKAN_X64_SHA256', 'WIN_RUNTIME_ALLOWLIST') {
+  foreach ($k in 'LLAMA_TAG', 'LLAMA_COMMIT', $zipKey, $shaKey, $allowKey) {
     if (-not $pin.ContainsKey($k) -or -not $pin[$k]) { throw "PIN has no $k" }
   }
   $pin
@@ -44,15 +55,21 @@ function Get-HeaderKey([string]$name) { 'HEADER_SHA256_' + ($name -replace '[^A-
 
 $pin = Read-Pin (Join-Path $root "scripts/llama/PIN")
 $tag = $pin.LLAMA_TAG
-$zipName = $pin.WIN_VULKAN_X64_ZIP
-$zipSha = $pin.WIN_VULKAN_X64_SHA256.ToLowerInvariant()
-$allow = @($pin.WIN_RUNTIME_ALLOWLIST -split '\s+' | Where-Object { $_ })
-if ($allow.Count -ne 19) { throw "PIN: WIN_RUNTIME_ALLOWLIST has $($allow.Count) DLLs, expected 19" }
-if (@($allow | Where-Object { $_ -like 'ggml-cpu-*.dll' }).Count -ne 14) { throw "PIN: WIN_RUNTIME_ALLOWLIST must name 14 ggml-cpu-*.dll variants" }
-if ($allow -notcontains 'ggml-vulkan.dll') { throw "PIN: WIN_RUNTIME_ALLOWLIST must include ggml-vulkan.dll" }
+$zipName = $pin[$zipKey]
+$zipSha = $pin[$shaKey].ToLowerInvariant()
+$allow = @($pin[$allowKey] -split '\s+' | Where-Object { $_ })
+if ($Arch -eq "arm64") {
+  if ($allow.Count -ne 5) { throw "PIN: $allowKey has $($allow.Count) DLLs, expected 5" }
+  if ($allow -notcontains 'ggml-cpu.dll') { throw "PIN: $allowKey must include ggml-cpu.dll" }
+  if (@($allow | Where-Object { $_ -like 'ggml-cpu-*.dll' }).Count -ne 0) { throw "PIN: $allowKey must not name x64 CPU variants" }
+} else {
+  if ($allow.Count -ne 19) { throw "PIN: WIN_RUNTIME_ALLOWLIST has $($allow.Count) DLLs, expected 19" }
+  if (@($allow | Where-Object { $_ -like 'ggml-cpu-*.dll' }).Count -ne 14) { throw "PIN: WIN_RUNTIME_ALLOWLIST must name 14 ggml-cpu-*.dll variants" }
+  if ($allow -notcontains 'ggml-vulkan.dll') { throw "PIN: WIN_RUNTIME_ALLOWLIST must include ggml-vulkan.dll" }
+}
 
 if (-not $Out) {
-  $Out = if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP "llama" } else { Join-Path $root "Vendor/llama.cpp/$tag-win-vulkan-x64" }
+  $Out = if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP "llama" } else { Join-Path $root "Vendor/llama.cpp/$tag-win-vulkan-$Arch" }
 }
 if (-not $Cache) {
   $Cache = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { Join-Path $root "Vendor/llama.cpp" }
@@ -141,10 +158,19 @@ function Find-Tool([string[]]$names) {
     $dirs += "$env:ProgramFiles\LLVM\bin"
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
-      $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+      # Any Visual Studio with C++ tools: lib.exe and dumpbin read and write every architecture,
+      # so the tools that run on this PC will do (its own first; an ARM PC also runs the x64 ones).
+      $vs = & $vswhere -latest -products * -property installationPath
       if ($vs) {
         $msvc = Get-ChildItem -LiteralPath "$vs\VC\Tools\MSVC" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1
-        if ($msvc) { $dirs += (Join-Path $msvc.FullName "bin\Hostx64\x64") }
+        if ($msvc) {
+          $onArm = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64
+          $hostDirs = if ($onArm) { 'bin\Hostarm64\arm64', 'bin\Hostx64\x64', 'bin\Hostx64\arm64' } else { 'bin\Hostx64\x64', 'bin\Hostx64\arm64' }
+          foreach ($hostDir in $hostDirs) {
+            $cand = Join-Path $msvc.FullName $hostDir
+            if (Test-Path -LiteralPath $cand -PathType Container) { $dirs += $cand }
+          }
+        }
       }
     }
   }
@@ -200,11 +226,11 @@ foreach ($dllName in 'llama.dll', 'ggml.dll', 'ggml-base.dll') {
   (@("LIBRARY `"$dllName`"", "EXPORTS") + ($exports | ForEach-Object { "    $_" })) -join "`r`n" |
     Set-Content -LiteralPath $def -Encoding ascii
   if ($libexe) {
-    & $libexe /nologo /def:$def /machine:x64 /out:$libOut | Out-Null
+    & $libexe /nologo /def:$def /machine:$Arch /out:$libOut | Out-Null
   } elseif ($llvmlib) {
-    & $llvmlib /def:$def /machine:x64 /out:$libOut | Out-Null
+    & $llvmlib /def:$def /machine:$Arch /out:$libOut | Out-Null
   } elseif ($dlltool) {
-    & $dlltool -m i386:x86-64 -d $def -l $libOut -D $dllName
+    & $dlltool -m $(if ($Arch -eq "arm64") { "arm64" } else { "i386:x86-64" }) -d $def -l $libOut -D $dllName
   } else {
     throw "need lib.exe (Visual Studio's developer shell), llvm-lib or llvm-dlltool to make import libraries"
   }
@@ -228,4 +254,4 @@ if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Recurse -Force
 Move-Item -LiteralPath $stage -Destination $Out
 
 $dllBytes = (Get-ChildItem -LiteralPath (Join-Path $Out "bin") -Filter *.dll | Measure-Object Length -Sum).Sum
-"llama.cpp $tag for Windows x64: $($allow.Count) DLLs, {0:N1} MB, in $Out" -f ($dllBytes / 1MB)
+"llama.cpp $tag for Windows ${Arch}: $($allow.Count) DLLs, {0:N1} MB, in $Out" -f ($dllBytes / 1MB)

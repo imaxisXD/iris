@@ -162,9 +162,9 @@ public struct PrefillParameters: Sendable {
                 processed += n
                 chunksRun += 1
                 progress?(processed, total)
-                // Only flush MLX's buffer cache when multiple chunks actually run; clearing on a
-                // single chunk discards reusable Metal allocations right before the final forward.
-                if chunksRun > 1 || total - processed > reserving {
+                // Only flush MLX's buffer cache once prefill exceeds 2 chunks (>1,024 tokens) and
+                // every 2 chunks thereafter, so 2-3 chunk prefills reuse Metal buffers across equal chunks.
+                if chunksRun >= 2 && chunksRun % 2 == 0 {
                     Memory.clearCache()
                 }
             }

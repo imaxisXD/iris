@@ -21,19 +21,22 @@ thread_local! {
     /// The watch running (a new Replace starts another).
     static WATCHING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SHOWN: std::cell::RefCell<Option<WindowHandle<KeepView>>> = const { std::cell::RefCell::new(None) };
+    static OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
 }
 
-/// `WordWatch.contains`: `word` stands on its own in `text` (no letter or digit either side).
+/// `WordWatch.contains`: `word` stands on its own in `text` (no letter or digit either side), and
+/// in whole characters, as Swift compares them: "teh" isn't in "teh\u{301}" (an accented h).
 pub fn contains(text: &str, word: &str) -> bool {
     if word.is_empty() {
         return false;
     }
+    let whole = |i: usize| unicode_segmentation::GraphemeCursor::new(i, text.len(), true).is_boundary(text, 0).unwrap_or(true);
     let mut from = 0;
     while let Some(i) = text[from..].find(word) {
         let at = from + i;
         let before = text[..at].chars().next_back();
         let after = text[at + word.len()..].chars().next();
-        if !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric) {
+        if !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric) && whole(at) && whole(at + word.len()) {
             return true;
         }
         from = at + text[at..].chars().next().map_or(1, char::len_utf8);
@@ -149,6 +152,7 @@ impl Render for KeepView {
 
 /// Lets the question go (fading out).
 pub fn close(cx: &mut App) {
+    OPENING.with(crate::winopen::Slot::cancel);
     let Some(h) = SHOWN.with(|s| s.borrow_mut().take()) else { return };
     crate::notes_live::fade_out(h, |v| v.leaving = Some(Instant::now()), cx);
 }
@@ -193,22 +197,24 @@ pub fn ask(word: &str, near: Option<[f64; 4]>, cx: &mut App) {
     };
     let options = crate::notes_live::popup_options(point(px(origin.0 as f32), px(origin.1 as f32)), gpui::size(px(ww), px(wh)));
     let word = word.to_string();
-    let Ok(handle) = cx.open_window(options, |window, cx| {
+    let build = move |window: &mut Window, cx: &mut App| {
         crate::no_system_shadow(window);
         crate::host_level::raise(window, None, near);
         cx.new(|_| KeepView { word, near, born: Instant::now(), leaving: None, anim: Default::default() })
-    }) else { return };
-    SHOWN.with(|s| *s.borrow_mut() = Some(handle));
-    // Asked once; if it's ignored, it goes on its own.
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(Duration::from_secs_f32(12.0 * slow())).await;
-        let _ = cx.update(|cx| {
-            if SHOWN.with(|s| s.borrow().as_ref() == Some(&handle)) {
-                close(cx);
-            }
-        });
-    })
-    .detach();
+    };
+    crate::winopen::open(cx, Some(&OPENING), options, build, |handle, cx| {
+        SHOWN.with(|s| *s.borrow_mut() = Some(handle));
+        // Asked once; if it's ignored, it goes on its own.
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_secs_f32(12.0 * slow())).await;
+            cx.update(|cx| {
+                if SHOWN.with(|s| s.borrow().as_ref() == Some(&handle)) {
+                    close(cx);
+                }
+            });
+        })
+        .detach();
+    });
 }
 
 #[cfg(test)]
@@ -222,5 +228,14 @@ mod tests {
         assert!(contains("colour.", "colour"));
         assert!(!contains("", "x"));
         assert!(!contains("anything", ""));
+    }
+
+    // Found by a Tear property: a combining mark after a word makes it a different word.
+    #[test]
+    fn whole_characters_only() {
+        assert!(!contains("teh\u{301}", "teh"));
+        assert!(!contains("नमस्", "नमस"));
+        assert!(contains("teh\u{301} teh", "teh"));
+        assert!(contains("café teh", "teh"));
     }
 }

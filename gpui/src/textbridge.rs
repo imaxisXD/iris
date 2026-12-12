@@ -209,6 +209,33 @@ fn copy_selection_with(expected_pid: i32, max_ms: u64, clean: fn(String) -> Stri
     None
 }
 
+/// Windows: which kind of menu has the keyboard instead of a box.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Menu {
+    /// The menu bar itself (File, Edit…), nothing opened: where a lone Alt puts the keyboard,
+    /// and where Windows 11 Notepad puts it when Alt comes up before Ctrl after Ctrl+Alt+G.
+    /// Iris takes the keyboard back to the box from here.
+    Bar,
+    /// Something in a menu that's open: the person is choosing, and it's left alone.
+    Open,
+}
+
+/// The menu a control of UI Automation type `kind` is, if it is one; `parent_kind` looks up
+/// its parent's type (asked only for a menu item, which is in the bar or in an open menu).
+#[cfg(any(windows, test))]
+pub(crate) fn menu_kind(kind: i32, parent_kind: impl FnOnce() -> Option<i32>) -> Option<Menu> {
+    const MENU: i32 = 50009;
+    const MENU_BAR: i32 = 50010;
+    const MENU_ITEM: i32 = 50011;
+    match kind {
+        MENU_BAR => Some(Menu::Bar),
+        MENU_ITEM if parent_kind() == Some(MENU_BAR) => Some(Menu::Bar),
+        MENU | MENU_ITEM => Some(Menu::Open),
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub use mac::*;
 
@@ -1111,6 +1138,30 @@ mod mac {
     /// adaptively, and keeps watching for a further second if the app answers late.
     fn copy_selection(expected_pid: i32) -> Option<String> {
         copy_selection_with(expected_pid, 300, clean)
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::{menu_kind, Menu};
+
+    const PARENTLESS: fn() -> Option<i32> = || None;
+
+    #[test]
+    fn a_menu_bar_gives_the_keyboard_back_and_an_open_menu_is_left_alone() {
+        // The bar itself, and File/Edit/View in it (Windows 11 Notepad after Ctrl+Alt+G with
+        // Alt up before Ctrl; any app after a lone Alt).
+        assert_eq!(menu_kind(50010, PARENTLESS), Some(Menu::Bar));
+        assert_eq!(menu_kind(50011, || Some(50010)), Some(Menu::Bar));
+        // An item in a menu the person opened, the open menu itself, an item whose parent
+        // can't be read.
+        assert_eq!(menu_kind(50011, || Some(50009)), Some(Menu::Open));
+        assert_eq!(menu_kind(50009, PARENTLESS), Some(Menu::Open));
+        assert_eq!(menu_kind(50011, PARENTLESS), Some(Menu::Open));
+        // Text boxes, documents, buttons: not a menu, and the parent is never asked.
+        for kind in [50004, 50030, 50000, 50033, 0] {
+            assert_eq!(menu_kind(kind, || panic!("only a menu item's parent matters")), None);
+        }
     }
 }
 

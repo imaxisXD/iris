@@ -17,9 +17,10 @@ default = ["tooling"]
 tooling = ["gpui/test-support", "gpui_platform/test-support", "dep:anyhow"]
 
 [dependencies]
-# GPUI is pre-1.0 and its crates.io release is a year old: pin Zed's main at a rev.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "77228009dd267dcf8ab9a20eef5802b2a8ea4afa", default-features = false }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "77228009dd267dcf8ab9a20eef5802b2a8ea4afa", default-features = false, features = ["font-kit"] }
+# GPUI from its own repository (github.com/zed-industries/gpui), as released on crates.io. It's
+# pre-1.0 and any release can break its API, so pin the exact version.
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 tiny-skia = "0.11"
 skrifa = "0.44"
 rustybuzz = "0.20"
@@ -36,12 +37,6 @@ fastrand = "2"
 base64 = "0.22"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 sha2 = "0.10"
-
-# Zed's own patches of crates GPUI uses (a git dependency doesn't inherit them).
-[patch.crates-io]
-async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
-async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
-calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -68,11 +63,14 @@ foreign-types = "0.5"
 objc2-core-graphics = { version = "0.3", features = ["CGColorSpace", "CGImage"] }
 objc2-app-kit = { version = "0.3", features = ["block2", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSWorkspace", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSResponder", "NSImage", "NSWindow", "NSScreen", "NSApplication", "NSEvent", "NSOpenPanel", "NSSavePanel", "NSPanel"] }
 
+[dev-dependencies]
+tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "3f4b3532778f99844921abcd95fda77709a819b8" }
+
 [build-dependencies]
 # Windows: the program's icon, built into iris.exe (build.rs).
 embed-resource = "3"
 
-# Windows: the notification-area (tray) icon and its menu, the system's own (`tray.rs`).
+# Windows notification-area icon (tray.rs).
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.26"
 async-channel = "2"

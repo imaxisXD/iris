@@ -497,10 +497,14 @@ mod mac_recorder {
 }
 
 /// Starts listening for side-specific modifiers, Tap twice, and Hold inside Iris's Settings window.
-pub fn start_local_recorder(on_signal: std::rc::Rc<dyn Fn(RecorderSignal)>, cx: &App) {
+pub fn start_local_recorder(on_signal: std::rc::Rc<dyn Fn(RecorderSignal)>, _window: &gpui::Window, cx: &App) {
     #[cfg(target_os = "macos")]
     mac_recorder::start(on_signal, cx.to_async());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    if !crate::textbridge::under_test() && let Some(hwnd) = crate::win32_handle(_window) {
+        win::start_recorder(hwnd, on_signal, cx);
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (on_signal, cx);
 }
 
@@ -508,6 +512,8 @@ pub fn start_local_recorder(on_signal: std::rc::Rc<dyn Fn(RecorderSignal)>, cx: 
 pub fn stop_local_recorder() {
     #[cfg(target_os = "macos")]
     mac_recorder::stop();
+    #[cfg(windows)]
+    win::sync_gestures(win::GestureTarget::Paused);
 }
 
 #[cfg(target_os = "macos")]
@@ -575,7 +581,7 @@ extern "C" fn on_hotkey(_call: mac_carbon::EventHandlerCallRef, event: mac_carbo
 /// `LowLevelHooksTimeout`) for `Trigger::TapTwice` and `Trigger::Hold`.
 #[cfg(windows)]
 mod win {
-    use super::{Action, APP_CX, GestureDetector, GestureOutcome, HOLD_DURATION, dispatch};
+    use super::{Action, APP_CX, GestureDetector, GestureOutcome, HOLD_DURATION, RecorderSignal, dispatch};
     use crate::store::{carbon, KeyCombo, SingleKey, Trigger};
     use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
@@ -588,7 +594,7 @@ mod win {
         GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW, KBDLLHOOKSTRUCT, KillTimer,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetForegroundWindow, GetMessageW, KBDLLHOOKSTRUCT, KillTimer,
         PostMessageW, RegisterClassW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, MSG,
         WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
         WNDCLASSW,
@@ -609,7 +615,54 @@ mod win {
     static HOOK_HOLD_GEN: AtomicU64 = AtomicU64::new(0);
     /// Actual timer ID returned by `SetTimer(None, 0, ...)` (Win32 ignores caller-supplied IDs when `hWnd` is `None`).
     static HOOK_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
-    static HOOK_STATE: OnceLock<Mutex<(Trigger, Option<Trigger>, GestureDetector)>> = OnceLock::new();
+    static HOOK_STATE: OnceLock<Mutex<(GestureTarget, GestureDetector)>> = OnceLock::new();
+
+    pub(super) enum GestureTarget {
+        Paused,
+        Global { open: Trigger, quick: Option<Trigger> },
+        Recorder { hwnd: isize, tx: async_channel::Sender<Trigger> },
+    }
+
+    impl GestureTarget {
+        fn listening(&self) -> bool {
+            match self {
+                Self::Paused => false,
+                Self::Global { .. } => true,
+                Self::Recorder { hwnd, .. } => unsafe { GetForegroundWindow().0 as isize == *hwnd },
+            }
+        }
+
+        fn wants_hold(&self, key: SingleKey) -> bool {
+            match self {
+                Self::Paused => false,
+                Self::Global { open, quick } => *open == Trigger::Hold(key) || *quick == Some(Trigger::Hold(key)),
+                Self::Recorder { .. } => true,
+            }
+        }
+
+        fn fire(&self, trigger: Trigger) {
+            match self {
+                Self::Recorder { tx, .. } => { let _ = tx.try_send(trigger); }
+                Self::Global { open, .. } if *open == trigger => post_action(Action::Open),
+                Self::Global { quick, .. } if *quick == Some(trigger) => post_action(Action::QuickFix),
+                _ => {}
+            }
+        }
+    }
+
+    // One channel per recording. Switching cards or cancelling drops the sender, invalidating
+    // even an already queued gesture. GPUI still handles ordinary key combinations and keycaps.
+    pub fn start_recorder(hwnd: HWND, on_signal: std::rc::Rc<dyn Fn(RecorderSignal)>, cx: &gpui::App) {
+        let (tx, rx) = async_channel::bounded(1);
+        sync_gestures(GestureTarget::Recorder { hwnd: hwnd.0 as isize, tx });
+        cx.foreground_executor().spawn(async move {
+            while let Ok(trigger) = rx.recv().await {
+                if !rx.is_closed() && unsafe { GetForegroundWindow() } == hwnd {
+                    on_signal(RecorderSignal::Gesture(trigger));
+                }
+            }
+        }).detach();
+    }
 
     fn disarm_hold_timer() {
         let id = HOOK_TIMER_ID.swap(0, Ordering::SeqCst);
@@ -618,8 +671,8 @@ mod win {
         }
     }
 
-    fn hook_state() -> &'static Mutex<(Trigger, Option<Trigger>, GestureDetector)> {
-        HOOK_STATE.get_or_init(|| Mutex::new((Trigger::Keys(KeyCombo::OPEN), Some(crate::keys::quick_fix_default_trigger()), GestureDetector::new())))
+    fn hook_state() -> &'static Mutex<(GestureTarget, GestureDetector)> {
+        HOOK_STATE.get_or_init(|| Mutex::new((GestureTarget::Paused, GestureDetector::new())))
     }
 
     fn run(f: impl FnOnce(&mut gpui::App) + 'static) {
@@ -730,26 +783,20 @@ mod win {
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             if is_down || is_up {
-                let mut st = hook_state().lock().unwrap();
-                let (open, quick) = (st.0, st.1);
-                if let Some(key) = SingleKey::from_win_vk(info.vkCode) {
+                let (target, detector) = &mut *hook_state().lock().unwrap();
+                if !target.listening() {
+                    detector.reset();
+                } else if let Some(key) = SingleKey::from_win_vk(info.vkCode) {
                     let now = Instant::now();
                     let outcome = if is_down {
-                        let watch_hold = open == Trigger::Hold(key) || quick == Some(Trigger::Hold(key));
-                        st.2.on_modifier_down(key, now, other_mods_down(info.vkCode), watch_hold)
+                        detector.on_modifier_down(key, now, other_mods_down(info.vkCode), target.wants_hold(key))
                     } else {
                         disarm_hold_timer();
-                        st.2.on_modifier_up(key, now)
+                        detector.on_modifier_up(key, now)
                     };
                     match outcome {
                         GestureOutcome::None => {}
-                        GestureOutcome::Fired(trigger) => {
-                            if open == trigger {
-                                post_action(Action::Open);
-                            } else if quick == Some(trigger) {
-                                post_action(Action::QuickFix);
-                            }
-                        }
+                        GestureOutcome::Fired(trigger) => target.fire(trigger),
                         GestureOutcome::ArmHold { generation, .. } => {
                             HOOK_HOLD_GEN.store(generation, Ordering::SeqCst);
                             disarm_hold_timer();
@@ -761,7 +808,7 @@ mod win {
                     }
                 } else if is_down {
                     disarm_hold_timer();
-                    st.2.on_other_key_down();
+                    detector.on_other_key_down();
                 }
             }
         }
@@ -774,13 +821,12 @@ mod win {
         HOOK_OK.load(Ordering::SeqCst)
     }
 
-    pub fn sync_gestures(open: Trigger, quick: Option<Trigger>, active: bool) {
-        let _ = window();
+    pub(super) fn sync_gestures(target: GestureTarget) {
+        let active = !matches!(target, GestureTarget::Paused);
         {
             let mut st = hook_state().lock().unwrap();
-            st.0 = open;
-            st.1 = quick;
-            st.2.reset();
+            st.0 = target;
+            st.1.reset();
         }
         HOOK_ACTIVE.store(active, Ordering::SeqCst);
         if active && !HOOK_STARTED.swap(true, Ordering::SeqCst) {
@@ -799,14 +845,9 @@ mod win {
                         disarm_hold_timer();
                         if HOOK_ACTIVE.load(Ordering::Relaxed) {
                             let gen_id = HOOK_HOLD_GEN.load(Ordering::SeqCst);
-                            let mut st = hook_state().lock().unwrap();
-                            let (open, quick) = (st.0, st.1);
-                            if let GestureOutcome::Fired(trigger) = st.2.on_hold_timer(gen_id) {
-                                if open == trigger {
-                                    post_action(Action::Open);
-                                } else if quick == Some(trigger) {
-                                    post_action(Action::QuickFix);
-                                }
+                            let (target, detector) = &mut *hook_state().lock().unwrap();
+                            if target.listening() && let GestureOutcome::Fired(trigger) = detector.on_hold_timer(gen_id) {
+                                target.fire(trigger);
                             }
                         }
                         continue;
@@ -973,7 +1014,11 @@ pub fn apply(open: Trigger, quick_fix: Option<Trigger>) -> bool {
                 win::RegErr::Other(msg) => eprintln!("hotkey: quick-fix shortcut registration failed ({msg})"),
             }
         }
-        win::sync_gestures(open, quick_fix, needs_tap && !PAUSED.with(|p| p.get()));
+        win::sync_gestures(if needs_tap && !PAUSED.with(|p| p.get()) {
+            win::GestureTarget::Global { open, quick: quick_fix }
+        } else {
+            win::GestureTarget::Paused
+        });
         TAP_READY.with(|r| r.set(win::hook_ready()));
         taken
     }
@@ -1019,8 +1064,7 @@ pub fn set_paused(paused: bool) {
         {
             win::unregister(Action::Open as i32);
             win::unregister(Action::QuickFix as i32);
-            let (open, quick) = CONFIG.with(|c| c.get());
-            win::sync_gestures(open, quick, false);
+            win::sync_gestures(win::GestureTarget::Paused);
         }
     } else {
         refresh();

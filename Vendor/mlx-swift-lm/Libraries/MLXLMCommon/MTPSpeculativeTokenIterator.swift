@@ -94,8 +94,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     /// falling back to the MTP drafter whenever the model diverges from the draft.
     private let promptLookupTokens: [Int]
     private let promptLookupMaxDraft: Int
+    private let adaptiveDraft: Bool
+    private let skipRestorePoints: Bool
     private let skipFirstTokenId: Int?
+    private let chunkDelimiterTokenId: Int?
     private let trigramIndex: [UInt64: [Int]]
+    private let chunkDelimiterPositions: [Int]
     private let maximumWindowBlockSize: Int
     private var emittedHistory = [Int]()
     private var emittedHistoryCount = 0
@@ -103,6 +107,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     private var lookupMissStreak = 0
     private var lookupCooldown = 0
     private var lookupLastAccepted = 0
+    private var currentMaxDraft: Int
+    private var consecutivePoorRounds = 0
 
     private var pendingTokens = [Int]()
     private var pendingIndex = 0
@@ -179,7 +185,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         components: GenerationComponents = .init(),
         promptLookupTokens: [Int]? = nil,
         promptLookupMaxDraft: Int = 16,
-        promptLookupSkipFirstTokenId: Int? = nil
+        promptLookupInitialDraft: Int? = nil,
+        promptLookupAdaptiveDraft: Bool = false,
+        promptLookupSkipFirstTokenId: Int? = nil,
+        promptLookupChunkDelimiterTokenId: Int? = nil,
+        skipRestorePoints: Bool = false
     ) throws {
         try drafter.validateCompatibility(with: mainModel)
 
@@ -195,7 +205,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             components: components,
             promptLookupTokens: promptLookupTokens,
             promptLookupMaxDraft: promptLookupMaxDraft,
-            promptLookupSkipFirstTokenId: promptLookupSkipFirstTokenId)
+            promptLookupInitialDraft: promptLookupInitialDraft,
+            promptLookupAdaptiveDraft: promptLookupAdaptiveDraft,
+            promptLookupSkipFirstTokenId: promptLookupSkipFirstTokenId,
+            promptLookupChunkDelimiterTokenId: promptLookupChunkDelimiterTokenId,
+            skipRestorePoints: skipRestorePoints)
     }
 
     package init(
@@ -210,7 +224,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         components: GenerationComponents = .init(),
         promptLookupTokens: [Int]? = nil,
         promptLookupMaxDraft: Int = 16,
-        promptLookupSkipFirstTokenId: Int? = nil
+        promptLookupInitialDraft: Int? = nil,
+        promptLookupAdaptiveDraft: Bool = false,
+        promptLookupSkipFirstTokenId: Int? = nil,
+        promptLookupChunkDelimiterTokenId: Int? = nil,
+        skipRestorePoints: Bool = false
     ) throws {
         try drafter.validateCompatibility(with: mainModel)
 
@@ -253,10 +271,29 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         self.maxTokens = parameters.maxTokens
         let windowMaxBlock = Self.maximumBlockSize(for: mainCache)
         self.maximumWindowBlockSize = windowMaxBlock
-        self.promptLookupTokens = promptLookupTokens ?? []
-        self.promptLookupMaxDraft = Swift.max(0, Swift.min(promptLookupMaxDraft, windowMaxBlock - 1))
+        let lookupSrc = promptLookupTokens ?? []
+        self.promptLookupTokens = lookupSrc
+        let cappedMaxDraft = Swift.max(0, Swift.min(promptLookupMaxDraft, windowMaxBlock - 1))
+        self.promptLookupMaxDraft = cappedMaxDraft
+        self.adaptiveDraft = promptLookupAdaptiveDraft
+        self.skipRestorePoints = skipRestorePoints
+        let requestedInitial = promptLookupInitialDraft ?? cappedMaxDraft
+        self.currentMaxDraft =
+            cappedMaxDraft >= 2
+            ? Swift.max(2, Swift.min(cappedMaxDraft, requestedInitial))
+            : cappedMaxDraft
         self.skipFirstTokenId = promptLookupSkipFirstTokenId
-        self.trigramIndex = Self.buildTrigramIndex(for: promptLookupTokens ?? [])
+        self.chunkDelimiterTokenId = promptLookupChunkDelimiterTokenId
+        self.trigramIndex = Self.buildTrigramIndex(for: lookupSrc)
+        if let delim = promptLookupChunkDelimiterTokenId {
+            var positions: [Int] = []
+            for i in 0 ..< lookupSrc.count where lookupSrc[i] == delim {
+                positions.append(i)
+            }
+            self.chunkDelimiterPositions = positions
+        } else {
+            self.chunkDelimiterPositions = []
+        }
         // A round presents `blockSize` positions at once, and a sliding layer can only show a
         // query the `maxSize` entries before it. Past that the extra drafts still decode
         // correctly -- masks are position-relative and the staged view is clamped -- but the
@@ -586,12 +623,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         // Iris: Hybrid Prompt-Lookup Drafting (PLD). When greedy with a stateless drafter
         // and not in cooldown after a typo cluster, match recent emitted tokens against the
-        // user's draft to propose up to `promptLookupMaxDraft` (31 -> L=32 NAX tile) on CPU.
-        let pldProposal: (drafts: [Int], matchEnd: Int)? =
+        // user's draft to propose up to `currentMaxDraft` (3/7/15/31 -> S=4/8/16/32 NAX tile) on CPU.
+        let roundBudget = adaptiveDraft ? currentMaxDraft : promptLookupMaxDraft
+        let pldProposal: (drafts: [Int], matchEnd: Int, clampedToEnd: Bool)? =
             (lookupCooldown == 0 && sampler is ArgMaxSampler
                 && !(drafter is any StatefulMTPDrafterModel)
-                && !promptLookupTokens.isEmpty && promptLookupMaxDraft > 0)
-            ? proposeFromPrompt(maxCount: Swift.min(promptLookupMaxDraft, maxRemainingDraft))
+                && !promptLookupTokens.isEmpty && roundBudget > 0)
+            ? proposeFromPrompt(maxCount: Swift.min(roundBudget, maxRemainingDraft))
             : nil
         if lookupCooldown > 0 {
             lookupCooldown -= 1
@@ -625,6 +663,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let round =
             nativeHybridRewind
             ? nil : mainCacheStorage.beginRound(maximumPositions: numDraft + 1)
+        if skipRestorePoints {
+            round?.disableRestorePoints()
+        }
         guard nativeHybridRewind || round != nil else {
             switchToPassthrough(
                 reason: "main KV cache cannot stage a speculative round; continuing without "
@@ -842,10 +883,24 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             } else {
                 lookupMissStreak += 1
             }
-            // If PLD accepted fewer than 6 tokens on a non-final span, we hit a typo-dense region:
-            // let fast MTP breeze through the next 2 rounds before probing PLD again.
+            if adaptiveDraft {
+                if accepted == numDraft {
+                    if !pld.clampedToEnd || numDraft >= currentMaxDraft {
+                        currentMaxDraft = Swift.min(promptLookupMaxDraft, currentMaxDraft * 2 + 1)
+                    }
+                } else if accepted < 6 {
+                    currentMaxDraft = Swift.max(7, (currentMaxDraft - 1) / 2)
+                } else if accepted < numDraft / 2 {
+                    currentMaxDraft = Swift.max(7, (currentMaxDraft - 1) / 2)
+                }
+            }
+            // If PLD accepted fewer than 6 tokens on a non-final span, we hit a typo-dense or
+            // rewrite region: let fast MTP breeze through cooldown rounds before re-probing PLD.
             if accepted < 6 && accepted < numDraft {
-                lookupCooldown = 2
+                consecutivePoorRounds += 1
+                lookupCooldown = adaptiveDraft ? Swift.min(6, 2 * consecutivePoorRounds) : 2
+            } else if accepted >= 6 || accepted == numDraft {
+                consecutivePoorRounds = 0
             }
         } else {
             lookupCursor = Swift.min(promptLookupTokens.count, lookupCursor + accepted + 1)
@@ -940,6 +995,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             emittedHistory.removeFirst()
         }
         emittedHistory.append(token)
+        if let delim = chunkDelimiterTokenId, token == delim {
+            lookupCooldown = 0
+            consecutivePoorRounds = 0
+            currentMaxDraft = promptLookupMaxDraft
+        }
     }
 
     private static func trigramKey(_ a: Int, _ b: Int, _ c: Int) -> UInt64 {
@@ -950,7 +1010,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     }
 
     private static func buildTrigramIndex(for src: [Int]) -> [UInt64: [Int]] {
-        guard src.count >= 64 else { return [:] }
+        guard src.count >= 32 else { return [:] }
         var index: [UInt64: [Int]] = [:]
         index.reserveCapacity(src.count)
         for pos in 3 ... src.count {
@@ -961,14 +1021,39 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     }
 
     /// Iris: Prompt-Lookup Drafting (PLD) matcher against the user's input tokens.
-    /// Searches ahead of `lookupCursor` first so repeated phrases advance monotonically,
-    /// then falls back to an O(1) 3-gram hash index for long drafts. Returns nil when no
-    /// confident match exists so the MTP drafter seamlessly takes over.
-    private func proposeFromPrompt(maxCount: Int) -> (drafts: [Int], matchEnd: Int)? {
+    /// Searches forward-first (`[forwardLo, localHi)` -> `[localHi, srcCount)` -> `[localLo, forwardLo)`
+    /// -> `[n, localLo)`) via binary-searched 3-gram hash index, clamps before `§` chunk delimiters,
+    /// and jumps directly on unique `§k` headers. Returns nil when no confident match exists so the
+    /// MTP drafter seamlessly takes over.
+    private func proposeFromPrompt(maxCount: Int) -> (drafts: [Int], matchEnd: Int, clampedToEnd: Bool)? {
         let src = promptLookupTokens
         let srcCount = src.count
         let histCount = emittedHistory.count
         guard srcCount >= 2, emittedHistoryCount >= 1, histCount >= 1, maxCount >= 2 else { return nil }
+
+        func spanEnd(from start: Int) -> (end: Int, hitsEnd: Bool) {
+            let naturalEnd = Swift.min(srcCount, start + maxCount)
+            guard !chunkDelimiterPositions.isEmpty else {
+                return (naturalEnd, naturalEnd == srcCount)
+            }
+            var lo = 0
+            var hi = chunkDelimiterPositions.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if chunkDelimiterPositions[mid] < start {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo < chunkDelimiterPositions.count {
+                let delimIdx = chunkDelimiterPositions[lo]
+                if delimIdx <= naturalEnd {
+                    return (delimIdx, true)
+                }
+            }
+            return (naturalEnd, naturalEnd == srcCount)
+        }
 
         // First round right after prefill: if token 0 matches at the start of the draft,
         // propose the following span directly without running the drafter — unless token 0
@@ -981,17 +1066,89 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             let searchEnd = srcCount < 25 ? 1 : Swift.min(6, srcCount - 1)
             for i in 0 ..< searchEnd where src[i] == t0 {
                 let start = i + 1
-                let count = Swift.min(maxCount, srcCount - start)
-                if count >= 2 {
-                    return (Array(src[start ..< (start + count)]), start)
+                let (end, hitsEnd) = spanEnd(from: start)
+                if end - start >= 2 {
+                    return (Array(src[start ..< end]), start, hitsEnd)
                 }
             }
             return nil
         }
 
+        // Chunk-header anchor match for marked Fix: once the model emits a unique `§k` (or `§kk`)
+        // header, jump straight to that chunk's body without waiting for a 3-gram inside the text.
+        if let delim = chunkDelimiterTokenId, !chunkDelimiterPositions.isEmpty {
+            for headerLen in [3, 2]
+            where histCount >= headerLen && emittedHistory[histCount - headerLen] == delim {
+                let baseHist = histCount - headerLen
+                var uniqueEnd: Int?
+                var matches = 0
+                for idx in chunkDelimiterPositions {
+                    guard idx + headerLen < srcCount else { continue }
+                    var ok = true
+                    var k = 1
+                    while k < headerLen {
+                        if src[idx + k] != emittedHistory[baseHist + k] {
+                            ok = false
+                            break
+                        }
+                        k += 1
+                    }
+                    if ok {
+                        matches += 1
+                        if matches > 1 { break }
+                        uniqueEnd = idx + headerLen
+                    }
+                }
+                if matches == 1, let pos = uniqueEnd {
+                    let (end, hitsEnd) = spanEnd(from: pos)
+                    if end - pos >= 2 {
+                        return (Array(src[pos ..< end]), pos, hitsEnd)
+                    }
+                }
+            }
+        }
+
         // Helper: find an n-gram match of the last `n` emitted tokens in `src[lo..<hi]`.
         func findMatch(n: Int, from lo: Int, to hi: Int) -> Int? {
             guard lo < hi else { return nil }
+            if n >= 3 && !trigramIndex.isEmpty {
+                let key = Self.trigramKey(
+                    emittedHistory[histCount - 3],
+                    emittedHistory[histCount - 2],
+                    emittedHistory[histCount - 1]
+                )
+                guard let candidates = trigramIndex[key] else { return nil }
+                var l = 0
+                var r = candidates.count
+                while l < r {
+                    let mid = (l + r) >> 1
+                    if candidates[mid] < lo {
+                        l = mid + 1
+                    } else {
+                        r = mid
+                    }
+                }
+                let baseHist = histCount - n
+                var idx = l
+                while idx < candidates.count {
+                    let pos = candidates[idx]
+                    if pos >= hi { break }
+                    if pos >= n {
+                        var ok = true
+                        var k = 0
+                        while k < n {
+                            if src[pos - n + k] != emittedHistory[baseHist + k] {
+                                ok = false
+                                break
+                            }
+                            k += 1
+                        }
+                        if ok { return pos }
+                    }
+                    idx += 1
+                }
+                return nil
+            }
             let lastTok = emittedHistory[histCount - 1]
             let baseHist = histCount - n
             var pos = lo
@@ -1013,40 +1170,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             return nil
         }
 
-        // Fast O(1) indexed global search for n >= 3 on longer drafts.
-        func findIndexedGlobal(n: Int) -> Int? {
-            if trigramIndex.isEmpty {
-                return findMatch(n: n, from: n, to: srcCount)
-            }
-            let key = Self.trigramKey(
-                emittedHistory[histCount - 3],
-                emittedHistory[histCount - 2],
-                emittedHistory[histCount - 1]
-            )
-            guard let candidates = trigramIndex[key] else { return nil }
-            let baseHist = histCount - n
-            for pos in candidates where pos >= n && pos < srcCount {
-                var ok = true
-                var k = 0
-                while k < n {
-                    if src[pos - n + k] != emittedHistory[baseHist + k] {
-                        ok = false
-                        break
-                    }
-                    k += 1
-                }
-                if ok { return pos }
-            }
-            return nil
-        }
-
-        // Parity with PromptLookupTokenIterator (commit 9288837): scale strongHit & minAvail
-        // with `promptLookupMaxDraft`, search monotonically from `forwardLo`, and restrict
-        // 2-gram lookups to the local cursor window so unrelated bigrams never misfire.
-        let strongHit = Swift.max(4, Swift.min(6, promptLookupMaxDraft))
+        let strongHit = Swift.max(4, Swift.min(6, maxCount))
         let minN = (lookupMissStreak == 0 && lookupLastAccepted >= strongHit) ? 2 : 3
         let maxN = Swift.min(4, histCount)
-        let minAvail = Swift.max(2, Swift.min(5, promptLookupMaxDraft))
+        let minAvail = Swift.max(2, Swift.min(5, maxCount))
         if maxN >= minN {
             for n in stride(from: maxN, through: minN, by: -1) {
                 let forwardLo = Swift.max(n, Swift.min(lookupCursor, srcCount))
@@ -1054,12 +1181,14 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 let localHi = Swift.min(srcCount, lookupCursor + 64)
                 let matchPos =
                     findMatch(n: n, from: forwardLo, to: localHi)
+                    ?? (n >= 3 ? findMatch(n: n, from: localHi, to: srcCount) : nil)
                     ?? findMatch(n: n, from: localLo, to: forwardLo)
-                    ?? (n >= 3 ? findIndexedGlobal(n: n) : nil)
+                    ?? (n >= 3 ? findMatch(n: n, from: n, to: localLo) : nil)
                 if let pos = matchPos {
-                    let avail = Swift.min(maxCount, srcCount - pos)
-                    if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {
-                        return (Array(src[pos ..< (pos + avail)]), pos)
+                    let (end, hitsEnd) = spanEnd(from: pos)
+                    let avail = end - pos
+                    if avail >= minAvail || (avail >= 2 && hitsEnd) {
+                        return (Array(src[pos ..< end]), pos, hitsEnd)
                     }
                 }
             }
@@ -1072,9 +1201,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             let searchLo = Swift.max(1, lookupCursor - 2)
             let searchHi = Swift.min(srcCount, lookupCursor + 4)
             for pos in searchLo ..< searchHi where src[pos - 1] == lastTok {
-                let avail = Swift.min(maxCount, srcCount - pos)
-                if avail >= minAvail || (avail >= 2 && pos + avail == srcCount) {
-                    return (Array(src[pos ..< (pos + avail)]), pos)
+                let (end, hitsEnd) = spanEnd(from: pos)
+                let avail = end - pos
+                if avail >= minAvail || (avail >= 2 && hitsEnd) {
+                    return (Array(src[pos ..< end]), pos, hitsEnd)
                 }
             }
         }

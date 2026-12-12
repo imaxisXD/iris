@@ -66,6 +66,7 @@ pub fn panel_state() -> Panel {
         tones: crate::model::default_tones(),
         selected: 0,
         phase: Phase::Done(Answer::fix(SAMPLE, FIXED, Some(Verdict::Minor), false)),
+        streaming_patch: false,
         app_name: Some("Slack".into()),
         app_bundle: Some("com.tinyspeck.slackmacgap".into()),
         can_replace: true,

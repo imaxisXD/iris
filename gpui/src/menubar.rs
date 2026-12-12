@@ -1,10 +1,8 @@
 //! The menu bar flower (`MenuBarIcon`) and, on the Mac, the status item that shows it.
 //!
 //! The mark is the logo's iris coloured in with a crayon: three petals scribbled in level
-//! strokes over a pink plate printed up-left, a stem and a quick leaf; white ink on a dark bar,
-//! near-black on a light one. Rune's tray covers Windows and Linux; on the Mac Iris makes its
-//! own `NSStatusItem` and reports where the flower is when it's clicked, so the slip can hang
-//! from it.
+//! strokes over a pink plate printed up-left, a stem and a quick leaf. Windows always uses
+//! white ink. On the Mac the mark follows the menu bar appearance.
 
 use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform, FillRule};
 
@@ -58,12 +56,25 @@ fn draw_mark_pixmap(w: u32, h: u32, t: Transform, dark: bool, hatch_width: f32) 
     pm
 }
 
-/// The mark, 18 points at `scale`, as straight RGBA bytes `(w, h, rgba)`.
-/// `dark`: the bar is dark, so the crayon is white.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn rgba(dark: bool, scale: f32) -> (u32, u32, Vec<u8>) {
-    let px = ((18.0 * scale) as u32).max(1);
-    let pm = draw_mark_pixmap(px, px, Transform::from_scale(scale, scale), dark, 0.7);
+/// One white-ink flower for both Windows themes. Extend the pink backing around the
+/// petals and behind the stem so the white strokes stay visible in a white tray.
+#[cfg(windows)]
+pub fn tray_rgba(px: u32) -> Vec<u8> {
+    let scale = px as f32 / 18.0;
+    let t = Transform::from_scale(scale, scale);
+    let mut pm = draw_mark_pixmap(px, px, t, true, 0.7);
+    let mut pink = Paint::default();
+    let (r, g, b) = crate::riso::ink::PINK;
+    pink.set_color_rgba8(r, g, b, 255);
+    pink.blend_mode = tiny_skia::BlendMode::DestinationOver;
+    let mut stroke = Stroke { width: 1.55, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+    for plate in PLATES {
+        pm.stroke_path(&smooth(plate, true), &pink, &stroke, t, None);
+    }
+    stroke.width = 2.75;
+    for line in [STEM, LEAF] {
+        pm.stroke_path(&smooth(line, false), &pink, &stroke, t, None);
+    }
     let mut out = pm.take();
     for p in out.chunks_exact_mut(4) {
         let a = p[3] as u32;
@@ -73,7 +84,7 @@ pub fn rgba(dark: bool, scale: f32) -> (u32, u32, Vec<u8>) {
             p[2] = ((p[2] as u32 * 255 + a / 2) / a).min(255) as u8;
         }
     }
-    (px, px, out)
+    out
 }
 
 /// The mark, 18 points at `scale`, as PNG bytes. `dark`: the bar is dark, so the crayon is white.
@@ -370,7 +381,7 @@ pub fn pointer() -> (f64, f64) {
     (0.0, 0.0)
 }
 
-/// Elsewhere the tray is Rune's (`rune::Tray`); not wired in this trial yet.
+/// Windows installs its own tray icon in `tray::install`.
 #[cfg(not(target_os = "macos"))]
 pub fn install(_on_click: Clicked) {}
 

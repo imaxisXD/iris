@@ -124,6 +124,24 @@ public struct FixChunk: Equatable, Sendable {
     }
 }
 
+/// One contiguous, lossless window of `FixChunk`s suitable for an in-distribution Hybrid Edit-only
+/// Fix pass (`§1..§n` + `✓`). `windows.map(\.raw).joined() == original`.
+public struct FixWindow: Equatable, Sendable {
+    public let chunks: [FixChunk]
+    /// Exact original text covered by this window (`FixChunker.reconstruct(chunks)`).
+    public let raw: String
+
+    public init(chunks: [FixChunk]) {
+        self.chunks = chunks
+        self.raw = FixChunker.reconstruct(chunks)
+    }
+
+    init(chunks: [FixChunk], raw: String) {
+        self.chunks = chunks
+        self.raw = raw
+    }
+}
+
 /// Deterministic lossless sentence/line chunker matching Python `build_c1_dataset.split_chunks_v2`
 /// byte-for-byte across macOS and Windows (verified by 100 shared golden fixtures).
 public enum FixChunker {
@@ -188,7 +206,8 @@ public enum FixChunker {
         return hi - lo
     }
 
-    public static func split(_ text: String, maxChunks: Int = Self.maxChunks) -> [FixChunk] {
+    /// Splits `text` into lossless sentence/line chunks without applying step 4's `maxChunks` merge cap.
+    public static func splitRaw(_ text: String) -> [FixChunk] {
         let scalars = Array(text.unicodeScalars)
         guard !scalars.isEmpty else { return [FixChunk(lead: "", core: "", trail: "")] }
 
@@ -291,6 +310,11 @@ public enum FixChunker {
             let last = chunks[chunks.count - 1]
             chunks[chunks.count - 1] = FixChunk(lead: last.lead, core: last.core, trail: last.trail + pendingLead)
         }
+        return chunks
+    }
+
+    public static func split(_ text: String, maxChunks: Int = Self.maxChunks) -> [FixChunk] {
+        var chunks = splitRaw(text)
 
         // 4) Cap to maxChunks by merging shortest same-line adjacent pairs (never putting \n in core).
         while chunks.count > maxChunks {
@@ -315,6 +339,82 @@ public enum FixChunker {
         }
 
         return chunks
+    }
+
+    /// Partitions a large draft into contiguous paragraph/line-aligned windows (`<= maxChunks`,
+    /// `<= maxChars` when possible) so every window stays inside the trained `§1..§20` + `✓`
+    /// Edit-only Fix regime while guaranteeing `windows.map(\.raw).joined() == text`.
+    public static func splitWindows(
+        _ text: String,
+        maxChunks: Int = 14,
+        maxChars: Int = 1500
+    ) -> [FixWindow] {
+        let cap = max(2, min(maxChunks, Self.maxChunks))
+        let charCap = max(200, maxChars)
+        let mergeTailCap = min(Self.maxChunks, max(cap + 2, 16))
+        let rawChunks = splitRaw(text)
+        if rawChunks.count <= cap && text.count <= charCap {
+            return [FixWindow(chunks: rawChunks, raw: text)]
+        }
+
+        let chunkLens = rawChunks.map { $0.lead.count + $0.core.count + $0.trail.count }
+        var groups: [[FixChunk]] = []
+        var start = 0
+        while start < rawChunks.count {
+            var end = start
+            var accChars = 0
+            while end < rawChunks.count && (end - start) < cap {
+                let nextChars = accChars + chunkLens[end]
+                if end > start && nextChars > charCap {
+                    break
+                }
+                accChars = nextChars
+                end += 1
+            }
+            // Prefer splitting at a paragraph break (\n\n) or line break (\n) in the second half.
+            if end < rawChunks.count && (end - start) >= 3 {
+                let minSplit = start + max(2, (end - start) / 2)
+                var chosen: Int?
+                for i in stride(from: end, through: minSplit, by: -1) {
+                    if hasParagraphBreak(rawChunks[i - 1].trail) {
+                        chosen = i
+                        break
+                    }
+                }
+                if chosen == nil {
+                    for i in stride(from: end, through: minSplit, by: -1) {
+                        if hasLineBreak(rawChunks[i - 1].trail) {
+                            chosen = i
+                            break
+                        }
+                    }
+                }
+                if let best = chosen {
+                    end = best
+                }
+            }
+            groups.append(Array(rawChunks[start..<end]))
+            start = end
+        }
+
+        // Merge a tiny 1-chunk tail into the previous window (staying <= mergeTailCap), or borrow
+        // one chunk from the previous window so the tail remains in marked `§1..§n` mode.
+        if groups.count >= 2 && groups[groups.count - 1].count == 1 {
+            let prevIdx = groups.count - 2
+            if groups[prevIdx].count + 1 <= mergeTailCap {
+                groups[prevIdx].append(groups[groups.count - 1][0])
+                groups.removeLast()
+            } else if groups[prevIdx].count >= 3 {
+                let borrowed = groups[prevIdx].removeLast()
+                groups[groups.count - 1].insert(borrowed, at: 0)
+            }
+        }
+
+        return groups.map { FixWindow(chunks: $0) }
+    }
+
+    private static func hasLineBreak(_ s: String) -> Bool {
+        s.utf8.contains { $0 == 0x0A || $0 == 0x0D }
     }
 
     private static func hasParagraphBreak(_ s: String) -> Bool {
@@ -380,6 +480,7 @@ public struct FixEditStreamParser: Sendable {
     private var editedIndices: Set<Int> = []
     private var lastCommittedK = 0
     private var processedUTF8Offset = 0
+    private var pendingHeaderValidated = false
     private var leadingWSUTF8Offset = 0
     private var leadingWSLocked = false
     private var isSectionZeroMode = false
@@ -389,6 +490,8 @@ public struct FixEditStreamParser: Sendable {
 
     public private(set) var shouldStopImmediately = false
     public private(set) var shouldAbort = false
+    public var isSectionZero: Bool { isSectionZeroMode }
+    public var rawUTF8Count: Int { raw.utf8.count }
 
     public init(original: String, chunks: [FixChunk], marked: Bool) {
         self.original = original
@@ -424,10 +527,10 @@ public struct FixEditStreamParser: Sendable {
         s.unicodeScalars.contains { $0.value == 0x2713 || $0.value == 0x00A7 }
     }
 
-    /// Consumes a streamed text delta and returns an updated partial document when safe to display.
-    /// Returns `nil` while waiting on Token 0 or an incomplete `§k` line so raw markers never flash.
-    public mutating func append(_ piece: String) -> String? {
-        if shouldAbort { return nil }
+    /// Consumes a streamed text delta without eagerly constructing the display partial string.
+    /// Returns `true` when `currentPartial()` can yield an updated display string.
+    public mutating func ingest(_ piece: String) -> Bool {
+        if shouldAbort { return false }
         if shouldStopImmediately {
             // Extra non-whitespace tokens after Token-0 `✓` make the stream malformed, matching
             // single-chunk `append("✓ extra")` so parsing is invariant to token split boundaries.
@@ -436,9 +539,19 @@ public struct FixEditStreamParser: Sendable {
                 shouldStopImmediately = false
                 shouldAbort = true
             }
-            return nil
+            return false
         }
         raw += piece
+
+        // Once "§k " is valid, appending to its body cannot change the header. Check just
+        // the new scalars until a newline commits the line (including split CR/LF pairs).
+        if pendingHeaderValidated {
+            if !piece.utf8.contains(0x0A) {
+                if piece.unicodeScalars.contains("§") { shouldAbort = true }
+                return false
+            }
+            pendingHeaderValidated = false
+        }
 
         // Advance past leading ASCII whitespace once (O(1) amortized instead of rescanning from byte 0).
         if !leadingWSLocked {
@@ -454,7 +567,7 @@ public struct FixEditStreamParser: Sendable {
                 }
             }
             leadingWSUTF8Offset = utf8.distance(from: utf8.startIndex, to: idx)
-            if !leadingWSLocked { return nil }
+            if !leadingWSLocked { return false }
         }
         let trimmedStartIdx = raw.utf8.index(raw.utf8.startIndex, offsetBy: leadingWSUTF8Offset)
         let trimmedStart = raw[trimmedStartIdx...]
@@ -468,11 +581,11 @@ public struct FixEditStreamParser: Sendable {
             }
             if restEmpty {
                 shouldStopImmediately = true
-                return nil
+                return false
             }
             if marked {
                 shouldAbort = true
-                return nil
+                return false
             }
         }
 
@@ -480,32 +593,27 @@ public struct FixEditStreamParser: Sendable {
             // Unmarked 1-chunk (or plain fallback): wait until we know it doesn't start with ✓ or §0/§1.
             if !singleModeConfirmed {
                 if trimmedStart.unicodeScalars.first?.value == 0x00A7 && trimmedStart.unicodeScalars.count < 3 {
-                    return nil
+                    return false
                 }
                 singleModeConfirmed = true
                 let prefixStripped = Self.stripUnmarkedPrefix(String(trimmedStart), chunkCount: chunks.count)
                 let delta = trimmedStart.utf8.count - prefixStripped.utf8.count
                 unmarkedPrefixTrimUTF8Offset = leadingWSUTF8Offset + max(0, delta)
                 unmarkedHasProtocolMarker = Self.containsProtocolMarker(prefixStripped)
-                if prefixStripped.isEmpty || unmarkedHasProtocolMarker { return nil }
-                return prefixStripped
+                return !prefixStripped.isEmpty && !unmarkedHasProtocolMarker
             }
             if !unmarkedHasProtocolMarker && Self.containsProtocolMarker(piece) {
                 unmarkedHasProtocolMarker = true
             }
-            if unmarkedHasProtocolMarker { return nil }
+            if unmarkedHasProtocolMarker { return false }
             let startOff = unmarkedPrefixTrimUTF8Offset ?? leadingWSUTF8Offset
-            guard startOff < raw.utf8.count else { return nil }
-            let display = startOff == 0
-                ? raw
-                : String(raw[raw.utf8.index(raw.utf8.startIndex, offsetBy: startOff)...])
-            return display.isEmpty ? nil : display
+            return startOff < raw.utf8.count
         }
 
         // Marked >=2-chunk mode: check for rare §0 escape prefix on line 1.
         if lastCommittedK == 0 && !isSectionZeroMode {
             if trimmedStart.unicodeScalars.first?.value == 0x00A7 && trimmedStart.unicodeScalars.count < 3 {
-                return nil
+                return false
             }
             if Self.isSectionZeroPrefix(trimmedStart) {
                 isSectionZeroMode = true
@@ -513,9 +621,7 @@ public struct FixEditStreamParser: Sendable {
         }
 
         if isSectionZeroMode {
-            let body = Self.stripSectionZeroPrefix(raw)
-            if body.isEmpty || Self.containsProtocolMarker(body) { return nil }
-            return body
+            return true
         }
 
         // Process only complete `\n`-terminated lines using UTF-8 offsets (immune to Swift's `\r\n`
@@ -533,7 +639,7 @@ public struct FixEditStreamParser: Sendable {
             processedUTF8Offset = utf8.distance(from: utf8.startIndex, to: utf8.index(after: nlIdx))
             if !processMarkedLine(line) {
                 shouldAbort = true
-                return nil
+                return false
             }
             changed = true
         }
@@ -545,14 +651,42 @@ public struct FixEditStreamParser: Sendable {
             let pending = String(decoding: utf8[startIdx...], as: UTF8.self)
             if isMalformedPendingMarkedLine(pending) {
                 shouldAbort = true
-                return nil
+                return false
             }
         }
 
-        return changed ? FixChunker.reconstruct(updatedChunks) : nil
+        return changed
     }
 
-    private func isMalformedPendingMarkedLine(_ pending: String) -> Bool {
+    /// Builds the current displayable partial document on demand (deferred so throttled tokens
+    /// never allocate discarded copies of `raw` or reconstruct all chunks needlessly).
+    public func currentPartial() -> String? {
+        if shouldAbort || shouldStopImmediately || !leadingWSLocked { return nil }
+        if !marked {
+            guard singleModeConfirmed, !unmarkedHasProtocolMarker else { return nil }
+            let startOff = unmarkedPrefixTrimUTF8Offset ?? leadingWSUTF8Offset
+            guard startOff < raw.utf8.count else { return nil }
+            let display = startOff == 0
+                ? raw
+                : String(raw[raw.utf8.index(raw.utf8.startIndex, offsetBy: startOff)...])
+            return display.isEmpty ? nil : display
+        }
+        if isSectionZeroMode {
+            let body = Self.stripSectionZeroPrefix(raw)
+            if body.isEmpty || Self.containsProtocolMarker(body) { return nil }
+            return body
+        }
+        return FixChunker.reconstruct(updatedChunks)
+    }
+
+    /// Consumes a streamed text delta and returns an updated partial document when safe to display.
+    /// Returns `nil` while waiting on Token 0 or an incomplete `§k` line so raw markers never flash.
+    public mutating func append(_ piece: String) -> String? {
+        guard ingest(piece) else { return nil }
+        return currentPartial()
+    }
+
+    private mutating func isMalformedPendingMarkedLine(_ pending: String) -> Bool {
         let trimmed = Self.trimLeadingWS(pending)
         guard let first = trimmed.unicodeScalars.first else { return false }
         // Every non-empty marked line must start with `§` (Token-0 `✓` was handled above).
@@ -586,6 +720,7 @@ public struct FixEditStreamParser: Sendable {
         if bodyAfterSpace.contains(where: { $0.value == 0x00A7 }) {
             return true
         }
+        pendingHeaderValidated = true
         return false
     }
 

@@ -43,7 +43,9 @@ impl ToneList {
     /// Normalizes a tone label: collapses whitespace/newlines and bounds to `MAX_LABEL_CHARS` graphemes.
     pub fn clean_label(raw: &str) -> String {
         let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-        collapsed.graphemes(true).take(Self::MAX_LABEL_CHARS).collect()
+        // Cut, then trim: a cut that lands after a space would leave one a restart then drops.
+        let cut: String = collapsed.graphemes(true).take(Self::MAX_LABEL_CHARS).collect();
+        cut.trim_end().to_string()
     }
 
     /// True when `name` already matches Fix or any existing built-in/custom tone (case-insensitively).
@@ -179,6 +181,14 @@ pub fn change(f: impl FnOnce(&mut ToneList)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Found by a Tear property: a name cut right after a space kept it until a restart.
+    #[test]
+    fn a_cut_label_reads_the_same_after_a_restart() {
+        let once = ToneList::clean_label("aaaaaaaaaaaaaaaaaaa bbb");
+        assert_eq!(once, "aaaaaaaaaaaaaaaaaaa");
+        assert_eq!(ToneList::clean_label(&once), once);
+    }
 
     #[test]
     fn tone_list_rules() {

@@ -532,14 +532,20 @@ final class Gemma4TextMLP: Module, UnaryLayer {
     @ModuleInfo(key: "up_proj") var upProj: Linear
 
     // Iris: coalesce gate_proj + up_proj into one matmul (quantized or dense BF16, zero extra RAM).
+    // Held inside a non-`Module` box (like `FusedQuantizedLinearProjectionCache`) so `MLXNN.Module`
+    // reflection (`parameters()`, `children()`, `modules()`, `update(parameters:verify:)`) never
+    // sees the fused helper — even after a subsequent `update(modules:)` rebuilds `_items`.
+    private final class DenseLinearBox {
+        var linear: Linear?
+    }
     private let fusedGateUp = FusedQuantizedLinearProjectionCache()
-    private var fusedDenseGateUp: Linear?
+    private let fusedDenseGateUp = DenseLinearBox()
     private var fusionChecked = false
     private let gateDim: Int
 
     var fusedProjectionTraceState: [Module] {
         if let q = fusedGateUp.fused { return [q] }
-        if let d = fusedDenseGateUp { return [d] }
+        if let d = fusedDenseGateUp.linear { return [d] }
         return []
     }
 
@@ -562,7 +568,7 @@ final class Gemma4TextMLP: Module, UnaryLayer {
         path: [String] = [], modulePath: [String] = []
     ) throws -> Self {
         fusedGateUp.invalidate()
-        fusedDenseGateUp = nil
+        fusedDenseGateUp.linear = nil
         fusionChecked = false
         return try super.update(
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)
@@ -571,7 +577,7 @@ final class Gemma4TextMLP: Module, UnaryLayer {
     override func updateModule(key: String, _ value: Any) throws {
         if key == "gate_proj" || key == "up_proj" {
             fusedGateUp.invalidate()
-            fusedDenseGateUp = nil
+            fusedDenseGateUp.linear = nil
             fusionChecked = false
         }
         try super.updateModule(key: key, value)
@@ -588,7 +594,7 @@ final class Gemma4TextMLP: Module, UnaryLayer {
     @discardableResult
     func prepareFusedGateUp(deferredEval: inout [MLXArray]) -> Linear? {
         if let fused = fusedGateUp.fused { return fused }
-        if let dense = fusedDenseGateUp { return dense }
+        if let dense = fusedDenseGateUp.linear { return dense }
         guard !fusionChecked, !training else { return nil }
         fusionChecked = true
         if (try? fusedGateUp.prepare(
@@ -624,7 +630,7 @@ final class Gemma4TextMLP: Module, UnaryLayer {
                     "gate_proj": .value(gView),
                     "up_proj": .value(uView),
                 ]), verify: [])
-            self.fusedDenseGateUp = fused
+            self.fusedDenseGateUp.linear = fused
             self.fusionChecked = true
             return fused
         }
@@ -1059,12 +1065,27 @@ final class Gemma4TextAttention: Module {
         shapelessPropRoPE?.arrays ?? []
     }
 
+    /// True when MLX's `MLXFast.scaledDotProductAttention(..., mask: .causal)` would take its
+    /// unfused fallback (which reads `k.shape(-2)` at trace time and bakes a fixed-length causal
+    /// mask into `compile(shapeless: true)`, corrupting all subsequent KV lengths).
+    func needsShapelessCausalMask(seqLen: Int) -> Bool {
+        guard seqLen > 1 else { return false }
+        if Device.defaultDevice().deviceType == .cpu { return true }
+        if seqLen > 8 { return true }
+        if headDim == 512 || headDim == 192 { return true }
+        guard [64, 96, 128, 256].contains(headDim) else { return true }
+        let gqaFactor = numHeads / max(numKVHeads, 1)
+        return seqLen * gqaFactor > 32
+    }
+
     /// Shapeless-compile-safe shared-KV attention forward for fixed `seqLen` and dynamic `kvLen`
-    /// (zero `Split`/`Slice` ops so MLX 0.33 traces once per `seqLen` across all KV cache lengths).
+    /// (zero `Split`/`Slice` ops and zero trace-time `k.shape(-2)` causal masks so MLX 0.33 traces
+    /// once per `seqLen` across all KV cache lengths).
     func forwardSharedTailShapeless(
         _ x: MLXArray,
         seqLen: Int,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        explicitCausalMask: MLXArray?,
         sharedKV: Gemma4SharedKVState,
         offsetArray: MLXArray
     ) -> MLXArray {
@@ -1087,8 +1108,41 @@ final class Gemma4TextAttention: Module {
         guard case .regular(let keys, let values) = sharedKV else {
             fatalError("forwardSharedTailShapeless requires regular sharedKV")
         }
-        let output = MLXFast.scaledDotProductAttention(
-            queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+        let output: MLXArray
+        if let explicitCausalMask {
+            // Mirrors MLX's unfused SDPA fallback without baking `k.shape(-2)` at trace time.
+            let nRepeats = numHeads / numKVHeads
+            let qScaled = scale == 1.0 ? queries : (queries * MLXArray(scale, dtype: queries.dtype))
+            let negInf = MLXArray(-Float.infinity).asType(queries.dtype)
+            if nRepeats > 1 {
+                let qGrouped = qScaled.reshaped(1, numKVHeads, nRepeats, seqLen, headDim)
+                let kExp = keys.expandedDimensions(axis: 2)
+                var scores = matmul(qGrouped, kExp.swappedAxes(-1, -2))
+                scores = MLX.where(explicitCausalMask, scores, negInf)
+                scores = softmax(scores, axis: -1, precise: true)
+                let vExp = values.expandedDimensions(axis: 2)
+                output = matmul(scores, vExp).reshaped(1, numHeads, seqLen, headDim)
+            } else {
+                var scores = matmul(qScaled, keys.swappedAxes(-1, -2))
+                scores = MLX.where(explicitCausalMask.squeezed(axis: 2), scores, negInf)
+                scores = softmax(scores, axis: -1, precise: true)
+                output = matmul(scores, values)
+            }
+        } else {
+            let isCausal: Bool
+            if case .causal = mask {
+                isCausal = true
+            } else {
+                isCausal = false
+            }
+            // When `explicitCausalMask` is nil and `mask` is `.causal`, MLX MUST take its
+            // fused Metal kernel rather than falling back and baking `k.shape(-2)` into the
+            // shapeless trace. `forceFused: isCausal` turns any future MLX dispatch-table
+            // drift into an immediate error instead of silent hidden-state corruption.
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: keys, values: values, scale: scale,
+                mask: mask, forceFused: isCausal)
+        }
         return oProj(output.transposed(0, 2, 1, 3).reshaped(1, seqLen, qDim))
     }
 }
@@ -1238,6 +1292,7 @@ final class Gemma4TextDecoderLayer: Module {
         _ x: MLXArray,
         seqLen: Int,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        explicitCausalMask: MLXArray?,
         perLayerInput: MLXArray?,
         sharedKV: Gemma4SharedKVState,
         offsetArray: MLXArray,
@@ -1247,7 +1302,8 @@ final class Gemma4TextDecoderLayer: Module {
         let residual = x
         let hNorm = inputLayerNorm(x)
         let attentionOutput = selfAttention.forwardSharedTailShapeless(
-            hNorm, seqLen: seqLen, mask: mask, sharedKV: sharedKV, offsetArray: offsetArray)
+            hNorm, seqLen: seqLen, mask: mask, explicitCausalMask: explicitCausalMask,
+            sharedKV: sharedKV, offsetArray: offsetArray)
 
         var h = residual + MLXFast.rmsNorm(attentionOutput, weight: postAttentionLayerNorm.weight, eps: postAttentionLayerNorm.eps)
         var res = h
@@ -1454,10 +1510,17 @@ final class Gemma4TextBackbone: Module {
             let seqLen: Int
             let fullIsCausal: Bool
             let slidingIsCausal: Bool
+            let fullUsesExplicitMask: Bool
+            let slidingUsesExplicitMask: Bool
             let hasPLE: Bool
         }
         private let lock = NSLock()
         private var cache: [Key: ([MLXArray]) -> [MLXArray]] = [:]
+        private var invocations: Int = 0
+
+        var invocationCount: Int {
+            lock.withLock { invocations }
+        }
 
         func invalidate() {
             lock.withLock { cache.removeAll() }
@@ -1467,6 +1530,7 @@ final class Gemma4TextBackbone: Module {
             key: Key, build: () -> ([MLXArray]) -> [MLXArray]
         ) -> ([MLXArray]) -> [MLXArray] {
             lock.withLock {
+                invocations += 1
                 if let fn = cache[key] { return fn }
                 let created = build()
                 cache[key] = created
@@ -1476,8 +1540,12 @@ final class Gemma4TextBackbone: Module {
     }
 
     private let compiledKVSharedTail = CompiledKVSharedTailBox()
-    private let tailGateIdx = MLXArray(Int32(0))
-    private let tailUpIdx = MLXArray(Int32(1))
+    /// Internal test hook verifying whether the compiled KV-shared tail actually executed.
+    var compiledKVSharedTailRunCount: Int { compiledKVSharedTail.invocationCount }
+    // Leading `_` is required so `MLXNN.Module` ignores these constant index tensors during
+    // `parameters()` / `update(parameters:verify:)` weight loading.
+    private let _tailGateIdx = MLXArray(Int32(0))
+    private let _tailUpIdx = MLXArray(Int32(1))
     private var tailSupportsShapeless: Bool = false
 
     init(_ config: Gemma4TextConfiguration) {
@@ -1768,41 +1836,58 @@ final class Gemma4TextBackbone: Module {
 
         // Iris (P1-5): compile the entire contiguous KV-shared tail (`layers[kvOwningEnd...] + norm`,
         // 18 layers on E4B / 20 layers on E2B) into ONE dynamic-KV trace per fixed decode/verify
-        // query width (`seqLen <= 6 || seqLen == 32`). Pre-slicing PLE views outside the trace and
-        // using Gather-based MLP/RoPE avoids `Split`/`Slice` so one trace serves every KV length.
+        // query width (`seqLen <= 6 || seqLen == 8 || 16 || 32`, matching AIMD NAX tiles). Pre-slicing
+        // PLE views outside the trace and using Gather-based MLP/RoPE avoids `Split`/`Slice` so one
+        // trace serves every KV length.
         let tailSeqLen = h.dim(1)
         let finalHidden: MLXArray
         if !training,
             !config.enableMoEBlock,
+            // MLX's CPU `RoPE::use_fallback` emits `Slice` ops, which cannot infer output shapes
+            // inside `compile(shapeless: true)`; keep CPU on the eager tail path.
+            Device.defaultDevice().deviceType == .gpu,
             h.dim(0) == 1,
-            (tailSeqLen <= 6 || tailSeqLen == 32),
+            ((1 ... 6).contains(tailSeqLen) || tailSeqLen == 8 || tailSeqLen == 16 || tailSeqLen == 32),
             tailSupportsShapeless,
             kvOwningEnd < layers.count,
             case .regular(let fullK, let fullV) = intermediates[sharedFullCacheIdx].kv,
             case .regular(let slidingK, let slidingV) = intermediates[sharedSlidingCacheIdx].kv,
+            fullK.dim(2) >= tailSeqLen,
+            slidingK.dim(2) >= tailSeqLen,
             let fullOff = intermediates[sharedFullCacheIdx].offset,
             let slidingOff = intermediates[sharedSlidingCacheIdx].offset,
             let fullIsCausal: Bool = {
                 switch fullMask {
                 case .none: return false
-                case .causal: return true
+                case .causal: return tailSeqLen > 1
                 default: return nil
                 }
             }(),
             let slidingIsCausal: Bool = {
                 switch slidingMask {
                 case .none: return false
-                case .causal: return true
+                case .causal: return tailSeqLen > 1
                 default: return nil
                 }
             }()
         {
             let hasPLE = finalPerLayerInputs != nil
+            let fullUsesExplicitMask = fullIsCausal && layers[kvOwningEnd ..< layers.count].contains {
+                $0.layerType == "full_attention"
+                    && $0.selfAttention.needsShapelessCausalMask(seqLen: tailSeqLen)
+            }
+            let slidingUsesExplicitMask = slidingIsCausal && layers[kvOwningEnd ..< layers.count].contains {
+                $0.layerType == "sliding_attention"
+                    && $0.selfAttention.needsShapelessCausalMask(seqLen: tailSeqLen)
+            }
             let key = CompiledKVSharedTailBox.Key(
                 seqLen: tailSeqLen, fullIsCausal: fullIsCausal,
-                slidingIsCausal: slidingIsCausal, hasPLE: hasPLE)
+                slidingIsCausal: slidingIsCausal,
+                fullUsesExplicitMask: fullUsesExplicitMask,
+                slidingUsesExplicitMask: slidingUsesExplicitMask,
+                hasPLE: hasPLE)
             let fn = compiledKVSharedTail.getOrCreate(key: key) {
-                var weights: [MLXArray] = [self.tailGateIdx, self.tailUpIdx]
+                var weights: [MLXArray] = [self._tailGateIdx, self._tailUpIdx]
                 for idx in kvOwningEnd ..< self.layers.count {
                     weights.append(contentsOf: self.layers[idx].sharedTailTraceWeights())
                 }
@@ -1810,25 +1895,36 @@ final class Gemma4TextBackbone: Module {
                 let fMask: MLXFast.ScaledDotProductAttentionMaskMode = fullIsCausal ? .causal : .none
                 let sMask: MLXFast.ScaledDotProductAttentionMaskMode = slidingIsCausal ? .causal : .none
                 let fixedSeq = tailSeqLen
+                let fullMaskArgIdx = fullUsesExplicitMask ? 7 : -1
+                let slidingMaskArgIdx = slidingUsesExplicitMask ? (7 + (fullUsesExplicitMask ? 1 : 0)) : -1
+                let pleStartIdx = 7 + (fullUsesExplicitMask ? 1 : 0) + (slidingUsesExplicitMask ? 1 : 0)
                 return MLX.compile(inputs: [weights], shapeless: true) { [unowned self] args in
                     var hCur = args[0]
                     let fState = Gemma4SharedKVState.regular(keys: args[1], values: args[2])
                     let sState = Gemma4SharedKVState.regular(keys: args[3], values: args[4])
                     let fOffArr = args[5]
                     let sOffArr = args[6]
+                    let fExplicitMask: MLXArray? = fullMaskArgIdx >= 0 ? args[fullMaskArgIdx] : nil
+                    let sExplicitMask: MLXArray? = slidingMaskArgIdx >= 0 ? args[slidingMaskArgIdx] : nil
                     for (offsetIdx, idx) in (kvOwningEnd ..< self.layers.count).enumerated() {
                         let layer = self.layers[idx]
                         let isFull = layer.layerType == "full_attention"
-                        let layerInput: MLXArray? = hasPLE ? args[7 + offsetIdx] : nil
+                        let layerInput: MLXArray? = hasPLE ? args[pleStartIdx + offsetIdx] : nil
+                        let layerExplicitMask: MLXArray? =
+                            (isFull ? fullIsCausal : slidingIsCausal)
+                            && layer.selfAttention.needsShapelessCausalMask(seqLen: fixedSeq)
+                            ? (isFull ? fExplicitMask : sExplicitMask)
+                            : nil
                         hCur = layer.forwardSharedTail(
                             hCur,
                             seqLen: fixedSeq,
                             mask: isFull ? fMask : sMask,
+                            explicitCausalMask: layerExplicitMask,
                             perLayerInput: layerInput,
                             sharedKV: isFull ? fState : sState,
                             offsetArray: isFull ? fOffArr : sOffArr,
-                            gateIdx: self.tailGateIdx,
-                            upIdx: self.tailUpIdx
+                            gateIdx: self._tailGateIdx,
+                            upIdx: self._tailUpIdx
                         )
                     }
                     return [self.norm(hCur)]
@@ -1838,8 +1934,27 @@ final class Gemma4TextBackbone: Module {
                 h, fullK, fullV, slidingK, slidingV,
                 MLXArray(Int32(fullOff)), MLXArray(Int32(slidingOff)),
             ]
+            func makeCausalMask5D(qLen: Int, kLen: Int) -> MLXArray {
+                let offset = kLen - qLen
+                let qIdx = MLXArray.arange(offset, kLen, dtype: .int32).reshaped(1, 1, 1, qLen, 1)
+                let kIdx = MLXArray.arange(0, kLen, dtype: .int32).reshaped(1, 1, 1, 1, kLen)
+                return qIdx .>= kIdx
+            }
+            var fullMask5D: MLXArray? = nil
+            if fullUsesExplicitMask {
+                let m = makeCausalMask5D(qLen: tailSeqLen, kLen: fullK.dim(2))
+                fullMask5D = m
+                args.append(m)
+            }
+            if slidingUsesExplicitMask {
+                if let m = fullMask5D, slidingK.dim(2) == fullK.dim(2) {
+                    args.append(m)
+                } else {
+                    args.append(makeCausalMask5D(qLen: tailSeqLen, kLen: slidingK.dim(2)))
+                }
+            }
             if let ple = finalPerLayerInputs {
-                args.reserveCapacity(7 + (layers.count - kvOwningEnd))
+                args.reserveCapacity(args.count + (layers.count - kvOwningEnd))
                 for idx in kvOwningEnd ..< layers.count {
                     args.append(ple[0..., 0..., idx, 0...])
                 }

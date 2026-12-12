@@ -95,18 +95,25 @@ public enum FixNotes {
     }
 
     private static func distance(_ x: String, _ y: String) -> Int {
-        let a = Array(x), b = Array(y)
-        var row = Array(0...b.count)
-        for i in 1...max(a.count, 1) where !a.isEmpty {
+        // Matching ends cost no edits. A typo inside a long identifier or a sentence
+        // without spaces should only pay for the changed middle.
+        var a = x[...], b = y[...]
+        while let first = a.first, first == b.first { a.removeFirst(); b.removeFirst() }
+        while let last = a.last, last == b.last { a.removeLast(); b.removeLast() }
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        let columns = Array(b)
+        var row = Array(0...columns.count)
+        for (i, char) in a.enumerated() {
             var prev = row[0]
-            row[0] = i
-            for j in 1...max(b.count, 1) where !b.isEmpty {
-                let cur = row[j]
-                row[j] = min(row[j] + 1, row[j - 1] + 1, prev + (a[i - 1] == b[j - 1] ? 0 : 1))
+            row[0] = i + 1
+            for j in columns.indices {
+                let cur = row[j + 1]
+                row[j + 1] = min(cur + 1, row[j] + 1, prev + (char == columns[j] ? 0 : 1))
                 prev = cur
             }
         }
-        return a.isEmpty ? b.count : row[b.count]
+        return row[columns.count]
     }
 }
 

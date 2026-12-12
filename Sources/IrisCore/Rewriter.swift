@@ -21,6 +21,9 @@ public protocol TextGenerator: Sendable {
         logitBiases: [(Int, Float)],
         sectionTokenId: Int?
     ) -> AsyncThrowingStream<TextStreamEvent, Error>
+    /// Streams text deltas for a structured `GenerationRequest` carrying explicit decode hints
+    /// and scheduling priority. Defaults to forwarding to the legacy `stream(_:temperature:...)`.
+    func stream(_ request: GenerationRequest) -> AsyncThrowingStream<TextStreamEvent, Error>
     /// Gets the generator ready (loaded into memory) before the timed part of a request starts.
     func ensureReady() async throws
     /// Prefills the fixed part of a prompt ahead of time.
@@ -28,6 +31,17 @@ public protocol TextGenerator: Sendable {
 }
 
 public extension TextGenerator {
+    func stream(_ request: GenerationRequest) -> AsyncThrowingStream<TextStreamEvent, Error> {
+        stream(
+            request.turns,
+            temperature: request.temperature,
+            maxTokens: request.maxTokens,
+            cacheKey: request.cacheKey,
+            logitBiases: request.hints.logitBiases,
+            sectionTokenId: request.hints.sectionTokenId
+        )
+    }
+
     /// Convenience stream of plain text deltas (used by evals and callers without logit biases).
     func stream(_ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?) -> AsyncThrowingStream<String, Error> {
         let events = stream(turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey, logitBiases: [], sectionTokenId: nil)
@@ -104,7 +118,10 @@ public extension Checker {
 }
 
 public enum RewriteEvent: Equatable, Sendable {
+    /// Growing token stream update (tones, translations, unmarked Fix).
     case partial(String)
+    /// Full-document in-place patch update (marked / windowed Hybrid Edit-only Fix).
+    case partialPatch(String)
     case finished(RewriteResult)
 }
 
@@ -157,11 +174,20 @@ public struct Rewriter: Checker {
     public var usesModel: Bool { true }
 
     public func run(_ text: String, mode: Mode, retry: Bool = false) -> AsyncThrowingStream<RewriteEvent, Error> {
+        run(text, mode: mode, retry: retry, priority: .foreground)
+    }
+
+    public func run(
+        _ text: String,
+        mode: Mode,
+        retry: Bool = false,
+        priority: GenerationPriority
+    ) -> AsyncThrowingStream<RewriteEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let result = try await perform(text, mode: mode, retry: retry) { partial in
-                        continuation.yield(.partial(partial))
+                    let result = try await performInternal(text, mode: mode, retry: retry, priority: priority) { partial, isPatch in
+                        continuation.yield(isPatch ? .partialPatch(partial) : .partial(partial))
                     }
                     continuation.yield(.finished(result))
                     continuation.finish()
@@ -236,8 +262,55 @@ public struct Rewriter: Checker {
         deadline(maxTokens: maxTokens, mode: mode) * (scale * 4)
     }
 
-    public func perform(_ text: String, mode: Mode, retry: Bool = false,
-                        onPartial: @escaping @Sendable (String) -> Void) async throws -> RewriteResult {
+    /// Adapts partial emit cadence for long outputs: keeps 16 ms responsiveness on short drafts
+    /// while easing to 33 ms once output exceeds 800 UTF-8 bytes; preserves larger intervals
+    /// (e.g. Windows 90 ms / 120 ms light mode).
+    static func effectivePartialInterval(base: Duration, currentUTF8Bytes: Int) -> Duration {
+        if currentUTF8Bytes > 800 && base < .milliseconds(33) {
+            return .milliseconds(33)
+        }
+        return base
+    }
+
+    /// Returns the largest valid UTF-8 scalar boundary byte offset `<= min(a.utf8.count, b.utf8.count)`
+    /// where `a` and `b` have identical prefix bytes, guaranteeing `a[..<offset] + b[offset...] == b`.
+    public static func commonPrefixUTF8Offset(_ a: String, _ b: String) -> Int {
+        var aStr = a
+        var bStr = b
+        return aStr.withUTF8 { ab in
+            bStr.withUTF8 { bb in
+                let limit = min(ab.count, bb.count)
+                var i = 0
+                while i < limit && ab[i] == bb[i] {
+                    i += 1
+                }
+                while i > 0
+                    && ((i < ab.count && (ab[i] & 0xC0) == 0x80)
+                        || (i < bb.count && (bb[i] & 0xC0) == 0x80))
+                {
+                    i -= 1
+                }
+                return i
+            }
+        }
+    }
+
+    public func perform(
+        _ text: String,
+        mode: Mode,
+        retry: Bool = false,
+        priority: GenerationPriority = .foreground,
+        onPartial: @escaping @Sendable (String) -> Void
+    ) async throws -> RewriteResult {
+        try await performInternal(text, mode: mode, retry: retry, priority: priority) { partial, _ in
+            onPartial(partial)
+        }
+    }
+
+    private func performInternal(
+        _ text: String, mode: Mode, retry: Bool, priority: GenerationPriority,
+        onPartial: @escaping @Sendable (_ text: String, _ isPatch: Bool) -> Void
+    ) async throws -> RewriteResult {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw RewriteError.emptyInput }
         guard text.count <= Self.maxInputCharacters, text.unicodeScalars.count <= Self.maxInputScalars else {
             throw RewriteError.tooLong(limit: Self.maxInputCharacters)
@@ -245,7 +318,8 @@ public struct Rewriter: Checker {
 
         let editCfg = mode.isFix ? fixProtocol.editConfig : nil
         let masked = protector.mask(text, maskEditMarkers: editCfg != nil)
-        let body = masked.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = FixGuard.fastTrimWhitespace(masked.text)
+        let trimmedDraft = FixGuard.fastTrimWhitespace(text)
         // A tone writes English whatever it's given; Fix has to be told to translate.
         // Overlap the language check with generation for tones, and overlap it with `ensureReady()`
         // on Fix so `LanguageCheck` never serializes ahead of model load/warmup.
@@ -259,11 +333,26 @@ public struct Rewriter: Checker {
         let baseTurns = translating
             ? Prompts.translateTurns(for: body)
             : Self.turns(for: body, mode: mode, styleRules: styleRules, editFix: useEditFix)
-        let maxTokens = Prompts.maxTokens(for: body, mode: mode)
         let cacheKey = Self.cacheKey(for: baseTurns, mode: mode, translating: translating, editFix: useEditFix)
 
         try await readyTask.value
         let started = Date()
+
+        let editChunks: [FixChunk] = useEditFix ? FixChunker.split(body) : []
+        if let editCfg, useEditFix {
+            let shouldWindow = editChunks.count > FixChunker.maxChunks
+                || (body.count > 3600 && FixChunker.splitRaw(body).count > FixChunker.maxChunks)
+            if shouldWindow {
+                let windows = FixChunker.splitWindows(body)
+                if windows.count >= 2 {
+                    return try await performWindowedEditFix(
+                        windows: windows, masked: masked, originalText: text, retry: retry,
+                        priority: priority, editCfg: editCfg, cacheKey: cacheKey, started: started,
+                        onPartial: onPartial
+                    )
+                }
+            }
+        }
 
         // Fix and trained tones start deterministic; a second attempt gets a little randomness so
         // it can differ. "Try again" samples more freely from the start.
@@ -275,39 +364,58 @@ public struct Rewriter: Checker {
         }
         var restored: String?
         var offTask = false, lostText = false
-        let editChunks: [FixChunk] = useEditFix ? FixChunker.split(body) : []
         let canMarkEdit = useEditFix && editChunks.count >= 2 && editChunks.count <= FixChunker.maxChunks
 
-        for (attemptIndex, temperature) in temperatures.enumerated() {
+        for (attemptIndex, baseTemperature) in temperatures.enumerated() {
             if let editCfg, useEditFix {
                 // Attempt 0 uses Hybrid Edit-only Fix (1-chunk plain or >=2-chunk §1..§n);
                 // Attempt 1 falls back to trained unmarked plain Fix on the exact same warm fix-v2 slot
-                // with both ✓ (+ aliases) and § hard-banned.
+                // with both ✓ (+ aliases) and § hard-banned. Keep temperature=0 when switching from
+                // marked -> unmarked so Prompt Lookup Decoding (PLD) stays active on fallback!
                 let isFallback = attemptIndex > 0
                 let marked = !isFallback && canMarkEdit
                 let overMaxChunks = editChunks.count > FixChunker.maxChunks
+                let temperature: Float = (isFallback && canMarkEdit && !retry) ? 0 : baseTemperature
+                let attemptMaxTokens = Prompts.maxTokens(for: body, mode: mode, markedEditFix: marked)
                 let attemptTurns = Prompts.fixTurns(
                     for: body, editFix: true, markedChunks: marked ? editChunks : nil
                 )
+                let suppressCheck = retry || isFallback || overMaxChunks
                 let biases = editCfg.logitBiases(
                     marked: marked,
-                    suppressCheck: retry || isFallback || overMaxChunks,
+                    suppressCheck: suppressCheck,
                     suppressSection: !marked
+                )
+                let request = GenerationRequest(
+                    turns: attemptTurns,
+                    temperature: temperature,
+                    maxTokens: attemptMaxTokens,
+                    cacheKey: cacheKey,
+                    hints: DecodeHints(
+                        modeKind: .editFix,
+                        logitBiases: biases,
+                        sectionTokenId: marked ? editCfg.sectionTokenId : nil,
+                        stopOnFirstTokenId: suppressCheck ? nil : editCfg.checkTokenId
+                    ),
+                    priority: priority
                 )
                 let restorerLock = NSLock()
                 nonisolated(unsafe) var streamRestorer = Protector.StreamRestorer(masked: masked)
                 let outcome = try await generateEditFixWithDeadline(
-                    attemptTurns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
-                    logitBiases: biases, sectionTokenId: marked ? editCfg.sectionTokenId : nil,
+                    request,
                     original: body, chunks: editChunks, marked: marked,
-                    firstTokenTimeout: Self.deadline(maxTokens: maxTokens, mode: mode) * timeLimitScale,
+                    firstTokenTimeout: Self.deadline(maxTokens: attemptMaxTokens, mode: mode) * timeLimitScale,
                     stallTimeout: Self.stallTimeout(scale: timeLimitScale),
-                    hardCap: Self.hardCap(maxTokens: maxTokens, mode: mode, scale: timeLimitScale)
-                ) { partialMerged in
-                    let partialCleaned = Self.answer(in: partialMerged, mode: mode, draft: text)
+                    hardCap: Self.hardCap(maxTokens: attemptMaxTokens, mode: mode, scale: timeLimitScale)
+                ) { partialMerged, isPatch in
+                    let partialCleaned = Self.answer(in: partialMerged, mode: mode, trimmedDraft: trimmedDraft, originalDraft: text)
                     if !partialCleaned.isEmpty && !FixEditStreamParser.containsProtocolMarker(partialCleaned) {
-                        let restoredPartial = restorerLock.withLock { streamRestorer.restore(partialCleaned) }
-                        onPartial(restoredPartial)
+                        let restoredPartial: String = masked.originals.isEmpty
+                            ? partialCleaned
+                            : (isPatch
+                                ? protector.restoringWhatsThere(partialCleaned, from: masked)
+                                : restorerLock.withLock { streamRestorer.restore(partialCleaned) })
+                        onPartial(restoredPartial, isPatch)
                     }
                 }
                 var cleaned: String
@@ -316,7 +424,7 @@ public struct Rewriter: Checker {
                     if isFallback || retry { continue }
                     cleaned = body
                 case .edited(let merged, _):
-                    cleaned = Self.answer(in: merged, mode: mode, draft: text)
+                    cleaned = Self.answer(in: merged, mode: mode, trimmedDraft: trimmedDraft, originalDraft: text)
                     if cleaned == "✓" {
                         if isFallback || retry { continue }
                         cleaned = body
@@ -343,19 +451,32 @@ public struct Rewriter: Checker {
                 continue
             }
 
-            let restorerLock = NSLock()
-            nonisolated(unsafe) var streamRestorer = Protector.StreamRestorer(masked: masked)
+            let maxTokens = Prompts.maxTokens(for: body, mode: mode)
+            let modeKind: GenerationModeKind = translating ? .translate : (mode.isFix ? .fix : .tone)
+            let request = GenerationRequest(
+                turns: baseTurns,
+                temperature: baseTemperature,
+                maxTokens: maxTokens,
+                cacheKey: cacheKey,
+                hints: DecodeHints(modeKind: modeKind),
+                priority: priority
+            )
+            let pipelineLock = NSLock()
+            nonisolated(unsafe) var pipeline = StreamingPartialPipeline(
+                mode: mode, trimmedDraft: trimmedDraft, originalDraft: text, masked: masked
+            )
             let output = try await generateWithDeadline(
-                baseTurns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
+                request,
                 firstTokenTimeout: Self.deadline(maxTokens: maxTokens, mode: mode) * timeLimitScale,
                 stallTimeout: Self.stallTimeout(scale: timeLimitScale),
                 hardCap: Self.hardCap(maxTokens: maxTokens, mode: mode, scale: timeLimitScale)
-            ) { partial in
-                let cleanedPartial = Self.answer(in: partial, mode: mode, draft: text)
-                let restoredPartial = restorerLock.withLock { streamRestorer.restore(cleanedPartial) }
-                onPartial(restoredPartial)
+            ) { fullOutput, delta in
+                let restoredPartial = pipelineLock.withLock {
+                    pipeline.process(fullOutput: fullOutput, delta: delta)
+                }
+                onPartial(restoredPartial, false)
             }
-            var cleaned = Self.answer(in: output, mode: mode, draft: text)
+            var cleaned = Self.answer(in: output, mode: mode, trimmedDraft: trimmedDraft, originalDraft: text)
             guard !cleaned.isEmpty else { continue }
             if mode.isFix, !translating { cleaned = FixGuard.capitalizingI(cleaned) }
             guard !Self.isOffTask(cleaned, input: body, mode: mode) else {
@@ -387,6 +508,280 @@ public struct Rewriter: Checker {
         let foreign = mode.isFix ? fixForeign : await (foreignTask?.value ?? false)
         return RewriteResult(mode: mode, original: text, text: toned, segments: WordDiff.diff(text, toned),
                              verdict: nil, translated: foreign, latencyMs: latency)
+    }
+
+    /// Runs sequential paragraph/line-aligned Hybrid Edit-only Fix windows on the same warm
+    /// `fix-v2:<hash>` KV slot so 21+ line and long multi-paragraph drafts emit `✓` (1 token) on
+    /// clean windows and only edited `§k` chunks on dirty windows, emitting `.partialPatch` updates.
+    private func performWindowedEditFix(
+        windows: [FixWindow],
+        masked: Protector.Masked,
+        originalText: String,
+        retry: Bool,
+        priority: GenerationPriority,
+        editCfg: EditFixConfig,
+        cacheKey: String,
+        started: Date,
+        onPartial: @escaping @Sendable (_ text: String, _ isPatch: Bool) -> Void
+    ) async throws -> RewriteResult {
+        let stateLock = NSLock()
+        nonisolated(unsafe) var windowTexts = windows.map(\.raw)
+        var anySucceeded = false
+        var anyOffTask = false
+        var anyLostText = false
+
+        @Sendable func emitDocumentPatch(windowIndex: Int, windowRaw: String) {
+            let joined: String = stateLock.withLock {
+                var snap = windowTexts
+                snap[windowIndex] = windowRaw
+                return snap.joined()
+            }
+            let restoredDoc = masked.originals.isEmpty
+                ? joined
+                : protector.restoringWhatsThere(joined, from: masked)
+            if !restoredDoc.isEmpty && !FixEditStreamParser.containsProtocolMarker(restoredDoc) {
+                onPartial(restoredDoc, true)
+            }
+        }
+
+        for (wIdx, win) in windows.enumerated() {
+            try Task.checkCancellation()
+            let winTrimmed = FixGuard.fastTrimWhitespace(win.raw)
+            let winMarked0 = win.chunks.count >= 2 && win.chunks.count <= FixChunker.maxChunks
+            let winShown = masked.originals.isEmpty
+                ? Set<Int>()
+                : Protector.placeholderIndices(in: win.raw, maxIndex: masked.originals.count)
+            // Keep temperature=0 when falling back from marked -> unmarked so PLD stays active.
+            let attempts: [(marked: Bool, temperature: Float)] = [
+                (winMarked0, retry ? 0.6 : 0),
+                (false, retry ? 0.6 : (winMarked0 ? 0 : 0.3)),
+            ]
+
+            var accepted = false
+            var winOffTask = false
+            var winLostText = false
+
+            for (attemptIdx, plan) in attempts.enumerated() {
+                try Task.checkCancellation()
+                let isFallback = attemptIdx > 0
+                let marked = plan.marked
+                let winMaxTokens = Prompts.maxTokens(for: winTrimmed, mode: .fix, markedEditFix: marked)
+                let turns = Prompts.fixTurns(
+                    for: winTrimmed, editFix: true, markedChunks: marked ? win.chunks : nil
+                )
+                let suppressCheck = retry || isFallback
+                let biases = editCfg.logitBiases(
+                    marked: marked,
+                    suppressCheck: suppressCheck,
+                    suppressSection: !marked
+                )
+                let request = GenerationRequest(
+                    turns: turns,
+                    temperature: plan.temperature,
+                    maxTokens: winMaxTokens,
+                    cacheKey: cacheKey,
+                    hints: DecodeHints(
+                        modeKind: .editFix,
+                        logitBiases: biases,
+                        sectionTokenId: marked ? editCfg.sectionTokenId : nil,
+                        stopOnFirstTokenId: suppressCheck ? nil : editCfg.checkTokenId
+                    ),
+                    priority: priority
+                )
+                let outcome = try await generateEditFixWithDeadline(
+                    request,
+                    original: win.raw, chunks: win.chunks, marked: marked,
+                    firstTokenTimeout: Self.deadline(maxTokens: winMaxTokens, mode: .fix) * timeLimitScale,
+                    stallTimeout: Self.stallTimeout(scale: timeLimitScale),
+                    hardCap: Self.hardCap(maxTokens: winMaxTokens, mode: .fix, scale: timeLimitScale)
+                ) { partialWin, isPatch in
+                    guard marked && isPatch else { return }
+                    let partialCleaned = Self.answer(
+                        in: partialWin, mode: .fix, trimmedDraft: winTrimmed, originalDraft: win.raw
+                    )
+                    guard !partialCleaned.isEmpty && !FixEditStreamParser.containsProtocolMarker(partialCleaned) else {
+                        return
+                    }
+                    let preserved = FixGuard.preservingOuterWhitespace(of: win.raw, in: partialCleaned)
+                    emitDocumentPatch(windowIndex: wIdx, windowRaw: preserved)
+                }
+
+                var cleaned = ""
+                switch outcome {
+                case .clean:
+                    if isFallback || retry { continue }
+                    accepted = true
+                case .edited(let merged, _):
+                    cleaned = Self.answer(in: merged, mode: .fix, trimmedDraft: winTrimmed, originalDraft: win.raw)
+                    if cleaned == "✓" {
+                        if isFallback || retry { continue }
+                        accepted = true
+                    } else if FixEditStreamParser.containsProtocolMarker(cleaned) {
+                        continue
+                    }
+                case .malformed:
+                    continue
+                }
+                if accepted { break }
+                guard !cleaned.isEmpty else { continue }
+                cleaned = FixGuard.capitalizingI(cleaned)
+                guard !Self.isOffTask(cleaned, input: winTrimmed, mode: .fix) else {
+                    winOffTask = true
+                    continue
+                }
+                guard Protector.preservesPlaceholders(cleaned, expected: winShown, maxIndex: masked.originals.count) else {
+                    winLostText = true
+                    continue
+                }
+                let finalWin = FixGuard.preservingOuterWhitespace(of: win.raw, in: cleaned)
+                let changed: Bool = stateLock.withLock {
+                    let prev = windowTexts[wIdx]
+                    windowTexts[wIdx] = finalWin
+                    return finalWin != prev
+                }
+                if changed {
+                    emitDocumentPatch(windowIndex: wIdx, windowRaw: finalWin)
+                }
+                accepted = true
+                break
+            }
+
+            if accepted {
+                anySucceeded = true
+            } else {
+                anyOffTask = anyOffTask || winOffTask
+                anyLostText = anyLostText || winLostText
+            }
+        }
+
+        guard anySucceeded else {
+            if anyLostText { throw RewriteError.lostProtectedText }
+            throw anyOffTask ? RewriteError.offTask : RewriteError.emptyOutput
+        }
+        let joined = stateLock.withLock { windowTexts.joined() }
+        guard let finalText = try? protector.restore(joined, from: masked) else {
+            throw RewriteError.lostProtectedText
+        }
+        let latency = Int(Date().timeIntervalSince(started) * 1000)
+        let verdict = FixGuard.evaluate(
+            original: originalText, corrected: FixGuard.replacingAddedDashes(in: finalText, keeping: originalText))
+        return RewriteResult(mode: .fix, original: originalText, text: verdict.text, segments: verdict.segments,
+                             verdict: verdict.kind, latencyMs: latency)
+    }
+
+    /// O(delta) streaming cleaner + placeholder restorer for monotonic tone/unmarked-fix streams.
+    /// Falls back cleanly to full-string `Rewriter.answer` + `StreamRestorer.reset` whenever `<`
+    /// or wrapper-stripping punctuation appears.
+    private struct StreamingPartialPipeline {
+        let mode: Mode
+        let trimmedDraft: String
+        let originalDraft: String
+        let masked: Protector.Masked
+        private var restorer: Protector.StreamRestorer
+        private var settled = false
+        private var pendingTrailingWS = ""
+        private var plainAccumulated = ""
+
+        init(mode: Mode, trimmedDraft: String, originalDraft: String, masked: Protector.Masked) {
+            self.mode = mode
+            self.trimmedDraft = trimmedDraft
+            self.originalDraft = originalDraft
+            self.masked = masked
+            self.restorer = Protector.StreamRestorer(masked: masked)
+        }
+
+        private static func isASCIIWS(_ b: UInt8) -> Bool {
+            b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
+        }
+
+        private static func canStayFastPath(delta: String) -> Bool {
+            let utf8 = delta.utf8
+            // `<` may introduce a thinking/control/message tag.
+            if utf8.contains(0x3C) { return false }
+            // Trailing `'`, `"`, or non-ASCII (e.g. closing `”` or Unicode WS) falls back for 1 tick.
+            if let last = utf8.last, last == 0x60 || last == 0x22 || last >= 0x80 {
+                return false
+            }
+            return true
+        }
+
+        private static func splitTrailingASCIIWS(_ s: String) -> (body: String, trailingWS: String) {
+            let utf8 = s.utf8
+            var end = utf8.endIndex
+            while end > utf8.startIndex {
+                let prev = utf8.index(before: end)
+                if isASCIIWS(utf8[prev]) {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            if end == utf8.endIndex { return (s, "") }
+            if end == utf8.startIndex { return ("", s) }
+            return (String(s[..<end]), String(s[end...]))
+        }
+
+        /// True when `s` ends in whitespace past ASCII (a no-break or ideographic space), which
+        /// the slow path's trim drops but the fast path only holds back for ASCII.
+        private static func endsInNonASCIIWhitespace(_ s: String) -> Bool {
+            guard let last = s.unicodeScalars.last, last.value >= 0x80 else { return false }
+            return CharacterSet.whitespacesAndNewlines.contains(last)
+        }
+
+        mutating func process(fullOutput: String, delta: String) -> String {
+            if settled, Self.canStayFastPath(delta: delta),
+               case let (body, trail) = Self.splitTrailingASCIIWS(delta), !Self.endsInNonASCIIWhitespace(body)
+            {
+                if body.isEmpty {
+                    pendingTrailingWS += trail
+                    return masked.originals.isEmpty ? plainAccumulated : restorer.appendDelta("")
+                }
+                let toAppend = pendingTrailingWS.isEmpty ? body : (pendingTrailingWS + body)
+                pendingTrailingWS = trail
+                if masked.originals.isEmpty {
+                    plainAccumulated += toAppend
+                    return plainAccumulated
+                }
+                return restorer.appendDelta(toAppend)
+            }
+
+            let cleaned = Rewriter.answer(in: fullOutput, mode: mode, trimmedDraft: trimmedDraft, originalDraft: originalDraft)
+            let restored: String
+            if masked.originals.isEmpty {
+                plainAccumulated = cleaned
+                restored = cleaned
+            } else {
+                restored = restorer.reset(to: cleaned)
+            }
+
+            // Lock into O(delta) fast path once past leading preamble/label/quote wrappers.
+            let (rawBody, rawTrail) = Self.splitTrailingASCIIWS(fullOutput)
+            let safeStart: Bool = {
+                guard let first = cleaned.utf8.first else { return false }
+                if first == 0x22 || first == 0x60 || first == 0x3C || first >= 0x80 {
+                    return false
+                }
+                return true
+            }()
+            if fullOutput.utf8.count >= 64, safeStart,
+               !fullOutput.utf8.contains(0x3C),
+               (fullOutput.utf8.last.map { $0 < 0x80 } ?? true),
+               // "today\u{3000}\n": the trim took the ideographic space too, so holding back only
+               // the "\n" would lose it once the next words arrive.
+               !Self.endsInNonASCIIWhitespace(rawBody),
+               // Cleaning took nothing off the end but those spaces: a closing fence, quote or tag it
+               // stripped as a wrapper ("```…```") stops being one when more words follow it.
+               rawBody.utf8.count >= cleaned.utf8.count,
+               rawBody.utf8.suffix(cleaned.utf8.count).elementsEqual(cleaned.utf8)
+            {
+                pendingTrailingWS = rawTrail
+                settled = true
+            } else {
+                pendingTrailingWS = ""
+                settled = false
+            }
+            return restored
+        }
     }
 
     /// Tracks token arrival so an actively streaming check on a slow CPU isn't killed mid-sentence
@@ -452,29 +847,35 @@ public struct Rewriter: Checker {
     }
 
     private func generateWithDeadline(
-        _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String,
+        _ request: GenerationRequest,
         firstTokenTimeout: Duration, stallTimeout: Duration, hardCap: Duration,
-        onPartial: @escaping @Sendable (String) -> Void
+        onPartial: @escaping @Sendable (_ fullOutput: String, _ deltaSinceEmit: String) -> Void
     ) async throws -> String {
         let generator = self.generator
         let minInterval: Duration = .milliseconds(self.partialIntervalMs)
         return try await runWithDeadline(firstTokenTimeout: firstTokenTimeout, stallTimeout: stallTimeout, hardCap: hardCap) { watch in
             var output = ""
+            var pendingDelta = ""
             var lastEmit = ContinuousClock.Instant.now - .seconds(1)
-            for try await event in generator.stream(
-                turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
-                logitBiases: [], sectionTokenId: nil
-            ) {
+            for try await event in generator.stream(request) {
                 try Task.checkCancellation()
                 guard case .text(let delta) = event else { continue }
                 let now = ContinuousClock.Instant.now
                 watch.noteToken(at: now)
                 output += delta
-                // First delta fires immediately (TTFT); burst tokens within a single speculative
-                // round coalesce so regex cleaning and JSON IPC don't run 16× per ms.
-                if now - lastEmit >= minInterval {
+                pendingDelta += delta
+                // First delta fires immediately (TTFT); burst tokens coalesce and adapt to 33 ms
+                // on long (>800 B) outputs. When caller asks for a larger interval (Windows 90/120 ms),
+                // flush early at >=30 ms on clause-ending punctuation for crisp phrase landing.
+                let interval = Self.effectivePartialInterval(base: minInterval, currentUTF8Bytes: output.utf8.count)
+                let elapsed = now - lastEmit
+                let clauseEarly = minInterval > .milliseconds(30)
+                    && elapsed >= .milliseconds(30)
+                    && (delta.last.map { ".!?,;:\n\u{0964}\u{0965}".contains($0) } ?? false)
+                if elapsed >= interval || clauseEarly {
                     lastEmit = now
-                    onPartial(output)
+                    onPartial(output, pendingDelta)
+                    pendingDelta = ""
                 }
             }
             return output
@@ -484,11 +885,10 @@ public struct Rewriter: Checker {
     /// Streams Hybrid Edit-only Fix under the same stream-aware deadline, stopping immediately
     /// when Token 0 is `✓` or when the `§k` parser detects a loop/malformed line.
     private func generateEditFixWithDeadline(
-        _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String,
-        logitBiases: [(Int, Float)], sectionTokenId: Int?,
+        _ request: GenerationRequest,
         original: String, chunks: [FixChunk], marked: Bool,
         firstTokenTimeout: Duration, stallTimeout: Duration, hardCap: Duration,
-        onPartial: @escaping @Sendable (String) -> Void
+        onPartial: @escaping @Sendable (_ partial: String, _ isPatch: Bool) -> Void
     ) async throws -> FixEditStreamParser.Outcome {
         let generator = self.generator
         let minInterval: Duration = .milliseconds(self.partialIntervalMs)
@@ -496,19 +896,25 @@ public struct Rewriter: Checker {
             var parser = FixEditStreamParser(original: original, chunks: chunks, marked: marked)
             var wasTruncated = false
             var lastEmit = ContinuousClock.Instant.now - .seconds(1)
-            for try await event in generator.stream(
-                turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
-                logitBiases: logitBiases, sectionTokenId: sectionTokenId
-            ) {
+            for try await event in generator.stream(request) {
                 try Task.checkCancellation()
                 switch event {
                 case .text(let delta):
                     let now = ContinuousClock.Instant.now
                     watch.noteToken(at: now)
-                    if let partial = parser.append(delta) {
-                        if marked || now - lastEmit >= minInterval {
-                            lastEmit = now
-                            onPartial(partial)
+                    if parser.ingest(delta) {
+                        let interval = Self.effectivePartialInterval(base: minInterval, currentUTF8Bytes: parser.rawUTF8Count)
+                        let elapsed = now - lastEmit
+                        let isPatch = marked && !parser.isSectionZero
+                        let clauseEarly = !isPatch
+                            && minInterval > .milliseconds(30)
+                            && elapsed >= .milliseconds(30)
+                            && (delta.last.map { ".!?,;:\n\u{0964}\u{0965}".contains($0) } ?? false)
+                        if isPatch || elapsed >= interval || clauseEarly {
+                            if let partial = parser.currentPartial() {
+                                lastEmit = now
+                                onPartial(partial, isPatch)
+                            }
                         }
                     }
                 case .truncated:
@@ -525,16 +931,44 @@ public struct Rewriter: Checker {
     /// The message in what the model wrote, as it streams and when it's done: no reasoning,
     /// no wrappers, no tone label.
     static func answer(in output: String, mode: Mode, draft: String) -> String {
-        FixGuard.removingLabel(FixGuard.clean(stripThinking(output), keeping: draft), label: mode.label, keeping: draft)
+        answer(in: output, mode: mode, trimmedDraft: FixGuard.fastTrimWhitespace(draft), originalDraft: draft)
+    }
+
+    static func answer(in output: String, mode: Mode, trimmedDraft: String, originalDraft: String) -> String {
+        FixGuard.removingLabel(
+            FixGuard.clean(stripThinking(output), keepingTrimmedDraft: trimmedDraft),
+            label: mode.label,
+            keeping: originalDraft
+        )
     }
 
     private static let controlTokenRegex = try! NSRegularExpression(
         pattern: #"<\|[a-z_]+\|?>|<[a-z_]+\|>|</?(start|end)_of_turn>"#
     )
 
+    /// Fast UTF-8 precheck so drafts containing plain `<` (e.g. `x < 5`, `<-`) skip ICU regex.
+    private static func mightContainControlToken(_ s: String) -> Bool {
+        let utf8 = s.utf8
+        var i = utf8.startIndex
+        while i < utf8.endIndex {
+            if utf8[i] == 0x3C {  // '<'
+                let next = utf8.index(after: i)
+                if next < utf8.endIndex {
+                    let b = utf8[next]
+                    if b == 0x7C || b == 0x2F || (b >= 0x61 && b <= 0x7A) || b == 0x5F {
+                        return true
+                    }
+                }
+            }
+            i = utf8.index(after: i)
+        }
+        return false
+    }
+
     /// Some chat templates can emit a reasoning block; never show it as the answer.
     static func stripThinking(_ text: String) -> String {
-        guard text.contains("<") else { return text }
+        guard text.utf8.contains(0x3C) else { return text }
+        guard mightContainControlToken(text) else { return text }
         var t = text
         for (open, close) in [("<think>", "</think>"), ("<thought>", "</thought>"), ("<|channel>", "<channel|>")] {
             while let start = t.range(of: open), let end = t.range(of: close, range: start.upperBound..<t.endIndex) {
@@ -553,7 +987,7 @@ public struct Rewriter: Checker {
         // Any other control token the template leaks ("<|turn>", "<end_of_turn>").
         // Only the model's own tokens: they carry a pipe, or are Gemma's turn markers, so a
         // user's "<Product>" survives.
-        if t.contains("<") {
+        if t.utf8.contains(0x3C), mightContainControlToken(t) {
             let ns = t as NSString
             t = controlTokenRegex.stringByReplacingMatches(
                 in: t, range: NSRange(location: 0, length: ns.length), withTemplate: "")
@@ -566,6 +1000,7 @@ public struct Rewriter: Checker {
     /// about the text instead of returning it.
     static func isOffTask(_ output: String, input: String, mode: Mode) -> Bool {
         let lower = output.lowercased()
+        let inputLower = input.lowercased()
         let markers = ["thinking process", "**analyze", "**check for", "the input is", "the user wants", "the user is asking",
                        "no text provided", "nothing to correct", "please provide", "appears to be gibberish",
                        "not a complete sentence", "doesn't appear to be", "does not appear to be", "random letters",
@@ -575,18 +1010,18 @@ public struct Rewriter: Checker {
                        "i do not have information", "i don't have information", "i don't have any information", "as an ai"]
         // An answer that still carries the draft's own words is the draft, corrected: "user want
         // dark mode" comes back as "the user wants dark mode", which only looks like a marker.
-        if !keepsTheDraft(output, input: input, mode: mode) {
-            for marker in markers where lower.contains(marker) && !input.lowercased().contains(marker) {
+        if !keepsTheDraftLower(lower, inputLower: inputLower, mode: mode) {
+            for marker in markers where lower.contains(marker) && !inputLower.contains(marker) {
                 return true
             }
         }
         // "You're doing great" answered as "I'm doing great": the model took the writer's
         // message as said to it. The draft speaks to "you" and never of "I"; the answer does the reverse.
-        if flipsYouToI(output, input: input) { return true }
+        if flipsYouToILower(lower, inputLower: inputLower) { return true }
         // A whole answer in parentheses or brackets is a note to the user, not the message.
-        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = FixGuard.fastTrimWhitespace(output)
         if let first = trimmed.first, let last = trimmed.last, (first, last) == ("(", ")") || (first, last) == ("[", "]"),
-            !input.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(String(first)) {
+            !FixGuard.fastTrimWhitespace(input).hasPrefix(String(first)) {
             return true
         }
         let inWords = max(effectiveInputWordCount(input), 1)
@@ -595,34 +1030,119 @@ public struct Rewriter: Checker {
         return outWords > allowed
     }
 
-    /// Word count for length-ratio checks: counts each CJK/Kana ideograph as its own unit so
-    /// unspaced Chinese/Japanese drafts aren't collapsed to `inWords == 1` during translation.
+    /// Zero-allocation word count for length-ratio checks: matches `FixGuard.wordCount` while
+    /// counting each CJK/Kana ideograph as its own unit so unspaced Chinese/Japanese drafts
+    /// aren't collapsed to `inWords == 1` during translation.
     private static func effectiveInputWordCount(_ input: String) -> Int {
+        // Fast path: pure ASCII contains zero CJK/Kana ideographs.
+        if input.utf8.allSatisfy({ $0 < 0x80 }) {
+            return FixGuard.wordCount(input)
+        }
+        @inline(__always)
+        func isCJK(_ v: UInt32) -> Bool {
+            (v >= 0x3040 && v <= 0x30FF) || (v >= 0x3400 && v <= 0x4DBF)
+                || (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0xF900 && v <= 0xFAFF)
+                || (v >= 0x20000 && v <= 0x2FA1F)
+        }
+        @inline(__always)
+        func classify(_ scalar: UnicodeScalar) -> (word: Bool, alnum: Bool, cjk: Bool) {
+            let v = scalar.value
+            if v < 0x80 {
+                if (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39) {
+                    return (true, true, false)
+                }
+                return (v == 0x5F, false, false)
+            }
+            if isCJK(v) {
+                return (true, true, true)
+            }
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+                .decimalNumber, .letterNumber, .otherNumber:
+                return (true, true, false)
+            case .nonspacingMark, .spacingMark, .enclosingMark:
+                return (true, false, false)
+            default:
+                return (false, false, false)
+            }
+        }
+
+        let scalars = input.unicodeScalars
+        let end = scalars.endIndex
+        var i = scalars.startIndex
         var total = 0
-        for token in WordDiff.tokenize(input) {
-            guard token.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
-            let cjkCount = token.unicodeScalars.reduce(into: 0) { count, s in
-                let v = s.value
-                if (0x3040...0x30FF).contains(v) || (0x3400...0x4DBF).contains(v)
-                    || (0x4E00...0x9FFF).contains(v) || (0xF900...0xFAFF).contains(v)
-                    || (0x20000...0x2FA1F).contains(v)
-                {
-                    count += 1
+        while i < end {
+            let c = classify(scalars[i])
+            if c.word {
+                var hasAlnum = c.alnum
+                var cjkCount = c.cjk ? 1 : 0
+                i = scalars.index(after: i)
+                while i < end {
+                    let sCur = scalars[i]
+                    let nextClass = classify(sCur)
+                    if nextClass.word {
+                        if nextClass.alnum { hasAlnum = true }
+                        if nextClass.cjk { cjkCount += 1 }
+                        i = scalars.index(after: i)
+                    } else if sCur.value == 0x27 || sCur.value == 0x2019 {
+                        let afterApos = scalars.index(after: i)
+                        if afterApos < end {
+                            let afterClass = classify(scalars[afterApos])
+                            if afterClass.word {
+                                if afterClass.alnum { hasAlnum = true }
+                                if afterClass.cjk { cjkCount += 1 }
+                                i = scalars.index(after: afterApos)
+                                continue
+                            }
+                        }
+                        break
+                    } else {
+                        break
+                    }
+                }
+                if hasAlnum { total += max(1, cjkCount) }
+                continue
+            }
+            if scalars[i].value == 0x7B {
+                let i1 = scalars.index(after: i)
+                if i1 < end && scalars[i1].value == 0x7B {
+                    var j = scalars.index(after: i1)
+                    let digitStart = j
+                    while j < end {
+                        let v = scalars[j].value
+                        if (v >= 0x30 && v <= 0x39) || (v >= 0x80 && scalars[j].properties.generalCategory == .decimalNumber) {
+                            j = scalars.index(after: j)
+                        } else {
+                            break
+                        }
+                    }
+                    if j > digitStart && j < end && scalars[j].value == 0x7D {
+                        let close2 = scalars.index(after: j)
+                        if close2 < end && scalars[close2].value == 0x7D {
+                            total += 1
+                            i = scalars.index(after: close2)
+                            continue
+                        }
+                    }
                 }
             }
-            total += max(1, cjkCount)
+            i = scalars.index(after: i)
         }
         return total
     }
 
     static func flipsYouToI(_ output: String, input: String) -> Bool {
+        flipsYouToILower(output.lowercased(), inputLower: input.lowercased())
+    }
+
+    private static func flipsYouToILower(_ outLower: String, inputLower: String) -> Bool {
         func words(_ s: String) -> Set<String> {
-            Set(s.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
-                .split(whereSeparator: { !($0.isLetter || $0 == "'") }).map(String.init))
+            let norm = s.contains("\u{2019}") ? s.replacingOccurrences(of: "\u{2019}", with: "'") : s
+            return Set(norm.split(whereSeparator: { !($0.isLetter || $0 == "'") }).map(String.init))
         }
         let you: Set<String> = ["you", "your", "you're", "youre", "yours", "u", "ur", "you've", "you'll", "you'd"]
         let me: Set<String> = ["i", "i'm", "im", "my", "me", "mine", "i've", "i'll", "i'd", "myself"]
-        let inWords = words(input), outWords = words(output)
+        let inWords = words(inputLower), outWords = words(outLower)
         return !inWords.isDisjoint(with: you) && inWords.isDisjoint(with: me)
             && !outWords.isDisjoint(with: me) && outWords.isDisjoint(with: you)
     }
@@ -631,12 +1151,16 @@ public struct Rewriter: Checker {
     /// fixed or reworded: most of them for Fix, some for a tone, which rewrites freely. A draft
     /// of a word or two is never enough to go by (an explanation quotes it back).
     static func keepsTheDraft(_ output: String, input: String, mode: Mode) -> Bool {
+        keepsTheDraftLower(output.lowercased(), inputLower: input.lowercased(), mode: mode)
+    }
+
+    private static func keepsTheDraftLower(_ outLower: String, inputLower: String, mode: Mode) -> Bool {
         func words(_ s: String) -> [String] {
-            s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+            s.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
         }
-        let draft = words(input)
+        let draft = words(inputLower)
         guard draft.count >= 3 else { return false }
-        let answer = Set(words(output))
+        let answer = Set(words(outLower))
         let kept = draft.filter(answer.contains).count
         return Double(kept) / Double(draft.count) >= (mode.isFix ? 0.6 : 0.3)
     }

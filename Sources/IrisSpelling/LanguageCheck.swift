@@ -9,17 +9,6 @@ import NaturalLanguage
 /// - romanized Hindi ("kal tak aa jayega"), which it reads only as "not English". Paired
 ///   with the share of words the English dictionaries don't know, that's reliable, while a
 ///   typo-ridden English draft still scores as English.
-import Foundation
-import NaturalLanguage
-
-/// Is this draft mostly not English? Then Fix translates instead of correcting (the app passes
-/// this to `Rewriter`), and the panel says so rather than showing a diff across two languages.
-///
-/// Two signals, because neither is enough alone:
-/// - a non-Latin script (Devanagari, Arabic…), which the language recognizer reads well;
-/// - romanized Hindi ("kal tak aa jayega"), which it reads only as "not English". Paired
-///   with the share of words the English dictionaries don't know, that's reliable, while a
-///   typo-ridden English draft still scores as English.
 public enum LanguageCheck {
     private static let recognizerLock = NSLock()
     private nonisolated(unsafe) static let sharedRecognizer = NLLanguageRecognizer()
@@ -32,18 +21,24 @@ public enum LanguageCheck {
         var nonBaseCount = 0
         var nonLatinScriptCount = 0
         var latinCount = 0
+        var hasLowercaseLetter = false
 
         for scalar in text.unicodeScalars {
             let v = scalar.value
             if v < 0x80 {
-                if (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) {
+                if v >= 0x41 && v <= 0x5A {
                     letterCount += 1
                     latinCount += 1
+                } else if v >= 0x61 && v <= 0x7A {
+                    letterCount += 1
+                    latinCount += 1
+                    hasLowercaseLetter = true
                 }
             } else if CharacterSet.letters.contains(scalar) {
                 letterCount += 1
                 if v < 0x250 {
                     latinCount += 1
+                    if scalar.properties.isLowercase { hasLowercaseLetter = true }
                 } else {
                     nonLatinScriptCount += 1
                 }
@@ -61,6 +56,22 @@ public enum LanguageCheck {
         if totalScript >= 6, Double(nonLatinScriptCount) / Double(totalScript) > 0.4 { return true }
         guard letterCount >= 8 else { return false }
         if Double(latinCount) / Double(letterCount) < 0.6 { return true }
+
+        // Run NLLanguageRecognizer FIRST on at most `maxRecognizerChars` so normal English drafts
+        // exit immediately without tokenizing and hashing ~1,000 words of a 6 KB document.
+        let prefixString: String = text.count > maxRecognizerChars ? String(text.prefix(maxRecognizerChars)) : text
+        let allUppercasePrefix = !hasLowercaseLetter
+            && prefixString.split(whereSeparator: { !$0.isLetter && $0 != "'" }).filter({ $0.count > 1 }).count >= 4
+        let recognizerInput = allUppercasePrefix ? prefixString.lowercased() : prefixString
+
+        let english: Double = recognizerLock.withLock {
+            sharedRecognizer.reset()
+            sharedRecognizer.processString(recognizerInput)
+            return sharedRecognizer.languageHypotheses(withMaximum: 3)[.english] ?? 0
+        }
+        // Tuned on drafts like "bhai order kal tak aa jayega" (English 0.00, half the words
+        // unknown) against typo-heavy English ("statsu", "sayed": English 0.96).
+        guard english < 0.3 else { return false }
 
         let allTokens = text.split(whereSeparator: { !$0.isLetter && $0 != "'" }).filter { $0.count > 1 }
         let allUppercase = allTokens.count >= 4 && allTokens.allSatisfy { w in w.allSatisfy { !$0.isLowercase } }
@@ -89,24 +100,6 @@ public enum LanguageCheck {
             }
         }
         guard totalWords >= 4 else { return false }
-
-        let recognizerInput: String
-        if text.count > maxRecognizerChars {
-            let prefix = text.prefix(maxRecognizerChars)
-            recognizerInput = allUppercase ? prefix.lowercased() : String(prefix)
-        } else {
-            recognizerInput = allUppercase ? text.lowercased() : text
-        }
-
-        let english: Double = recognizerLock.withLock {
-            sharedRecognizer.reset()
-            sharedRecognizer.processString(recognizerInput)
-            return sharedRecognizer.languageHypotheses(withMaximum: 3)[.english] ?? 0
-        }
-        // Tuned on drafts like "bhai order kal tak aa jayega" (English 0.00, half the words
-        // unknown) against typo-heavy English ("statsu", "sayed": English 0.96).
-        // The recognizer goes first: it's quick, and the dictionaries take a while on a long draft.
-        guard english < 0.3 else { return false }
 
         // Deduplicated, frequency-weighted probe capped at `maxUniqueDictionaryProbes` unique words
         // with early exit once the 20% threshold is crossed or mathematically unreachable.

@@ -118,9 +118,13 @@ public enum Prompts {
     }
 
     /// Room for the answer: roughly the input again plus headroom, capped for safety.
-    public static func maxTokens(for text: String, mode: Mode) -> Int {
+    public static func maxTokens(for text: String, mode: Mode, markedEditFix: Bool = false) -> Int {
         let approxTokens = max(16, text.count / 3)
-        let factor = mode.isFix ? 1.6 : 2.2
+        if mode.isFix {
+            let cap = markedEditFix ? 1280 : 2048
+            return min(cap, Int(Double(approxTokens) * 1.6) + 48)
+        }
+        let factor: Double = mode.id == Mode.concise.id ? 1.35 : 2.2
         return min(2048, Int(Double(approxTokens) * factor) + 48)
     }
 }

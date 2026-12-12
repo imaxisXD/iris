@@ -25,6 +25,7 @@ use crate::textbridge::{self, under_test};
 
 thread_local! {
     static OPEN: RefCell<Option<(WindowHandle<SetupLive>, WeakEntity<SetupLive>)>> = const { RefCell::new(None) };
+    static OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
     static PRETEND_UNTRUSTED: Cell<bool> = const { Cell::new(false) };
     static PRETEND_HELLO: Cell<bool> = const { Cell::new(false) };
     static PRETEND_HELLO_EPOCH: Cell<u64> = const { Cell::new(0) };
@@ -236,8 +237,9 @@ pub fn slip_line_for(p: &Progress, cx: &App) -> Option<String> {
 /// Opens setup at its current step, or brings the open one forward.
 pub fn show(cx: &mut App) {
     let open = OPEN.with(|o| o.borrow().clone());
-    if let Some((h, _)) = open
-        && h.update(cx, |_, window, _| window.activate_window()).is_ok()
+    let on_its_way = OPENING.with(crate::winopen::Slot::waiting);
+    if on_its_way
+        || open.is_some_and(|(h, _)| h.update(cx, |_, window, _| window.activate_window()).is_ok())
     {
         if !under_test() {
             cx.activate(true);
@@ -267,11 +269,11 @@ pub fn show(cx: &mut App) {
         window_min_size: Some(size(px(setup::MIN_WIDTH.min(w)), px(setup::MIN_HEIGHT.min(h)))),
         ..Default::default()
     };
-    let opened = cx.open_window(options, |window, cx| {
+    let build = |window: &mut Window, cx: &mut App| {
         crate::color_managed(window);
         cx.new(|cx| SetupLive::new(window, cx))
-    });
-    if let Ok(h) = opened {
+    };
+    crate::winopen::open(cx, Some(&OPENING), options, build, |h, cx| {
         let weak = h.update(cx, |_, _, cx| cx.entity().downgrade()).ok();
         if let Some(weak) = weak {
             OPEN.with(|o| *o.borrow_mut() = Some((h, weak)));
@@ -281,10 +283,11 @@ pub fn show(cx: &mut App) {
             view.update(cx, |v, cx| v.act(a, window, cx));
         })));
         news("setup open");
-    }
-    if !under_test() {
-        cx.activate(true);
-    }
+        // Iris comes forward with the window, now that it's there.
+        if !under_test() {
+            cx.activate(true);
+        }
+    });
 }
 
 /// As if Iris came to the front again (back from System Settings), for a test.
@@ -360,6 +363,11 @@ pub fn key(keystroke: &str, cx: &mut App) -> bool {
 pub fn practice_text(cx: &App) -> Option<String> {
     let (_, v) = OPEN.with(|o| o.borrow().clone())?;
     Some(v.upgrade()?.read(cx).practice.read(cx).content.clone())
+}
+
+/// True while setup is asked for and not open yet.
+pub fn on_its_way() -> bool {
+    OPENING.with(crate::winopen::Slot::waiting)
 }
 
 pub fn is_open() -> bool {

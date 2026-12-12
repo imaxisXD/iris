@@ -1220,7 +1220,7 @@ fn listening(action: i64) -> bool {
 }
 
 /// Starts listening on a scrap: pauses global hotkeys, takes keyboard focus, and installs the
-/// macOS local monitor for side-specific Tap twice, Hold, and live held modifiers.
+/// recorder for side-specific Tap twice, Hold, and live held modifiers.
 fn start(action: i64, focus: &gpui::FocusHandle, window: &mut gpui::Window, cx: &mut gpui::App) {
     MOMENT.with(|m| {
         m.borrow_mut().recording = Some(Recording {
@@ -1272,6 +1272,7 @@ fn start(action: i64, focus: &gpui::FocusHandle, window: &mut gpui::Window, cx: 
                     .detach();
             }
         }),
+        window,
         cx,
     );
     window.focus(focus, cx);

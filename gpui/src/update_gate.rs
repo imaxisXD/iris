@@ -37,6 +37,8 @@ const QUICK_FIX_ESCALATE_SECS: u64 = 5;
 thread_local! {
     static OPEN: RefCell<Option<WindowHandle<GateView>>> = const { RefCell::new(None) };
     static CARD_OPEN: RefCell<Option<(WindowHandle<UpdateCardView>, u64)>> = const { RefCell::new(None) };
+    static GATE_OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
+    static CARD_OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
     static NEXT_CARD_ID: Cell<u64> = const { Cell::new(0) };
     static LAST_QUICK_FIX_BLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
 }
@@ -518,13 +520,16 @@ impl Render for GateView {
     }
 }
 
+/// Open, or on its way.
 pub fn is_open() -> bool {
-    OPEN.with(|o| o.borrow().is_some())
+    GATE_OPENING.with(crate::winopen::Slot::waiting) || OPEN.with(|o| o.borrow().is_some())
 }
 
 pub fn close(cx: &mut App) -> bool {
-    OPEN.with(|o| o.borrow_mut().take())
-        .is_some_and(|h| h.update(cx, |_, window, _| window.remove_window()).is_ok())
+    let was_coming = GATE_OPENING.with(crate::winopen::Slot::cancel);
+    let closed = OPEN.with(|o| o.borrow_mut().take())
+        .is_some_and(|h| h.update(cx, |_, window, _| window.remove_window()).is_ok());
+    was_coming || closed
 }
 
 /// Opens the non-activating Hard Update paper slip gate (idempotent: never closes an already-open
@@ -569,7 +574,7 @@ pub fn show(on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) {
         ..Default::default()
     };
 
-    let opened = cx.open_window(options, move |window, cx| {
+    let build = move |window: &mut Window, cx: &mut App| {
         crate::no_system_shadow(window);
         let view = cx.new(|cx| {
             let watch_st = crate::update_watch::state(cx);
@@ -591,12 +596,11 @@ pub fn show(on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) {
             window.on_next_frame(|window, _| crate::take_keyboard(window));
         }
         view
-    });
-
-    if let Ok(h) = opened {
+    };
+    crate::winopen::open(cx, Some(&GATE_OPENING), options, build, |h, _| {
         crate::live::news("update gate open");
         OPEN.with(|o| *o.borrow_mut() = Some(h));
-    }
+    });
 }
 
 // MARK: - Actionable Update Card (Soft / Recommended / Hard / Quick Fix / Install failure)
@@ -1081,18 +1085,27 @@ impl Render for UpdateCardView {
     }
 }
 
+/// Open, or on its way.
 pub fn is_card_open() -> bool {
-    CARD_OPEN.with(|o| o.borrow().is_some())
+    CARD_OPENING.with(crate::winopen::Slot::waiting) || CARD_OPEN.with(|o| o.borrow().is_some())
 }
 
 pub fn close_card(cx: &mut App) -> bool {
-    CARD_OPEN.with(|o| o.borrow_mut().take())
-        .is_some_and(|(h, _)| h.update(cx, |_, window, _| window.remove_window()).is_ok())
+    let was_coming = CARD_OPENING.with(crate::winopen::Slot::cancel);
+    let closed = CARD_OPEN.with(|o| o.borrow_mut().take())
+        .is_some_and(|(h, _)| h.update(cx, |_, window, _| window.remove_window()).is_ok());
+    was_coming || closed
 }
 
 /// Opens the compact, non-activating clickable Update Card in the screen corner (top-right on macOS,
 /// bottom-right above the taskbar on Windows). Never steals focus and never vanishes on clicks in other apps.
 pub fn open_card(mode: CardMode, on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) -> bool {
+    open_card_then(mode, on_bypass, cx, |_| {})
+}
+
+/// [`open_card`], with `opened` run once the card is actually on screen (a card asked for can
+/// still fail to open, or be put away before it arrives). False when it won't be asked for.
+pub fn open_card_then(mode: CardMode, on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App, opened: impl FnOnce(&mut App) + 'static) -> bool {
     if is_open() {
         return false;
     }
@@ -1120,7 +1133,7 @@ pub fn open_card(mode: CardMode, on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &m
     let hovered = Rc::new(Cell::new(false));
     let hovered_view = hovered.clone();
     let is_failure = matches!(mode, CardMode::InstallFailed { .. });
-    let opened = cx.open_window(options, move |window, cx| {
+    let build = move |window: &mut Window, cx: &mut App| {
         crate::no_system_shadow(window);
         cx.new(|cx| {
             let watch_st = crate::update_watch::state(cx);
@@ -1135,48 +1148,49 @@ pub fn open_card(mode: CardMode, on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &m
                 _watch_install: cx.observe(&install_st, |_, _, cx| cx.notify()),
             }
         })
-    });
+    };
+    crate::winopen::open(cx, Some(&CARD_OPENING), options, build, move |handle, cx| {
+        let id = NEXT_CARD_ID.with(|n| {
+            let next = n.get().wrapping_add(1);
+            n.set(next);
+            next
+        });
+        crate::live::news("update card open");
+        CARD_OPEN.with(|o| *o.borrow_mut() = Some((handle, id)));
+        opened(cx);
 
-    let Ok(handle) = opened else { return false };
-    let id = NEXT_CARD_ID.with(|n| {
-        let next = n.get().wrapping_add(1);
-        n.set(next);
-        next
-    });
-    crate::live::news("update card open");
-    CARD_OPEN.with(|o| *o.borrow_mut() = Some((handle, id)));
-
-    // Gently auto-hide after CARD_HOLD_SECS if ignored (never while hovered, downloading, or under test).
-    if !crate::textbridge::under_test() {
-        let hold_secs = if is_failure { CARD_FAILURE_HOLD_SECS } else { CARD_HOLD_SECS } * crate::parts::slow();
-        cx.spawn(async move |cx| {
-            let mut idle_secs = 0.0f32;
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let done = cx.update(|cx| {
-                    let still_mine = CARD_OPEN.with(|o| o.borrow().as_ref().map(|x| x.1)) == Some(id);
-                    if !still_mine {
-                        return true;
+        // Gently auto-hide after CARD_HOLD_SECS if ignored (never while hovered, downloading, or under test).
+        if !crate::textbridge::under_test() {
+            let hold_secs = if is_failure { CARD_FAILURE_HOLD_SECS } else { CARD_HOLD_SECS } * crate::parts::slow();
+            cx.spawn(async move |cx| {
+                let mut idle_secs = 0.0f32;
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let done = cx.update(|cx| {
+                        let still_mine = CARD_OPEN.with(|o| o.borrow().as_ref().map(|x| x.1)) == Some(id);
+                        if !still_mine {
+                            return true;
+                        }
+                        let phase = update_install::phase(cx);
+                        if hovered.get() || phase.is_user_visible_progress() {
+                            idle_secs = 0.0;
+                            return false;
+                        }
+                        idle_secs += 1.0;
+                        if idle_secs >= hold_secs {
+                            close_card(cx);
+                            return true;
+                        }
+                        false
+                    });
+                    if done {
+                        break;
                     }
-                    let phase = update_install::phase(cx);
-                    if hovered.get() || phase.is_user_visible_progress() {
-                        idle_secs = 0.0;
-                        return false;
-                    }
-                    idle_secs += 1.0;
-                    if idle_secs >= hold_secs {
-                        close_card(cx);
-                        return true;
-                    }
-                    false
-                });
-                if done {
-                    break;
                 }
-            }
-        })
-        .detach();
-    }
+            })
+            .detach();
+        }
+    });
     true
 }
 

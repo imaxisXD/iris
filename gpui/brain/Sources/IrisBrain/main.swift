@@ -3,13 +3,13 @@
 // logs go to stderr.
 //
 // Requests (`op`):
-//   hello                      → {event:"hello", models:[…], recommended, chosen}
+//   hello                      → {event:"hello", models:[…], recommended, chosen, backend, fast_prefetch, capabilities}
 //   configure {model, idleMinutes, onboarded} → hello again (the chosen model may change)
 //   load {model?, allowDownload} (news comes as `state` events)
 //   unload
 //   delete {model}             → hello (frees the model's folders on disk, as Settings' Delete does)
-//   check {id, text, mode:{id,label,instruction}, retry, glossary, styleRules}
-//                              → {event:"partial", id, text} … then finished | failed
+//   check {id, text, mode:{id,label,instruction}, retry, background?, glossary, styleRules}
+//                              → {event:"partial_delta", id, offset, text, kind:"stream"|"patch"} … then finished | failed
 //                                (finished's result carries `keep`: words to watch after a Replace)
 //   cancel {id}
 //   prewarm {mode, glossary, styleRules}
@@ -134,33 +134,71 @@ func mode(_ any: Any?) -> Mode? {
 
 // MARK: - The brain
 
-/// Lock-protected map of in-flight check tasks so `cancel` fires in <0.1 ms directly on the
-/// stdin reader thread without waiting on `actor Brain` or any `DispatchSemaphore`.
+/// Lock-protected map of in-flight foreground & background check tasks so `cancel` and
+/// foreground preemption fire in <0.1 ms directly on the stdin reader thread without waiting
+/// on `actor Brain` or any `DispatchSemaphore`.
 final class ActiveChecks: @unchecked Sendable {
     static let shared = ActiveChecks()
     private let lock = NSLock()
-    private var entries: [Int: (token: Foundation.UUID, task: Task<Void, Never>)] = [:]
+    private var foreground: [Int: (token: Foundation.UUID, task: Task<Void, Never>)] = [:]
+    private var background: (id: Int, token: Foundation.UUID, task: Task<Void, Never>)? = nil
 
-    func register(id: Int, token: Foundation.UUID, task: Task<Void, Never>) {
-        let prev: Task<Void, Never>? = lock.withLock {
-            let old = entries[id]?.task
-            entries[id] = (token, task)
-            return old
-        }
-        prev?.cancel()
+    func hasActiveForeground() -> Bool {
+        lock.withLock { !foreground.isEmpty }
     }
 
+    /// Registers a foreground check and immediately cancels any prior foreground OR background check.
+    func registerForeground(id: Int, token: Foundation.UUID, task: Task<Void, Never>) {
+        let toCancel: [Task<Void, Never>] = lock.withLock {
+            var old: [Task<Void, Never>] = foreground.values.map(\.task)
+            foreground.removeAll(keepingCapacity: true)
+            if let bg = background {
+                old.append(bg.task)
+                background = nil
+            }
+            foreground[id] = (token, task)
+            return old
+        }
+        for t in toCancel { t.cancel() }
+    }
+
+    /// Registers a speculative background check; returns `false` (without storing) if any foreground
+    /// check is currently active, and cancels any prior background check otherwise.
+    func registerBackground(id: Int, token: Foundation.UUID, task: Task<Void, Never>) -> Bool {
+        let (accepted, prevBg): (Bool, Task<Void, Never>?) = lock.withLock {
+            if !foreground.isEmpty {
+                return (false, nil)
+            }
+            let prev = background?.task
+            background = (id, token, task)
+            return (true, prev)
+        }
+        prevBg?.cancel()
+        return accepted
+    }
+
+    /// Cancels only the check matching `id` (foreground or background).
     func cancel(id: Int) {
         let task: Task<Void, Never>? = lock.withLock {
-            entries.removeValue(forKey: id)?.task
+            if let fg = foreground.removeValue(forKey: id) {
+                return fg.task
+            }
+            if let bg = background, bg.id == id {
+                background = nil
+                return bg.task
+            }
+            return nil
         }
         task?.cancel()
     }
 
     func done(id: Int, token: Foundation.UUID) {
         lock.withLock {
-            if entries[id]?.token == token {
-                entries[id] = nil
+            if foreground[id]?.token == token {
+                foreground[id] = nil
+            }
+            if let bg = background, bg.id == id, bg.token == token {
+                background = nil
             }
         }
     }
@@ -178,8 +216,16 @@ actor ModelsReporter {
              "modelBytes": $0.modelBytes, "downloaded": $0.downloaded]
         }
         let chosen = await engine.chosen()
-        Out.shared.send(["event": "hello", "models": models, "recommended": engine.recommended,
-                         "chosen": chosen])
+        let caps = await engine.capabilities()
+        Out.shared.send([
+            "event": "hello",
+            "models": models,
+            "recommended": engine.recommended,
+            "chosen": chosen,
+            "backend": caps.backendId,
+            "fast_prefetch": caps.supportsFastPrefetch,
+            "capabilities": caps.toJSON(),
+        ])
     }
 
     func onState(_ state: BrainState) async {
@@ -195,24 +241,36 @@ actor ModelsReporter {
 }
 
 /// Starts a `check` immediately off the stdin reader thread and registers its task synchronously
-/// in `ActiveChecks`, so a subsequent `cancel` on stdin cancels it in <0.1 ms with zero head-of-line
-/// wait behind `ModelsReporter` or `Brain`.
+/// in `ActiveChecks`, so a subsequent `cancel` or foreground check preempts in <0.1 ms with zero
+/// head-of-line wait behind `ModelsReporter` or `Brain`.
 func startCheck(_ req: [String: Any]) {
     guard let id = req["id"] as? Int, let text = req["text"] as? String, let m = mode(req["mode"]) else { return }
     let retry = req["retry"] as? Bool ?? false
+    let background = req["background"] as? Bool ?? false
+    if background && ActiveChecks.shared.hasActiveForeground() {
+        return
+    }
     let glossary = req["glossary"] as? [String] ?? []
     let styleRules = req["styleRules"] as? [String] ?? []
     let foreign = req["looksForeign"] as? Bool
-    // Windows RevealGate buffers partials for 450–800 ms and commits on clause/phrase boundaries;
-    // throttling outgoing IPC after partial #1 cuts O(N^2) JSON serialization and UI wakeups ~5×.
-    let partialIntervalMs = max(0, req["partialIntervalMs"] as? Int ?? 16)
+    let explicitIntervalMs = (req["partialIntervalMs"] as? Int).map { max(0, $0) }
     let token = Foundation.UUID()
-    let task = Task {
+    let priority: TaskPriority = background ? .utility : .userInitiated
+    let genPriority: GenerationPriority = background ? .background : .foreground
+    let task = Task(priority: priority) {
         defer { ActiveChecks.shared.done(id: id, token: token) }
         do {
             if Task.isCancelled { return }
             let fixProto = await engine.fixProtocol()
+            let caps = await engine.capabilities()
+            let lightMode = await engine.isLightMode()
             if Task.isCancelled { return }
+            // Sync Rewriter's emit cadence to the IPC interval (90 ms Windows, 120 ms light mode;
+            // 16 ms Mac adapting to 33 ms past 800 B inside Rewriter) so cleaning never outruns IPC.
+            let requestedIntervalMs = explicitIntervalMs ?? caps.recommendedPartialIntervalMs
+            let effectiveIntervalMs = requestedIntervalMs > 16
+                ? (lightMode ? max(requestedIntervalMs, 120) : requestedIntervalMs)
+                : requestedIntervalMs
             let rw = Rewriter(generator: engine.generator,
                               glossary: glossary,
                               styleRules: styleRules,
@@ -221,38 +279,45 @@ func startCheck(_ req: [String: Any]) {
                                   return await engine.looksForeign(body)
                               },
                               fixProtocol: fixProto,
-                              timeLimitScale: engine.timeLimitScale,
-                              partialIntervalMs: min(partialIntervalMs, 30))
-            var lastPartialAt: ContinuousClock.Instant? = nil
-            for try await event in rw.run(text, mode: m, retry: retry) {
+                              timeLimitScale: caps.timeLimitScale,
+                              partialIntervalMs: effectiveIntervalMs)
+            var lastSentText = ""
+            func emitDelta(_ p: String, kind: String) {
+                guard p != lastSentText else { return }
+                let offset = Rewriter.commonPrefixUTF8Offset(lastSentText, p)
+                let tailIdx = p.utf8.index(p.utf8.startIndex, offsetBy: offset)
+                let delta = String(p[tailIdx...])
+                lastSentText = p
+                Out.shared.send([
+                    "event": "partial_delta",
+                    "id": id,
+                    "offset": offset,
+                    "text": delta,
+                    "kind": kind,
+                ])
+            }
+            for try await event in rw.run(text, mode: m, retry: retry, priority: genPriority) {
                 if Task.isCancelled { return }
                 switch event {
                 case .partial(let p):
-                    let now = ContinuousClock.Instant.now
-                    let shouldSend: Bool
-                    if let last = lastPartialAt, partialIntervalMs > 16 {
-                        let elapsed = now - last
-                        let hasClauseEnd = p.last.map { ".!?,;:\n\u{0964}\u{0965}".contains($0) } ?? false
-                        shouldSend = elapsed >= .milliseconds(partialIntervalMs)
-                            || (hasClauseEnd && elapsed >= .milliseconds(30))
-                    } else {
-                        shouldSend = true
-                    }
-                    if shouldSend {
-                        lastPartialAt = now
-                        Out.shared.send(["event": "partial", "id": id, "text": p])
-                    }
+                    emitDelta(p, kind: "stream")
+                case .partialPatch(let p):
+                    emitDelta(p, kind: "patch")
                 case .finished(let r):
-                    // The words a writer might put back (names, spellings they meant), for
-                    // `LearnWords` to watch for after a Replace.
+                    // The words a writer might put back (names, spellings Iris fixed), for
+                    // `LearnWords` to watch for after a Replace. Only meaningful on English Fix.
                     var result = encode(r)
-                    result["keep"] = WordWatch.candidates(FixNotes.changes(r.segments), ignoring: glossary)
-                        .map { ["from": $0.from, "to": $0.to] }
+                    if r.mode.isFix && !r.translated {
+                        result["keep"] = WordWatch.candidates(FixNotes.changes(r.segments), ignoring: glossary)
+                            .map { ["from": $0.from, "to": $0.to] }
+                    } else {
+                        result["keep"] = [] as [[String: String]]
+                    }
                     Out.shared.send(["event": "finished", "id": id, "result": result])
                 }
             }
         } catch {
-            // Cancelled by the app (`cancel`, or the same id asked again): it isn't
+            // Cancelled by the app (`cancel`, or preempted by a foreground check): it isn't
             // waiting. Anything else, the engine stopping it too (the model was switched
             // or unloaded mid-check), is said, so the panel never waits for ever.
             if Task.isCancelled { return }
@@ -262,7 +327,13 @@ func startCheck(_ req: [String: Any]) {
                              "checkFailed": error is RewriteError || error is CancellationError])
         }
     }
-    ActiveChecks.shared.register(id: id, token: token, task: task)
+    if background {
+        if !ActiveChecks.shared.registerBackground(id: id, token: token, task: task) {
+            task.cancel()
+        }
+    } else {
+        ActiveChecks.shared.registerForeground(id: id, token: token, task: task)
+    }
 }
 
 actor Brain {

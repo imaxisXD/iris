@@ -287,6 +287,47 @@ impl Answer {
     pub fn tone(from: &str, to: &str, translated: bool) -> Answer {
         Answer { fix: false, text: to.into(), segments: diff(from, to), verdict: None, translated, keep: vec![] }
     }
+    /// Words changed across diff segments, matching `FixGuard.changedWords(in:)`: each contiguous
+    /// run of changes counts `max(removed_words, added_words)`.
+    pub fn changed_words(&self) -> usize {
+        fn count_words(s: &str) -> usize {
+            let mut count = 0usize;
+            let mut in_word = false;
+            let mut has_alnum = false;
+            let chars: Vec<char> = s.chars().collect();
+            for (i, &c) in chars.iter().enumerate() {
+                if c.is_alphanumeric() {
+                    in_word = true;
+                    has_alnum = true;
+                } else if (c == '\'' || c == '\u{2019}') && in_word && chars.get(i + 1).is_some_and(|n| n.is_alphanumeric()) {
+                    continue;
+                } else {
+                    if in_word && has_alnum {
+                        count += 1;
+                    }
+                    in_word = false;
+                    has_alnum = false;
+                }
+            }
+            if in_word && has_alnum {
+                count += 1;
+            }
+            count
+        }
+        let (mut changed, mut removed, mut added) = (0usize, 0usize, 0usize);
+        for seg in &self.segments {
+            match seg {
+                Seg::Removed(s) => removed += count_words(s),
+                Seg::Added(s) => added += count_words(s),
+                Seg::Same(_) => {
+                    changed += removed.max(added);
+                    removed = 0;
+                    added = 0;
+                }
+            }
+        }
+        changed + removed.max(added)
+    }
 }
 
 /// `PanelModel.Failure`, from `ProblemNote`.
@@ -325,6 +366,9 @@ pub struct Panel {
     pub tones: Vec<String>,
     pub selected: usize,
     pub phase: Phase,
+    /// True while `Phase::Generating` holds a full-document EditFix patch (not a growing prefix),
+    /// so the panel keeps scroll anchored where the user is reading instead of jumping to the bottom.
+    pub streaming_patch: bool,
     pub app_name: Option<String>,
     pub app_bundle: Option<String>,
     pub can_replace: bool,
@@ -463,6 +507,7 @@ pub fn states() -> Vec<State> {
         tones: default_tones(),
         selected: 0,
         phase,
+        streaming_patch: false,
         app_name: Some(SLACK.0.into()),
         app_bundle: Some(SLACK.1.into()),
         can_replace: true,

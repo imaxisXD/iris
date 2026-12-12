@@ -67,7 +67,10 @@ import Testing
                 let pos =
                     Self.linearFindMatch(src: src, hist: hist, n: n, from: forwardLo, to: localHi)
                     ?? Self.linearFindMatch(src: src, hist: hist, n: n, from: localLo, to: forwardLo)
-                    ?? (n >= 3 ? Self.linearFindMatch(src: src, hist: hist, n: n, from: n, to: src.count) : nil)
+                    ?? (n >= 3
+                        ? (Self.linearFindMatch(src: src, hist: hist, n: n, from: localHi, to: src.count)
+                            ?? Self.linearFindMatch(src: src, hist: hist, n: n, from: n, to: localLo))
+                        : nil)
                 if let pos {
                     let avail = min(16, src.count - pos)
                     if avail >= 5 || (avail >= 2 && pos + avail == src.count) {
@@ -149,5 +152,29 @@ import Testing
         let proposal = matcher.propose(maxCount: 16)
         #expect(proposal?.drafts == [10, 11, 12, 13, 14])
         #expect(proposal?.drafts.contains(sec) == false)
+    }
+
+    @Test func proposeRespectsSmallerRequestedMaxCountForMinAvailAndStrongHit() {
+        // Tone AIMD starts with requested maxCount = 4 even when maxDraft = 24.
+        let src: [Int32] = (100..<140).map(Int32.init)
+        var matcher = PromptLookupMatcher(sourceTokens: src, maxDraft: 24)
+        matcher.recordEmitted(src[0])
+        matcher.recordSingleStep()
+        matcher.recordEmitted(src[1])
+        matcher.recordSingleStep()
+        matcher.recordEmitted(src[2])
+        matcher.recordSingleStep()
+
+        // Must propose 4 tokens (minAvail uses effective maxCount = 4, not maxDraft = 24).
+        let p1 = matcher.propose(maxCount: 4)
+        #expect(p1 != nil)
+        #expect(p1?.drafts == Array(src[3..<7]))
+        matcher.recordVerifyResult(accepted: 4, drafted: 4, matchEnd: 3)
+        // Accepting 4/4 when maxCount == 4 satisfies strongHit (4) -> unlocks 2-gram continuation!
+        matcher.recordEmitted(src[7])
+        matcher.recordEmitted(src[8])
+        let p2 = matcher.propose(maxCount: 4)
+        #expect(p2 != nil)
+        #expect(p2?.drafts == Array(src[9..<13]))
     }
 }

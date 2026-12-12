@@ -474,7 +474,7 @@ impl Problem {
                         }
                     }
                     Os::Windows => match key {
-                        SingleKey::LeftOption | SingleKey::RightOption => return Some(Problem::ReservedBySystem("app menus")),
+                        SingleKey::LeftOption | SingleKey::RightOption if !is_tap => return Some(Problem::ReservedBySystem("app menus")),
                         SingleKey::LeftCommand | SingleKey::RightCommand => return Some(Problem::ReservedBySystem("the Start menu")),
                         SingleKey::Fn => return Some(Problem::ReservedBySystem("keyboard controls")),
                         _ => {}
@@ -592,9 +592,22 @@ mod tests {
         assert_eq!(near, Some(Problem::NearClash));
         assert!(!near.unwrap().is_blocking());
         assert_eq!(Problem::check_trigger_for(Os::Mac, Trigger::Hold(SingleKey::LeftOption), Some(Trigger::TapTwice(SingleKey::RightOption)), false), None);
-        assert_eq!(Problem::check_trigger_for(Os::Windows, Trigger::TapTwice(SingleKey::LeftOption), None, false), Some(Problem::ReservedBySystem("app menus")));
+        assert_eq!(Problem::check_trigger_for(Os::Windows, Trigger::Hold(SingleKey::LeftOption), None, false), Some(Problem::ReservedBySystem("app menus")));
         assert_eq!(Problem::check_trigger_for(Os::Windows, Trigger::Hold(SingleKey::LeftCommand), None, false), Some(Problem::ReservedBySystem("the Start menu")));
-        assert_eq!(Problem::check_trigger_for(Os::Windows, Trigger::TapTwice(SingleKey::RightControl), None, false), None);
+    }
+
+    #[test]
+    fn windows_double_ctrl_and_alt_can_be_assigned_to_either_action_but_not_both() {
+        for key in [SingleKey::LeftControl, SingleKey::RightControl, SingleKey::LeftOption, SingleKey::RightOption] {
+            let tap = Trigger::TapTwice(key);
+            for quick_fix in [false, true] {
+                assert_eq!(Problem::check_trigger_for(Os::Windows, tap, None, quick_fix), None);
+                assert_eq!(
+                    Problem::check_trigger_for(Os::Windows, tap, Some(tap), quick_fix),
+                    Some(Problem::UsedByOtherIrisShortcut)
+                );
+            }
+        }
     }
 
     #[test]

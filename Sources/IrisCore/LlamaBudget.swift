@@ -46,7 +46,9 @@ public struct LlamaBudget: Equatable, Sendable {
     /// CI tests both x86 and ARM64 tiers).
     ///
     /// - 4 GB PCs always get the leanest 1-slot / 64 MB / `--no-repack` / `q8_0` KV budget so
-    ///   Windows stops paging out mapped GGUF weights under memory pressure.
+    ///   Windows stops paging out mapped GGUF weights under memory pressure. Tiny alone may
+    ///   still repack there at load, when enough RAM is free at that moment
+    ///   (`LlamaContextPlan.shouldEnableDynamicRepack`).
     /// - 6-8 GB PCs (including 8 GB laptops with iGPU UMA carveouts) in light mode get 1 slot /
     ///   64 MB for larger models (Best, Lighter), or 2 slots / 128 MB for compact models
     ///   (`modelBytes <= 2 GB`: Tiny, Fast) so Fix and a tone stay warm side by side.

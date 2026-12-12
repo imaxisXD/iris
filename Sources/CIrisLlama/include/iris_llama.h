@@ -77,6 +77,9 @@ uint32_t     iris_abi_version(void);
 const char * iris_last_error(void);
 /* 1 if this shim was compiled with llama.cpp (IRIS_HAVE_LLAMA), else 0. */
 int32_t      iris_has_llama(void);
+/* Physical CPU core count (>= 1), using GetLogicalProcessorInformationEx on Windows and
+ * sysctl hw.physicalcpu on macOS. Works in both build modes before iris_backend_init. */
+int32_t      iris_cpu_physical_cores(void);
 
 /* SHA-256 (FIPS 180-4) of `n` bytes, self-contained (no OpenSSL / CommonCrypto / BCrypt).
  * Works in both build modes; `data` may be NULL when n == 0. */

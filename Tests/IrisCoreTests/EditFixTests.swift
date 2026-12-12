@@ -138,6 +138,26 @@ import Testing
         #expect(p5.finish() == .malformed)
     }
 
+    @Test func validatedHeaderOnlyAppliesToItsOwnLine() {
+        let original = "First line.\r\nSecond line."
+        let chunks = FixChunker.split(original)
+        var parser = FixEditStreamParser(original: original, chunks: chunks, marked: true)
+        for piece in ["§", "1 ", "A ", "café", " ☕️.", "\r"] {
+            #expect(parser.append(piece) == nil)
+            #expect(!parser.shouldAbort)
+        }
+        #expect(parser.append("\n§2 ") == "A café ☕️.\r\nSecond line.")
+        _ = parser.append("Next")
+        _ = parser.append(" §3")
+        #expect(parser.shouldAbort)
+        #expect(parser.finish() == .malformed)
+
+        var repeated = FixEditStreamParser(original: original, chunks: chunks, marked: true)
+        _ = repeated.append("§1 Revised")
+        _ = repeated.append(".\n§1 ")
+        #expect(repeated.shouldAbort)
+    }
+
     @Test func parserHandlesCRLFAndEarlyAbortsBeforeNewline() {
         // 1) CRLF line endings inside model output commit every chunk cleanly.
         let orig = "Line one without period\r\nLine two here."
@@ -290,23 +310,33 @@ import Testing
             #expect(g.calls.count == 1)
         }
 
-        //    Stray `§` / `✓` leaks (lone `§`, `fixed ✓`, or `§3 ...` on a 24-line >maxChunks draft)
+        //    Stray `§` / `✓` leaks (lone `§`, `fixed ✓`, or `§3 ...` on an unmarked 1-chunk draft)
         //    are rejected on Attempt 1 and fall back cleanly to Attempt 2!
-        for badLeak in ["§", "Looks good! ✓"] {
+        for badLeak in ["§", "Looks good! ✓", "§3 Looks great!"] {
             let g = MockGen(strings: [[badLeak], ["Looks great!"]])
             let r = Rewriter(generator: g, fixProtocol: .hybridEdit(cfg))
             let out = try await r.check("Looks gr8!", mode: .fix)
             #expect(out.text == "Looks great!")
             #expect(g.calls.count == 2)
         }
+
+        //    24-line (>maxChunks) drafts now run as Windowed Hybrid Edit-only Fix (2 marked windows
+        //    reusing the exact same warm `fix-v2:` slot with `✓` enabled on clean windows!).
         let draft24 = (1...24).map { "Line \($0) is here." }.joined(separator: "\n")
-        let g24 = MockGen(strings: [["§3 Line 3 fixed."], [draft24]])
+        let g24 = MockGen(strings: [["§3 Line 3 fixed.\n"], ["✓"]])
         let r24 = Rewriter(generator: g24, fixProtocol: .hybridEdit(cfg))
         let out24 = try await r24.check(draft24, mode: .fix)
-        #expect(out24.text == draft24)
+        let expected24 = (1...24).map { $0 == 3 ? "Line 3 fixed." : "Line \($0) is here." }.joined(separator: "\n")
+        #expect(out24.text == expected24)
         #expect(g24.calls.count == 2)
-        // >maxChunks drafts run outside the calibrated 1-chunk regime, so Attempt 0 hard-bans ✓ (-100).
-        #expect(g24.calls[0].logitBiases.contains(where: { $0.0 == 169361 && $0.1 == -100.0 }))
+        #expect(g24.calls[0].cacheKey == g24.calls[1].cacheKey)
+        #expect(g24.calls[0].turns.last?.content.contains("§1 ") == true)
+        #expect(g24.calls[1].turns.last?.content.contains("§1 ") == true)
+        #expect(g24.calls[0].logitBiases.contains(where: { $0.0 == 169361 && $0.1 == -2.0 }))
+
+        //    Single-window marked -> unmarked Attempt 2 fallback keeps temperature = 0 so PLD stays alive!
+        #expect(g2.calls[0].temperature == 0)
+        #expect(g2.calls[1].temperature == 0)
 
         // 5) Real `.truncated` event propagation (Fable + Carbon Must-Fix #3/#2):
         //    Marked stream hitting maxTokens mid-§3 keeps §1 and discards chopped §3.
@@ -428,5 +458,115 @@ import Testing
         let multiBiases = Dictionary(uniqueKeysWithValues: cfg.logitBiases(marked: true))
         #expect(multiBiases[240721] == -4.0)
         #expect(multiBiases[237630] == nil)
+    }
+
+    @Test func fixChunkerSplitWindowsLosslessParagraphAlignedAndMergesTinyTails() {
+        // 1) 30-line indented bullet list with paragraph breaks -> lossless windows <= 16 chunks.
+        let bullets = (1...30).map { i -> String in
+            let sep = (i % 10 == 0 && i < 30) ? "\n\n" : (i < 30 ? "\n" : "")
+            return "  - Bullet item \(i) has details.\(sep)"
+        }.joined()
+        let wBullets = FixChunker.splitWindows(bullets)
+        #expect(wBullets.count >= 2)
+        #expect(wBullets.map(\.raw).joined() == bullets)
+        for w in wBullets {
+            #expect(w.chunks.count >= 2 && w.chunks.count <= 16)
+            #expect(FixChunker.reconstruct(w.chunks) == w.raw)
+        }
+        // Must split cleanly at the \n\n paragraph breaks!
+        #expect(wBullets[0].raw.hasSuffix("\n\n"))
+
+        // 2) 15-line draft (14 + 1 tiny tail) merges tail into 15-chunk single window (<= 16).
+        let lines15 = (1...15).map { "Line \($0) is short." }.joined(separator: "\n")
+        let w15 = FixChunker.splitWindows(lines15, maxChunks: 14, maxChars: 1500)
+        #expect(w15.map(\.raw).joined() == lines15)
+        #expect(w15.count == 1)
+        #expect(w15[0].chunks.count == 15)
+
+        // 3) Large 4,500-char multi-paragraph doc (6 paragraphs × 6 sentences = 36 chunks) -> <= 16 chunks & lossless.
+        let para = (1...6).map { "Sentence \($0) explains the project timeline clearly and concisely." }.joined(separator: " ")
+        let doc = Array(repeating: para, count: 10).joined(separator: "\n\n")
+        let wDoc = FixChunker.splitWindows(doc)
+        #expect(wDoc.count >= 3)
+        #expect(wDoc.map(\.raw).joined() == doc)
+        for w in wDoc {
+            #expect(w.chunks.count >= 2 && w.chunks.count <= 16)
+        }
+
+        // 4) CRLF preservation across windows.
+        let crlfDoc = (1...25).map { "Line \($0) here." }.joined(separator: "\r\n")
+        let wCRLF = FixChunker.splitWindows(crlfDoc)
+        #expect(wCRLF.map(\.raw).joined() == crlfDoc)
+    }
+
+    @Test func rewriterWindowedEditFixProgressivePatchesPlaceholdersAndPerWindowFallback() async throws {
+        let cfg = EditFixConfig.qwen35Fast
+        final class WindowMockGen: TextGenerator, @unchecked Sendable {
+            struct Call: Sendable {
+                let temperature: Float
+                let cacheKey: String?
+                let marked: Bool
+            }
+            private let lock = NSLock()
+            var calls: [Call] = []
+            var outputs: [[String]]
+            init(_ outputs: [[String]]) { self.outputs = outputs }
+            func stream(
+                _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
+                logitBiases: [(Int, Float)], sectionTokenId: Int?
+            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
+                let seq: [String] = lock.withLock {
+                    calls.append(Call(temperature: temperature, cacheKey: cacheKey, marked: sectionTokenId != nil))
+                    return outputs.isEmpty ? [] : outputs.removeFirst()
+                }
+                return AsyncThrowingStream { c in
+                    for s in seq { c.yield(.text(s)) }
+                    c.finish()
+                }
+            }
+        }
+
+        // 30 lines across 3 paragraphs (10 lines each) with a protected @mention in window 2.
+        let p1 = (1...10).map { "First block line \($0) ok." }.joined(separator: "\n")
+        let p2 = (1...10).map { $0 == 2 ? "Second block @ravi teh typo." : "Second block line \($0) ok." }.joined(separator: "\n")
+        let p3 = (1...10).map { "Third block line \($0) ok." }.joined(separator: "\n")
+        let draft = [p1, p2, p3].joined(separator: "\n\n")
+
+        // Window 0: clean (✓); Window 1: malformed marked -> per-window unmarked fallback at temp=0!; Window 2: clean (✓).
+        let fixedP2 = (1...10).map { $0 == 2 ? "Second block {{1}} the typo." : "Second block line \($0) ok." }.joined(separator: "\n")
+        let gen = WindowMockGen([
+            ["✓"],
+            ["§99 bad\n"],
+            [fixedP2],
+            ["✓"],
+        ])
+        let rewriter = Rewriter(generator: gen, fixProtocol: .hybridEdit(cfg))
+        var patches: [String] = []
+        var streamPartials: [String] = []
+        var finished: RewriteResult?
+        for try await ev in rewriter.run(draft, mode: .fix) {
+            switch ev {
+            case .partial(let s): streamPartials.append(s)
+            case .partialPatch(let s): patches.append(s)
+            case .finished(let r): finished = r
+            }
+        }
+        let expected = [
+            p1,
+            (1...10).map { $0 == 2 ? "Second block @ravi the typo." : "Second block line \($0) ok." }.joined(separator: "\n"),
+            p3,
+        ].joined(separator: "\n\n")
+        #expect(finished?.text == expected)
+        #expect(streamPartials.isEmpty)
+        #expect(!patches.isEmpty)
+        #expect(patches.last == expected)
+        // All 4 calls share the exact same warm `fix-v2:` KV slot, and fallback kept temp = 0 for PLD!
+        #expect(gen.calls.count == 4)
+        #expect(Set(gen.calls.compactMap(\.cacheKey)).count == 1)
+        #expect(gen.calls[0].marked == true)
+        #expect(gen.calls[1].marked == true)
+        #expect(gen.calls[2].marked == false)
+        #expect(gen.calls[2].temperature == 0)
+        #expect(gen.calls[3].marked == true)
     }
 }

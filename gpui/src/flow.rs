@@ -32,6 +32,10 @@ pub fn open_panel(target: Option<i32>, cx: &mut App) {
         crate::update_gate::close(cx);
         return;
     }
+    // Asked for a moment ago and not open yet: this press is the same one's echo.
+    if live::panel_on_its_way() {
+        return;
+    }
     if let Some(h) = live::open_panel()
         && h.update(cx, |v, window, cx| v.key("escape", window, cx)).unwrap_or(false)
     {
@@ -133,71 +137,22 @@ fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
     let pressed = Instant::now();
     let panel_before = live::open_panel().map(|h| h.window_id());
     capture_resolved(target, pid, bundle, cx, move |captured, cx| {
+        if let Some(cached) = live::get_cached_answer(&captured.text, &Mode::fix(), cx) {
+            let changed = cached.changed_words();
+            finish_quick_fix(captured, cached, changed, panel_before, pressed, cx);
+            return;
+        }
         let c = captured.clone();
         let frame_for_toast = captured.field_frame;
         let finished = std::rc::Rc::new(Cell::new(false));
         let finished_cb = finished.clone();
         // Dispatch inference FIRST so LLM prefill runs ahead of any toast window creation.
         brain::check(&captured.text, &Mode::fix(), false, move |event, cx| match event {
-            Event::Partial(_) => {}
+            Event::Partial(_) | Event::PartialPatch(_) => {}
             Event::Finished(answer, changed) => {
                 finished_cb.set(true);
-                if panel_took_over(panel_before) {
-                    QUICK_FIXING.with(|q| q.set(false));
-                    notes_live::dismiss(cx);
-                    news("quick fix landing left alone (panel)");
-                    return;
-                }
-                let c = c.clone();
-                let unchanged = answer.verdict == Some(Verdict::Unchanged);
-                let heavy = answer.verdict == Some(Verdict::Heavy);
-                if unchanged {
-                    QUICK_FIXING.with(|q| q.set(false));
-                    news("quick fix landing clean");
-                    notes_live::show(Message::looks_good(), Some("clean"), c.field_frame, cx);
-                } else if heavy || !c.can_replace || answer.translated {
-                    QUICK_FIXING.with(|q| q.set(false));
-                    news("quick fix landing panel");
-                    notes_live::dismiss(cx);
-                    let frame = c.field_frame;
-                    show_with(c, frame, move |captured, cx| OpeningView::with_answer(captured, answer, cx), cx);
-                } else if c.element_known() {
-                    // Check `still_holds` off the main thread so Accessibility / UIA IPCs never
-                    // block the UI thread (or self-deadlock Windows AccessKit if Iris has focus).
-                    // Keep `QUICK_FIXING` armed until the paste lease finishes so nothing cuts in.
-                    let text = answer.text.clone();
-                    let keep = answer.keep.clone();
-                    cx.spawn(async move |cx| {
-                        let c_check = c.clone();
-                        let still_there = cx.background_executor().spawn(async move { textbridge::still_holds(&c_check) }).await;
-                        let _ = cx.update(|cx| {
-                            if panel_took_over(panel_before) {
-                                QUICK_FIXING.with(|q| q.set(false));
-                                notes_live::dismiss(cx);
-                                news("quick fix landing left alone (panel)");
-                            } else if !still_there {
-                                QUICK_FIXING.with(|q| q.set(false));
-                                news("quick fix landing left alone");
-                                notes_live::show(Message::left_alone(), None, c.field_frame, cx);
-                            } else {
-                                news("quick fix landing paste");
-                                replace_and_say_then(c, text, keep, Said::Fixed(changed), cx, || {
-                                    QUICK_FIXING.with(|q| q.set(false));
-                                });
-                            }
-                        });
-                    })
-                    .detach();
-                } else if pressed.elapsed().as_secs_f64() >= 4.0 {
-                    QUICK_FIXING.with(|q| q.set(false));
-                    news("quick fix landing left alone");
-                    notes_live::show(Message::left_alone(), None, c.field_frame, cx);
-                } else {
-                    news("quick fix landing paste");
-                    replace_and_say_then(c, answer.text.clone(), answer.keep.clone(), Said::Fixed(changed), cx, || {
-                        QUICK_FIXING.with(|q| q.set(false));
-                    });
-                }
+                live::put_cached_answer(&c.text, &Mode::fix(), answer.clone(), cx);
+                finish_quick_fix(c.clone(), answer, changed, panel_before, pressed, cx);
             }
             Event::Failed(problem) => {
                 finished_cb.set(true);
@@ -234,6 +189,79 @@ fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
         })
         .detach();
     });
+}
+
+fn finish_quick_fix(
+    c: Captured,
+    answer: crate::model::Answer,
+    changed: usize,
+    panel_before: Option<gpui::WindowId>,
+    pressed: Instant,
+    cx: &mut App,
+) {
+    if panel_took_over(panel_before) {
+        QUICK_FIXING.with(|q| q.set(false));
+        notes_live::dismiss(cx);
+        news("quick fix landing left alone (panel)");
+        return;
+    }
+    let unchanged = answer.verdict == Some(Verdict::Unchanged);
+    let heavy = answer.verdict == Some(Verdict::Heavy);
+    if unchanged {
+        QUICK_FIXING.with(|q| q.set(false));
+        news("quick fix landing clean");
+        notes_live::show(Message::looks_good(), Some("clean"), c.field_frame, cx);
+    } else if heavy || !c.can_replace || answer.translated {
+        QUICK_FIXING.with(|q| q.set(false));
+        news("quick fix landing panel");
+        notes_live::dismiss(cx);
+        let frame = c.field_frame;
+        show_with(c, frame, move |captured, cx| OpeningView::with_answer(captured, answer, cx), cx);
+    } else if c.element_known() {
+        // Check `still_holds` off the main thread so Accessibility / UIA IPCs never
+        // block the UI thread (or self-deadlock Windows AccessKit if Iris has focus).
+        // Keep `QUICK_FIXING` armed until the paste lease finishes so nothing cuts in.
+        let text = answer.text.clone();
+        let keep = answer.keep.clone();
+        cx.spawn(async move |cx| {
+            let c_check = c.clone();
+            let still_there = cx
+                .background_executor()
+                .spawn(async move {
+                    // Windows: the keyboard back from the app's menu bar first (`leave_menu`).
+                    #[cfg(windows)]
+                    textbridge::leave_menu(&c_check);
+                    textbridge::still_holds(&c_check)
+                })
+                .await;
+            let _ = cx.update(|cx| {
+                if panel_took_over(panel_before) {
+                    QUICK_FIXING.with(|q| q.set(false));
+                    notes_live::dismiss(cx);
+                    news("quick fix landing left alone (panel)");
+                } else if !still_there {
+                    QUICK_FIXING.with(|q| q.set(false));
+                    news("quick fix landing left alone");
+                    notes_live::show(Message::left_alone(), None, c.field_frame, cx);
+                } else {
+                    news("quick fix landing paste");
+                    replace_and_say_then(c, text, keep, Said::Fixed(changed), cx, || {
+                        QUICK_FIXING.with(|q| q.set(false));
+                    });
+                }
+            });
+        })
+        .detach();
+    } else if pressed.elapsed().as_secs_f64() >= 4.0 {
+        QUICK_FIXING.with(|q| q.set(false));
+        news("quick fix landing left alone");
+        notes_live::show(Message::left_alone(), None, c.field_frame, cx);
+    } else {
+        news("quick fix landing paste");
+        replace_and_say_then(c, answer.text.clone(), answer.keep.clone(), Said::Fixed(changed), cx, || {
+            QUICK_FIXING.with(|q| q.set(false));
+        });
+    }
 }
 
 /// What a paste says once it lands.
@@ -297,7 +325,7 @@ fn prewarm_for(bundle: Option<&str>, quick: bool, cx: &mut App) {
 /// doesn't paste under it.
 fn panel_took_over(before: Option<gpui::WindowId>) -> bool {
     let now = live::open_panel().map(|h| h.window_id());
-    (now.is_some() && now != before) || CAPTURING.with(|c| c.get())
+    (now.is_some() && now != before) || live::panel_on_its_way() || CAPTURING.with(|c| c.get())
 }
 
 /// Reads the text box off the main thread (Accessibility / UIA calls block on the other app),
@@ -417,6 +445,11 @@ fn explain(e: CaptureError, cx: &mut App) {
 /// The panel for `captured`, on the tone it starts on. Dispatches `brain::check_early` BEFORE
 /// screen geometry and OS window / swapchain creation so LLM prefill overlaps panel startup.
 fn show(captured: Captured, cx: &mut App) {
+    // One is on its way already: no early check for a panel that won't open.
+    if live::panel_on_its_way() {
+        news("panel: one is already on its way");
+        return;
+    }
     let modes = live::current_modes(cx);
     let start_id = if crate::mock::on() {
         "fix".into()
@@ -439,6 +472,10 @@ fn show(captured: Captured, cx: &mut App) {
 /// Opens the panel window with its text box's corner where the scene's box is, pre-sized from
 /// `paper_guess` so long drafts never trigger a frame-1 resize.
 fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Captured, &mut Context<OpeningView>) -> OpeningView + 'static, cx: &mut App) {
+    if live::panel_on_its_way() {
+        news("panel: one is already on its way");
+        return;
+    }
     // Under test nothing opens on someone's screen: a box off the test display (or none, which
     // would mean the pointer) becomes the test display's own spot for the panel.
     let frame = match crate::test_display() {
@@ -489,9 +526,17 @@ fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Capt
     news(&format!("panel open: {} chars from {}", captured.text.chars().count(), captured.app_name.clone().unwrap_or_else(|| "an app".into())));
     // Over the window that holds the box, when that stands above Iris's own level.
     let host = (!captured.own).then_some(captured.pid);
-    let h = crate::open_opening_sized(origin, init_h, crate::takes_keys(), cx, move |cx| OpeningView { shift, ..make(captured, cx) });
-    if let (Some(h), Some(pid)) = (&h, host) {
-        let _ = h.update(cx, |_, window, _| crate::host_level::raise(window, Some(pid), frame));
-    }
-    live::set_open_panel(h);
+    let dress = move |window: &mut Window| {
+        if let Some(pid) = host {
+            crate::host_level::raise(window, Some(pid), frame);
+        }
+    };
+    let make = move |cx: &mut Context<OpeningView>| OpeningView { shift, ..make(captured, cx) };
+    let slot = Some(&live::PANEL_OPENING);
+    crate::open_opening_sized(origin, init_h, crate::takes_keys(), slot, dress, cx, make, |h, cx| {
+        // Unless it closed itself in its first moments (then there's no panel to remember).
+        if h.update(cx, |_, _, _| ()).is_ok() {
+            live::set_open_panel(Some(h));
+        }
+    });
 }

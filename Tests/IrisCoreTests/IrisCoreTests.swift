@@ -67,6 +67,27 @@ import Testing
         let masked = protector.mask("mail a@b.com")
         #expect(masked.originals == ["a@b.com"])
     }
+
+    // Found by the Tear models in iris-tear/: the streamed text must restore like the whole text.
+    @Test func streamRestoreAfterARewriteKeepsNoBraceCommitted() {
+        let masked = protector.mask("ask @ann about `make build`")
+        var restorer = Protector.StreamRestorer(masked: masked)
+        _ = restorer.restore("{{{2}}")
+        // A preamble stripped off the front leaves the same first byte: "{{2}}" is still whole.
+        #expect(restorer.restore("{{2}}") == protector.restoringWhatsThere("{{2}}", from: masked))
+        #expect(restorer.restore("{{2}}") == "@ann")
+    }
+
+    @Test func streamRestoreWaitsForAZeroPaddedPlaceholderToClose() {
+        let masked = protector.mask("ask @ann about `make build`")
+        let padded = "{{" + String(repeating: "0", count: 20) + "1"
+        var restorer = Protector.StreamRestorer(masked: masked)
+        _ = restorer.restore(padded)
+        #expect(restorer.restore(padded + "}}") == "`make build`")
+        var deltas = Protector.StreamRestorer(masked: masked)
+        _ = deltas.appendDelta(padded)
+        #expect(deltas.appendDelta("}}") == "`make build`")
+    }
 }
 
 @Suite struct WordDiffTests {
@@ -330,6 +351,37 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
         #expect(Rewriter.cacheKey(for: Rewriter.turns(for: "x", mode: tone), mode: tone)
                 != Rewriter.cacheKey(for: Rewriter.turns(for: "x", mode: edited), mode: edited))
     }
+
+    // Found by the Tear models in iris-tear/: once a tone streams past its first 64 bytes it takes a
+    // fast path, and every partial must still be what cleaning the whole output so far gives.
+    @Test(arguments: [
+        ["\u{3000}", "\n"],  // an ideographic space at a line's end, then the line break
+        ["\u{00A0}", " "],  // a no-break space, then a space
+        ["```"],  // a closing fence the cleaner stripped as a wrapper, until words follow it
+    ])
+    func toneStreamPartialsMatchCleaningTheWholeOutput(_ middle: [String]) async throws {
+        struct Scripted: TextGenerator {
+            let pieces: [String]
+            func stream(
+                _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
+                logitBiases: [(Int, Float)], sectionTokenId: Int?
+            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
+                AsyncThrowingStream { c in
+                    for p in pieces { c.yield(.text(p)) }
+                    c.finish()
+                }
+            }
+        }
+        let line = "Thanks for the quick update on the release plan for today"
+        let start = middle == ["```"] ? ["```", line, line] : [line, line]
+        let pieces = start + middle + [line]
+        let rewriter = Rewriter(generator: Scripted(pieces: pieces), partialIntervalMs: 0)
+        var last = ""
+        for try await event in rewriter.run(line, mode: .friendly) {
+            if case .partial(let s) = event { last = s }
+        }
+        #expect(last == Rewriter.answer(in: pieces.joined(), mode: .friendly, draft: line))
+    }
 }
 
 @Suite struct OffTaskTests {
@@ -449,6 +501,9 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
         #expect(FixNotes.reason(from: "", to: "the") == .article)
         #expect(FixNotes.reason(from: "about", to: "") == .preposition)
         #expect(FixNotes.reason(from: "recieve", to: "receive") == .spelling)
+        #expect(FixNotes.reason(from: "caféine", to: "caféïne") == .spelling)
+        #expect(FixNotes.reason(from: "accomodate", to: "accommodate") == .spelling)
+        #expect(FixNotes.reason(from: "abxxxcd", to: "abyyycd") == .wording)
         #expect(FixNotes.reason(from: "went", to: "gone") == .wording)
         #expect(FixNotes.reason(from: "monday", to: "Monday") == .capitalLetter)
     }

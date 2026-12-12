@@ -55,13 +55,62 @@ public struct LlamaContextPlan: Equatable, Sendable {
     public static let defaultMaxDraftCap = 31
 
     /// Starting context window for a fresh session (`2048` covers ~99% of writing drafts while
-    /// cutting KV cache memory & bandwidth by 3x). Sessions lazily grow to `nCtx` (`6144`) on
-    /// demand when a long document requires more room.
+    /// cutting KV cache memory & bandwidth by 3x). Sessions lazily grow in steps (`2048 -> 4096 -> 6144`)
+    /// on demand when a long document requires more room.
     public static let initialDynamicContextTokens = 2048
+
+    /// Intermediate dynamic context tier (`4096`) used for medium-large drafts (2.5k–4.5k chars)
+    /// so sessions avoid jumping straight to 6144 (3x KV) unless genuinely required.
+    public static let mediumDynamicContextTokens = 4096
+
+    /// Default idle duration before an expanded session (`4096` / `6144`) shrinks back down to
+    /// `initialDynamicContextTokens` (`2048`) to reclaim 2–3x KV RAM/VRAM and restore full prefix slots.
+    public static let defaultIdleShrinkDelay: Duration = .seconds(45)
+
+    /// Minimum free physical RAM headroom kept untouched on CPU-only PCs when sizing prefix slots
+    /// for an expanded context (`4096` / `6144`), preventing Windows paging spikes and OOM.
+    public static let cpuExpandedContextHeadroomBytes: UInt64 = 512 * 1024 * 1024
 
     /// Starting `n_ctx` for a session whose maximum context is `maxContext`.
     public static func initialContextTokens(maxContext: Int) -> Int {
         min(max(16, maxContext), initialDynamicContextTokens)
+    }
+
+    /// Whether an active session context window is expanded above its initial tier and eligible
+    /// for idle shrink-back once the worker is quiet.
+    public static func shouldShrinkContext(activeNCtx: Int, initialNCtx: Int = initialDynamicContextTokens) -> Bool {
+        activeNCtx > max(16, initialNCtx)
+    }
+
+    /// Next stepped context size (`2048 -> 4096 -> 6144`) to satisfy `required` total tokens
+    /// (prompt + output budget) without overshooting straight to `maxContext`. Returns `nil`
+    /// when `current` already satisfies `required` or cannot grow further.
+    public static func nextContextTokens(current: Int, maxContext: Int, required: Int) -> Int? {
+        guard current < maxContext, required > current else { return nil }
+        if current < mediumDynamicContextTokens,
+           mediumDynamicContextTokens < maxContext,
+           required <= mediumDynamicContextTokens
+        {
+            return mediumDynamicContextTokens
+        }
+        return maxContext
+    }
+
+    /// Effective microbatch size balancing prefill throughput against cancel latency & UMA scratch:
+    /// - Discrete Vulkan GPU: `512` tokens (saturates compute cores; cancels fast).
+    /// - Integrated Vulkan GPU: `256` for Qwen 3.5 / `128` for Gemma 4 (cuts uninterruptible
+    ///   Vulkan cancel stalls 2–4x and keeps shared UMA scratch lean).
+    /// - CPU: `baseUBatch` (`256` Qwen 3.5 / `128` Gemma 4).
+    public static func effectiveUBatch(
+        baseUBatch: Int, nCtx: Int, usingGPU: Bool, gpuKind: LlamaGpuKind, family: LlamaModelFamily
+    ) -> Int {
+        guard usingGPU else { return min(nCtx, baseUBatch) }
+        let target: Int = switch gpuKind {
+        case .discrete: max(baseUBatch, 512)
+        case .integrated: family == .gemma4 ? min(baseUBatch, 128) : min(max(baseUBatch, 256), 256)
+        case .none: baseUBatch
+        }
+        return min(nCtx, target)
     }
 
     /// Starting context window for this plan (`min(nCtx, 2048)`).
@@ -131,10 +180,16 @@ public struct LlamaContextPlan: Equatable, Sendable {
         modelBytes: Int64,
         family: LlamaModelFamily
     ) -> Int {
+        let isTinyQwen = family == .qwen35 && modelBytes > 0 && modelBytes <= 1_000_000_000
         if memoryGB <= 4 {
-            return (family == .qwen35 && modelBytes > 0 && modelBytes <= 1_000_000_000) ? 1 : 0
+            return isTinyQwen ? 1 : 0
         }
         if memoryGB <= LlamaBudget.lightModeMemoryGB {
+            if isTinyQwen {
+                // Tiny's Qwen 3.5 slots cost ~21 MB each: 4 slots (~84 MB) keep Fix + top 3 tones
+                // hot in RAM even under 8 GB light mode with zero disk reads on tone switch.
+                return 4
+            }
             if modelBytes > 0 && modelBytes <= LlamaBudget.compactModelMaxBytes {
                 return lightMode ? 2 : 4
             }
@@ -143,20 +198,83 @@ public struct LlamaContextPlan: Equatable, Sendable {
             }
             return 0
         }
-        return lightMode ? 2 : LlamaGpuPlan.maxPrefixSlots
+        if lightMode {
+            return isTinyQwen ? 4 : 2
+        }
+        return LlamaGpuPlan.maxPrefixSlots
+    }
+
+    /// Proactively sizes persistent CPU prefix slots before rebuilding a CPU-only session for an
+    /// expanded context window (`4096` / `6144`), called AFTER freeing the previous session.
+    ///
+    /// Checks live `availableMemoryBytes` against `expandedKvBytes + slots * perSlotBytes + headroom`
+    /// and steps down cleanly (`priorSlots -> 2 -> 0`) BEFORE calling `llama_init_from_model`,
+    /// preventing Windows paging spikes and OOM on 4–8 GB PCs. Monotonic in `availableMemoryBytes`.
+    public static func cpuPrefixSlotsForExpandedContext(
+        availableMemoryBytes: UInt64?,
+        expandedKvBytes: Int64,
+        perSlotBytes: Int64,
+        priorSlots: Int,
+        memoryGB: Int,
+        lightMode: Bool = false,
+        prefixSlotsOverride: Int? = nil
+    ) -> Int {
+        guard priorSlots > 0 else { return 0 }
+        if let explicit = prefixSlotsOverride {
+            return max(0, min(explicit, 16))
+        }
+        guard let avail = availableMemoryBytes else {
+            if memoryGB <= 4 { return 0 }
+            if memoryGB <= LlamaBudget.lightModeMemoryGB {
+                return lightMode ? 0 : min(priorSlots, 2)
+            }
+            return priorSlots
+        }
+        let kvBytes = UInt64(max(0, expandedKvBytes))
+        let slotCost = max(UInt64(1), UInt64(max(0, perSlotBytes)))
+        let (baseNeed, baseOverflow) = kvBytes.addingReportingOverflow(cpuExpandedContextHeadroomBytes)
+        if baseOverflow { return 0 }
+
+        func fits(_ slots: Int) -> Bool {
+            let (slotBytes, mulOverflow) = UInt64(max(0, slots)).multipliedReportingOverflow(by: slotCost)
+            if mulOverflow { return false }
+            let (totalNeed, addOverflow) = baseNeed.addingReportingOverflow(slotBytes)
+            if addOverflow { return false }
+            return avail >= totalNeed
+        }
+
+        if fits(priorSlots) { return priorSlots }
+        if priorSlots > 2 && fits(2) { return 2 }
+        return 0
     }
 
     /// Maximum GGUF download size eligible for live-RAM-gated x86 weight repacking on 6-10 GB PCs
     /// (covers `Tiny` 471 MB and `Fast` 1.21 GB; excludes multi-GB Gemma 4 models).
     public static let dynamicRepackMaxDownloadBytes: Int64 = 1_500_000_000
 
-    /// Extra free physical RAM headroom kept untouched above `2 * modelDownloadBytes` before
-    /// upgrading a compact x86 model from `--no-repack` to repacked SIMD weights on 6-10 GB PCs.
-    public static let dynamicRepackFreeHeadroomBytes: UInt64 = 1_000_000_000
+    /// Extra free physical RAM headroom kept untouched above the repacked linear-layer working-set
+    /// delta (`modelDownloadBytes`: GGUF stays mmap-backed while repacked linears allocate ~60% of
+    /// file size, ~700 MB for Fast) before enabling x86 SIMD weight repacking on 6-10 GB PCs.
+    public static let dynamicRepackFreeHeadroomBytes: UInt64 = 800_000_000
 
-    /// Upgrades compact x86 models (e.g. `Fast` on 8 GB PCs) to repacked SIMD weights when live
-    /// free physical RAM comfortably covers the ~700 MB extra working set without paging.
-    /// Never enables repacking on ARM64 or `<= 4 GB` PCs, and never downgrades `baseRepack`.
+    /// Largest GGUF that may repack on a `<= 4 GB` PC: `Tiny` (471 MB). Nothing larger fits
+    /// beside Windows there.
+    public static let lowMemoryRepackMaxDownloadBytes: Int64 = 600_000_000
+
+    /// Free physical RAM a `<= 4 GB` PC must have at load, above the model file's size, before
+    /// `Tiny` repacks there. Measured on a 2-core, 4 GB Windows 11 on ARM VM (native brain):
+    /// loading repacked takes about 1,030 MB of free RAM at once (about 440 MB more private
+    /// memory than the plain weights, plus the whole file read in), so this leaves about 500 MB
+    /// free afterwards. Below it the PC is already short and the plain weights stay: they are
+    /// the file's own pages, which Windows can drop and read back, where repacked ones would
+    /// have to go to the page file.
+    public static let lowMemoryRepackFreeHeadroomBytes: UInt64 = 1_100_000_000
+
+    /// Upgrades compact models to repacked SIMD weights when live free physical RAM comfortably
+    /// covers the extra working set without paging: `Fast` on 6-10 GB PCs (about 700 MB), and
+    /// `Tiny` alone on `<= 4 GB` PCs (about 250 MB), where reading a draft is otherwise the
+    /// slowest part of a check. Never under x64 emulation on ARM (`isARM64`), never without a
+    /// live reading of free RAM, and never downgrades `baseRepack`.
     public static func shouldEnableDynamicRepack(
         baseRepack: Bool,
         memoryGB: Int,
@@ -165,12 +283,12 @@ public struct LlamaContextPlan: Equatable, Sendable {
         isARM64: Bool
     ) -> Bool {
         if baseRepack { return true }
-        guard !isARM64, memoryGB > 4,
-              let avail = availableMemoryBytes,
-              modelDownloadBytes > 0, modelDownloadBytes <= dynamicRepackMaxDownloadBytes
-        else { return false }
-        let need = UInt64(modelDownloadBytes) * 2 + dynamicRepackFreeHeadroomBytes
-        return avail >= need
+        guard !isARM64, let avail = availableMemoryBytes, modelDownloadBytes > 0 else { return false }
+        let lowMemory = memoryGB <= 4
+        let maxDownload = lowMemory ? lowMemoryRepackMaxDownloadBytes : dynamicRepackMaxDownloadBytes
+        let headroom = lowMemory ? lowMemoryRepackFreeHeadroomBytes : dynamicRepackFreeHeadroomBytes
+        guard modelDownloadBytes <= maxDownload else { return false }
+        return avail >= UInt64(modelDownloadBytes) + headroom
     }
 
     /// How many draft tokens are worth verifying at once on this machine.
@@ -178,9 +296,10 @@ public struct LlamaContextPlan: Equatable, Sendable {
     /// On a CPU, verifying k tokens costs about k prefill-speed tokens, and pays off only when
     /// that is cheaper than the single steps it replaces: `alpha * prefill / decode`, kept
     /// within `minDraft...maxDraft`.
-    /// On a Vulkan GPU (`usingGPU: true`), verifying 16-24 draft tokens stays under the GEMM
+    /// On a Vulkan GPU (`usingGPU: true`), verifying 16-31 draft tokens stays under the GEMM
     /// ridge point while amortising per-submit dispatch & readback latency, so any ratio `>= 4x`
-    /// scales across `16...min(24, maxDraft)`. With no usable measurement the answer is `maxDraft`.
+    /// scales across `16...maxDraft` (up to `31` for verbatim Fix spans). With no usable
+    /// measurement the answer is `maxDraft`.
     public static func adaptiveMaxDraft(
         prefillTokPerSec: Double, decodeTokPerSec: Double, alpha: Double = 0.5,
         minDraft: Int = 4, maxDraft: Int = 31, usingGPU: Bool = false
@@ -192,7 +311,7 @@ public struct LlamaContextPlan: Equatable, Sendable {
         guard ratio.isFinite else { return maxDraft }
         let lower = min(minDraft, maxDraft)
         if usingGPU {
-            let gpuCap = min(24, maxDraft)
+            let gpuCap = maxDraft
             let gpuFloor = min(16, gpuCap)
             if ratio >= 4.0 {
                 let scaled = (16.0 + (ratio - 4.0)).rounded(.down)

@@ -417,10 +417,13 @@ public actor Engine: TextGenerator {
 
     private func targetPrefixCapacity(for choice: ModelChoice? = nil) -> Int {
         guard lightMode else { return 12 }
-        // Gemma 4 ~100-token prefix KV is only 1.7 MB (E2B) to 5.7 MB (E4B), so holding all 6
-        // built-in modes costs 10–34 MB total and avoids tone-switch re-prefills even on 8 GB Macs.
-        return (choice ?? preferredChoice).usesVLMFactory ? 6 : 4
+        // Gemma 4 ~100-token prefix KV is 1.7–5.7 MB; Qwen 3.5 is ~20 MB/slot. Holding all 6
+        // built-in modes (Fix + 5 tones) avoids 100% eviction thrashing (2× TTFT penalty) on 8 GB Macs.
+        return 6
     }
+
+    /// Whether lean memory mode ("Go easy on this Mac") is currently active.
+    public var isLightMode: Bool { lightMode }
 
     private func effectiveWordTableFile(for choice: ModelChoice) -> URL? {
         guard configurationOverride == nil, let file = choice.wordTableFile else { return nil }
@@ -1211,20 +1214,12 @@ public actor Engine: TextGenerator {
     // MARK: Generate
 
     public nonisolated func stream(
-        _ turns: [PromptTurn],
-        temperature: Float,
-        maxTokens: Int,
-        cacheKey: String?,
-        logitBiases: [(Int, Float)],
-        sectionTokenId: Int?
+        _ request: GenerationRequest
     ) -> AsyncThrowingStream<TextStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    try await self.run(
-                        turns, temperature: temperature, maxTokens: maxTokens, cacheKey: cacheKey,
-                        logitBiases: logitBiases, sectionTokenId: sectionTokenId
-                    ) {
+                    try await self.run(request) {
                         continuation.yield($0)
                     }
                     continuation.finish()
@@ -1236,11 +1231,41 @@ public actor Engine: TextGenerator {
         }
     }
 
+    public nonisolated func stream(
+        _ turns: [PromptTurn],
+        temperature: Float,
+        maxTokens: Int,
+        cacheKey: String?,
+        logitBiases: [(Int, Float)],
+        sectionTokenId: Int?
+    ) -> AsyncThrowingStream<TextStreamEvent, Error> {
+        stream(
+            .legacy(
+                turns: turns,
+                temperature: temperature,
+                maxTokens: maxTokens,
+                cacheKey: cacheKey,
+                logitBiases: logitBiases,
+                sectionTokenId: sectionTokenId
+            )
+        )
+    }
+
     private func run(
-        _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
-        logitBiases: [(Int, Float)] = [], sectionTokenId: Int? = nil,
+        _ request: GenerationRequest,
         onEvent: @escaping @Sendable (TextStreamEvent) -> Void
     ) async throws {
+        let turns = request.turns
+        let temperature = request.temperature
+        let maxTokens = request.maxTokens
+        let cacheKey = request.cacheKey
+        let hints = request.hints
+        let modeKind = hints.modeKind
+        let logitBiases = hints.logitBiases
+        let sectionTokenId = hints.sectionTokenId
+        let stopOnFirstTokenId = hints.stopOnFirstTokenId
+        let isBackground = request.priority == .background
+
         beginActivity()
         activeGenerations += 1
         defer {
@@ -1262,8 +1287,9 @@ public actor Engine: TextGenerator {
             container = nil
             if stale { MLX.Memory.clearCache() }
         }
-        // One generation on the GPU at a time; real checks jump ahead of queued background prewarms.
-        guard await gate.acquire(urgent: true) else { throw CancellationError() }
+        // One generation on the GPU at a time; foreground checks jump ahead of queued background
+        // prewarms and speculative background tone prefetches.
+        guard await gate.acquire(urgent: !isBackground) else { throw CancellationError() }
         defer { gate.release() }
         try Task.checkCancellation()
 
@@ -1278,26 +1304,32 @@ public actor Engine: TextGenerator {
             loadedID = id
         }
         // Guard symmetrically against a mid-flight model switch between Rewriter construction
-        // and generation cross-wiring plain Fix (`fix:`) and Hybrid Edit-only Fix (`fix-v2:`).
+        // and generation cross-wiring plain Fix (`.fix`) and Hybrid Edit-only Fix (`.editFix`).
         if configurationOverride == nil {
-            if cacheKey?.hasPrefix("fix-v2:") == true, loadedChoice.fixProtocol == .plain {
+            if modeKind == .editFix, loadedChoice.fixProtocol == .plain {
                 throw CancellationError()
             }
-            if cacheKey?.hasPrefix("fix:") == true, loadedChoice.fixProtocol != .plain {
+            if modeKind == .fix, loadedChoice.fixProtocol != .plain {
                 throw CancellationError()
             }
         }
 
         let store = prefixes
-        let isFixMode = cacheKey?.hasPrefix("fix:") == true || cacheKey?.hasPrefix("fix-v2:") == true
+        let isLightMode = lightMode
+        let isFixMode = modeKind.isFix
+        let isTranslateMode = modeKind == .translate
         let scopedCacheKey = prefixCacheEnabled
             ? cacheKey.map { "\(loadedChoice.rawValue):\(loadedID.uuidString):\($0)" }
             : nil
+        // Smaller prefill chunks on 8 GB Macs (`lightMode`) or background speculative tone prefetch
+        // cut mid-prefill cancel stalls 2× while preserving peak 512-tok throughput on foreground >=16 GB.
+        let prefillStep: Int? = (isLightMode || isBackground) ? 256 : nil
         let parameters = GenerateParameters(
             maxTokens: maxTokens,
             temperature: temperature,
             topP: temperature == 0 ? 1.0 : 0.95,
             topK: temperature == 0 ? 0 : 64,
+            prefill: PrefillParameters(stepSize: prefillStep),
             tokenLogitBiases: logitBiases)
 
         activeDrafter = drafterLoad == loadedID ? self.drafter : nil  // used only inside the serialized perform below
@@ -1351,7 +1383,13 @@ public actor Engine: TextGenerator {
             let prefillStart = Date()
             var first = true
             var decoder = ScalarStreamDecoder(tokenizer: context.tokenizer)
-            let pldMax = isFixMode ? Self.promptLookupMaxDraft : 0
+            // Enable adaptive Prompt-Lookup Drafting for ALL greedy (`temperature == 0`) Fix and
+            // Tone rewrites (keep translations off verbatim lookup). Tones start at 7 (S=8 NAX
+            // tile) and double to 15/31 on verbatim runs; Fix starts at max (31, or 15 in lightMode).
+            let enablePLD = !isTranslateMode && parameters.temperature == 0
+            let pldMax = enablePLD ? (isLightMode ? 15 : Self.promptLookupMaxDraft) : 0
+            let pldInitial = isFixMode ? pldMax : Swift.min(7, pldMax)
+            let pldChunkDelim = isFixMode ? sectionTokenId : nil
             let (tokens, workerTask): (AsyncStream<TokenBatchGeneration>, Task<Void, Never>)
             if let drafter {
                 stats.usedDrafter = true
@@ -1360,8 +1398,12 @@ public actor Engine: TextGenerator {
                     mtpDrafter: drafter, blockSize: blockSize,
                     promptLookupTokens: pldMax > 0 ? draftTokens : nil,
                     promptLookupMaxDraft: pldMax,
-                    promptLookupSkipFirstTokenId: sectionTokenId)
-            } else if pldMax > 0, parameters.temperature == 0,
+                    promptLookupInitialDraft: pldInitial,
+                    promptLookupAdaptiveDraft: enablePLD && !isFixMode,
+                    promptLookupSkipFirstTokenId: pldChunkDelim,
+                    promptLookupChunkDelimiterTokenId: pldChunkDelim,
+                    rewindOnCancel: false)
+            } else if pldMax > 0,
                 let draftTokens, draftTokens.count >= 2,
                 (context.model as? any SpeculativeCacheRewindModel)?.supportsSpeculativeReplayStash
                     == true
@@ -1370,13 +1412,18 @@ public actor Engine: TextGenerator {
                     input: input, cache: cache, parameters: parameters, context: context,
                     promptLookupTokens: draftTokens,
                     promptLookupMaxDraft: pldMax,
-                    promptLookupSkipFirstTokenId: sectionTokenId)
+                    promptLookupInitialDraft: pldInitial,
+                    promptLookupAdaptiveDraft: !isFixMode,
+                    promptLookupSkipFirstTokenId: pldChunkDelim,
+                    promptLookupChunkDelimiterTokenId: pldChunkDelim,
+                    rewindOnCancel: false)
             } else {
                 (tokens, workerTask) = try generateTokenBatchesTask(
-                    input: input, cache: cache, parameters: parameters, context: context)
+                    input: input, cache: cache, parameters: parameters, context: context,
+                    rewindOnCancel: false)
             }
             await withTaskCancellationHandler {
-                for await generation in tokens {
+                generationLoop: for await generation in tokens {
                     if Task.isCancelled || unloads.count != unloadsAtStart { break }
                     switch generation {
                     case .tokens(let batch):
@@ -1384,6 +1431,13 @@ public actor Engine: TextGenerator {
                             stats.firstTokenMs = Int(Date().timeIntervalSince(started) * 1000)
                             stats.prefillMs = Int(Date().timeIntervalSince(prefillStart) * 1000)
                             first = false
+                            if let stopOnFirstTokenId, batch.first == stopOnFirstTokenId {
+                                if let text = decoder.appendBatch([stopOnFirstTokenId]) {
+                                    onEvent(.text(text))
+                                }
+                                stats.generatedTokens = 1
+                                break generationLoop
+                            }
                         }
                         if let text = decoder.appendBatch(batch) { onEvent(.text(text)) }
                     case .info(let info):
@@ -1497,6 +1551,7 @@ public actor Engine: TextGenerator {
                 for: boundaryKey, ifGeneration: generation)
         }
 
+        try Task.checkCancellation()
         let prefixInt32 = prefix.map(Int32.init)
         let prefixArray = MLXArray(prefixInt32)
         let cache = try context.model.newCache(parameters: nil)

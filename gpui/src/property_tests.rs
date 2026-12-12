@@ -25,7 +25,8 @@ use crate::tones::{self, ToneList};
 use crate::update_feed::LocalUpdateState;
 use crate::update_policy::{
     self, Ambient, CHECK_INTERVAL_MIN_SECS, CHECK_JITTER_MAX_SECS, FAILURE_BASE_SECS, FAILURE_MAX_SECS,
-    GatePolicy, LAUNCH_OR_WAKE_COOLDOWN_SECS, MIN_POLICY_SEQ, PLATFORM_MACOS_ARM64, PLATFORM_WINDOWS_X64,
+    GatePolicy, LAUNCH_OR_WAKE_COOLDOWN_SECS, MIN_POLICY_SEQ, PLATFORM_MACOS_ARM64, PLATFORM_WINDOWS_ARM64,
+    PLATFORM_WINDOWS_X64,
     POLICY_DOMAIN, POLICY_MAX_BYTES, PlatformPolicy, PolicyEnvelope, PolicyError, PolicyLevel, PolicyPayload,
     PolicySig, PostureInput, SLEEP_DETECT_JUMP_SECS, SemVer, Verdict,
 };
@@ -238,6 +239,7 @@ fn prop_panel_footer_priority_and_single_tone_tab_rule() {
             tones,
             selected,
             phase: phase.clone(),
+            streaming_patch: false,
             app_name: Some("Slack".into()),
             app_bundle: Some("com.tinyspeck.slackmacgap".into()),
             can_replace,
@@ -425,6 +427,7 @@ fn prop_opening_screen_place_arrival_and_panel_height() {
             tones: model::default_tones(),
             selected: 0,
             phase: Phase::Generating(partial.clone()),
+            streaming_patch: false,
             app_name: None,
             app_bundle: None,
             can_replace: true,
@@ -652,6 +655,25 @@ fn prop_update_policy_semver_os_url_and_sanitize() {
         update_policy::download_url(&v, PLATFORM_WINDOWS_X64, None).as_deref(),
         Some("https://github.com/imaxisXD/iris/releases/download/v0.9.5/Iris-Setup-x64.exe")
     );
+    // The native ARM build takes its own installer, never the x64 one.
+    assert_eq!(
+        update_policy::download_url(&v, PLATFORM_WINDOWS_ARM64, None).as_deref(),
+        Some("https://github.com/imaxisXD/iris/releases/download/v0.9.5/Iris-Setup-arm64.exe")
+    );
+    assert_eq!(
+        update_policy::download_url(&v, PLATFORM_WINDOWS_ARM64, Some("http://127.0.0.1:8765")).as_deref(),
+        Some("http://127.0.0.1:8765/files/Iris-Setup-arm64.exe")
+    );
+    // A Windows copy's installer, manifest and signature share one name, and it is the file
+    // its platform's download URL ends with (`update_win::install` strips it to find the others).
+    #[cfg(windows)]
+    {
+        let own = update_policy::release_asset(update_policy::current_platform()).unwrap();
+        assert_eq!(own, crate::update_win::SETUP);
+        let stem = own.strip_suffix(".exe").unwrap();
+        assert_eq!(crate::update_win::MANIFEST, format!("{stem}.manifest"));
+        assert_eq!(crate::update_win::SIGNATURE, format!("{stem}.manifest.sig"));
+    }
     // Non-127.0.0.1 local_base override is ignored (falls back to GitHub).
     assert!(
         update_policy::download_url(&v, PLATFORM_MACOS_ARM64, Some("https://evil.example"))
