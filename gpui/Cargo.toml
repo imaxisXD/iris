@@ -2,7 +2,9 @@
 name = "iris-gpui"
 version = "0.0.1"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-only"
+authors = ["Abhishek <sunny735084@gmail.com>"]
+repository = "https://github.com/imaxisXD/iris"
 publish = false
 description = "Iris's interface in GPUI: a trial of the answer panel."
 

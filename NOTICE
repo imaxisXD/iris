@@ -1,0 +1,33 @@
+Iris
+Copyright (C) 2026 Abhishek <sunny735084@gmail.com>
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, version 3 of the License (`GPL-3.0-only`).
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU General Public License in LICENSE for more details.
+
+Brand and Trademarks
+--------------------
+The GNU GPLv3 license applies only to the source code. It does not grant
+any rights to the "Iris" name, wordmark, flower icon, artwork, official
+signed releases, or update feed. See TRADEMARK.md for permitted and
+prohibited uses.
+
+Commercial Licensing & Sponsorships
+-----------------------------------
+For commercial or team licensing, custom builds, or sponsorships, contact:
+  Abhishek
+  Sponsor:  https://buymeacoffee.com/sunny73508i
+  Email:    sunny735084@gmail.com
+  GitHub:   https://github.com/imaxisXD
+  X:        https://x.com/abhishk_084
+  LinkedIn: https://www.linkedin.com/in/abhishek-ichi/
+
+Third-Party Components
+----------------------
+Bundled fonts and third-party libraries remain under their respective
+licenses (see Sources/Iris/Resources/Fonts, gpui/fonts, and README.md).

@@ -35,7 +35,7 @@ pub fn content(_v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let s = cx.scale;
     let story = column().w(z(w)).child(div().flex_none().py(z(4.0)).child(crate::pages::journal::stage(w, s)));
     let rows = column().w(z(w)).gap(z(12.0))
-        .child(fact(Icon::Words, "Free and open source", "MIT licence. Anyone can read how Iris works or suggest a change.", Some("The code"), w, s))
+        .child(fact(Icon::Words, "Free and open source", "GPLv3 licence. Anyone can read how Iris works or suggest a change.", Some("The code"), w, s))
         .child(hairline(941, w))
         .child(fact(Icon::Model, "Writes with Gemma 4 & Qwen 3.5", crate::words::w("Open models trained for Iris, running right on this Mac. Their terms and the fonts' licences are in the credits."), Some("Credits"), w, s))
         .child(hairline(942, w))

@@ -15,7 +15,7 @@
 - **Your words stay yours.** @mentions, #channels, :emoji:, links, email addresses and `code` are never touched, and neither are the names and terms you add. If the model would drop one, Iris keeps your text instead.
 - **See every change.** Each fix is marked like an editor would: removed words struck through, Iris's words in pink. Nothing is replaced until you say so.
 - **Fast.** After the first check, a typical fix comes back in about 0.3 seconds (measured on an M3 Max).
-- **Free and open source**, under the MIT license.
+- **Free and open source**, under the [GNU GPLv3](LICENSE) license.
 
 ## What it does
 
@@ -164,6 +164,20 @@ Build through the scripts rather than `swift build` or `cargo build` alone: only
 - Fonts under the SIL Open Font License: Martian Mono, Caveat Brush, Rubik Doodle Shadow, Knewave, Londrina Solid and Mansalva. Their licenses are in `Sources/Iris/Resources/Fonts`.
 - The [`tactile-design`](https://github.com/kosta4a/tactile-design) design rules, MIT licensed.
 
+## Support & contact
+
+Iris is built independently and kept free and open source. If it saves you time every day, you can support its development:
+
+- **Sponsor:** [Buy Me a Coffee](https://buymeacoffee.com/sunny73508i) · [GitHub Sponsors](https://github.com/sponsors/imaxisXD)
+- **Commercial licensing & sponsorships:** [sunny735084@gmail.com](mailto:sunny735084@gmail.com)
+- **Connect:** [GitHub](https://github.com/imaxisXD) · [X](https://x.com/abhishk_084) · [LinkedIn](https://www.linkedin.com/in/abhishek-ichi/)
+
 ## License
 
-[MIT](LICENSE).
+Copyright © 2026 [Abhishek](https://github.com/imaxisXD).
+
+Iris's source code is licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`). See [NOTICE](NOTICE) for copyright and licensing details.
+
+- **Brand & trademarks:** The GPLv3 license covers the source code only. The **Iris** name, flower mark, wordmark, artwork, and official signed builds belong to Abhishek — see [TRADEMARK.md](TRADEMARK.md).
+- **Contributing:** Bug reports, ideas, and pull requests are welcome under the contributor terms in [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Commercial / team licensing:** Need commercial terms, custom builds, or sponsorship info? Email [sunny735084@gmail.com](mailto:sunny735084@gmail.com).
