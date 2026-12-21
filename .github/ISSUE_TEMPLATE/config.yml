@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Feature request or idea
+    url: https://github.com/imaxisXD/iris/discussions/categories/ideas
+    about: Suggest a new feature, tone, or workflow in Discussions before opening a PR.
+  - name: Questions & general chat
+    url: https://github.com/imaxisXD/iris/discussions
+    about: Ask how something works or share feedback in GitHub Discussions.
+  - name: Security vulnerability
+    url: https://github.com/imaxisXD/iris/security/advisories/new
+    about: Report a security or privacy issue privately instead of opening a public issue.

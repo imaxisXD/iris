@@ -24,8 +24,16 @@ Without prior written permission, you may not:
 
 - Distribute a modified version, fork, or repackaged installer under the name **"Iris"** or any confusingly similar name.
 - Use the Iris app icon, wordmark, or original brand artwork for a fork or competing product.
-- Imply that your fork, website, or distribution is official, verified, or endorsed by Abhishek or the Iris project.
+- Distribute a fork without making it unmistakably clear that it is unofficial and not affiliated with or endorsed by Abhishek or the Iris project.
 - Point a fork or modified binary at Iris's official update feed or impersonate official signed releases.
+
+## Official Channels
+
+The only official Iris channels and distributions are:
+
+- **Source repository & releases:** [github.com/imaxisXD/iris](https://github.com/imaxisXD/iris)
+- **Website:** [iris.imabhishek.fyi](https://iris.imabhishek.fyi)
+- **Sponsorships:** [GitHub Sponsors](https://github.com/sponsors/imaxisXD) and [Buy Me a Coffee](https://buymeacoffee.com/sunny73508i)
 
 ## Contact
 

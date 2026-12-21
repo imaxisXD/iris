@@ -1,0 +1,89 @@
+name: Bug report
+description: Report a crash, wrong rewrite, shortcut or paste glitch, or visual bug in Iris.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for broken behavior, crashes, regressions, or visual bugs.
+        - **Feature requests or ideas** belong in [Discussions → Ideas](https://github.com/imaxisXD/iris/discussions/categories/ideas).
+        - **Security or privacy issues** should be reported privately — see [SECURITY.md](https://github.com/imaxisXD/iris/blob/main/SECURITY.md).
+
+        Please search open issues first and keep each report focused on one problem.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+        - label: I included enough detail to reproduce or investigate the problem.
+          required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of Iris does this affect?
+      options:
+        - Panel / Fix or tone rewrite
+        - Quick Fix
+        - Shortcuts or reading / pasting text
+        - Settings or Setup
+        - Menu bar / system tray
+        - Model download or memory
+        - Updates
+        - Build or packaging
+        - Docs
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened & steps to reproduce
+      description: Tell us what you did and what happened instead. Please redact any private text.
+      placeholder: |
+        1. Open Slack and type "..."
+        2. Press ⌃⌥G
+        3. Switch to Professional and press Return
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+      placeholder: The text in the box should be replaced cleanly without losing the @mention.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Iris version & OS
+      description: You can find this in Settings › About (under "This copy").
+      placeholder: Iris 0.10.1 · macOS 15.4 (M3 Pro, 16 GB) / Windows 11 24H2
+    validations:
+      required: true
+
+  - type: input
+    id: context
+    attributes:
+      label: App & model
+      description: Which app you were typing in, and which model Iris was using (if relevant).
+      placeholder: Slack · Best quality (Gemma 4) or Lighter
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, screenshots, or extra details
+      description: Paste any relevant log output here, or drag and drop screenshots / short screen recordings into this box. Redact private text before uploading.
+    validations:
+      required: false
