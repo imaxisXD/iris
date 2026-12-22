@@ -638,7 +638,7 @@ mod mac {
     }
 
     fn is_known_chromium_bundle(id: &str) -> bool {
-        const KNOWN: [&str; 7] = [
+        const KNOWN: [&str; 8] = [
             "com.google.Chrome",
             "com.brave.Browser",
             "com.microsoft.edgemac",
@@ -646,6 +646,10 @@ mod mac {
             "com.vivaldi.Vivaldi",
             "com.operasoftware.Opera",
             "org.chromium.Chromium",
+            // New Teams draws its pages with an embedded Edge WebView2, so it wants the
+            // screen-reader tree like Edge does, not Electron's `AXManualAccessibility`.
+            // The `{k}.` rule below covers its `com.microsoft.teams2.helper` renderer too.
+            "com.microsoft.teams2",
         ];
         KNOWN.iter().any(|k| id == *k || id.starts_with(&format!("{k}.")))
     }
@@ -726,9 +730,12 @@ mod mac {
                 }
                 read = probe;
             }
-            if read.text.is_none() && !read.secure && read.frame.is_none() && read.element.is_some() {
-                read = finalize_probe(read);
-            }
+        }
+        // Both poll loops leave `read` as a bare `probe_in` result, which never asks whether a
+        // paste would land: finalize it whatever path got here, so `editable` is an answer and
+        // not its `false` default. Without this a box Iris falls back to ⌘C on offers only Copy.
+        if read.text.is_none() && !read.secure && read.frame.is_none() && read.element.is_some() {
+            read = finalize_probe(read);
         }
         let mark_seen = enabled || read.text.is_some() || read.secure;
         (read, mark_seen)
@@ -758,7 +765,11 @@ mod mac {
         if let Some(&hit) = CHROME_LIKE_CACHE.lock().unwrap().get(&path_str) {
             return hit;
         }
-        let frameworks = std::path::Path::new(&path_str).join("Contents/Frameworks");
+        // A wrapper app keeps its renderer in `Contents/Frameworks` (Electron) or behind a nested
+        // helper bundle in `Contents/Helpers` (new Teams ships one at `Microsoft Teams WebView.app/
+        // Contents/Frameworks/Microsoft Edge Framework.framework/Versions/*/Helpers/…`): look in
+        // both, and step into nested `.app` bundles rather than stopping at them.
+        let bundle = std::path::Path::new(&path_str);
         fn walk(dir: &std::path::Path, depth: usize) -> bool {
             let Ok(entries) = std::fs::read_dir(dir) else { return false };
             for e in entries.flatten() {
@@ -766,13 +777,15 @@ mod mac {
                 if name.ends_with("Helper (Renderer).app") {
                     return true;
                 }
-                if !name.ends_with(".app") && depth < 5 && e.path().is_dir() && walk(&e.path(), depth + 1) {
+                if depth < 8 && e.path().is_dir() && walk(&e.path(), depth + 1) {
                     return true;
                 }
             }
             false
         }
-        let result = walk(&frameworks, 0);
+        let result = ["Contents/Frameworks", "Contents/Helpers"]
+            .into_iter()
+            .any(|sub| walk(&bundle.join(sub), 0));
         let mut cache = CHROME_LIKE_CACHE.lock().unwrap();
         if cache.len() >= 128 {
             cache.clear();
