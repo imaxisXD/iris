@@ -45,6 +45,8 @@ pub enum Reason {
     Means(&'static str),
     /// Words that sound alike, where a short meaning wouldn't be exact.
     SoundsTheSame,
+    /// The same, for words that don't sound alike ("now" and "know").
+    MixedUp,
     Spelling,
 }
 
@@ -85,6 +87,7 @@ impl Reason {
             FormOf(None) => "the right form of the word".into(),
             Means(s) => (*s).into(),
             SoundsTheSame => "sounds the same, but a different word".into(),
+            MixedUp => "easy to mix up, but a different word".into(),
             Spelling => "spelling".into(),
         }
     }
@@ -114,6 +117,12 @@ const COMMON: &[&str] = &[
     "why", "how", "and", "or", "but", "not", "no", "none", "any", "some", "can", "could", "may", "might", "must", "shall", "should", "one",
     "there", "here", "then", "now", "so", "if", "every", "each", "all", "more", "most",
 ];
+/// Full stops that shorten a word: one put after these doesn't end the sentence.
+const SHORT: &[&str] = &["mr", "mrs", "ms", "dr", "st", "vs", "etc", "prof", "approx", "inc", "ltd", "jr", "sr", "no", "dept", "fig", "eg", "ie", "am", "pm"];
+/// Right in small letters as well, so a capital mends nothing.
+const EITHER_CASE: &[&str] = &["ok", "am", "pm", "a.m", "p.m", "a.m.", "p.m."];
+/// Who a message is to, or how it ends: often given a capital, never a name.
+const NOT_NAMES: &[&str] = &["team", "all", "everyone", "everybody", "folks", "guys", "friends", "sir", "madam", "regards", "wishes"];
 const NEVER_PLURAL: &[&str] = &[
     "advice", "baggage", "clothing", "equipment", "evidence", "feedback", "furniture", "homework", "information", "knowledge", "luggage",
     "machinery", "music", "software", "stationery", "traffic",
@@ -191,7 +200,68 @@ const NAMED_BASES: &[(&str, &[&str])] = &[
     ("wear", &["wear", "wore", "worn"]),
     ("win", &["win", "won"]),
     ("write", &["write", "wrote", "written", "writed"]),
+    ("arise", &["arise", "arose", "arisen"]),
+    ("bleed", &["bleed", "bled"]),
+    ("burn", &["burn", "burnt"]),
+    ("creep", &["creep", "crept"]),
+    ("deal", &["deal", "dealt", "dealed"]),
+    ("dig", &["dig", "dug", "digged"]),
+    ("feed", &["feed", "fed", "feeded"]),
+    ("fight", &["fight", "fought", "fighted"]),
+    ("forbid", &["forbid", "forbade", "forbidden"]),
+    ("forgive", &["forgive", "forgave", "forgiven"]),
+    ("hang", &["hang", "hung", "hanged"]),
+    ("hear", &["hear", "heard", "heared"]),
+    ("learn", &["learn", "learnt"]),
+    ("lend", &["lend", "lent", "lended"]),
+    ("light", &["light", "lit"]),
+    ("lose", &["lose", "lost", "losed"]),
+    ("mean", &["mean", "meant", "meaned"]),
+    ("mistake", &["mistake", "mistook", "mistaken"]),
+    ("overcome", &["overcome", "overcame"]),
+    ("prove", &["prove", "proven"]),
+    ("seek", &["seek", "sought"]),
+    ("shine", &["shine", "shone"]),
+    ("shoot", &["shoot", "shot"]),
+    ("show", &["show", "shown"]),
+    ("sink", &["sink", "sank", "sunk"]),
+    ("spin", &["spin", "spun"]),
+    ("spring", &["spring", "sprang", "sprung"]),
+    ("stand", &["stand", "stood", "standed"]),
+    ("stick", &["stick", "stuck", "sticked"]),
+    ("strike", &["strike", "struck"]),
+    ("swear", &["swear", "swore", "sworn"]),
+    ("sweep", &["sweep", "swept"]),
+    ("swing", &["swing", "swung"]),
+    ("understand", &["understand", "understood", "understanded"]),
+    ("weep", &["weep", "wept"]),
+    ("withdraw", &["withdraw", "withdrew", "withdrawn"]),
+    ("child", &["child", "children", "childs", "childrens"]),
+    ("foot", &["foot", "feet", "foots", "feets"]),
+    ("man", &["man", "men", "mans", "mens"]),
+    ("person", &["person", "people", "persons", "peoples"]),
+    ("tooth", &["tooth", "teeth", "tooths", "teeths"]),
+    ("woman", &["woman", "women", "womans", "womens"]),
 ];
+/// Words with an "-er" and an "-est". After any other word "er" may well be a word of its own:
+/// "corn" and "corner", "let" and "letter".
+const COMPARED: &[&str] = &[
+    "angry", "big", "brave", "bright", "busy", "calm", "cheap", "clean", "clear", "close", "cold", "cool", "crazy", "dark", "deep", "dirty",
+    "dry", "early", "easy", "fair", "fast", "few", "fine", "fresh", "friendly", "full", "funny", "great", "happy", "hard", "healthy", "heavy",
+    "high", "hot", "hungry", "kind", "large", "late", "lazy", "light", "likely", "lonely", "long", "loose", "loud", "lovely", "low", "lucky",
+    "mild", "narrow", "near", "neat", "new", "nice", "noisy", "old", "poor", "pretty", "proud", "quick", "quiet", "rich", "rough", "rude", "sad",
+    "safe", "sharp", "short", "sick", "silly", "simple", "slow", "small", "smart", "soft", "soon", "steep", "strange", "strong", "sunny", "sweet",
+    "tall", "thick", "thin", "tidy", "tight", "tiny", "tough", "true", "ugly", "warm", "weak", "wet", "wide", "wild", "wise", "young",
+];
+/// Where "-ly" or "-ing" makes a word of its own: "ear" and "early", "even" and "evening".
+const NOT_ITS_FORM: &[(&str, &str)] = &[
+    ("ear", "early"), ("rep", "reply"), ("app", "apply"), ("imp", "imply"), ("fam", "family"), ("comp", "comply"), ("hard", "hardly"),
+    ("late", "lately"), ("near", "nearly"), ("short", "shortly"), ("like", "likely"), ("even", "evening"), ("wed", "wedding"), ("dare", "daring"),
+];
+/// Words that end in s without being more than one of anything, so a missing s is a slip of the fingers.
+const ENDS_IN_S: &[&str] = &["always", "perhaps", "across", "unless", "whereas", "thus", "plus", "yes", "this", "various", "previous", "previously"];
+/// The same, where the word without its s is a word too: it changes what's said, and no rule says why.
+const OWN_WITH_S: &[&str] = &["news", "thanks", "besides", "sometimes", "means", "goods", "afterwards", "regards"];
 /// "is" for "are" and so on: the same moment, matched to someone else.
 const MATCHING: &[&[&str]] = &[&["am", "is", "are"], &["was", "were"], &["have", "has"], &["do", "does"], &["don't", "doesn't"], &["go", "goes"], &["say", "says"]];
 
@@ -202,7 +272,7 @@ const MIXED_UP: &[&[(&str, &str)]] = &[
     &[("they're", "“they’re” means “they are”"), ("their", "“their” means belonging to them"), ("there", "")],
     &[("who's", "“who’s” means “who is” or “who has”"), ("whose", "“whose” is about who it belongs to")],
     &[("let's", "“let’s” means “let us”"), ("lets", "“lets” means “allows”")],
-    &[("we're", "“we’re” means “we are”"), ("were", ""), ("where", "“where” is about a place")],
+    &[("we're", "“we’re” means “we are”"), ("were", "“were” is the past of “are”"), ("where", "“where” is about a place")],
     &[("then", "“then” is about when, or what’s next"), ("than", "“than” is for comparing")],
     &[("to", ""), ("too", "“too” means “also” or “more than enough”"), ("two", "“two” is the number")],
     &[("here", "“here” means this place"), ("hear", "“hear” is what ears do")],
@@ -243,6 +313,8 @@ const MIXED_UP: &[&[(&str, &str)]] = &[
     &[("seated", ""), ("seeded", "")],
     &[("bated", ""), ("baited", "")],
 ];
+/// Pairs in `MIXED_UP` that don't sound the same, or not to everyone.
+const SOUND_APART: &[&[&str]] = &[&["quiet", "quite"], &["now", "know", "no"], &["our", "are", "hour"], &["do", "due"], &["seated", "seeded"], &["led", "lead"]];
 const LIE: &str = "“lie” means rest, “lay” means put down";
 const LAY: &str = "“lay” means put down, “lie” means rest";
 const RISE: &str = "“rise” means go up, “raise” means lift";
@@ -305,7 +377,7 @@ const SWAPS: &[(&str, &str, &str)] = &[
     ("whom", "who", "“who” when they’re the one doing it"),
     ("I", "me", "“me” when you’re not the one doing it"),
     ("he", "him", "“him” when he’s not the one doing it"),
-    ("she", "her", "“her” when she’s not the one doing it"),
+    ("she", "her", "“she” is only for the one doing it"),
     ("we", "us", "“us” when we’re not the ones doing it"),
     ("they", "them", "“them” when they’re not the ones doing it"),
     ("who", "whom", "“whom” when they’re not the one doing it"),
@@ -319,12 +391,28 @@ fn words(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric() && c != '\'').map(|w| w.trim_matches('\'')).filter(|w| !w.is_empty()).map(String::from).collect()
 }
 
+/// The word right before a change, with nothing but spaces between: a comma, a quotation mark or a new
+/// line keeps two words apart.
+fn beside(before: &str) -> Option<String> {
+    let text = before.trim_end_matches([' ', '\t', '\u{a0}', '\u{202f}']);
+    if text.ends_with(char::is_alphanumeric) { words(&plain(text)).pop() } else { None }
+}
+
 fn has(list: &[&str], w: &str) -> bool {
     list.contains(&w)
 }
 
+/// Whether `w` is one of the little words nearly every sentence has: "to", "is", "you".
+pub fn little(w: &str) -> bool {
+    [ARTICLES, PREPOSITIONS, SMALL, COMMON].into_iter().any(|list| has(list, w))
+}
+
 /// The reason for one change, or none when no rule is sure. `before`: the draft up to the change.
+/// `from` and `to` may start with the spaces and line breaks that changed along with the words.
 pub fn reason(from: &str, to: &str, before: &str) -> Option<Reason> {
+    let lead = |s: &str| format!("{before}{}", &s[..s.len() - s.trim_start().len()]);
+    // What stands before the writer's word, and before Iris's: a line can start in only one of them.
+    let (before_from, before) = (lead(from), &*lead(to));
     let (from, to) = (from.trim(), to.trim());
     let (a, b) = (plain(from), plain(to));
     if a.is_empty() && b.is_empty() {
@@ -337,9 +425,15 @@ pub fn reason(from: &str, to: &str, before: &str) -> Option<Reason> {
     if [(&a, &b), (&b, &a)].iter().any(|(x, y)| x.ends_with("s'") && y.strip_suffix('s') == Some(x.as_str())) {
         return None;
     }
+    // "dogs" -> "dogs'": only an apostrophe, when a letter stands before it. Else it opens a quotation.
+    if lone_apostrophe(from, to) {
+        // One put in stands where Iris has it, one taken out where the writer had it.
+        let on_a_word = if a.is_empty() { before } else { &*before_from }.ends_with(char::is_alphanumeric);
+        return on_a_word.then_some(if a.is_empty() { Reason::Apostrophe } else { Reason::NoApostrophe });
+    }
     let (wa, wb) = (words(&a), words(&b));
     if wa == wb {
-        return punctuation(&a, &b);
+        return punctuation(&a, &b, before);
     }
     // The rest is about words: a mark changed in the same place would go unsaid.
     let marks = |s: &str| s.chars().filter(|c| matches!(c, ',' | '.' | '?' | '!' | ';' | ':' | '-' | '"' | '“' | '”')).collect::<String>();
@@ -357,12 +451,20 @@ pub fn reason(from: &str, to: &str, before: &str) -> Option<Reason> {
     match (wa.as_slice(), wb.as_slice()) {
         ([], [w]) => (has(ARTICLES, w) || has(PREPOSITIONS, w) || has(SMALL, w)).then(|| Reason::Missing(to_word(to))),
         ([w], []) => {
-            if words(&plain(before)).last() == Some(w) {
+            if beside(&before_from).as_ref() == Some(w) {
                 return Some(Reason::Twice(w.clone()));
             }
             (has(ARTICLES, w) || has(PREPOSITIONS, w) || has(SMALL, w)).then(|| Reason::NotNeeded(w.clone()))
         }
-        ([x], [y]) => word(x, y, before),
+        ([x], [y]) => word(x, y, before).map(|says| {
+            // `words` drops the apostrophe at the end of "womens'": it was there, in the wrong place.
+            let at_the_end = |s: &str| s.ends_with('\'') && !s.starts_with('\'');
+            match says {
+                Reason::Apostrophe if at_the_end(&a) => Reason::ApostropheMoved,
+                Reason::NoApostrophe if at_the_end(&b) => Reason::ApostropheMoved,
+                _ => says,
+            }
+        }),
         (xs, ys) if xs.len() == ys.len() && !xs.is_empty() => {
             let (mut p, mut q) = (xs.to_vec(), ys.to_vec());
             p.sort();
@@ -382,9 +484,16 @@ pub fn reason(from: &str, to: &str, before: &str) -> Option<Reason> {
     }
 }
 
-/// The reasons for all the changes in one answer: (from, to, where it starts in the draft).
-/// Together, because a word taken out here and put in there has moved: it was neither missing
-/// nor one too many.
+/// The reason for a fix that moved words (`moves`): each stretch of them, as the writer had it.
+pub fn moved(words: &[String]) -> Reason {
+    match words {
+        [w] if w.chars().count() <= 24 => Reason::Moved(w.clone()),
+        _ => Reason::Order,
+    }
+}
+
+/// The reasons for all the marks in one answer: (from, to, where it starts in the draft). Together,
+/// because one can say what the next is about.
 pub fn each(changes: &[(&str, &str, usize)], draft: &str) -> Vec<Option<Reason>> {
     let mut out: Vec<Option<Reason>> = (0..changes.len())
         .map(|i| {
@@ -393,25 +502,26 @@ pub fn each(changes: &[(&str, &str, usize)], draft: &str) -> Vec<Option<Reason>>
             reason(from, to, fixed.as_deref().unwrap_or(just_before(draft, at)))
         })
         .collect();
-    for i in 0..out.len() {
-        let Some(Reason::NotNeeded(w)) = out[i].clone() else { continue };
-        let missing = |r: &Option<Reason>| matches!(r, Some(Reason::Missing(m)) if m.to_lowercase() == w);
-        let near = |j: &usize| changes[i].2.abs_diff(changes[*j].2) < 120;
-        if let Some(j) = (0..out.len()).filter(near).find(|&j| missing(&out[j])) {
-            out[i] = Some(Reason::Moved(w.clone()));
-            out[j] = Some(Reason::Moved(w));
-        }
+    // One of a pair of quotation marks: the other isn't an apostrophe either.
+    let lone = |i: &usize| lone_apostrophe(changes[*i].0, changes[*i].1);
+    if (0..out.len()).filter(lone).any(|i| out[i].is_none()) {
+        (0..changes.len()).filter(lone).for_each(|i| out[i] = None);
     }
     out
+}
+
+/// Whether all that changed is one apostrophe, put in or taken out.
+fn lone_apostrophe(from: &str, to: &str) -> bool {
+    matches!((from.trim(), to.trim()), ("", "'" | "’") | ("'" | "’", ""))
 }
 
 /// What stands before `at` once the fix right in front of it is made: in "at nine, he left" the
 /// comma becomes a full stop, so "He" starts a sentence. None when no fix touches it.
 fn fixed_before((from, to, start): (&str, &str, usize), at: usize, draft: &str) -> Option<String> {
     let rest = draft.get(start..at)?;
-    let gap = if from.is_empty() { "" } else { &rest[..rest.len() - rest.trim_start().len()] };
-    let between = rest[gap.len()..].strip_prefix(from)?;
-    between.trim().is_empty().then(|| format!("{}{gap}{to}{between}", just_before(draft, start)))
+    let gap = if from.trim().is_empty() { "" } else { &rest[..rest.len() - rest.trim_start().len()] };
+    let between = rest[gap.len()..].strip_prefix(from.trim())?;
+    between.trim().is_empty().then(|| format!("{}{gap}{}{between}", just_before(draft, start), to.trim()))
 }
 
 /// The last stretch of the draft before byte `at`: enough for the word and the sentence it's in, so
@@ -442,13 +552,13 @@ fn capital(from: &str, to: &str, before: &str) -> Option<Reason> {
         return Some(Reason::NoCapital);
     }
     if letters > 1 && upper(to) == letters {
-        return Some(Reason::AllCapitals);
+        return (!has(EITHER_CASE, &plain(to))).then_some(Reason::AllCapitals);
     }
     // "iphone" -> "iPhone": how the name is spelt, not a rule to teach.
     if !first(to)?.is_uppercase() {
         return None;
     }
-    let lead = before.trim_end_matches([' ', '\t', '"', '“', '‘', '\'', '(', '*', '-', '•']);
+    let lead = before.trim_end_matches([' ', '\t', '"', '“', '”', '‘', '’', '\'', '(', '*', '-', '•']);
     // "e.e. cummings", "Dr. patel": a full stop that doesn't end a sentence.
     let short = lead.ends_with('.') && {
         let w = plain(lead.rsplit(char::is_whitespace).next().unwrap_or_default());
@@ -458,23 +568,41 @@ fn capital(from: &str, to: &str, before: &str) -> Option<Reason> {
     match (short, starts) {
         (true, _) => None,
         (_, true) => (words(to).len() == 1).then_some(Reason::SentenceStart),
-        _ => Some(Reason::NameCapital),
+        // "PRs", "URLs": letters that stand for words, not a name.
+        _ if upper(to) > 1 && letters == upper(to) + 1 && to.ends_with('s') => None,
+        // What starts a quotation or comes after a colon can have a capital without being a name.
+        _ => {
+            let apart = lead.len() < before.trim_end().len() || lead.ends_with([':', ';', '–', '—', '/', ')']);
+            let w = plain(to);
+            let a_word = [NOT_NAMES, COMMON, ARTICLES, PREPOSITIONS, SMALL].iter().any(|list| has(list, &w));
+            (!apart && !a_word).then_some(Reason::NameCapital)
+        }
     }
 }
 
 /// The words are the same and only the marks around them changed.
-fn punctuation(a: &str, b: &str) -> Option<Reason> {
+fn punctuation(a: &str, b: &str, before: &str) -> Option<Reason> {
     let marks = |s: &str| s.chars().filter(|c| !c.is_alphanumeric() && !c.is_whitespace() && *c != '\'').collect::<String>();
     let (x, y) = (marks(a), marks(b));
     match (x.as_str(), y.as_str()) {
         ("", ",") => Some(Reason::Comma),
         (",", "") => Some(Reason::NoComma),
         ("" | "." | "," | "!", "?") => Some(Reason::Question),
+        ("", ".") if shortened(&format!("{before}{a}")) => None,
         ("" | ",", ".") => Some(Reason::FullStop),
         ("?", ".") => Some(Reason::NotAQuestion),
-        ("", m) if m.chars().all(|c| c == '-') => Some(Reason::Hyphen),
+        ("", "-") => Some(Reason::Hyphen),
         _ => None,
     }
+}
+
+/// Whether a full stop after `text` belongs to its last word ("e.g", "Dr") or to a number that starts
+/// the line ("1").
+pub fn shortened(text: &str) -> bool {
+    let line = text.rsplit(['\n', '\r']).next().unwrap_or_default().trim();
+    let last = plain(line.rsplit(char::is_whitespace).next().unwrap_or_default());
+    let last = last.trim_start_matches(|c: char| !c.is_alphanumeric());
+    last.contains('.') || has(SHORT, last) || (last.len() == line.len() && !last.is_empty() && last.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn swap(x: &str, y: &str) -> Option<Reason> {
@@ -488,10 +616,14 @@ fn swap(x: &str, y: &str) -> Option<Reason> {
 
 /// One word for another. Both in lower case, with straight apostrophes.
 fn word(x: &str, y: &str, before: &str) -> Option<Reason> {
-    let last = words(&plain(before)).last().cloned().unwrap_or_default();
     for group in MIXED_UP {
         if group.iter().any(|(w, _)| *w == x) && let Some((_, means)) = group.iter().find(|(w, _)| *w == y) {
-            return Some(if means.is_empty() { Reason::SoundsTheSame } else { Reason::Means(means) });
+            let apart = ![["know", "no"], ["no", "know"], ["our", "hour"], ["hour", "our"]].contains(&[x, y]) && SOUND_APART.iter().any(|g| has(g, x) && has(g, y));
+            return Some(match (means.is_empty(), apart) {
+                (false, _) => Reason::Means(means),
+                (true, true) => Reason::MixedUp,
+                (true, false) => Reason::SoundsTheSame,
+            });
         }
     }
     if let Some(says) = swap(x, y) {
@@ -536,10 +668,23 @@ fn word(x: &str, y: &str, before: &str) -> Option<Reason> {
     if x.chars().chain(y.chars()).any(|c| c.is_ascii_digit()) {
         return None;
     }
+    if has(ENDS_IN_S, y) {
+        return (y.strip_suffix('s') == Some(x) || swapped(x, y) || y.len() > 4 && distance(x, y) == 1).then_some(Reason::Spelling);
+    }
+    if has(OWN_WITH_S, y) && y.strip_suffix('s') == Some(x) {
+        return None;
+    }
+    // "busines" -> "business", "clas" -> "class": spelt with two.
+    if y.ends_with("ss") && y.strip_suffix('s') == Some(x) {
+        return Some(Reason::Spelling);
+    }
+    if may_be_unrelated(x, y) {
+        return None;
+    }
     if let Some(form) = same_word(x, y) {
         return Some(match form {
             Form::OneOrMany => {
-                if y.ends_with('s') && (has(COUNTERS, &last) || last.parse::<f64>().is_ok_and(|n| n > 1.0)) {
+                if y.ends_with('s') && counted(before) {
                     Reason::MoreThanOne
                 } else {
                     Reason::Matches
@@ -584,23 +729,61 @@ enum Form {
     Other(Option<String>),
 }
 
+/// Whether what comes next is more than one: "two ", "my 3 ". Not in "option 2 " or "one of these ",
+/// where it's one, and an s goes on what it does.
+fn counted(before: &str) -> bool {
+    let w = words(&plain(before));
+    let Some((last, rest)) = w.split_last().filter(|_| beside(before).is_some()) else { return false };
+    let near = &rest[rest.len().saturating_sub(4)..];
+    if near.contains(&"of".to_string()) && near.iter().any(|w| has(&["one", "each", "either", "neither", "none"], w)) {
+        return false;
+    }
+    // "In 2019 sales grew": a year, not how many.
+    let year = last.len() == 4 && (last.starts_with("19") || last.starts_with("20"));
+    let number = !year && last.parse::<f64>().is_ok_and(|n| n > 1.0) || has(&COUNTERS[..9], last);
+    let little = |w: &String| [SMALL, PREPOSITIONS, ARTICLES, COMMON].iter().any(|list| has(list, w));
+    if number { rest.last().is_none_or(little) } else { has(COUNTERS, last) }
+}
+
+/// "corn" and "corner", "form" and "formal": one looks made from the other, and only a dictionary
+/// could tell whether it is.
+fn may_be_unrelated(x: &str, y: &str) -> bool {
+    // As long as each other: "noise" and "noisy", either way round.
+    if x.len() == y.len() {
+        return [(x, y), (y, x)].iter().any(|(a, b)| a.strip_suffix('e').is_some_and(|a| b.strip_suffix('y') == Some(a)) && !its_ly(a, b));
+    }
+    let (short, long) = if x.len() < y.len() { (x, y) } else { (y, x) };
+    let double = format!("{short}{}", short.chars().last().unwrap_or_default());
+    let ends = |e: &str| long == format!("{short}{e}") || long == format!("{double}{e}") || short.ends_with('e') && long == format!("{}{e}", &short[..short.len() - 1]);
+    // "luck" and "lucky", "difficult" and "difficulty": no misspelling, and which it should be isn't a rule.
+    let another = ["y", "n", "en", "ity", "ty", "ry", "ion", "ment", "ness", "ful", "less", "ish", "ive", "ous", "ary", "ory", "ance", "ence", "age", "ist", "ism"];
+    another.iter().any(|e| ends(e)) && !its_ly(short, long) || NOT_ITS_FORM.contains(&(short, long)) || ends("al") || (ends("ally") && !short.ends_with("ic")) || ((ends("er") || ends("est") || ends("or")) && !has(COMPARED, short))
+}
+
 /// "need" -> "needs", "box" -> "boxes", "try" -> "tries".
 fn one_or_many(one: &str, more: &str) -> bool {
     more == format!("{one}s") || more == format!("{one}es") || one.strip_suffix('y').is_some_and(|s| s.len() > 1 && more == format!("{s}ies"))
+}
+
+/// "possible" -> "possibly", "full" -> "fully", "true" -> "truly".
+fn its_ly(base: &str, w: &str) -> bool {
+    w.strip_suffix('y').is_some_and(|l| base.ends_with("le") && base.strip_suffix('e') == Some(l) || base.ends_with("ll") && base == l)
+        || base.ends_with("ue") && w == format!("{}ly", &base[..base.len() - 1])
 }
 
 /// "use" -> "used", "stop" -> "stopping", "easy" -> "easier", "quick" -> "quickly".
 fn made_from(base: &str, w: &str) -> bool {
     let short = base.strip_suffix('e').unwrap_or(base);
     let double = format!("{base}{}", base.chars().last().unwrap_or_default());
+    let ends = if has(COMPARED, base) { &["ed", "ing", "er", "est"][..] } else { &["ed", "ing"] };
     let y_to_i = base.strip_suffix('y').map(|s| format!("{s}i"));
     let i = |e: &str| y_to_i.as_ref().is_some_and(|s| w == format!("{s}{e}"));
-    ["ed", "ing", "er", "est"].iter().any(|e| {
+    ends.iter().any(|e| {
         w == format!("{base}{e}") || base.ends_with('e') && w == format!("{short}{e}") || w == format!("{double}{e}") || *e != "ing" && i(e)
     }) || w == format!("{base}ly")
+        || its_ly(base, w)
         || i("ly")
-        || w == format!("{base}al")
-        || w == format!("{base}ally")
+        || base.ends_with("ic") && w == format!("{base}ally")
 }
 
 /// Whether two words are forms of one: "need"/"needs", "use"/"used", "quick"/"quickly".
@@ -623,7 +806,15 @@ fn same_word(x: &str, y: &str) -> Option<Form> {
             return Some(Form::Other(Some(base.into())));
         }
     }
-    let stem = |w: &str| ["ing", "ed", "ier", "iest", "er", "est", "ly"].iter().find_map(|e| w.strip_suffix(e).map(String::from));
+    let stem = |w: &str| {
+        let of = |e: &&str| w.strip_suffix(*e).map(String::from);
+        ["ing", "ed", "ly"].iter().find_map(|e| of(&e)).or_else(|| ["ier", "iest", "er", "est"].iter().find_map(|e| of(&e)).filter(|b| {
+            // "bigger": without the second of its two letters. A letter, not a byte: "außer" has one of two bytes there.
+            let mut single = b.clone();
+            single.pop();
+            [b.clone(), format!("{b}y"), format!("{b}e"), single].iter().any(|b| has(COMPARED, b))
+        }))
+    };
     match (stem(x), stem(y)) {
         (Some(p), Some(q)) if p.chars().count() >= 3 && p == q => Some(Form::Other(None)),
         _ => None,
@@ -631,9 +822,9 @@ fn same_word(x: &str, y: &str) -> Option<Form> {
 }
 
 /// British and American spellings of a word come out the same: "practise" and "practice", "colour"
-/// and "color". Neither is a mistake.
+/// and "color", or "außer" with the Swiss "ss". Neither is a mistake.
 fn one_spelling(w: &str) -> String {
-    let w = w.replace('z', "s").replace('c', "s").replace("our", "or").replace("ogue", "og").replace("lled", "led").replace("lling", "ling").replace("ller", "ler");
+    let w = w.replace('ß', "ss").replace('z', "s").replace('c', "s").replace("our", "or").replace("ogue", "og").replace("lled", "led").replace("lling", "ling").replace("ller", "ler");
     w.strip_suffix("re").map(|s| format!("{s}er")).unwrap_or(w)
 }
 
@@ -644,7 +835,9 @@ fn swapped(x: &str, y: &str) -> bool {
     a.len() == b.len() && matches!(off[..], [i, j] if j == i + 1 && a[i] == b[j] && a[j] == b[i])
 }
 
-/// How many letters have to change, once the matching ends are set aside.
+/// How many letters have to change, once the matching ends are set aside. Two long stretches with
+/// nothing in common at their ends count as all of it: nobody mistyped a word that much, and
+/// comparing every letter of one with every letter of the other would hold the panel up.
 fn distance(x: &str, y: &str) -> usize {
     let (mut a, mut b): (Vec<char>, Vec<char>) = (x.chars().collect(), y.chars().collect());
     let head = a.iter().zip(&b).take_while(|(p, q)| p == q).count();
@@ -653,6 +846,9 @@ fn distance(x: &str, y: &str) -> usize {
     let tail = a.iter().rev().zip(b.iter().rev()).take_while(|(p, q)| p == q).count();
     a.truncate(a.len() - tail);
     b.truncate(b.len() - tail);
+    if a.len().min(b.len()) > 100 {
+        return a.len().max(b.len());
+    }
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, p) in a.iter().enumerate() {
         let mut diagonal = row[0];
@@ -673,7 +869,19 @@ pub fn could_be_meant(from: &str, to: &str, before: &str) -> bool {
     !to.is_empty()
         && from.chars().count() >= 2
         && from.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'))
+        && !may_be_unrelated(&plain(from), &plain(to))
         && matches!(reason(from, to, before), None | Some(Reason::Spelling | Reason::SentenceStart | Reason::NameCapital | Reason::AllCapitals | Reason::NoCapital))
+}
+
+/// Every word in the lists above and the right one for it, for tests: two mistakes that can stand
+/// side by side.
+#[cfg(test)]
+pub fn swaps() -> Vec<(&'static str, &'static str)> {
+    let mixed = MIXED_UP.iter().flat_map(|set| set.iter().flat_map(|x| set.iter().filter(move |y| x.0 != y.0).map(move |y| (x.0, y.0))));
+    let mut all: Vec<_> = mixed.chain(SWAPS.iter().map(|w| (w.0, w.1))).chain(BELONGING.iter().flat_map(|w| w.1.iter().map(|x| (*x, w.0)))).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
 }
 
 /// Every reason written out in the lists above: what the panel has to have room for.
@@ -792,13 +1000,150 @@ mod tests {
         }
     }
 
-    /// "where is the key" -> "where the key is": the word moved; it wasn't extra, then missing.
+    /// The rule for what moved is `moves`' own; this is how it's said.
     #[test]
     fn a_moved_word_has_moved() {
-        let draft = "do u know where is the key";
-        let got = each(&[("is ", "", 16), ("", " is", 26)], draft);
-        assert_eq!(got, vec![Some(Reason::Moved("is".into())), Some(Reason::Moved("is".into()))]);
-        assert_eq!(got[0].as_ref().unwrap().words(), "“is” goes in another place");
+        let says = |w: &[&str]| moved(&w.iter().map(|w| w.to_string()).collect::<Vec<_>>()).words();
+        assert_eq!(says(&["is"]), "“is” goes in another place");
+        assert_eq!(says(&["pepper", "salt"]), "these words go in another order");
+        assert_eq!(says(&["everything we talked about yesterday"]), "these words go in another order");
+    }
+
+    /// Found reading the reasons back on everyday drafts: each of these said something untrue.
+    #[test]
+    fn says_nothing_rather_than_something_untrue() {
+        let why = |from: &str, to: &str| -> Vec<Option<String>> {
+            let segments = crate::model::one_mark_each(crate::model::diff(from, to));
+            let c = crate::model::changes(&segments);
+            let list: Vec<_> = c.iter().map(|c| (c.from.as_str(), c.to.as_str(), c.at)).collect();
+            each(&list, from).into_iter().map(|r| r.map(|r| r.words())).collect()
+        };
+        let one = |from: &str, to: &str, says: Option<&str>| assert_eq!(why(from, to), [says.map(String::from)], "{from} -> {to}");
+        // An apostrophe by itself was called a hyphen.
+        one("The dogs owners came.", "The dogs' owners came.", Some("needs an apostrophe"));
+        one("The boys room is big", "The boys’ room is big", Some("needs an apostrophe"));
+        one("The dogs' came.", "The dogs came.", Some("no apostrophe needed"));
+        one("Back in the 90s", "Back in the '90s", None);
+        assert_eq!(why("he said 'yes' to me", "he said yes to me"), [None, None], "quotation marks");
+        one("the womens' team", "the women's team", Some("the apostrophe was in the wrong place"));
+        // A capital that doesn't make a name.
+        one("I said, \"hello there.\"", "I said, \"Hello there.\"", None);
+        one("Note: this is late", "Note: This is late", None);
+        one("Hi team, see below", "Hi Team, see below", None);
+        one("We meet at 5 pm", "We meet at 5 PM", None);
+        one("See you monday", "See you Monday", Some("names need a capital letter"));
+        one("I work in the usa", "I work in the USA", Some("always written in capitals"));
+        // A full stop that doesn't end a sentence.
+        one("fruit, e.g apples", "fruit, e.g. apples", None);
+        one("Ask Dr Patel", "Ask Dr. Patel", None);
+        one("1 apples", "1. apples", None);
+        one("I met them in 2019", "I met them in 2019.", Some("the sentence ends here"));
+        // Another word that looks made from the first.
+        for (from, to) in [("a bet way", "a better way"), ("write a let", "write a letter"), ("round the corn", "round the corner"), ("too ear", "too early"), ("a form chat", "a formal chat"), ("good new", "good news")] {
+            one(from, to, None);
+        }
+        one("Speak quick", "Speak quicker", Some("the right form of “quick”"));
+        one("Speak quick", "Speak quickly", Some("the right form of “quick”"));
+        one("It's alway late", "It's always late", Some("spelling"));
+        one("My busines is new", "My business is new", Some("spelling"));
+        // A form of the word, not a misspelling of it.
+        one("You are so luck", "You are so lucky", None);
+        one("It was a difficult", "It was a difficulty", None);
+        one("The street is noise", "The street is noisy", None);
+        one("Could you possible come", "Could you possibly come", Some("the right form of “possible”"));
+        one("I am full aware", "I am fully aware", Some("the right form of “full”"));
+        one("I hear it yesterday", "I heard it yesterday", Some("the right form of “hear”"));
+        one("Two woman came", "Two women came", Some("the right form of “woman”"));
+        one("We understand it then", "We understood it then", Some("the right form of “understand”"));
+        // An s on what one thing does.
+        one("option 2 sound good", "option 2 sounds good", Some("has to match the words around it"));
+        one("Each of these work", "Each of these works", Some("has to match the words around it"));
+        one("I have 2 cat", "I have 2 cats", Some("there’s more than one"));
+        one("I have two cat", "I have two cats", Some("there’s more than one"));
+        one("Bring these box", "Bring these boxes", Some("there’s more than one"));
+        // Whose it is, or who it's done to: true of both.
+        one("Sara finished she work", "Sara finished her work", Some("“she” is only for the one doing it"));
+        one("Review the prs", "Review the PRs", None);
+        one("He said “yes.” they left.", "He said “yes.” They left.", Some("sentences start with a capital"));
+        // They don't sound the same.
+        one("It's quiet good", "It's quite good", Some("easy to mix up, but a different word"));
+        one("I don't now", "I don't know", Some("easy to mix up, but a different word"));
+        one("I no that", "I know that", Some("sounds the same, but a different word"));
+        one("We where late.", "We were late.", Some("“were” is the past of “are”"));
+        // Each "the" belongs to a word of its own: neither moved.
+        assert_eq!(why("In the last week I went to office", "In last week I went to the office"),
+            [Some("“the” isn’t needed".into()), Some("“the” was missing".into())]);
+    }
+
+    /// Letters that take more than one byte, everywhere a word can be cut: none of it may stop Iris.
+    /// ("außer" -> "ausser" did, the moment a Fix answer came in.)
+    #[test]
+    fn any_letter_in_any_place() {
+        let starts = ["", "a", "gro", "groß", "au", "auß", "cré", "stra", "ναι", "Σ", "é", "İ", "ﬁ", "😀", "👩‍👩‍👧", "नमस्ते", "در", "食べ", "e\u{301}", "ß", "ŉ", "’", "'"];
+        let ends = ["", "e", "y", "s", "es", "er", "est", "ier", "iest", "ing", "ed", "ly", "ally", "'s", "s'", "ue", "le", "ll", "é", "ß", "ς", "😀", "."];
+        // Every ending against every other on the same start: how a word is cut depends on what the two share.
+        for start in starts {
+            for (x, y) in ends.iter().flat_map(|x| ends.iter().map(move |y| (format!("{start}{x}"), format!("{start}{y}")))) {
+                could_be_meant(&x, &y, "größer ");
+                each(&[(&x, &y, 3), (&y, &x, 3 + x.len())], &format!("é {x}{y} ß"));
+            }
+        }
+        for (from, to) in [("außer", "ausser"), ("größer", "grosser"), ("Straßer", "Strasser")] {
+            assert_eq!(says(from, to, "is "), None, "{from} -> {to}");
+        }
+        assert_eq!(says("créer", "creer", "Please "), Some("spelling".into()));
+    }
+
+    /// Only a word right beside its twin was there twice, and only a number right before a word counts it.
+    #[test]
+    fn a_mark_between_two_words_keeps_them_apart() {
+        for before in ["I asked you, ", "I asked you. ", "I asked you; ", "I asked you: ", "I asked you? ", "I asked you! ", "I asked you\n", "I asked you\r\n", "I asked you - ", "I asked “you” "] {
+            assert_ne!(reason("you", "", before), Some(Reason::Twice("you".into())), "{before:?}");
+            assert_ne!(reason("the", "", &before.replace("you", "the")), Some(Reason::Twice("the".into())), "{before:?}");
+        }
+        for before in ["in the ", "In The  ", "in the\u{a0}", "the "] {
+            assert_eq!(reason("the", "", before), Some(Reason::Twice("the".into())), "{before:?}");
+        }
+        let many = |before: &str| reason("sale", "sales", before) == Some(Reason::MoreThanOne);
+        assert!(many("I have two ") && many("I have 12 ") && many("these "));
+        for before in ["In 2019, ", "In 2019 ", "I need two. ", "I need two\n", "Of the two, "] {
+            assert!(!many(before), "{before:?}");
+        }
+    }
+
+    /// A space at the end of a line changes as one piece with the line break, and so with the word
+    /// after it. Read the way the panel reads its own answer.
+    #[test]
+    fn a_line_break_that_changes_with_a_word_still_counts() {
+        use crate::model::{Answer, Panel, Phase, Verdict, states};
+        let base = states()[1].panel.clone();
+        let why = |from: &str, to: &str| -> Vec<Option<String>> {
+            let p = Panel { original: from.into(), phase: Phase::Done(Answer::fix(from, to, Some(Verdict::Minor), false)), ..base.clone() };
+            p.reasons(&p.changes()).iter().map(|r| r.as_ref().map(|r| r.words())).collect()
+        };
+        let (start, name) = (Some("sentences start with a capital".to_string()), Some("names need a capital letter".to_string()));
+        for gap in ["\n", " \n", "\n\n", "  \r\n", " \n  ", "\n  "] {
+            for to in ["\n", "\n\n", gap] {
+                let got = why(&format!("Hi there{gap}please check this"), &format!("Hi there{to}Please check this"));
+                assert!(got.contains(&start) && !got.contains(&name), "{gap:?} {to:?}: {got:?}");
+                for (from, fixed) in [("you are ready?", "are you ready?"), ("you are ready?", "are ready?")] {
+                    let got = why(&format!("I asked you{gap}{from}"), &format!("I asked you{to}{fixed}"));
+                    assert!(!got.iter().flatten().any(|w| w.contains("twice")), "{gap:?} {to:?}: {got:?}");
+                }
+            }
+            // Iris joins the lines: the capital is the name's, and the two words were still a line apart.
+            let got = why(&format!("Hi{gap}priya is here"), "Hi Priya is here");
+            assert!(got.contains(&name) && !got.contains(&start), "{gap:?}: {got:?}");
+            let got = why(&format!("I asked you{gap}you are ready?"), "I asked you are ready?");
+            assert!(!got.iter().flatten().any(|w| w.contains("twice")), "{gap:?}: {got:?}");
+        }
+        // Iris starts a new line there.
+        assert_eq!(why("Hi there please check this", "Hi there\nPlease check this"), [start]);
+        // A quotation mark that went with the space before it was on no word.
+        assert_eq!(why("I said '", "I said"), [None]);
+        assert_eq!(why("I said", "I said '"), [None]);
+        assert_eq!(why("the dogs' came", "the dogs came"), [Some("no apostrophe needed".into())]);
+        assert_eq!(why("in the  the box", "in the box"), [Some("“the” was there twice".into())]);
     }
 
     /// "at nine, he left" -> "at nine. He left": two fixes side by side. The second is read with the
@@ -827,6 +1172,21 @@ mod tests {
         let near = just_before(&long, long.len());
         assert!(near.len() <= 124 && near.trim_start().starts_with("नमस्ते"), "{near}");
         assert_eq!(just_before("short", 99), "");
+    }
+
+    /// A web address or a code thousands of letters long is one word: the panel can't wait on it.
+    #[test]
+    fn a_very_long_word_takes_no_time() {
+        let (x, y) = (format!("x{}y", "a".repeat(15_000)), format!("p{}q", "b".repeat(15_000)));
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            assert_eq!(reason(&x, &y, "the "), None);
+            could_be_meant(&x, &y, "the ");
+        }
+        assert!(started.elapsed().as_millis() < 2_000, "{:?}", started.elapsed());
+        // Long, and all but one letter the same: still a slip of the fingers.
+        assert_eq!(distance(&x, &x.replace('y', "z")), 1);
+        assert_eq!(distance("recieve", "receive"), 2);
     }
 
     /// The label is a margin note, in words a reader who never studied grammar knows.

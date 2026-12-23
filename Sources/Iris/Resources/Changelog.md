@@ -12,6 +12,16 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.12.2 · Back where it was
+date: 2026-12-23
+
+## Put moved words back in one go
+Sometimes a fix moves your words, like “send to me $100” to “send $100 to me”. Click either marked place, or press Space on it, and your own order is back, with nothing lost or said twice.
+
+- Fix now corrects more misspelt places and products, even places of two words, so New Yrok becomes New York.
+- Names that end in s keep it: Carlos' laptop stays Carlos' laptop.
+- The small note on why something was fixed gets it right more often.
+
 # 0.12.1 · At home in your editor
 date: 2026-12-23
 

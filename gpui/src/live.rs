@@ -1108,6 +1108,7 @@ impl OpeningView {
     }
 
     fn new_blank(cx: &mut Context<Self>) -> OpeningView {
+        crate::panel::scroll_from_the_top();
         let feed = RigFeed::new();
         let wake = feed.wake_signal();
         cx.spawn(async move |this, cx| {

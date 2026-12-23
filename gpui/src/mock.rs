@@ -4,7 +4,8 @@
 //! only the writing is made up.
 //!
 //! What you type decides the answer:
-//! - mistakes from `FIXES` ("i have", "its look", "need to", "colour"): Fix corrects them (a small fix);
+//! - mistakes from `FIXES` ("i have", "its look", "need to", "colour", "give to Sam the notes",
+//!   "New Yrok"): Fix corrects them (a small fix);
 //! - more than one blank line in a row: Fix leaves one, as the model does;
 //! - "rewrite all of this": Fix comes back as a different sentence (a big rewrite);
 //! - text with none of those: Fix finds nothing to change ("looks good");
@@ -34,7 +35,11 @@ use crate::model::{Answer, Seg, Verdict};
 /// How long an answer takes, so the panel goes through its working state first.
 pub const DELAY: Duration = Duration::from_millis(350);
 
-pub const FIXES: [(&str, &str); 6] = [("i have", "I have"), ("its look", "it looks"), ("need to", "needs to"), ("teh ", "the "), ("recieve", "receive"), OWN];
+pub const FIXES: [(&str, &str); 8] = [("i have", "I have"), ("its look", "it looks"), ("need to", "needs to"), ("teh ", "the "), ("recieve", "receive"), MOVED, PLACE, OWN];
+/// Words the stand-in puts in another place: two marks on the paper, one fix (`moves.rs`).
+const MOVED: (&str, &str) = ("give to Sam the notes", "give the notes to Sam");
+/// Half a place, which on its own could be somebody's name (`names.rs` knows it by the word before).
+const PLACE: (&str, &str) = ("Yrok", "York");
 /// A spelling Iris takes for a mistake: the stand-in's one word to offer to keep (`Answer::keep`).
 const OWN: (&str, &str) = ("colour", "color");
 /// A name the stand-in changes, as the model sometimes does. It never reaches the panel or Quick
@@ -303,12 +308,12 @@ pub fn answer(text: &str, mode: &Mode, translated: bool) -> (Answer, usize) {
         let verdict = verdict(text, &fixed, &segments);
         let changed = changed_words(&segments);
         let keep = if text.contains(OWN.0) { vec![(OWN.0.into(), OWN.1.into())] } else { vec![] };
-        return (Answer { fix: true, text: fixed, segments, verdict: Some(verdict), translated: false, keep }, changed);
+        return (Answer::with(true, fixed, segments, Some(verdict), false, keep), changed);
     }
     let toned = if is_fix { fixed } else { format!("{}: {fixed}", mode.label) };
     let segments = crate::model::diff(text, &toned);
     let changed = changed_words(&segments);
-    (Answer { fix: is_fix, text: toned, segments, verdict: None, translated, keep: vec![] }, changed)
+    (Answer::with(is_fix, toned, segments, None, translated, vec![]), changed)
 }
 
 /// `FixGuard.evaluate`'s verdict: nothing changed, a real proofread, or a rewrite (more than

@@ -164,16 +164,18 @@ struct ModelPlaceTests {
         """
         let metaFile = metaDir.appendingPathComponent("\(rev).json")
         try Data(manifest.utf8).write(to: metaFile)
+        // Paths come back with the separators of the computer they're on: "\\" on Windows.
+        func native(_ name: String) -> String { ModelPlace.nativeRelativePath("\(repo)/snapshots/\(rev)/\(name)") }
         let files = ModelFiles.knownFiles(in: hub, repoFolderName: repo, revision: rev)
         #expect(files.count == 2)
-        #expect(files[0] == ModelFiles.KnownFile(path: "\(repo)/snapshots/\(rev)/model.safetensors", bytes: 1024, sha256: oid))
-        #expect(files[1] == ModelFiles.KnownFile(path: "\(repo)/snapshots/\(rev)/config.json", bytes: 12, sha256: nil))
+        #expect(files[0] == ModelFiles.KnownFile(path: native("model.safetensors"), bytes: 1024, sha256: oid))
+        #expect(files[1] == ModelFiles.KnownFile(path: native("config.json"), bytes: 12, sha256: nil))
 
         // Without metadata, falls back to snapshot files on disk with sha256 == nil.
         try FileManager.default.removeItem(at: metaFile)
         try Data(repeating: 1, count: 42).write(to: snap.appendingPathComponent("model.safetensors"))
         let diskFiles = ModelFiles.knownFiles(in: hub, repoFolderName: repo, revision: rev)
-        #expect(diskFiles == [ModelFiles.KnownFile(path: "\(repo)/snapshots/\(rev)/model.safetensors", bytes: 42, sha256: nil)])
+        #expect(diskFiles == [ModelFiles.KnownFile(path: native("model.safetensors"), bytes: 42, sha256: nil)])
     }
 }
 

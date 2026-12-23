@@ -7,13 +7,15 @@
 //! through the real model): a typo is a word no dictionary has, and its fix is one they do. So a
 //! change is to a name when the writer's word was a proper name already, when Iris's isn't a word,
 //! or when Iris's is a proper name itself. Days, months, places and well-known products are proper
-//! names too, and people do mistype those, so `EVERYDAY` lets them be fixed.
+//! names too, and people do mistype those, so `EVERYDAY` lets them be fixed. Half a place is often a
+//! person as well ("Jose", "Carolina"), so `PLACES` has those by both their words ("San Jose").
 //!
 //! What it can't tell: a name you mistyped (it stays as typed), and a name changed into a plain
 //! word ("Ducs" → "Dude's"). It's here and not in the brain because the Windows brain has no
 //! dictionary. Tones are left alone: they rewrite, so words don't line up.
 
 use std::cell::OnceCell;
+use std::ops::Range;
 
 use crate::model::{edits, Seg};
 
@@ -23,10 +25,13 @@ pub fn keep(segments: &[Seg], knows: &dyn Fn(&str) -> bool) -> Option<(Vec<Seg>,
     let mut kept = Vec::new();
     let mut out: Vec<Seg> = Vec::with_capacity(segments.len());
     let original: String = segments.iter().filter_map(|s| if let Seg::Added(_) = s { None } else { Some(s.text()) }).collect();
+    let answer = crate::model::answer_text(segments);
+    let mut now = 0;
     let (mut at, mut i) = (0, 0);
     while i < segments.len() {
         if let Seg::Same(s) = &segments[i] {
             at += s.len();
+            now += s.len();
             out.push(segments[i].clone());
             i += 1;
             continue;
@@ -37,10 +42,12 @@ pub fn keep(segments: &[Seg], knows: &dyn Fn(&str) -> bool) -> Option<(Vec<Seg>,
             i += 1;
         }
         let was = kept.len();
-        let fixed = put_back(&original, at, &removed, &added, knows, &mut kept);
+        let fixed = put_back(&original, at, &removed, (&answer, now..now + added.len()), knows, &mut kept);
         at += removed.len();
-        if kept.len() > was && fixed == removed {
-            out.push(Seg::Same(removed));
+        now += added.len();
+        // The name isn't a change any more, though the word beside it still can be.
+        if kept.len() > was {
+            out.extend(crate::model::diff(&removed, &fixed));
             continue;
         }
         out.extend([Seg::Removed(removed), Seg::Added(fixed)].into_iter().filter(|s| !s.text().is_empty()));
@@ -48,9 +55,11 @@ pub fn keep(segments: &[Seg], knows: &dyn Fn(&str) -> bool) -> Option<(Vec<Seg>,
     (!kept.is_empty()).then(|| (crate::model::merge(out), kept))
 }
 
-/// `added` with the writer's names in it, for one run of changed words. `at`: where `removed`
-/// starts in the `original`.
-fn put_back(original: &str, at: usize, removed: &str, added: &str, knows: &dyn Fn(&str) -> bool, kept: &mut Vec<String>) -> String {
+/// The words Iris added with the writer's names in them, for one run of changed words. `at`: where
+/// `removed` starts in the `original`. `added`: Iris's whole answer, and where in it these are.
+fn put_back(original: &str, at: usize, removed: &str, added: (&str, Range<usize>), knows: &dyn Fn(&str) -> bool, kept: &mut Vec<String>) -> String {
+    let (answer, here) = added;
+    let added = &answer[here.clone()];
     let (old, new) = (words(removed), words(added));
     let has = |list: &[(usize, &str)], w: &str| list.iter().any(|(_, x)| same(x, w));
     let mut lost: Vec<(usize, &str)> = old.iter().filter(|(_, w)| !has(&new, w)).copied().collect();
@@ -63,7 +72,11 @@ fn put_back(original: &str, at: usize, removed: &str, added: &str, knows: &dyn F
         let (name, ending) = owner(theirs);
         // The nearest of the writer's words that's gone: the one this was.
         let Some((k, mine, far)) = lost.iter().enumerate()
-            .map(|(k, (_, w))| { let w = without_ending(w, name, ending); (k, w, edits(w, name)) })
+            .map(|(k, (at, w))| {
+                let said = removed[at + w.len()..].starts_with(['\'', '’']);
+                let w = without_ending(w, name, ending, said);
+                (k, w, edits(w, name))
+            })
             .min_by_key(|(_, _, far)| *far)
         else { continue };
         let long = mine.chars().count().max(name.chars().count());
@@ -72,9 +85,14 @@ fn put_back(original: &str, at: usize, removed: &str, added: &str, knows: &dyn F
         let both = words(original).iter().any(|(_, w)| same(owner(w).0, name));
         let shouted = is_shouted(mine) && is_shouted(removed) || original.chars().all(|c| !c.is_lowercase());
         let starts = shouted || starts_sentence(&original[..at + lost[k].0]);
-        if !alike || both || !is_name(mine, name, starts, knows) {
+        let place = || in_a_place(&answer[..here.start + start], name, &answer[here.start + start + theirs.len()..]);
+        if !alike || both || !is_name(mine, name, starts, knows) || place() {
             continue;
         }
+        // "Carlos' laptop" has said whose it is already.
+        let own = &removed[lost[k].0 + lost[k].1.len()..];
+        let own = &own[..own.chars().next().filter(|c| matches!(c, '\'' | '’')).map_or(0, char::len_utf8)];
+        let ending = if !own.is_empty() && !ending.is_empty() && mine.ends_with(['s', 'S']) { own } else { ending };
         let mine = if name.starts_with(char::is_uppercase) { capital(mine) } else { mine.to_string() };
         out.push_str(&added[copied..start]);
         out.push_str(&mine);
@@ -116,6 +134,20 @@ fn is_name(mine: &str, theirs: &str, starts: bool, knows: &dyn Fn(&str) -> bool)
     true
 }
 
+/// Whether `name` is half of a place written in two words, between `before` and `after`.
+fn in_a_place(before: &str, name: &str, after: &str) -> bool {
+    let beside = |s: &str| s.trim_matches(['-', ' ', '\u{a0}']).to_lowercase();
+    let near = |s: Option<&str>| s.map(beside).unwrap_or_default();
+    let letters = |c: char| !c.is_alphanumeric() && c != '\'' && c != '’';
+    // Only the space or hyphen between the two: "It's new. York is here" isn't one.
+    let joined = |gap: &str| !gap.is_empty() && gap.chars().all(|c| matches!(c, ' ' | '\u{a0}' | '-'));
+    let (first, last) = (before.trim_end_matches([' ', '\u{a0}', '-']), after.trim_start_matches([' ', '\u{a0}', '-']));
+    let first = near(first.rsplit(letters).next().filter(|_| joined(&before[first.len()..])));
+    let last = near(last.split(letters).next().filter(|_| joined(&after[..after.len() - last.len()])));
+    let name = name.to_lowercase();
+    PLACES.iter().any(|(one, others)| *one == first && others.contains(&name.as_str()) || *one == name && others.contains(&owner(&last).0))
+}
+
 /// Each word in `s` with where it starts: letters, with apostrophes inside.
 fn words(s: &str) -> Vec<(usize, &str)> {
     let mut out = Vec::new();
@@ -144,11 +176,12 @@ fn owner(w: &str) -> (&str, &str) {
 }
 
 /// The writer's word without its own "'s", or without the bare s they typed for one ("Shauns
-/// laptop" → "Shawn's laptop").
-fn without_ending<'a>(w: &'a str, name: &str, ending: &str) -> &'a str {
+/// laptop" → "Shawn's laptop"). Not the s of a name that ends in one: they `said` so with the
+/// apostrophe after it ("Marcos' laptop"), or it's one everybody knows.
+fn without_ending<'a>(w: &'a str, name: &str, ending: &str, said: bool) -> &'a str {
     let (base, own) = owner(w);
     match base.strip_suffix(['s', 'S']) {
-        Some(short) if own.is_empty() && !ending.is_empty() && !short.is_empty() && edits(short, name) <= edits(base, name) => short,
+        Some(short) if !said && !ENDS_IN_S.contains(&base.to_lowercase().as_str()) && own.is_empty() && !ending.is_empty() && !short.is_empty() && edits(short, name) <= edits(base, name) => short,
         _ => base,
     }
 }
@@ -212,6 +245,17 @@ const NAMES_AND_WORDS: &[&str] = &[
     "turner", "victor", "violet", "wade", "walker", "ward", "warren",
 ];
 
+/// Names with an s of their own at the end. The dictionaries can't tell: the Mac's has "Shauns" and
+/// "Marys" as names too. Not the ones that are as common without it (Andreas, Marcos).
+const ENDS_IN_S: &[&str] = &[
+    "achilles", "agnes", "alexis", "amos", "angus", "atticus", "carlos", "chris", "columbus", "curtis",
+    "cyrus", "darius", "davis", "demetrius", "dennis", "dolores", "doris", "douglas", "elias", "ellis", "firas", "francis",
+    "gladys", "gus", "hans", "harris", "hopkins", "idris", "ines", "iris", "james", "jess", "jesus", "jonas", "jones", "jules",
+    "julius", "klaus", "lars", "lewis", "linus", "lois", "louis", "lucas", "luis", "magnus", "marcus", "marius", "mathias",
+    "matias", "mercedes", "moses", "nicholas", "nicolas", "niklas", "nikolas", "otis", "paris", "phyllis", "rufus", "russ", "ross",
+    "silas", "tess", "thomas", "titus", "tobias", "tomas", "travis", "ulysses", "yunus", "zeus",
+];
+
 /// Proper names that aren't people, so a misspelling of one is still fixed.
 const EVERYDAY: &[&str] = &[
     // Days, months, holidays.
@@ -233,6 +277,10 @@ const EVERYDAY: &[&str] = &[
     "serbia", "singapore", "slovakia", "slovenia", "spain", "spanish", "swahili", "sweden", "swedish", "swiss", "switzerland",
     "syria", "taiwan", "tamil", "telugu", "thai", "thailand", "turkey", "turkish", "uganda", "ukraine", "ukrainian", "urdu",
     "uruguay", "venezuela", "vietnam", "vietnamese", "wales", "welsh", "yemen", "zambia", "zimbabwe",
+    "afghanistan", "albania", "algeria", "angola", "armenia", "azerbaijan", "bahrain", "belarus", "bolivia", "botswana", "brunei",
+    "cameroon", "fiji", "greenland", "guatemala", "haiti", "honduras", "kazakhstan", "kosovo", "kyrgyzstan", "lebanese", "liberia",
+    "libya", "macedonia", "madagascar", "malawi", "mauritius", "monaco", "mongolia", "mozambique", "namibia", "nicaragua", "paraguay",
+    "rwanda", "senegal", "somalia", "sudan", "tanzania", "tunisia", "turkmenistan", "uzbekistan",
     // Cities, states, seas and mountains people write about.
     "ahmedabad", "alabama", "alaska", "alps", "amsterdam", "arizona", "arkansas", "athens", "atlanta", "atlantic", "auckland",
     "baltimore", "bangalore", "bangkok", "barcelona", "beijing", "belfast", "bengaluru", "berlin", "birmingham", "bombay", "boston",
@@ -245,9 +293,20 @@ const EVERYDAY: &[&str] = &[
     "massachusetts", "mediterranean", "melbourne", "miami", "michigan", "milan", "minnesota", "mississippi", "missouri", "montana",
     "montreal", "moscow", "mumbai", "munich", "nairobi", "nebraska", "nevada", "newcastle", "noida", "ohio", "oklahoma", "ontario",
     "oregon", "oslo", "oxford", "pacific", "paris", "pennsylvania", "perth", "philadelphia", "phoenix", "pittsburgh", "portland",
-    "prague", "pune", "punjab", "quebec", "rajasthan", "riyadh", "rome", "sacramento", "scotland", "seattle", "seoul", "shanghai",
+    "prague", "pune", "punjab", "quebec", "rajasthan", "riyadh", "rome", "sacramento", "seattle", "seoul", "shanghai",
     "shenzhen", "stockholm", "sydney", "tennessee", "texas", "tokyo", "toronto", "utah", "vancouver", "venice", "vermont", "vienna",
     "warsaw", "washington", "wisconsin", "wyoming", "zurich",
+    "accra", "adriatic", "agra", "albuquerque", "amritsar", "antwerp", "baghdad", "bavaria", "beirut", "belgrade", "bhopal",
+    "bihar", "brighton", "bucharest", "busan", "canberra", "cardiff", "casablanca", "chhattisgarh", "cincinnati", "coimbatore",
+    "colombo", "dehradun", "doha", "dresden", "durban", "guangzhou", "guwahati", "hanoi", "haryana", "honolulu", "idaho", "indianapolis",
+    "indore", "jeddah", "jharkhand", "jodhpur", "johannesburg", "kanpur", "kansas", "kochi", "krakow", "kyoto", "leicester", "ludhiana",
+    "manipur", "marseille", "meghalaya", "memphis", "milwaukee", "minneapolis", "mizoram", "mysore", "mysuru", "nagaland", "nagpur",
+    "naples", "nashville", "nottingham", "odisha", "omaha", "osaka", "patna", "plymouth", "ranchi", "rotterdam", "saigon", "seville",
+    "sheffield", "shimla", "sikkim", "southampton", "taipei", "tehran", "telangana", "tripura", "tucson", "udaipur", "uttarakhand",
+    "varanasi", "visakhapatnam", "yokohama", "yorkshire", "zagreb",
+    // Canada and Australia.
+    "alberta", "brampton", "calgary", "edmonton", "halifax", "manitoba", "mississauga", "newfoundland", "nunavut", "ottawa",
+    "saskatchewan", "saskatoon", "winnipeg", "yukon", "cairns", "geelong", "hobart", "queensland", "tasmania", "wollongong",
     // Religions and peoples.
     "buddhist", "catholic", "christian", "hindu", "islam", "islamic", "jewish", "muslim", "protestant", "sikh",
     // Products and companies.
@@ -259,6 +318,29 @@ const EVERYDAY: &[&str] = &[
     "razorpay", "reddit", "redis", "salesforce", "samsung", "shopify", "skype", "snapchat", "sony", "spotify", "starbucks", "stripe",
     "swiggy", "telegram", "tesla", "tiktok", "toyota", "trello", "twitter", "typescript", "uber", "ubuntu", "vercel", "walmart",
     "whatsapp", "wikipedia", "wordpress", "xbox", "youtube", "zapier", "zendesk", "zomato",
+    "airtable", "ansible", "bitbucket", "canva", "clickup", "cloudfront", "databricks", "datadog", "django", "dynamodb",
+    "elasticsearch", "eslint", "evernote", "gradle", "graphql", "heroku", "intellij", "jquery", "jupyter", "kafka",
+    "kotlin", "laravel", "mailchimp", "mariadb", "matlab", "netlify", "nginx", "nodejs", "numpy", "playstation", "powershell",
+    "prometheus", "pycharm", "pytorch", "quickbooks", "rabbitmq", "splunk", "sqlite", "squarespace", "supabase",
+    "swiftui", "tailwind", "tensorflow", "terraform", "todoist", "vscode", "webflow", "webpack", "xcode",
+];
+
+/// Places of two words, by the first. Either can be a person on its own, so both have to be there.
+const PLACES: &[(&str, &[&str])] = &[
+    ("new", &["york", "jersey", "zealand", "delhi", "orleans", "hampshire", "mexico", "england", "guinea", "caledonia", "brunswick", "haven"]),
+    ("los", &["angeles", "alamos"]),
+    ("las", &["vegas", "palmas"]),
+    ("san", &["francisco", "diego", "jose", "josé", "antonio", "juan", "marino", "salvador", "mateo", "bernardino", "sebastian"]),
+    ("santa", &["barbara", "monica", "clara", "cruz", "fe", "ana"]),
+    ("sao", &["paulo"]), ("são", &["paulo"]), ("el", &["salvador", "paso"]), ("costa", &["rica"]), ("puerto", &["rico"]),
+    ("buenos", &["aires"]), ("monte", &["carlo"]), ("tel", &["aviv"]), ("abu", &["dhabi"]), ("addis", &["ababa"]),
+    ("north", &["carolina", "dakota", "macedonia"]), ("south", &["carolina", "dakota", "sudan"]), ("west", &["virginia", "bengal"]),
+    ("sierra", &["leone"]), ("burkina", &["faso"]), ("ivory", &["coast"]), ("cape", &["town", "verde"]), ("hong", &["kong"]),
+    ("kuala", &["lumpur"]), ("phnom", &["penh"]), ("sri", &["lanka"]), ("tamil", &["nadu"]), ("navi", &["mumbai"]),
+    ("andhra", &["pradesh"]), ("arunachal", &["pradesh"]), ("himachal", &["pradesh"]), ("madhya", &["pradesh"]), ("uttar", &["pradesh"]),
+    ("rhode", &["island"]), ("nova", &["scotia"]), ("british", &["columbia"]), ("prince", &["edward"]),
+    ("saint", &["petersburg", "louis"]), ("st", &["louis", "petersburg"]), ("baton", &["rouge"]), ("fort", &["worth", "lauderdale"]),
+    ("silicon", &["valley"]), ("central", &["park"]), ("times", &["square"]),
 ];
 
 #[cfg(test)]
@@ -302,12 +384,66 @@ mod tests {
         assert_eq!(fixed("Abhijyan, send it", "Abhijeet, send it"), "Abhijyan, send it");
     }
 
+    /// "York" is a proper name, so nothing but the word before it says a place was meant.
+    #[test]
+    fn a_place_of_two_words_is_fixed() {
+        // As a real Mac's dictionary has them, one misspelling included.
+        let knows = |w: &str| tiny(w) || ["new", "los", "san", "York", "Angeles", "Angles", "Francisco", "Fransisco", "Jose", "Carolina", "Diego", "Lanka"].contains(&w);
+        for (from, to) in [
+            ("We flew to New Yrok today", "We flew to New York today"),
+            ("We flew to Nwe Yrok today", "We flew to New York today"),
+            ("New Yrok's file", "New York's file"),
+            ("i see Los Angles", "I see Los Angeles"),
+            ("i see Lso Angeles's file", "I see Los Angeles's file"),
+            ("Mary is in San Fransisco.", "Mary is in San Francisco."),
+            ("Mary is in Sri Lnaka", "Mary is in Sri Lanka"),
+            ("Mary is in Hogn Kong", "Mary is in Hong Kong"),
+            ("NEW YROK", "NEW YORK"),
+        ] {
+            assert_eq!(fixed_with(from, to, &knows), to);
+        }
+        // On its own, or in two sentences, it's somebody.
+        assert_eq!(fixed_with("i asked Carolna and Hose", "I asked Carolina and Jose", &knows), "I asked Carolna and Hose");
+        assert_eq!(fixed_with("the file is new. Yorke said hello", "The file is new. York said hello", &knows), "The file is new. Yorke said hello");
+        assert_eq!(fixed_with("hello Diegoo", "Hello Diego", &knows), "Hello Diegoo");
+    }
+
     #[test]
     fn whose_it_is_can_still_get_its_apostrophe() {
         assert_eq!(fixed("Shauns report is late", "Shawn's report is late"), "Shaun's report is late");
         assert_eq!(fixed("Aoifes files", "Aofe’s files"), "Aoife’s files");
         assert_eq!(fixed("Johns report", "John's report"), "John's report");
         assert_eq!(fixed("Ngozis file is late", "Ngogis file is late"), "Ngozis file is late");
+    }
+
+    /// Found by a review: the s was taken for "'s", so the name came back without it.
+    #[test]
+    fn a_name_that_ends_in_s_keeps_it() {
+        for (from, to, want) in [
+            ("Carlos' file is late", "Carlo's file is late", "Carlos' file is late"),
+            ("i need Marcos’ file", "I need Marco’s file", "I need Marcos’ file"),
+            ("i need Marcos file", "I need Marco's file", "I need Marco's file"),
+            ("Frances centre is late", "France's centre is late", "France's centre is late"),
+            ("Carlos file is late", "Carlo's file is late", "Carlos's file is late"),
+            ("i need Jules file", "I need Jule's file", "I need Jules's file"),
+            // Not a name in the list, but the writer's apostrophe says it.
+            ("i need Andris' file", "I need Andri's file", "I need Andris' file"),
+            ("i need Marys file", "I need Mary's file", "I need Mary's file"),
+            ("i need James' file", "I need James's file", "I need James's file"),
+        ] {
+            assert_eq!(fixed(from, to), want);
+        }
+    }
+
+    /// The word beside a name is the only change left: one word fixed, and the name isn't struck.
+    #[test]
+    fn a_name_put_back_isnt_part_of_the_fix_beside_it() {
+        for (from, to) in [("ask Niel teh file", "ask Neil the file"), ("ask Niel  teh file", "ask Neil the file")] {
+            let (segments, _) = keep(&diff(from, to), &tiny).unwrap();
+            assert_eq!(crate::mock::changed_words(&segments), 1, "{segments:?}");
+            let struck: String = segments.iter().filter(|s| matches!(s, Seg::Removed(_))).map(Seg::text).collect();
+            assert!(!struck.contains("Niel"), "{segments:?}");
+        }
     }
 
     #[test]
@@ -318,6 +454,10 @@ mod tests {
             ("Thier file is late", "Their file is late"),
             ("he is in the Untied States", "he is in the United States"),
             ("we use Kubernets", "we use Kubernetes"),
+            ("we are in Otawa", "we are in Ottawa"),
+            ("we are in Idhao", "we are in Idaho"),
+            ("open xocde", "Open Xcode"),
+            ("we use Kotin", "we use Kotlin"),
             ("Ive sent it", "I've sent it"),
             ("Wen are you in", "When are you in"),
             ("Ned to see the file", "Need to see the file"),
@@ -357,9 +497,13 @@ mod tests {
 
     #[test]
     fn the_lists_are_in_small_letters_and_say_a_thing_once() {
-        for list in [NAMES_AND_WORDS, EVERYDAY] {
+        for list in [NAMES_AND_WORDS, EVERYDAY, ENDS_IN_S] {
             assert!(list.iter().all(|w| *w == w.to_lowercase()));
+            let mut once = list.to_vec();
+            once.sort_unstable();
+            assert_eq!(once.windows(2).find(|w| w[0] == w[1]), None);
         }
+        assert!(ENDS_IN_S.iter().all(|w| w.ends_with('s')));
         assert!(NAMES_AND_WORDS.iter().all(|w| !EVERYDAY.contains(w)));
     }
 }

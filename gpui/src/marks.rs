@@ -36,7 +36,8 @@ pub enum On {
     Lines,
 }
 
-/// One line's part of a mark: a fix that wraps has one on each line.
+/// One line's part of a mark: a fix that wraps has one on each line, and one that moved words has
+/// one where they were and one where they are.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Piece {
     /// Which fix, by its place in `Panel::changes`.
@@ -64,8 +65,8 @@ pub fn pointed(p: &Panel, live: &Live) -> Option<usize> {
     (0..p.changes().len()).find(|&i| (0..MOST_PARTS).any(|part| live.is_hovered(&id(i, part)))).or(p.picked)
 }
 
-/// Where fix `index`'s mark was last drawn, in the window: one for each line it's on, the first
-/// line first. Empty when it isn't drawn (scrolled well out of view).
+/// Where fix `index`'s mark was last drawn, in the window: one for each of its parts, the first
+/// one first. Empty when it isn't drawn (scrolled well out of view).
 #[allow(dead_code)]
 pub fn bounds(live: &Live, index: usize) -> Vec<Bounds<Pixels>> {
     (0..MOST_PARTS).map_while(|part| live.bounds(&id(index, part))).collect()
@@ -83,6 +84,12 @@ pub fn help(c: &Change, off: bool) -> String {
     }
     if !off {
         return "Undo this fix".into();
+    }
+    if !c.moved.is_empty() {
+        return match crate::reasons::moved(&c.moved) {
+            crate::reasons::Reason::Moved(w) => format!("Fix it again: move “{w}”"),
+            _ => "Fix it again: change the order".into(),
+        };
     }
     match (c.to.trim(), c.from.trim()) {
         ("", "") => "Fix it again".into(),
@@ -105,6 +112,7 @@ fn blank_lines(c: &Change) -> Option<String> {
 /// The fix read aloud: what it changes and why, as a tick box that's ticked while the fix is on.
 pub fn spoken(c: &Change, why: Option<&str>) -> String {
     let what = match (blank_lines(c), c.from.trim(), c.to.trim()) {
+        _ if !c.moved.is_empty() => format!("Fix: {}", moved(c)),
         (Some(lines), ..) => format!("Fix: take out {lines}"),
         (_, "", "") => "Fix: spaces".into(),
         (_, "", to) => format!("Fix: add {}", said(to)),
@@ -115,6 +123,21 @@ pub fn spoken(c: &Change, why: Option<&str>) -> String {
         Some(why) => format!("{what}. Why: {why}"),
         None => what,
     }
+}
+
+/// What a fix that moved words does: "move “not”, add “do”".
+fn moved(c: &Change) -> String {
+    let (gone, new) = crate::moves::besides(c);
+    let mut says = match &c.moved[..] {
+        [w] => format!("move “{w}”"),
+        all => format!("change the order of {}", all.iter().map(|w| format!("“{w}”")).collect::<Vec<_>>().join(" and ")),
+    };
+    for (does, words) in [("take out", gone), ("add", new)] {
+        if !words.is_empty() {
+            says += &format!(", {does} “{words}”");
+        }
+    }
+    says
 }
 
 /// An editor's note on a fix: `why` it was made, in brush, over what a click does, on the paper
@@ -302,7 +325,7 @@ mod tests {
 
     #[test]
     fn blank_lines_are_named_in_words() {
-        let c = |from: &str, to: &str| Change { segs: 0..1, at: 0, from: from.into(), to: to.into() };
+        let c = |from: &str, to: &str| Change { segs: vec![0..1], at: 0, from: from.into(), to: to.into(), moved: vec![] };
         assert_eq!(spoken(&c("\n\n", ""), None), "Fix: take out 2 blank lines");
         assert_eq!(help(&c("\r\n", ""), false), "Undo this fix: put a blank line back");
         assert_eq!(help(&c("\n", ""), true), "Fix it again: take out a blank line");

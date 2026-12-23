@@ -43,6 +43,7 @@ mod names;
 mod model;
 mod model_compare;
 mod model_move;
+mod moves;
 mod place;
 mod monitor;
 mod notes_live;

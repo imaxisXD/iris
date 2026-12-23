@@ -249,6 +249,8 @@ pub fn close(cx: &mut App) {
 
 /// Asks whether to keep `word`, in the message's place by the box at `near`.
 pub fn ask(word: &str, near: Option<[f64; 4]>, why: Why, cx: &mut App) {
+    // One question a Replace: whichever of `watch` and `offer` gets here first is the one.
+    WATCHING.with(|w| w.set(w.get() + 1));
     close(cx);
     crate::notes_live::dismiss(cx);
     news(&format!("keep {word}?"));

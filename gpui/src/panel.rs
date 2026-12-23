@@ -392,6 +392,11 @@ fn scrollbar(swap_key: &str, whole: f32, _l: &crate::interact::Live, scale: f32)
     ink_scrollbar_at("answer-scrollbar", "Scroll the answer", &handle, room, travel, shown, false, scale)
 }
 
+/// The next panel's answer starts at the top, even one just like the last.
+pub fn scroll_from_the_top() {
+    SCROLL.with(|s| s.borrow_mut().key.clear());
+}
+
 /// Scrolls the answer `dy` points (down when positive), when it scrolls (↑ ↓ in the panel).
 pub fn scroll_answer(p: &Panel, dy: f32) {
     let travel = scroll_height(natural_height(p)) - viewport();
@@ -424,7 +429,12 @@ pub fn step_fix(p: &Panel, down: bool) -> Option<Option<usize>> {
     };
     let (whole, room) = (natural_height(p), viewport());
     let travel = if whole > MAX_BODY.get() + 0.5 { (scroll_height(whole) - room).max(0.0) } else { 0.0 };
-    let y = if travel > 0.0 { SCROLL.with(|s| -f32::from(s.borrow().handle.offset().y) / zoom()).clamp(0.0, travel) } else { 0.0 };
+    // An answer that's only just come in hasn't been drawn yet, and starts at the top: the scroll
+    // is still the last one's.
+    let y = SCROLL.with(|s| {
+        let s = s.borrow();
+        if s.key == body_swap_key(p, p.selected) { (-f32::from(s.handle.offset().y) / zoom()).clamp(0.0, travel) } else { 0.0 }
+    });
     // The words fade into the paper over the last line shown, until the end is reached.
     let bottom = if y >= travel - 0.5 { f32::INFINITY } else { y + MAX_BODY.get() };
     step_among(&tops, p.picked, down, y, bottom)
@@ -761,7 +771,10 @@ fn runs(p: &Panel) -> Vec<(&str, Ink)> {
     }
     let all_off = any_off && !off.contains(&false);
     let mut out = Vec::with_capacity(a.segments.len() + 4);
-    let mut spans = crate::model::change_spans(&a.segments).enumerate().peekable();
+    // Every mark, and the fix it's part of.
+    let mut spans: Vec<_> = a.changes().iter().enumerate().flat_map(|(n, c)| c.segs.iter().map(move |r| (n, r))).collect();
+    spans.sort_unstable_by_key(|(_, r)| r.start);
+    let mut spans = spans.into_iter().peekable();
     let mut i = 0;
     while i < a.segments.len() {
         if let Seg::Same(s) = &a.segments[i] {
@@ -770,8 +783,8 @@ fn runs(p: &Panel) -> Vec<(&str, Ink)> {
             continue;
         }
         // This run of changes, and the fix it is.
-        let (n, end) = match spans.next_if(|(_, (r, _))| r.start == i) {
-            Some((n, (r, _))) => (n as u32, r.end),
+        let (n, end) = match spans.next_if(|(_, r)| r.start == i) {
+            Some((n, r)) => (n as u32, r.end),
             None => (UNMARKED, (i..a.segments.len()).find(|&j| matches!(a.segments[j], Seg::Same(_))).unwrap_or(a.segments.len())),
         };
         let kept = if n == UNMARKED { all_off } else { off.get(n as usize).copied().unwrap_or(false) };
@@ -779,10 +792,12 @@ fn runs(p: &Panel) -> Vec<(&str, Ink)> {
         // where a line ended): the caret keeps the fix's place, so it can be turned on again.
         let drawn = |s: &String| s.contains(|c| !matches!(c, '\n' | '\r'));
         // Only blank lines went: no word to mark, so their sign ends the line above them.
-        let lines = marked && n != UNMARKED && a.segments[i..end].iter().all(|seg| match seg {
-            Seg::Added(s) => !drawn(s),
-            s => s.text().trim().is_empty(),
-        });
+        // A tone's marks can't be undone, so it has no sign to click.
+        let lines = marked && a.fix && n != UNMARKED && a.segments[i..end].iter().any(|seg| crate::model::breaks(seg.text()) > 0)
+            && a.segments[i..end].iter().all(|seg| match seg {
+                Seg::Added(s) => !drawn(s),
+                s => s.text().trim().is_empty(),
+            });
         if lines {
             if out.last().is_some_and(|(s, _): &(&str, Ink)| !s.ends_with(['\n', '\r'])) {
                 out.push((" ", Ink::Between(UNMARKED)));
@@ -1346,18 +1361,22 @@ fn cached_wrap(runs: &[(&str, Ink)], max_w: f32, ts: Ts) -> Rc<WrappedPara> {
                 match kind {
                     Ink::Struck(_) => struck.push(start_byte..byte),
                     Ink::Added(_) => {
+                        let ink = inked(&text, &(start_byte..byte));
                         // A column a byte on an ASCII line.
                         if ascii_fast {
-                            markers.push((start_byte as f32 * adv, byte as f32 * adv));
+                            markers.push((ink.start as f32 * adv, ink.end as f32 * adv));
                         } else {
-                            lazy_added.push((start_byte, byte));
+                            lazy_added.push((ink.start, ink.end));
                         }
                     }
                     Ink::Plain | Ink::Between(_) | Ink::Kept(_) | Ink::Gap(_) | Ink::Lines { .. } => {}
                 }
                 if let Some(fix) = kind.fix() {
+                    // Two ends of a fix with only a comma between them ("said ,hello" put back) are
+                    // one stretch, or the rings round them would land on each other and the comma.
+                    let only_marks = |s: &str| s.chars().all(|c| !c.is_alphanumeric() && !c.is_whitespace());
                     match marks.last_mut() {
-                        Some(m) if m.fix == fix && m.bytes.end == start_byte => m.bytes.end = byte,
+                        Some(m) if m.fix == fix && only_marks(&text[m.bytes.end..start_byte]) => m.bytes.end = byte,
                         _ => marks.push(LineMark {
                             fix,
                             bytes: start_byte..byte,
@@ -1398,20 +1417,23 @@ fn cached_wrap(runs: &[(&str, Ink)], max_w: f32, ts: Ts) -> Rc<WrappedPara> {
     wrapped
 }
 
-/// Where `bytes` of `line` end to the eye: spaces hanging past the end of the line aren't counted,
-/// so a strike stops at its word, as the ring round it does.
-fn shown_end(line: &str, bytes: &std::ops::Range<usize>) -> usize {
-    let shown = if bytes.end == line.len() { bytes.start + line[bytes.clone()].trim_end().len() } else { bytes.end };
-    if shown == bytes.start { bytes.end } else { shown }
+/// The part of `bytes` of `line` that has ink: a word taken out or put in brings a space with it,
+/// and a strike, a pink plate or a ring drawn over that one runs into the next word. All of it when
+/// spaces are all there is.
+fn inked(line: &str, bytes: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let words = &line[bytes.clone()];
+    let start = bytes.start + (words.len() - words.trim_start().len());
+    let end = bytes.start + words.trim_end().len();
+    if start < end { start..end } else { bytes.clone() }
 }
 
-/// Where `bytes` of `line` stand: (x, width), no wider than 0 for an empty stretch (`shown_end`).
+/// Where the ink of `bytes` of `line` stands (`inked`): (x, width), 0 wide for an empty stretch.
 fn span_of(line: &str, bytes: &std::ops::Range<usize>, max_w: f32) -> (f32, f32) {
     let adv = SUB * MONO_ADVANCE;
-    let end = shown_end(line, bytes);
+    let bytes = &inked(line, bytes);
     if line.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
         let x = (bytes.start as f32 * adv).min(max_w);
-        return (x, (end as f32 * adv).min(max_w) - x);
+        return (x, (bytes.end as f32 * adv).min(max_w) - x);
     }
     if bytes.is_empty() {
         let x = match shape_line(subtitle(), line) {
@@ -1420,7 +1442,7 @@ fn span_of(line: &str, bytes: &std::ops::Range<usize>, max_w: f32) -> (f32, f32)
         };
         return (x.min(max_w), 0.0);
     }
-    let spans = shaped_marker_spans(line, &[(bytes.start, end)], max_w);
+    let spans = shaped_marker_spans(line, &[(bytes.start, bytes.end)], max_w);
     let x0 = spans.iter().map(|s| s.0).fold(f32::INFINITY, f32::min);
     let x1 = spans.iter().map(|s| s.1).fold(0.0, f32::max);
     if x0.is_finite() { (x0, (x1 - x0).max(0.0)) } else { (0.0, 0.0) }
@@ -1582,7 +1604,7 @@ fn paragraph_with_marks(
         // loses it in a line that runs right to left: ours, from where the words stand.
         let ours = !line.struck.is_empty() && line.text.chars().any(is_rtl_char);
         if ours {
-            let struck: Vec<(usize, usize)> = line.struck.iter().map(|r| (r.start, shown_end(&line.text, r))).collect();
+            let struck: Vec<(usize, usize)> = line.struck.iter().map(|r| inked(&line.text, r)).map(|r| (r.start, r.end)).collect();
             let y = line_idx as f32 * pitch + strike_y(&line.text);
             strikes.extend(shaped_marker_spans(&line.text, &struck, tw).into_iter().map(|(x0, x1)| (x0, y, x1 - x0)));
         }
@@ -1592,7 +1614,7 @@ fn paragraph_with_marks(
             .filter(|_| !ours)
             .map(|r| {
                 (
-                    r.start..shown_end(&line.text, r),
+                    inked(&line.text, r),
                     HighlightStyle {
                         color: Some(col(ink::ESPRESSO).into()),
                         strikethrough: Some(StrikethroughStyle { thickness: z(1.0), color: Some(col(ink::ESPRESSO).into()) }),
@@ -1652,28 +1674,25 @@ fn strike_y(line: &str) -> f32 {
 }
 
 /// The marks on `lines` of the wrapped answer. A fix's first line is its part 0 wherever it is, so
-/// a mark scrolled half out of view keeps its name.
+/// a mark scrolled half out of view keeps its name. A fix that moved words has other fixes' marks
+/// between its own.
 fn mark_pieces(wrapped: &WrappedPara, lines: std::ops::Range<usize>, tw: f32) -> Vec<crate::marks::Piece> {
     let mut out = Vec::new();
-    // The last fix met, and how many lines it has been on so far.
-    let mut met: Option<(u32, usize)> = None;
+    // How many parts of each fix have been met so far.
+    let mut met: Vec<usize> = Vec::new();
     for (n, line) in wrapped.lines[..lines.end].iter().enumerate() {
         for (k, m) in line.marks.iter().enumerate() {
-            let part = match met {
-                Some((fix, seen)) if fix == m.fix => seen,
-                _ => 0,
-            };
-            met = Some((m.fix, part + 1));
+            let fix = m.fix as usize;
+            met.resize(met.len().max(fix + 1), 0);
+            let part = met[fix];
+            met[fix] += 1;
             if n >= lines.start {
                 let (x, w, on) = line.fix_spans(tw)[k];
-                out.push(crate::marks::Piece { index: m.fix as usize, part, parts: 0, x, y: n as f32 * (LINE + LINE_GAP), w, off: m.off, on });
+                out.push(crate::marks::Piece { index: fix, part, parts: 0, x, y: n as f32 * (LINE + LINE_GAP), w, off: m.off, on });
             }
         }
     }
-    let last_of = |index: usize, out: &[crate::marks::Piece]| out.iter().rev().find(|p| p.index == index).map_or(0, |p| p.part);
-    for i in 0..out.len() {
-        out[i].parts = last_of(out[i].index, &out) + 1;
-    }
+    out.iter_mut().for_each(|p| p.parts = met[p.index]);
     out
 }
 
@@ -2401,6 +2420,56 @@ mod tests {
         crate::app::set_for_tests(|s| s.show_changes = true);
     }
 
+    /// Found by a review: ↓ pressed before a new answer was drawn went by where the last one had
+    /// been scrolled to, and picked a fix nobody could see.
+    #[test]
+    fn a_new_answer_is_gone_through_from_its_top() {
+        let mut p = crate::opening::panel_state();
+        p.original = (0..60).map(|i| format!("line {i} has teh typo in it")).collect::<Vec<_>>().join("\n");
+        p.phase = Phase::Done(Answer::fix(&p.original, &p.original.replace("teh", "the"), None, false));
+        super::set_max_body(300.0);
+        super::SCROLL.with(|s| {
+            let mut s = s.borrow_mut();
+            s.key = body_swap_key(&p, p.selected);
+            s.handle.set_offset(gpui::point(crate::parts::z(0.0), crate::parts::z(-400.0)));
+        });
+        let here = super::step_fix(&p, true).flatten().unwrap();
+        assert!(here > 5, "the answer being read is gone on from where it is: {here}");
+        super::SCROLL.with(|s| s.borrow_mut().key = "another answer".into());
+        assert_eq!(super::step_fix(&p, true), Some(Some(0)));
+        super::SCROLL.with(|s| s.borrow_mut().key = body_swap_key(&p, p.selected));
+        super::scroll_from_the_top();
+        assert_eq!(super::step_fix(&p, true), Some(Some(0)), "opened again on the same text");
+        super::set_max_body(f32::INFINITY);
+    }
+
+    /// The bent arrow is a Fix's, to click: a tone that closes up lines leaves no room for one. A
+    /// space put back beside a comma isn't one either.
+    #[test]
+    fn only_a_fix_that_takes_out_lines_has_their_sign() {
+        use super::Ink;
+        let mut p = crate::opening::panel_state();
+        let signs = |p: &crate::model::Panel| super::runs(p).iter().filter(|(_, ink)| matches!(ink, Ink::Lines { .. })).count();
+        let (from, to) = ("hey Sam,\n\n\n\nsee you", "hey Sam,\n\nsee you");
+        p.original = from.into();
+        p.phase = Phase::Done(Answer::fix(from, to, None, false));
+        assert_eq!(signs(&p), 1);
+        p.phase = Phase::Done(Answer::tone(from, to, false));
+        assert_eq!((signs(&p), super::runs(&p).iter().map(|(s, _)| *s).collect::<String>()), (0, to.to_string()));
+        p.original = "i said ,hello".into();
+        p.phase = Phase::Done(Answer::fix(&p.original, "I said, hello", None, false));
+        p.toggle(1);
+        assert_eq!((signs(&p), p.text().unwrap().into_owned()), (0, "I said ,hello".to_string()));
+        // The comma between the two ends of it is all there is to point at: "I said ,hello" has it
+        // eight columns in.
+        let pieces = |p: &crate::model::Panel| -> Vec<(usize, usize, i32, i32)> {
+            let wrapped = super::cached_wrap(&super::runs(p), super::text_w(), crate::parts::subtitle());
+            let column = |x: f32| (x / (super::SUB * super::MONO_ADVANCE)).round() as i32;
+            super::mark_pieces(&wrapped, 0..wrapped.lines.len(), super::text_w()).iter().map(|m| (m.index, m.parts, column(m.x), column(m.w))).collect()
+        };
+        assert_eq!(pieces(&p)[1..], [(1, 1, 9, 1)], "{:?}", super::runs(&p));
+    }
+
     #[test]
     fn every_reason_fits_beside_what_space_does() {
         // What's left of the full panel's bottom row by Replace, as `footer` works it out.
@@ -2514,9 +2583,15 @@ mod tests {
                 assert_eq!(shown(&p), from);
             }
             let wrapped = super::cached_wrap(&super::runs(&p), super::text_w(), crate::parts::subtitle());
-            let mut marked: Vec<usize> = super::mark_pieces(&wrapped, 0..wrapped.lines.len(), super::text_w()).iter().map(|m| m.index).collect();
-            marked.dedup();
-            assert_eq!(marked, (0..n).collect::<Vec<_>>(), "a mark each: {from:?} → {to:?}");
+            let pieces = super::mark_pieces(&wrapped, 0..wrapped.lines.len(), super::text_w());
+            let firsts: Vec<usize> = pieces.iter().filter(|m| m.part == 0).map(|m| m.index).collect();
+            assert_eq!(firsts, (0..n).collect::<Vec<_>>(), "a tick box each, in reading order: {from:?} → {to:?}");
+            for i in 0..n {
+                let parts: Vec<(usize, usize)> = pieces.iter().filter(|m| m.index == i).map(|m| (m.part, m.parts)).collect();
+                assert_eq!(parts, (0..parts.len()).map(|k| (k, parts.len())).collect::<Vec<_>>(), "{from:?} → {to:?}");
+                let c = &p.changes()[i];
+                assert!(c.moved.is_empty() || parts.len() >= c.segs.len(), "a mark for each end of a move: {from:?} → {to:?}");
+            }
         }
         assert!(tried > 1000, "{tried}");
     }
@@ -2641,14 +2716,22 @@ mod tests {
         }
     }
 
+    /// "to Sam " taken out and " to Sam" put in: the space each brings with it stays bare paper.
     #[test]
-    fn a_strike_stops_at_its_word_at_the_end_of_a_line() {
-        // "its look" broken over two lines: the space after "its" hangs past the line's end.
-        assert_eq!(super::shown_end("the PR and its ", &(11..15)), 14);
-        assert_eq!(super::shown_end("look it looks fine", &(0..5)), 5, "a space inside the line is struck with its words");
-        assert_eq!(super::shown_end("its", &(0..3)), 3);
-        assert_eq!(super::shown_end("done ", &(4..5)), 5, "a space that's the whole fix keeps its strike");
-        assert_eq!(super::shown_end("मै ", &(0.."मै ".len())), "मै".len());
+    fn ink_stops_at_its_words() {
+        let ink = |line: &str, bytes: std::ops::Range<usize>| line[super::inked(line, &bytes)].to_string();
+        assert_eq!(ink("give to Sam the notes", 5..12), "to Sam");
+        assert_eq!(ink("the notes to Sam before", 9..16), "to Sam");
+        assert_eq!(ink("the PR and its ", 11..15), "its", "a space hanging past the end of the line");
+        assert_eq!(ink("मै ", 0.."मै ".len()), "मै");
+        assert_eq!(super::inked("done ", &(4..5)), 4..5, "a space that's the whole fix keeps its ink");
+        assert_eq!(super::inked("done", &(4..4)), 4..4, "nor does a place with nothing in it move");
+        let adv = super::SUB * super::MONO_ADVANCE;
+        assert_eq!(super::span_of("give to Sam the notes", &(5..12), 588.0), (5.0 * adv, 11.0 * adv - 5.0 * adv));
+        let runs = [("the notes".to_string(), super::Ink::Plain), (" to Sam ".into(), super::Ink::Added(0)), ("before".into(), super::Ink::Plain)];
+        let refs: Vec<(&str, super::Ink)> = runs.iter().map(|(s, i)| (s.as_str(), *i)).collect();
+        let line = &super::cached_wrap(&refs, super::text_w(), crate::parts::subtitle()).lines[0];
+        assert_eq!(line.marker_spans(588.0), [(10.0 * adv, 16.0 * adv)]);
     }
 
     #[test]

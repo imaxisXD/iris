@@ -1498,7 +1498,7 @@ fn answer_from_wire(r: WireResult) -> Answer {
     let (fix, translated) = (r.mode.as_deref() == Some("fix"), r.translated.unwrap_or(false));
     // Only an English Fix leaves a word the writer might put back.
     let keep = if fix && !translated { crate::model::could_be_meant(&segments) } else { vec![] };
-    Answer { fix, text: r.text.unwrap_or_default(), segments, verdict, translated, keep }
+    Answer::with(fix, r.text.unwrap_or_default(), segments, verdict, translated, keep)
 }
 
 // MARK: - Asking
@@ -2326,7 +2326,7 @@ mod tests {
         let (a, changed) = come_in("fix", both.clone(), "ask Neil the time");
         assert_eq!((a.text.as_str(), a.verdict), ("ask Niel the time", Some(Verdict::Minor)));
         assert_eq!(a.segments, vec![Seg::Same("ask Niel ".into()), Seg::Removed("teh".into()), Seg::Added("the".into()), Seg::Same(" time".into())]);
-        assert_eq!((a.keep, changed), (vec![("teh".to_string(), "the".to_string())], Some(2)));
+        assert_eq!((a.keep, changed), (vec![("teh".to_string(), "the".to_string())], Some(1)));
 
         // Nothing but the name: there's nothing to fix.
         let (a, changed) = come_in("fix", serde_json::json!([["same", "ask "], ["removed", "Niel"], ["added", "Neil"]]), "ask Neil");
@@ -2408,7 +2408,7 @@ mod tests {
         assert_eq!(buf.len(), 1);
         assert!(matches!(&buf[0], Event::Partial(s) if s == "ab"));
 
-        let ans = Answer { fix: true, text: "abc".into(), segments: vec![], verdict: None, translated: false, keep: vec![] };
+        let ans = Answer::with(true, "abc".into(), vec![], None, false, vec![]);
         push_early_event(&mut buf, Event::Finished(ans, 1));
         assert_eq!(buf.len(), 1);
         assert!(matches!(&buf[0], Event::Finished(a, 1) if a.text == "abc"));

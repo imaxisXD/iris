@@ -390,27 +390,33 @@ fn words_apart(from: &str, to: &str, out: &mut Vec<Seg>) {
 /// letter instead, when most of them stayed. None for other scripts, and for a sentence written
 /// over, which is one fix.
 fn by_letter(from: &str, to: &str) -> Option<Vec<Seg>> {
-    let spaceless = |g: &str| g.chars().next().is_some_and(|c| matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F));
     if ![from, to].iter().all(|s| s.graphemes(true).any(spaceless)) {
         return None;
     }
-    let letters = |s: &str| {
-        let mut out: Vec<String> = Vec::new();
-        for word in tokenize(s) {
-            let mut joins = false;
-            for g in word.graphemes(true) {
-                match out.last_mut() {
-                    Some(w) if joins && !spaceless(g) => w.push_str(g),
-                    _ => out.push(g.to_string()),
-                }
-                joins = !spaceless(g);
-            }
-        }
-        out
-    };
+    let letters = |s: &str| tokenize(s).iter().flat_map(|word| letters(word)).map(String::from).collect::<Vec<String>>();
     let apart = diff_tokens(&letters(from), &letters(to));
     let stayed: usize = apart.iter().map(|s| if let Seg::Same(s) = s { s.graphemes(true).count() } else { 0 }).sum();
     (stayed * 2 >= from.graphemes(true).count().max(to.graphemes(true).count())).then_some(apart)
+}
+
+/// Whether `g` is a letter of a script written without spaces: Chinese or Japanese.
+pub fn spaceless(g: &str) -> bool {
+    g.chars().next().is_some_and(|c| matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F))
+}
+
+/// `word` cut before and after each Chinese or Japanese letter; whole when it has none.
+pub fn letters(word: &str) -> Vec<&str> {
+    let (mut out, mut start, mut joins) = (Vec::new(), 0, true);
+    for (i, g) in word.grapheme_indices(true) {
+        let alone = spaceless(g);
+        if i > 0 && (alone || !joins) {
+            out.push(&word[start..i]);
+            start = i;
+        }
+        joins = !alone;
+    }
+    out.push(&word[start..]);
+    out
 }
 
 /// `s` as its words, and the spaces before, between and after them (one more than the words).
@@ -497,9 +503,17 @@ fn own_fixes(a: (&str, &str), b: (&str, &str)) -> bool {
     name(a) || name(b) || (respelled(a) && respelled(b))
 }
 
-/// How many letters to add, drop or swap to turn `a` into `b`, whatever their case.
+/// How many letters to add, drop or swap to turn `a` into `b`, whatever their case. More than a
+/// hundred that differ are no word somebody misspelt, and counting them would take a while: then it's
+/// all of them.
 pub fn edits(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.to_lowercase().chars().collect(), b.to_lowercase().chars().collect());
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[start..a.len() - end], &b[start..b.len() - end]);
+    if a.len().max(b.len()) > 100 {
+        return a.len().max(b.len());
+    }
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.iter().enumerate() {
         let mut diagonal = row[0];
@@ -515,18 +529,21 @@ pub fn edits(a: &str, b: &str) -> usize {
 
 // MARK: - Skipping a fix
 
-/// One change Iris made: one mark on the paper, so one thing to point at, skip, or give a reason
-/// for. Its place in `Answer::changes` is the number it's known by everywhere.
+/// One change Iris made: one thing to point at, skip, or give a reason for. It's one mark on the
+/// paper, or the marks that go together because Iris moved words from one to the other (`moves`).
+/// Its place in `Answer::changes` is the number it's known by everywhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
-    /// Its pieces in `Answer::segments`.
-    pub segs: Range<usize>,
+    /// Its pieces in `Answer::segments`, a stretch for each mark.
+    pub segs: Vec<Range<usize>>,
     /// Where it starts in the writer's text, in bytes.
     pub at: usize,
     /// The writer's words, without the spaces round them (empty when Iris only added some).
     pub from: String,
     /// Iris's words, the same way (empty when Iris only took some out).
     pub to: String,
+    /// The words Iris moved, each stretch of them as the writer had it. Empty when none were.
+    pub moved: Vec<String>,
 }
 
 /// The changes in `segments`, in reading order, as their pieces and where each starts in the
@@ -567,8 +584,14 @@ pub fn change_spans(segments: &[Seg]) -> impl Iterator<Item = (Range<usize>, usi
     })
 }
 
-/// `change_spans`, with the words.
+/// The changes in `segments`, in reading order: `marks`, with the ones that moved words between
+/// them made one.
 pub fn changes(segments: &[Seg]) -> Vec<Change> {
+    crate::moves::together(segments, marks(segments))
+}
+
+/// `change_spans`, with the words.
+fn marks(segments: &[Seg]) -> Vec<Change> {
     change_spans(segments)
         .map(|(segs, at)| {
             let (mut from, mut to) = (String::new(), String::new());
@@ -582,7 +605,7 @@ pub fn changes(segments: &[Seg]) -> Vec<Change> {
             // Two spaces made one: the spaces are the words.
             let only_spaces = from.trim().is_empty() && to.trim().is_empty();
             let shown = |s: String| if only_spaces { s } else { s.trim().to_string() };
-            Change { segs, at, from: shown(from), to: shown(to) }
+            Change { segs: vec![segs], at, from: shown(from), to: shown(to), moved: vec![] }
         })
         .collect()
 }
@@ -607,7 +630,7 @@ pub fn final_text<'a>(original: &'a str, answer: &'a str, segments: &[Seg], chan
     }
     let mut kept = vec![false; segments.len()];
     for (_, c) in changes.iter().enumerate().filter(|(i, _)| off(*i)) {
-        kept[c.segs.clone()].fill(true);
+        c.segs.iter().for_each(|r| kept[r.clone()].fill(true));
     }
     let mut out = String::with_capacity(answer.len().max(original.len()));
     for (seg, kept) in segments.iter().zip(kept) {
@@ -656,6 +679,10 @@ pub struct Answer {
     pub translated: bool,
     /// Words Iris changed that the writer might put back (`reasons::could_be_meant`): (from, to).
     pub keep: Vec<(String, String)>,
+    /// What changed (`changes`) and why (`Panel::reasons`), each kept once it's been worked out: the
+    /// panel is drawn many times a second while something on it moves.
+    changes: std::cell::OnceCell<Vec<Change>>,
+    whys: std::cell::OnceCell<Vec<Option<crate::reasons::Reason>>>,
 }
 
 /// The words a Fix changed that could be names or spellings the writer meant (`Answer::keep`).
@@ -666,23 +693,35 @@ pub fn could_be_meant(segments: &[Seg]) -> Vec<(String, String)> {
     }).collect();
     changes(segments)
         .into_iter()
-        .filter(|c| crate::reasons::could_be_meant(&c.from, &c.to, crate::reasons::just_before(&draft, c.at)))
-        .map(|c| (c.from, c.to))
+        .filter(|c| c.moved.is_empty() && crate::reasons::could_be_meant(&c.from, &c.to, crate::reasons::just_before(&draft, c.at)))
+        .filter_map(|c| word_alone(&c))
         .collect()
 }
 
+/// A change to one word, from and to, without whose it is: "colour's" → "color's" is about "colour",
+/// and that's the word to leave alone everywhere. None when nothing else changed.
+fn word_alone(c: &Change) -> Option<(String, String)> {
+    let alone = |w: &str| w.strip_suffix("'s").or_else(|| w.strip_suffix("’s")).filter(|w| !w.is_empty()).unwrap_or(w).to_string();
+    Some((alone(&c.from), alone(&c.to))).filter(|(from, to)| from != to)
+}
+
 impl Answer {
+    /// An answer from its parts, wherever it came from. Anything worked out from them later on is
+    /// set up here, so only this knows about it.
+    pub fn with(fix: bool, text: String, segments: Vec<Seg>, verdict: Option<Verdict>, translated: bool, keep: Vec<(String, String)>) -> Answer {
+        Answer { fix, text, segments, verdict, translated, keep, changes: Default::default(), whys: Default::default() }
+    }
     pub fn fix(from: &str, to: &str, verdict: Option<Verdict>, translated: bool) -> Answer {
         let segments = one_mark_each(diff(from, to));
         let keep = if translated { vec![] } else { could_be_meant(&segments) };
-        Answer { fix: true, text: to.into(), segments, verdict, translated, keep }
+        Answer::with(true, to.into(), segments, verdict, translated, keep)
     }
     pub fn tone(from: &str, to: &str, translated: bool) -> Answer {
-        Answer { fix: false, text: to.into(), segments: diff(from, to), verdict: None, translated, keep: vec![] }
+        Answer::with(false, to.into(), diff(from, to), None, translated, vec![])
     }
-    /// What Iris changed, one for each mark on the paper, in reading order.
-    pub fn changes(&self) -> Vec<Change> {
-        changes(&self.segments)
+    /// What Iris changed, in reading order. A tone's marks can't be undone, so there each is its own.
+    pub fn changes(&self) -> &[Change] {
+        self.changes.get_or_init(|| if self.fix { changes(&self.segments) } else { marks(&self.segments) })
     }
     /// Words changed across diff segments, matching `FixGuard.changedWords(in:)`: each contiguous
     /// run of changes counts `max(removed_words, added_words)`.
@@ -864,15 +903,36 @@ impl Panel {
     pub fn changes(&self) -> Vec<Change> {
         match self.answer() {
             Some(a) if a.fix && !a.translated && a.verdict != Some(Verdict::Unchanged)
-                && adds_up(&self.original, &a.text, &a.segments) => a.changes(),
+                && adds_up(&self.original, &a.text, &a.segments) => a.changes().to_vec(),
             _ => vec![],
         }
     }
 
-    /// Why Iris made each of `changes`, where a rule is sure (`reasons`).
-    pub fn reasons(&self, changes: &[Change]) -> Vec<Option<crate::reasons::Reason>> {
-        let list: Vec<(&str, &str, usize)> = changes.iter().map(|c| (c.from.as_str(), c.to.as_str(), c.at)).collect();
-        crate::reasons::each(&list, &self.original)
+    /// Why Iris made each of `changes` (this panel's own), where a rule is sure (`reasons`).
+    pub fn reasons(&self, changes: &[Change]) -> &[Option<crate::reasons::Reason>] {
+        let Some(a) = self.answer() else { return &[] };
+        a.whys.get_or_init(|| {
+            // Each mark is read with the ones round it. Words that moved have one reason for them all.
+            let marks = marks(&a.segments);
+            // With the spaces and line breaks that changed too: a line can start there.
+            let whole = |c: &Change| {
+                let of = |ours: bool| a.segments[c.segs[0].clone()].iter().filter(|s| matches!(s, Seg::Added(_)) == ours).map(Seg::text).collect::<String>();
+                (of(false), of(true), c.at)
+            };
+            let list: Vec<(String, String, usize)> = marks.iter().map(whole).collect();
+            let list: Vec<(&str, &str, usize)> = list.iter().map(|(from, to, at)| (from.as_str(), to.as_str(), *at)).collect();
+            let mut whys = crate::reasons::each(&list, &self.original);
+            changes.iter().map(|c| {
+                if !c.moved.is_empty() {
+                    return Some(crate::reasons::moved(&c.moved));
+                }
+                // Two marks that are one fix without a word moving (`moves::spaces`) have a reason
+                // each, and neither is the whole of it.
+                let mut own = c.segs.iter().filter_map(|r| marks.binary_search_by_key(&r.start, |m| m.segs[0].start).ok());
+                let only = own.next().filter(|_| own.next().is_none())?;
+                whys[only].take()
+            }).collect()
+        })
     }
 
     /// Whether each of `changes` is turned off.
@@ -921,7 +981,7 @@ impl Panel {
         let Some(a) = self.answer() else { return vec![] };
         let changes = self.changes();
         let off = self.skips(&changes);
-        changes.into_iter().zip(off).filter(|(_, off)| *off).map(|(c, _)| (c.from, c.to))
+        changes.iter().zip(off).filter(|(_, off)| *off).filter_map(|(c, _)| word_alone(c))
             .filter(|pair| a.keep.contains(pair))
             .collect()
     }
@@ -966,7 +1026,7 @@ impl Panel {
         } else if clean {
             Note::LooksGood
         } else if picked.is_some() || on < changes.len() {
-            let why = self.picked.and_then(|i| self.reasons(&changes).into_iter().nth(i)?).map(|r| r.words());
+            let why = self.picked.and_then(|i| self.reasons(&changes).get(i)?.as_ref()).map(|r| r.words());
             Note::Fixes { on, of: changes.len(), picked, why }
         } else if let Some(a) = done {
             if a.translated {
@@ -1362,6 +1422,14 @@ mod tests {
         // A plain typo turned off isn't a word to keep.
         p.toggle(2);
         assert_eq!(p.kept_words().len(), 1);
+
+        // Whose it is isn't part of the word: "colour's" kept would leave "colour" to be fixed.
+        for (from, to) in [("the colour's name", "the color's name"), ("the colour’s name", "the color’s name")] {
+            let mut p = panel(from, to);
+            assert_eq!(p.keep(), pairs(&[("colour", "color")]));
+            p.toggle(0);
+            assert_eq!((p.keep(), p.kept_words()), (vec![], pairs(&[("colour", "color")])));
+        }
     }
 
     #[test]
