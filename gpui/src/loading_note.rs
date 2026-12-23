@@ -16,7 +16,7 @@ use tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::parts::{
-    BRUSH_ASCENT, BRUSH_LINE, at, brush, brush_box, brush_w, ds_curve, line_box, printed, sized,
+    at, brush, brush_box, brush_foot, brush_w, ds_curve, printed, sized,
     turned, word_into,
 };
 use crate::raster;
@@ -1726,9 +1726,9 @@ fn resolve_beat(beat: usize, max_w: f32) -> Option<Resolved> {
     }
 }
 
-fn base_in(size: f32, h: f32) -> f32 {
-    let lh = line_box(size, BRUSH_LINE);
-    (h - lh) / 2.0 + size * BRUSH_ASCENT + (lh - size * 1.26) / 2.0
+/// Where the words stand in the row, down from its top.
+fn stands(size: f32) -> f32 {
+    H / 2.0 + brush_foot(size)
 }
 
 fn brushed_word(words: &str, size: f32, scale: f32) -> Div {
@@ -1740,7 +1740,7 @@ fn brushed_word(words: &str, size: f32, scale: f32) -> Div {
         8.0,
         TEXT_TILT,
         scale,
-        move |sheet| word_into(sheet, brush(size), &s, brush_box(&s, size).0, base_in(size, H) - 1.0, hue::I12),
+        move |sheet| word_into(sheet, brush(size), &s, brush_box(&s, size).0, stands(size), hue::I12),
     )
 }
 
@@ -1771,7 +1771,7 @@ fn wiped_word(from: Option<&Resolved>, to: &Resolved, k: f32, scale: f32) -> Div
     to_poly.push([-30.0, 40.0]);
     let to_clip = fc.make_clip_mask(&fill_of(&to_poly), base);
     let to_ts = brush(to.size);
-    if let Some(p) = raster::text_path(to_ts.bytes, to_ts.size, &to.words, brush_box(&to.words, to.size).0, base_in(to.size, H) - 1.0, 0.0) {
+    if let Some(p) = raster::text_path(to_ts.bytes, to_ts.size, &to.words, brush_box(&to.words, to.size).0, stands(to.size), 0.0) {
         let xf = base.pre_concat(Transform::from_rotate_at(TEXT_TILT, to.text_w / 2.0, H / 2.0));
         fc.put_flat(hue::I12, &p, xf, 1.0, Some(&to_clip));
     }
@@ -1784,7 +1784,7 @@ fn wiped_word(from: Option<&Resolved>, to: &Resolved, k: f32, scale: f32) -> Div
         from_poly.push([right, 40.0]);
         let from_clip = fc.make_clip_mask(&fill_of(&from_poly), base);
         let f_ts = brush(f.size);
-        if let Some(p) = raster::text_path(f_ts.bytes, f_ts.size, &f.words, brush_box(&f.words, f.size).0, base_in(f.size, H) - 1.0, 0.0) {
+        if let Some(p) = raster::text_path(f_ts.bytes, f_ts.size, &f.words, brush_box(&f.words, f.size).0, stands(f.size), 0.0) {
             let xf = base.pre_concat(Transform::from_rotate_at(TEXT_TILT, f.text_w / 2.0, H / 2.0));
             fc.put_flat(hue::I12, &p, xf, 1.0, Some(&from_clip));
         }

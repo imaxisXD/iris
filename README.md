@@ -209,7 +209,7 @@ The signing step gives your builds a stable identity, so the Accessibility permi
 swift test                                                # engine, rewriter and protector rules
 scripts/build-app.sh                                      # build build/Iris.app without installing it
 gpui/scripts/build-app.sh                                 # a development copy (Iris GPUI, on ⌃⌥I) beside the installed Iris
-(cd gpui && cargo run -- --snap <dir>)                    # draw all 36 panel states as pictures
+(cd gpui && cargo run -- --snap <dir>)                    # draw all 38 panel states as pictures
 ```
 
 Build through the scripts rather than `swift build` or `cargo build` alone: only Xcode's build system compiles MLX's Metal shaders, and the app needs its helper beside it. The look follows a risograph zine: printed paper, pen lines, a pink plate printed off register, brush lettering.

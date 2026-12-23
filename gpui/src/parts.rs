@@ -54,6 +54,32 @@ pub fn with_zoom<R>(k: f32, f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// The size text of `size` is really drawn at at the current zoom: snapped to half points unless
+/// it's at rest, so the glyph atlas isn't thrashed by 30+ sizes while the panel unrolls or a
+/// button is pressed in.
+pub fn drawn_size(size: f32) -> f32 {
+    let k = zoom();
+    if (k - 1.0).abs() <= 1e-4 { size } else { ((size * k * 2.0).round() / 2.0).max(1.0) }
+}
+
+/// The zoom to lay lines of `ts` out at so they and what's marked on them stay together: the one
+/// their letters are drawn at (`drawn_size`), up to 2% off the paper's. Laid out at the paper's,
+/// a line that fills its room lost its last letters while the panel unrolled, and the pink slid
+/// off its words. `room` is how much wider than the paper's own zoom they may be (1.02: 2%); past
+/// that they go a half point down.
+pub fn zoom_for(ts: Ts, room: f32) -> f32 {
+    let at = drawn_size(ts.size) / ts.size;
+    if at > zoom() * room { at - 0.5 / ts.size } else { at }
+}
+
+/// `with_zoom` at `zoom_for`, as it is: it takes few sizes already.
+pub fn with_zoom_for<R>(ts: Ts, room: f32, f: impl FnOnce() -> R) -> R {
+    let was = ZOOM.with(|z| z.replace(zoom_for(ts, room)));
+    let out = f();
+    ZOOM.with(|z| z.set(was));
+    out
+}
+
 // MARK: - Type
 
 /// Martian Mono's advance at width 87.5, as a share of the size: every glyph the same.
@@ -64,6 +90,25 @@ pub const BRUSH_LINE: f32 = 1.26;
 pub const BRUSH_ASCENT: f32 = 0.96;
 /// Caveat Brush's x-height (`OS/2.sxHeight`, 420 of 1000 units).
 pub const BRUSH_X_HEIGHT: f32 = 0.42;
+
+/// How far below the middle of a row brush words of `size` stand, for the middle of their small
+/// letters to be on it. Printed capitals have theirs there, so words and keys side by side read as
+/// one line. In the middle of its own line box, as text is set, brush hangs lower (`brush_raise`).
+pub fn brush_foot(size: f32) -> f32 {
+    size * BRUSH_X_HEIGHT / 2.0
+}
+
+/// How far up a brush line's box goes to stand on `brush_foot`.
+pub fn brush_raise(size: f32) -> f32 {
+    size * (BRUSH_ASCENT - BRUSH_LINE / 2.0) - brush_foot(size)
+}
+
+/// A note's lean at the panel's foot, for one `w` wide: two degrees, less for a long one, which
+/// climbs no more than 3 points from its first word to its last. At two degrees a long error started
+/// below its row and ended above it.
+fn note_lean(w: f32) -> f32 {
+    -(3.0 / w.max(1.0)).atan().to_degrees().min(2.0)
+}
 
 /// A line's box: SwiftUI lays a line out on whole points (13.5 pt Martian takes 17, not 16.2).
 pub fn line_box(size: f32, share: f32) -> f32 {
@@ -440,15 +485,7 @@ pub fn brush_box(s: &str, size: f32) -> (f32, f32) {
 
 /// A text box in a style: one line, its line box `ts.line` tall.
 pub fn styled(ts: Ts, c: Rgb8) -> Div {
-    let k = zoom();
-    // During transient panel unroll / press squeeze (`k != 1.0`), snap font size to 0.5 pt
-    // increments so the monochrome glyph atlas isn't thrashed by 30+ unique fractional sizes.
-    let font_sz = if (k - 1.0).abs() <= 1e-4 {
-        px(ts.size)
-    } else {
-        px(((ts.size * k * 2.0).round() / 2.0).max(1.0))
-    };
-    let mut d = div().flex_none().font_family(ts.family).text_size(font_sz).line_height(z(ts.line))
+    let mut d = div().flex_none().font_family(ts.family).text_size(px(drawn_size(ts.size))).line_height(z(ts.line))
         .text_color(col(c)).whitespace_nowrap();
     // The keycaps' ⌘ ⇥ ↵ aren't in Martian Mono: Core Text falls back to Menlo for them in the
     // Swift app; Windows has them in Segoe UI Symbol.
@@ -687,6 +724,94 @@ fn marker_mask(plate: &Plate, w: f32, bh: f32, pad: f32, seed: i64, degrees: f32
         }
     }
     riso::intersect(&shape, &riso::alpha_mask(&pm))
+}
+
+/// The way an editor's hand takes a pencil through `words`, `w` points long at `size`: points from
+/// where the words start, on the line their letters stand on. Through the middle of the letters and
+/// never quite straight. The same words are always crossed out the same way.
+///
+/// A mark or a blank on its own gets the same line, leaning more, or it would run along a dash instead
+/// of through it. It says little by itself over a full stop: the patch under one (`worn_screen_tile`
+/// in `panel.rs`) says what it goes through.
+fn pencil_path(words: &str, w: f32, size: f32) -> Vec<[f32; 2]> {
+    let mut rng = riso::Rng::new(pencil_seed(words));
+    let marks = only_marks(words);
+    // Half a small letter's height, or half a capital's.
+    let small = marks || words.chars().any(|c| c.is_alphabetic() && !c.is_uppercase());
+    let mid = -size * if small { 0.315 } else { 0.4 };
+    // Letters often stand right against a mark, and the line mustn't start on one of them.
+    let ends = if marks { [-1.0, w + 1.0] } else { [-1.2 - rng.f() * 1.3, w + 1.0 + rng.f() * 1.5] };
+    // One word is one or two bends of the wrist; a long line drifts, each bend its own length and
+    // depth, and now and then two the same way.
+    let bends = ((w / 26.0).round() as usize).clamp(1, 40);
+    let (mut side, lean) = (if rng.f() < 0.5 { 1.0f32 } else { -1.0 }, if marks { size * 0.32 } else { (0.4 + rng.f() * 0.7).min(w / 30.0) });
+    let gaps: Vec<f32> = (0..=bends).map(|_| 0.55 + rng.f()).collect();
+    let whole: f32 = gaps.iter().sum();
+    let mut points = vec![[ends[0], mid + lean * 0.5 - side * 0.3]];
+    let mut t = 0.0;
+    for gap in &gaps[..bends] {
+        t += gap / whole;
+        points.push([ends[0] + (ends[1] - ends[0]) * t, mid + side * (0.45 + rng.f() * 0.95) + lean * (0.5 - t)]);
+        if rng.f() < 0.78 {
+            side = -side;
+        }
+    }
+    points.push([ends[1], mid + side * (0.2 + rng.f() * 0.6) - lean * 0.5]);
+    points
+}
+
+/// Whether `words` are marks or blanks, with no letter, figure or picture among them: "," or "?!".
+pub fn only_marks(words: &str) -> bool {
+    let picture = |c: char| matches!(c as u32, 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE0F | 0x1F000..=0x1FAFF);
+    !words.chars().any(|c| c.is_alphanumeric() || picture(c))
+}
+
+fn pencil_seed(words: &str) -> i64 {
+    riso::str_seed(words, 7).rem_euclid(1009)
+}
+
+/// The line through words that go, in an editor's blue pencil (`pencil_path`): thin, and pressed
+/// harder here than there. Put it where the words start, on the line their letters stand on.
+/// `shown`: how much of it is drawn yet, from the left.
+pub fn pencil_line(words: &str, w: f32, size: f32, shown: f32, scale: f32) -> Div {
+    const PAD: f32 = 4.0;
+    let (pw, ph) = ((w + 2.0 * PAD).ceil(), (size * 1.5).ceil());
+    let base = (size * 1.1).ceil();
+    let seed = pencil_seed(words);
+    let plate = Plate { w: pw, h: ph, scale };
+    // Two words can share a seed, and be crossed out through other middles.
+    let kind = pencil_path(words, w, size)[0][1];
+    let img = riso::cached(format!("pencil-{seed}-{w:.1}-{size}-{kind:.2}"), &plate, || {
+        let points: Vec<[f32; 2]> = pencil_path(words, w, size).iter().map(|p| [p[0] + PAD, p[1] + base]).collect();
+        let mut rng = riso::Rng::new(seed + 1);
+        let mut mask = plate.mask();
+        let mut at_ = points[0];
+        let mut press = 0.5 + rng.f() * 0.3;
+        for i in 0..points.len() - 1 {
+            // Catmull-Rom, in short strokes, each with its own weight.
+            let p = |k: isize| points[(i as isize + k).clamp(0, points.len() as isize - 1) as usize];
+            let (a, b, c, d) = (p(-1), p(0), p(1), p(2));
+            let n = (((c[0] - b[0]).hypot(c[1] - b[1])) / 1.6).ceil().max(2.0) as usize;
+            for k in 1..=n {
+                let t = k as f32 / n as f32;
+                let on = |j: usize| 0.5 * (2.0 * b[j] + (c[j] - a[j]) * t + (2.0 * a[j] - 5.0 * b[j] + 4.0 * c[j] - d[j]) * t * t + (3.0 * b[j] - a[j] - 3.0 * c[j] + d[j]) * t * t * t);
+                let to = [on(0), on(1)];
+                press = (press + (rng.f() - 0.5) * 0.22).clamp(0.35, 1.0);
+                let mut dab = Pen::new();
+                dab.m(at_[0], at_[1]);
+                dab.l(to[0], to[1]);
+                let width = size * (0.062 + 0.034 * press);
+                if let Some(path) = dab.skia().and_then(|s| s.stroke(&tiny_skia::Stroke { width, line_cap: tiny_skia::LineCap::Round, ..Default::default() }, scale)) {
+                    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, plate.transform());
+                }
+                at_ = to;
+            }
+        }
+        riso::print_with(&plate, ink::PENCIL, seed + 5, 0.6, 0.6, &mask, 0.92, |c| c)
+    });
+    let line = printed(pw, ph, &img);
+    let line = if shown >= 1.0 { line } else { sized((pw * shown).max(0.5), ph).overflow_hidden().child(at(line, 0.0, 0.0)).into_any_element() };
+    sized(w, 0.0).child(at(line, -PAD, -base))
 }
 
 /// `MarkerSwipe` as straight RGBA: the pink marker under a brush word, a rough paintbrush swipe
@@ -1079,19 +1204,19 @@ pub fn done_note_w(word: &str, size: f32) -> f32 {
     size * 0.72 + 6.0 + brush_w(word, size)
 }
 
-/// `DoneNote`: a pink pen tick and Iris's word in brush, a degree off straight.
+/// `DoneNote`: a pink pen tick and Iris's word in brush, a little off straight (`note_lean`).
 pub fn done_note(word: &str, size: f32, scale: f32) -> (Div, f32) {
     let (tw, th) = (size * 0.72, size * 0.58);
     let ww = brush_w(word, size);
     let lh = line_box(size, BRUSH_LINE);
-    let base = size * BRUSH_ASCENT;
+    let base = lh / 2.0 + brush_foot(size);
     let w = tw + 6.0 + ww;
     let word_s = word.to_string();
     if raster::has_all_glyphs(CAVEAT, word) {
         let (lead, _) = brush_box(word, size);
-        let e = turned(format!("done-{word}-{size}"), w, lh, 8.0, -2.0, scale, move |s| {
+        let e = turned(format!("done-{word}-{size}"), w, lh, 8.0, note_lean(w), scale, move |s| {
             s.stroke(&pen::hand_tick(tw, th).translated(0.0, base - th).skia().unwrap(), 2.0, ink::PINK_TEXT);
-            word_into(s, brush(size), &word_s, tw + 6.0 + lead, base + (lh - size * 1.26) / 2.0, ink::PINK_TEXT);
+            word_into(s, brush(size), &word_s, tw + 6.0 + lead, base, ink::PINK_TEXT);
         });
         (e, w)
     } else {
@@ -1100,7 +1225,7 @@ pub fn done_note(word: &str, size: f32, scale: f32) -> (Div, f32) {
         });
         let e = sized(w, lh)
             .child(at(tick, 0.0, 0.0))
-            .child(at(t(word_s, brush(size), ink::PINK_TEXT), tw + 6.0, 0.0));
+            .child(at(t(word_s, brush(size), ink::PINK_TEXT), tw + 6.0, -brush_raise(size)));
         (e, w)
     }
 }
@@ -1130,31 +1255,31 @@ pub fn looks_good(scale: f32) -> (Div, f32) {
     let ww = brush_w("looks good", size);
     let (lead, _) = brush_box("looks good", size);
     let lh = line_box(size, BRUSH_LINE);
-    let base = size * BRUSH_ASCENT;
+    let base = lh / 2.0 + brush_foot(size);
     let w = 19.0 + 7.0 + ww;
-    let e = turned(format!("looks-good-{scale}"), w, lh, 10.0, -2.0, scale, move |s| {
+    let e = turned(format!("looks-good-{scale}"), w, lh, 10.0, note_lean(w), scale, move |s| {
         s.stroke(&pen::hand_tick(19.0, 15.0).translated(0.0, base - 15.0).skia().unwrap(), 2.4, hue::GREEN);
         let (mp, pad, rgba) = marker_rgba(ww + 8.0, 7.0, 8, -1.2, scale);
-        s.picture(&rgba, mp.w, mp.h, 26.0 - 4.0, lh - 9.0 - 3.0 - pad);
-        word_into(s, brush(size), "looks good", 26.0 + lead, base + (lh - size * 1.26) / 2.0, hue::I12);
+        s.picture(&rgba, mp.w, mp.h, 26.0 - 4.0, base - 4.0 - pad);
+        word_into(s, brush(size), "looks good", 26.0 + lead, base, hue::I12);
     });
     (e, w)
 }
 
-/// The red pen's note in brush, two degrees off straight.
+/// The red pen's note in brush, a little off straight (`note_lean`).
 fn red_note(note: &str, size: f32, scale: f32) -> (Div, f32) {
     let w = brush_w(note, size);
     let lh = line_box(size, BRUSH_LINE);
-    let base = size * BRUSH_ASCENT;
+    let base = lh / 2.0 + brush_foot(size);
     let n = note.to_string();
     if raster::has_all_glyphs(CAVEAT, note) {
         let (lead, _) = brush_box(note, size);
-        let e = turned(format!("red-{note}-{size}"), w, lh, 12.0, -2.0, scale, move |s| {
-            word_into(s, brush(size), &n, lead, base + (lh - size * 1.26) / 2.0, hue::RED_TEXT);
+        let e = turned(format!("red-{note}-{size}"), w, lh, 12.0, note_lean(w), scale, move |s| {
+            word_into(s, brush(size), &n, lead, base, hue::RED_TEXT);
         });
         (e, w)
     } else {
-        (sized(w, lh).child(t(n, brush(size), hue::RED_TEXT)), w)
+        (sized(w, lh).child(at(t(n, brush(size), hue::RED_TEXT), 0.0, -brush_raise(size))), w)
     }
 }
 
@@ -1175,9 +1300,7 @@ pub fn problem_note_fit(note: &str, max_w: f32, scale: f32) -> (Div, f32, bool) 
     let lh = line_box(size, BRUSH_LINE);
     let h = lh.max(24.0);
     let w = 24.0 + 8.0 + ww;
-    let turn = if raster::has_all_glyphs(CAVEAT, &shown) { -2.0 } else { 0.0 };
-    let (mark_y, words_y) = mark_beside(first_word_mid(&shown, size, ww, lh, turn), h, lh);
-    (sized(w, h).child(at(mark, 0.0, mark_y)).child(at(words, 32.0, words_y)), w, was_cut)
+    (sized(w, h).child(at(mark, 0.0, (h - 24.0) / 2.0)).child(at(words, 32.0, (h - lh) / 2.0)), w, was_cut)
 }
 
 /// The least room `problem_note_fit` needs to show `note` whole: the mark, then the words at
@@ -1186,28 +1309,10 @@ pub fn problem_note_w(note: &str) -> f32 {
     24.0 + 8.0 + brush_w(note, 19.5)
 }
 
-/// How far down a red note's line box the middle of its first word's x-height sits, once
-/// the line is turned `degrees` about its centre (a long line's start sits lower than its middle).
-fn first_word_mid(line: &str, size: f32, w: f32, lh: f32, degrees: f32) -> f32 {
-    let baseline = size * BRUSH_ASCENT + (lh - size * BRUSH_LINE) / 2.0;
-    let mid_y = baseline - size * BRUSH_X_HEIGHT / 2.0;
-    let first = line.split_whitespace().next().unwrap_or(line);
-    let mid_x = brush_box(line, size).0 + brush_w(first, size) / 2.0;
-    let (sin, cos) = degrees.to_radians().sin_cos();
-    lh / 2.0 + (mid_x - w / 2.0) * sin + (mid_y - lh / 2.0) * cos
-}
-
-/// Puts the 24 pt mark level with the first word (`mid`, from the top of its `lh` line), meeting
-/// halfway so the pair stays centred in the `h` row: the mark comes down and the words go up by
-/// the same amount. Returns the mark's and the words' top.
-fn mark_beside(mid: f32, h: f32, lh: f32) -> (f32, f32) {
-    let words_y = (h - lh) / 2.0;
-    let gap = (words_y + mid) - h / 2.0;
-    (h / 2.0 + gap / 2.0 - 12.0, words_y - gap / 2.0)
-}
-
 /// `Badge(tone: .warn)`: a tinted label with a pen outline (being phased out in Swift; drawn
-/// as Swift draws it). `w` is the width it was given.
+/// as Swift draws it). `w` is the width it was given. The words have the paper up to the outline to
+/// run into: they're drawn a little bigger than their room at some sizes the panel opens through
+/// (`drawn_size`).
 pub fn badge(words: &str, w: f32) -> Div {
     let w = w.max(24.0);
     let seed = riso::str_seed(words, 13);
@@ -1215,7 +1320,7 @@ pub fn badge(words: &str, w: f32) -> Div {
     sized(w, h)
         .child(at(hand_fill(seed + 3, 0.35, w, h, col(hue::WARN_TINT)), 0.0, 0.0))
         .child(at(hand_outline(seed, 0.4, 2.0, w, h, over(hue::WARN_TEXT, 0.45, hue::WARN_TINT), 1.0), 0.0, 0.0))
-        .child(at(div().w(z((w - 16.0).max(0.0))).h(z(h)).overflow_hidden().flex().items_center().child(t(words, caption(), hue::WARN_TEXT)), 8.0, 0.0))
+        .child(at(div().w(z((w - 10.0).max(0.0))).h(z(h)).overflow_hidden().flex().items_center().child(t(words, caption(), hue::WARN_TEXT)), 8.0, 0.0))
 }
 
 pub fn badge_w(words: &str) -> f32 {
@@ -1273,8 +1378,9 @@ fn tape_label_lazy_tagged(
         let blank = turned(format!("tape-blank-{tw}"), tw, th, 4.0, -1.5, scale, move |s| {
             s.fill(&pen::tape(tw, th).skia().unwrap(), riso::multiply(hue::TAPE, ink::PAPER), 1.0);
         });
+        // Up to the tape's torn end, for the sizes its letters are drawn a little too big at.
         let label = div()
-            .w(z(text_w))
+            .w(z(text_w + pad_x - 2.0))
             .h(z(th))
             .overflow_hidden()
             .flex()
@@ -2087,6 +2193,58 @@ pub fn scroll_key(key: &str, handle: &gpui::ScrollHandle, page_step: f32) -> boo
 
 #[cfg(test)]
 mod tests {
+    /// The brush notes at the panel's foot hung 2 to 4 points under the keys and buttons beside them,
+    /// and a long error climbed 15 points from its first word to its last.
+    #[test]
+    fn a_brush_note_stays_in_its_row() {
+        use super::{BRUSH_ASCENT, BRUSH_LINE, BRUSH_X_HEIGHT, brush_foot, brush_raise, note_lean};
+        for size in [14.0, 18.0, 19.5, 20.0, 23.0, 24.0, 26.0] {
+            // The middle of the small letters is on the row's, however the words are drawn.
+            let set = size * BRUSH_ASCENT - size * BRUSH_LINE / 2.0 - brush_raise(size);
+            assert!((set - brush_foot(size)).abs() < 0.001 && (set - size * BRUSH_X_HEIGHT / 2.0).abs() < 0.001, "{size}");
+        }
+        for w in [1.0f32, 60.0, 88.0, 130.0, 245.0, 470.0] {
+            let climb = w * note_lean(w).to_radians().tan();
+            assert!((-3.001..0.0).contains(&climb) && (-2.0..0.0).contains(&note_lean(w)), "{w} wide: {climb}");
+        }
+        assert_eq!(note_lean(60.0), -2.0, "a short one keeps its two degrees");
+    }
+
+    /// "Not straight, in the middle": the line through a word that goes was a ruler's.
+    #[test]
+    fn the_pencil_is_never_straight_and_never_off_the_middle() {
+        for words in ["he", "I've", "just", "friday", "recieve", "so basically what i wanted to say is that the thing"] {
+            let w = words.chars().count() as f32 * 13.5 * super::MONO_ADVANCE;
+            let path = super::pencil_path(words, w, 13.5);
+            assert_eq!(path, super::pencil_path(words, w, 13.5), "the same word, the same line");
+            let mid = -0.315 * 13.5;
+            assert!(path.iter().all(|p| (p[1] - mid).abs() < 2.2), "{words}: through the middle: {path:?}");
+            let (a, b) = (path[0], path[path.len() - 1]);
+            assert!(a[0] < 0.0 && b[0] > w && b[0] < w + 3.0, "{words}: from end to end, and no further");
+            let off = |p: &[f32; 2]| (p[1] - (a[1] + (b[1] - a[1]) * (p[0] - a[0]) / (b[0] - a[0]))).abs();
+            assert!(path.iter().map(off).fold(0.0, f32::max) > 0.4, "{words}: it bends");
+            assert!(path.windows(2).all(|p| p[0][0] < p[1][0]), "{words}: left to right");
+        }
+        // Capitals and numbers stand taller, so their middle is higher.
+        assert!(super::pencil_path("PR", 17.5, 13.5)[0][1] < super::pencil_path("pr", 17.5, 13.5)[0][1]);
+    }
+
+    /// "it." with its full stop crossed out read "it,": a stroke hung from the dot. A mark gets a word's
+    /// line through the middle, kept off the letters beside it, and leaning, so it crosses a dash.
+    #[test]
+    fn a_mark_on_its_own_gets_the_same_line_as_a_word() {
+        for (mark, w) in [(".", 8.8), (",", 8.8), ("—", 8.8), (" ", 8.8), ("...", 26.4), ("。", 13.5), ("？", 13.5)] {
+            let p = super::pencil_path(mark, w, 13.5);
+            let (a, b) = (p[0], p[p.len() - 1]);
+            assert!(a[0] >= -1.0 && b[0] <= w + 1.0, "{mark}: on its own patch: {p:?}");
+            assert!(p.windows(2).all(|p| p[0][0] < p[1][0]), "{mark}: left to right: {p:?}");
+            assert!(p.iter().all(|p| (p[1] + 0.315 * 13.5).abs() < 3.8), "{mark}: through the middle: {p:?}");
+            assert!(a[1] - b[1] > 2.5, "{mark}: leaning: {p:?}");
+        }
+        assert!(super::only_marks("?!") && super::only_marks(" ") && super::only_marks("。"));
+        assert!(!super::only_marks("ok") && !super::only_marks("5") && !super::only_marks("🚀"));
+    }
+
     use super::marker_rgba;
 
     #[test]

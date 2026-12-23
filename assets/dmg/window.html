@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<!--
+  The picture behind the icons in the Mac download's window (scripts/build-dmg.sh).
+  Finder draws the Iris icon, the Applications folder and both names over it, centred on the
+  points in scripts/dmg-settings.py; add ?icons to see where they land.
+  After changing it, draw it again with scripts/build-dmg.sh --picture.
+  "SEND IT!!" to "Please send it." is Iris's own answer (Professional, the Fast model).
+  The note at the bottom is true while Iris has no Apple Developer ID. Take it out once releases
+  are notarized: macOS opens those without a warning.
+-->
+<style>
+  @font-face { font-family: hand; src: url(../../Sources/Iris/Resources/Fonts/NothingYouCouldDo-Regular.ttf) }
+  * { margin: 0 }
+  body { width: 660px; height: 495px; overflow: hidden; position: relative; color: #2a1a16;
+         background: url(page.jpg) 0 0 / 100% 100%; font-family: hand }
+  body > * { position: absolute; white-space: nowrap }
+  .big { font-size: 26.5px; -webkit-text-stroke: .95px }
+  .note { font-size: 14.5px; line-height: 24.8px; -webkit-text-stroke: .5px }
+  .strip { font-size: 19.5px; -webkit-text-stroke: .8px; line-height: 1 }
+  .new { padding: 4px 8px 6px; background: #f3a9ca;
+         clip-path: polygon(0 12%, 30% 0, 70% 8%, 100% 0, 98% 55%, 100% 94%, 55% 100%, 20% 92%, 1% 100%) }
+  .icon { width: 112px; height: 112px; background: #0003; display: none }
+</style>
+<div class="big" style="left:36px; top:17px; transform:rotate(-.6deg)">hi! thank you so much for giving Iris a try</div>
+<div class="big" style="left:36px; top:70px; line-height:33px; transform:rotate(-1.5deg)">it’s a flower that<br>fixes your tone</div>
+<img src="arrow.png" style="left:108px; top:144px; width:58px; transform:rotate(38deg)">
+<img src="strike.png" style="left:301px; top:108px; width:96px; height:23px; transform:rotate(-5deg)">
+<div class="strip" style="left:304px; top:108px; transform:rotate(-4deg)">SEND IT!!</div>
+<div class="strip new" style="left:402px; top:99px; transform:rotate(-4deg)">Please send it.</div>
+<img src="../../gpui/assets/journal/signature.png" style="left:566px; top:62px; width:84px; transform:rotate(-3deg)">
+<div class="note" style="left:266px; top:321px; font-size:17px; line-height:22px; text-align:center; transform:rotate(-4deg)">just drag<br>and drop</div>
+<div class="note" style="left:34px; top:426px">your Mac will say no the first time. that’s normal! go to System Settings,<br>Privacy &amp; Security, and press Open Anyway.</div>
+<div class="icon" style="left:99px; top:234px"></div>
+<div class="icon" style="left:453px; top:234px"></div>
+<script>if (location.search === "?icons") document.querySelectorAll(".icon").forEach(i => i.style.display = "block")</script>

@@ -250,6 +250,9 @@ fn prop_panel_footer_priority_and_single_tone_tab_rule() {
         };
         let f = p.footer();
 
+        // Nothing undone: no count to read aloud, and never the row for going through the fixes.
+        assert!(f.left.is_none() && !matches!(f.note, Note::Picked { .. }));
+
         // Priority: Copied > Retry > LooksGood / Problem / Translated / BigRewrite / Keys
         if copied {
             assert_eq!(f.note, Note::Copied);

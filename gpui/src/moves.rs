@@ -158,6 +158,8 @@ fn space_moved(segments: &[Seg], a: &Range<usize>, b: &Range<usize>) -> bool {
 /// Makes `more` part of `c`, which comes before it.
 fn take_in(c: &mut Change, more: Change) {
     c.segs.extend(more.segs);
+    c.also.push(more.at);
+    c.also.extend(more.also);
     c.moved.extend(more.moved);
     for (all, more) in [(&mut c.from, more.from), (&mut c.to, more.to)] {
         // A space that went says nothing beside words.
@@ -1303,7 +1305,7 @@ mod tests {
                 p.phase = crate::model::Phase::Done(Answer::fix(&p.original, &to, None, false));
                 let all = p.changes();
                 p.reasons(&all);
-                all.iter().for_each(|c| { crate::marks::spoken(c, None); });
+                all.iter().for_each(|c| { crate::marks::spoken(c, crate::model::One::Fix, None); });
                 (started.elapsed().as_secs_f32(), all.len())
             };
             // The other tests run at the same time: once in three is enough.
@@ -1320,21 +1322,21 @@ mod tests {
             p.phase = crate::model::Phase::Done(Answer::fix(from, to, None, false));
             let all = p.changes();
             let why = p.reasons(&all)[0].as_ref().map(|r| r.words());
-            (crate::marks::spoken(&all[0], None), why.unwrap_or_default(), crate::marks::help(&all[0], true))
+            (crate::marks::spoken(&all[0], crate::model::One::Fix, None), why.unwrap_or_default(), crate::marks::help(&all[0], crate::model::One::Fix, true))
         };
         let s = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
         assert_eq!(says("I sent to her the file.", "I sent the file to her."),
-            s("Fix: move “to her”", "“to her” goes in another place", "Fix it again: move “to her”"));
+            s("Fix: move “to her”", "“to her” goes in another place", "Redo this fix: move “to her”"));
         assert_eq!(says("I want to not go.", "I do not want to go."),
-            s("Fix: move “not”, add “do”", "“not” goes in another place", "Fix it again: move “not”"));
+            s("Fix: move “not”, add “do”", "“not” goes in another place", "Redo this fix: move “not”"));
         assert_eq!(says("add black pepper and salt to it", "add salt and black pepper to it"),
-            s("Fix: change the order of “black pepper” and “salt”", "these words go in another order", "Fix it again: change the order"));
+            s("Fix: change the order of “black pepper” and “salt”", "these words go in another order", "Redo this fix: change the order"));
         assert_eq!(says("I gave to the teacher the homework.", "I gave the homework to the teacher."),
-            s("Fix: change the order of “to the teacher” and “the homework”", "these words go in another order", "Fix it again: change the order"));
+            s("Fix: change the order of “to the teacher” and “the homework”", "these words go in another order", "Redo this fix: change the order"));
         assert_eq!(says("I gave to teacher (Ann) the homework.", "I gave the homework to the teacher (Ann).").0, "Fix: change the order of “to teacher (Ann)” and “the homework”, add “the”");
         // Side by side in the draft, and not in Iris's text.
         assert_eq!(says("He put carefully down the cup.", "He put the cup down carefully."),
-            s("Fix: change the order of “carefully” and “down”", "these words go in another order", "Fix it again: change the order"));
+            s("Fix: change the order of “carefully” and “down”", "these words go in another order", "Redo this fix: change the order"));
         // Only what's in both texts.
         for (from, to, want) in [
             ("I work at the night in the hospital.", "I work in the hospital at night.", "Fix: move “at night”, take out “the”"),
@@ -1349,7 +1351,7 @@ mod tests {
         assert_eq!(says("Add salt and the black pepper.", "Add the black pepper and salt.").0, "Fix: move “salt”");
         // A space that went over a comma says nothing beside a word.
         let c = &undone("i saw teh ,dog", "I saw the, dog").0[1];
-        assert_eq!((crate::marks::spoken(c, None), crate::marks::help(c, true)), ("Fix: teh to the".into(), "Fix it again: “the”".into()));
+        assert_eq!((crate::marks::spoken(c, crate::model::One::Fix, None), crate::marks::help(c, crate::model::One::Fix, true)), ("Fix: teh to the".into(), "Redo this fix: “the”".into()));
         assert_eq!(says("I read a report in the big garden.", "I read in the big garden the report.").0, "Fix: move “report”, take out “a”, add “the”");
         let moved = |from: &str, to: &str| undone(from, to).0.into_iter().flat_map(|c| c.moved).collect::<Vec<_>>();
         assert_eq!(moved("Give 50€ 12 to Sam on Monday evening.", "Give to Sam on Monday evening 12 €50."), ["50€", "12"]);
@@ -1361,6 +1363,6 @@ mod tests {
         assert_eq!(says("Please send to me 100$.", "Please send $100 to me.").0, "Fix: move “100$”");
         assert_eq!(says("私か\u{3099}昨日行った", "昨日私か\u{3099}行った").0, "Fix: move “私か\u{3099}”");
         assert_eq!(says("the laptop of Sam is here", "Sam's laptop is here"),
-            s("Fix: move “Sam”, take out “the of”", "“Sam” goes in another place", "Fix it again: move “Sam”"));
+            s("Fix: move “Sam”, take out “the of”", "“Sam” goes in another place", "Redo this fix: move “Sam”"));
     }
 }

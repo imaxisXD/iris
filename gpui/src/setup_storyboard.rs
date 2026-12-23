@@ -17,7 +17,7 @@
 //!  *  260ms   Subtitle + running head settle together (fade + 6pt rise)
 //!  *  290ms   Hero flower unfolds full bloom (`bloomed` marker) & tracks pointer gaze
 //!  *  330ms   Interactive Tone Demo sheet rises (+16pt → 0) & sweeps proof marks
-//!  *          (espresso strike → staggered pink swipes: 0ms, 95ms, 175ms — shrinking wave)
+//!  *          (blue pencil → staggered pink swipes: 0ms, 95ms, 175ms — shrinking wave)
 //!  *  415ms   `Start setup` brushed CTA + step note settle last
 //!  *
 //!  * ── ACT 1: ALLOW ("THE GUIDED HAND & THE BLOOM MOMENT") ───────────────────────

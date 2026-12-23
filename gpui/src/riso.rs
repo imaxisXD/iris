@@ -23,6 +23,12 @@ pub mod ink {
     pub const PINK_TEXT: Rgb8 = (142, 36, 83);
     pub const ROSE: Rgb8 = (170, 102, 124);
     pub const ESPRESSO: Rgb8 = (100, 56, 46);
+    /// The sky ink printed over itself: an editor's blue pencil. For lines, too thin for one pass.
+    pub const PENCIL: Rgb8 = (56, 103, 190);
+    /// The same pencil pressed lightly: a box is a lot of line, and at full strength it shouts.
+    pub const PENCIL_SOFT: Rgb8 = (96, 134, 196);
+    /// Espresso worn light: the letters of a crossed-out word, so the ones that stay are read first.
+    pub const WORN: Rgb8 = (139, 105, 97);
     pub const INK: Rgb8 = (42, 26, 22);
     pub const RED: Rgb8 = (217, 67, 46);
     pub const CREMA: Rgb8 = (226, 200, 185);

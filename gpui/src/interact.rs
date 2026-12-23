@@ -552,6 +552,10 @@ impl Live {
                         s.last_snap = self.now;
                         s.last_gen_len = gen_len;
                     }
+                } else if s.current.skipped != panel.skipped || s.current.picked != panel.picked {
+                    // A fix undone since the answer came in: it leaves as it was last seen, or the
+                    // words put back would turn into Iris's again on their way out.
+                    s.current = Rc::new(panel.clone());
                 }
                 let elapsed = self.now.duration_since(s.since).as_secs_f32() / slow;
                 if elapsed < duration {

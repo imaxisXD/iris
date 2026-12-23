@@ -439,7 +439,8 @@ pub fn scene(t: f64, script: &Script, shown: &Panel, look: &panel::Look, paper_h
         // Unrolling sideways out of the bloom: the panel laid out `sx` times its size, pinned at
         // the hinge, and cut to a strip that opens downwards.
         let u = u as f32;
-        let sx = FOLDED.0 + (1.0 - FOLDED.0) * u;
+        // Its bounce past full size stops at the window's edge, where it would be cut.
+        let sx = (FOLDED.0 + (1.0 - FOLDED.0) * u).min((SCENE.0 - x) / panel::width());
         let sy = FOLDED.1 + (1.0 - FOLDED.1) * u;
         let origin = (x - MARGIN.0, paper_top - MARGIN.1);
         let full_w = panel::width() + 2.0 * MARGIN.0;
@@ -477,8 +478,10 @@ pub fn scene(t: f64, script: &Script, shown: &Panel, look: &panel::Look, paper_h
         });
         // Scaled about the anchor: the panel's corner moves toward it.
         let corner = (anchor.0 * full_w * (1.0 - sx), anchor.1 * full_h * (1.0 - sx));
-        let strip = div().relative().w(px(full_w)).h(px(full_h)).child(at(p, corner.0, corner.1)).opacity(fade.clamp(0.0, 1.0) as f32);
-        let cut = div().relative().w(px(full_w)).h(px(shown_h)).overflow_hidden()
+        // The bounce's own room, or the paper's side is cut as it goes past full size.
+        let cut_w = full_w * sx.max(1.0);
+        let strip = div().relative().w(px(cut_w)).h(px(full_h)).child(at(p, corner.0, corner.1)).opacity(fade.clamp(0.0, 1.0) as f32);
+        let cut = div().relative().w(px(cut_w)).h(px(shown_h)).overflow_hidden()
             .child(at(strip, 0.0, -(full_h - shown_h) * anchor.1));
         s = s.child(at(cut, origin.0, origin.1 + (full_h - shown_h) * anchor.1));
     } else {

@@ -1969,7 +1969,7 @@ fn act_welcome(
 
 /// Interactive Welcome panel preview (`Fix · Professional · Friendly · Shorter`), styled like the
 /// real Iris panel (`panel.rs`): warm paper slip with `paperShadow`, tone tabs over a heading pen
-/// rule, and real `PrintedMarker` riso screen highlights + espresso strikethroughs.
+/// rule, and real `PrintedMarker` riso screen highlights + blue pencil through the words that go.
 fn welcome_tone_demo(tone: usize, elapsed: f64, w: f32, scale: f32, rest: bool) -> (Div, f32) {
     let pad_x = 16.0;
     let inner_w = (w - pad_x * 2.0).max(200.0);
@@ -2018,7 +2018,7 @@ fn welcome_tone_demo(tone: usize, elapsed: f64, w: f32, scale: f32, rest: bool) 
 }
 
 /// Lays out word segments using the real Iris panel's `PrintedMarker` (62% pink riso screen tile)
-/// behind added/changed words and straight `ink::ESPRESSO` strikethroughs on removed words.
+/// behind added/changed words and the panel's blue pencil (`pencil_line`) through removed words.
 /// Adjacent highlighted pieces on the same line coalesce into one continuous marker span with
 /// leading/trailing spaces trimmed so tiles never overlap into darker seams or bleed onto spaces.
 fn swiped_sentence(
@@ -2108,16 +2108,15 @@ fn swiped_sentence(
         }
     }
 
-    for (nx, ny, nw, text, _swiped, struck) in nodes {
-        let color = if struck { ink::ESPRESSO } else { hue::I12 };
+    for (nx, ny, _nw, text, _swiped, struck) in nodes {
+        let color = if struck { ink::WORN } else { hue::I12 };
         d = d.child(at(t(text, body(), color), nx, ny));
         if struck {
             let strike_p = if rest { 1.0 } else { curve::ease_out(elapsed / 0.16) as f32 };
             if strike_p > 0.02 {
-                let mut sp = Pen::new();
-                sp.m(0.0, 8.2);
-                sp.l(nw * strike_p, 8.2);
-                d = d.child(at(drawn(nw.max(4.0), 14.0, sp, Some(1.0), col(ink::ESPRESSO)), nx, ny));
+                let word = text.trim_end();
+                let word_w = word.chars().count() as f32 * adv;
+                d = d.child(at(pencil_line(word, word_w, 12.5, strike_p, scale), nx, ny + 12.0));
             }
         }
     }

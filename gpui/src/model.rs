@@ -68,6 +68,34 @@ pub fn tokenize(text: &str) -> Vec<String> {
     out
 }
 
+/// `text` as the pieces a fix is made of: `tokenize`, with a number in one piece. Cut at its comma, the
+/// comma of "1,000,000" was taken for the one the writer had after "1000000 ,", and putting back
+/// half of that fix pasted 1.
+fn words(text: &str) -> Vec<String> {
+    whole_numbers(tokenize(text))
+}
+
+/// `pieces` with those of a number, a time, a date or a phone number made one: figures either side of
+/// a mark, with no space between them.
+fn whole_numbers(pieces: Vec<String>) -> Vec<String> {
+    let joins = |s: &str| matches!(s, "," | "." | ":" | "/" | "-" | "\u{2010}" | "\u{2011}" | "–" | "·" | "٫" | "٬" | "，" | "．" | "：" | "\u{a0}" | "\u{2009}" | "\u{202f}");
+    let mut out: Vec<String> = Vec::with_capacity(pieces.len());
+    let mut rest = pieces.into_iter().peekable();
+    while let Some(piece) = rest.next() {
+        let inside = joins(&piece)
+            && out.last().is_some_and(|before| before.ends_with(char::is_numeric))
+            && rest.peek().is_some_and(|after| after.starts_with(char::is_numeric));
+        match (inside, out.last_mut()) {
+            (true, Some(number)) => {
+                number.push_str(&piece);
+                number.push_str(&rest.next().unwrap_or_default());
+            }
+            _ => out.push(piece),
+        }
+    }
+    out
+}
+
 fn placeholder_len(c: &[&str]) -> Option<usize> {
     if c.len() < 5 || c[0] != "{" || c[1] != "{" {
         return None;
@@ -151,14 +179,14 @@ fn myers_diff(a: &[String], b: &[String], max_d: usize) -> Option<Vec<Seg>> {
     Some(out)
 }
 
-/// `WordDiff.diff`: the longest common run of words, a lone space between two changes folded
-/// into the change, removals before additions, neighbours merged. Strips unchanged prefix/suffix
+/// `WordDiff.diff`, but for numbers (`words`): the longest common run of words, a lone space between
+/// two changes folded into the change, removals before additions, neighbours merged. Strips unchanged prefix/suffix
 /// and caps DP table cells (matching Swift's `WordDiff.maxDPTableCells`) so long drafts stay fast.
 pub fn diff(old: &str, new: &str) -> Vec<Seg> {
     if old == new {
         return if old.is_empty() { vec![] } else { vec![Seg::Same(old.into())] };
     }
-    diff_tokens(&tokenize(old), &tokenize(new))
+    diff_tokens(&words(old), &words(new))
 }
 
 fn diff_tokens(a: &[String], b: &[String]) -> Vec<Seg> {
@@ -393,7 +421,7 @@ fn by_letter(from: &str, to: &str) -> Option<Vec<Seg>> {
     if ![from, to].iter().all(|s| s.graphemes(true).any(spaceless)) {
         return None;
     }
-    let letters = |s: &str| tokenize(s).iter().flat_map(|word| letters(word)).map(String::from).collect::<Vec<String>>();
+    let letters = |s: &str| words(s).iter().flat_map(|word| letters(word)).map(String::from).collect::<Vec<String>>();
     let apart = diff_tokens(&letters(from), &letters(to));
     let stayed: usize = apart.iter().map(|s| if let Seg::Same(s) = s { s.graphemes(true).count() } else { 0 }).sum();
     (stayed * 2 >= from.graphemes(true).count().max(to.graphemes(true).count())).then_some(apart)
@@ -538,6 +566,9 @@ pub struct Change {
     pub segs: Vec<Range<usize>>,
     /// Where it starts in the writer's text, in bytes.
     pub at: usize,
+    /// Where its other marks do, when it has more than one: the same words moved to another place
+    /// are another change.
+    pub also: Vec<usize>,
     /// The writer's words, without the spaces round them (empty when Iris only added some).
     pub from: String,
     /// Iris's words, the same way (empty when Iris only took some out).
@@ -605,7 +636,7 @@ fn marks(segments: &[Seg]) -> Vec<Change> {
             // Two spaces made one: the spaces are the words.
             let only_spaces = from.trim().is_empty() && to.trim().is_empty();
             let shown = |s: String| if only_spaces { s } else { s.trim().to_string() };
-            Change { segs: vec![segs], at, from: shown(from), to: shown(to), moved: vec![] }
+            Change { segs: vec![segs], at, also: vec![], from: shown(from), to: shown(to), moved: vec![] }
         })
         .collect()
 }
@@ -717,11 +748,15 @@ impl Answer {
         Answer::with(true, to.into(), segments, verdict, translated, keep)
     }
     pub fn tone(from: &str, to: &str, translated: bool) -> Answer {
-        Answer::with(false, to.into(), diff(from, to), None, translated, vec![])
+        Answer::with(false, to.into(), one_mark_each(diff(from, to)), None, translated, vec![])
     }
-    /// What Iris changed, in reading order. A tone's marks can't be undone, so there each is its own.
+    /// What Iris changed, in reading order.
     pub fn changes(&self) -> &[Change] {
-        self.changes.get_or_init(|| if self.fix { changes(&self.segments) } else { marks(&self.segments) })
+        self.changes.get_or_init(|| changes(&self.segments))
+    }
+    /// What one of its changes is called.
+    pub fn one(&self) -> One {
+        if self.fix { One::Fix } else { One::Change }
     }
     /// Words changed across diff segments, matching `FixGuard.changedWords(in:)`: each contiguous
     /// run of changes counts `max(removed_words, added_words)`.
@@ -763,6 +798,31 @@ impl Answer {
             }
         }
         changed + removed.max(added)
+    }
+}
+
+/// What one mark is called where people read or hear it: Fix puts a mistake right, a tone changes
+/// how something is said.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum One {
+    Fix,
+    Change,
+}
+
+impl One {
+    pub fn word(self) -> &'static str {
+        match self { One::Fix => "fix", One::Change => "change" }
+    }
+    pub fn many(self) -> &'static str {
+        match self { One::Fix => "fixes", One::Change => "changes" }
+    }
+    /// What Space or a click does to one that's on, and the short way to say it.
+    pub fn undo(self) -> [&'static str; 2] {
+        match self { One::Fix => ["Undo this fix", "Undo"], One::Change => ["Undo this change", "Undo"] }
+    }
+    /// The same, for one that's off.
+    pub fn again(self) -> [&'static str; 2] {
+        match self { One::Fix => ["Redo this fix", "Redo"], One::Change => ["Redo this change", "Redo"] }
     }
 }
 
@@ -816,10 +876,12 @@ pub struct Panel {
     pub picked: Option<usize>,
 }
 
-/// A fix the writer turned off: where it is in their text, their words and Iris's.
+/// A fix (or a tone's change) the writer turned off: where it is in their text, their words and
+/// Iris's, and the tone it was in.
 ///
 /// Skips are kept on the open panel, by what the fix is, not in the answer or by its number:
-/// - **Another tone and back:** Fix comes back as it was left, even with answers not remembered.
+/// - **Another tone and back:** each comes back as it was left, even with answers not remembered.
+///   One turned off in a tone says nothing about the others: they come in whole.
 /// - **Try again:** a fix that comes back the same, in the same place, stays off: the writer has
 ///   already said no to it, and turning it on again would paste it with Return. A different fix
 ///   for the same word is a new suggestion, so it comes in on.
@@ -828,18 +890,28 @@ pub struct Panel {
 ///   belongs in Words to never change, which Iris offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skip {
+    /// `Panel::selected` when it was turned off.
+    tone: usize,
     at: usize,
+    also: Vec<usize>,
     from: String,
     to: String,
 }
 
 impl Skip {
-    fn of(c: &Change) -> Skip {
-        Skip { at: c.at, from: c.from.clone(), to: c.to.clone() }
+    fn of(c: &Change, tone: usize, original: &str) -> Skip {
+        let at = |at: usize| next_word(original, at);
+        Skip { tone, at: at(c.at), also: c.also.iter().copied().map(at).collect(), from: c.from.clone(), to: c.to.clone() }
     }
-    fn is(&self, c: &Change) -> bool {
-        self.at == c.at && self.from == c.from && self.to == c.to
+    fn is(&self, c: &Change, tone: usize, original: &str) -> bool {
+        *self == Skip::of(c, tone, original)
     }
+}
+
+/// Where the word at or after byte `at` of `original` starts. Words put in land either side of the
+/// space there ("the| budget", "the |budget"), as the rest of the answer has it: one place.
+fn next_word(original: &str, at: usize) -> usize {
+    original.get(at..).map_or(at, |rest| original.len() - rest.trim_start().len())
 }
 
 // MARK: - The footer's rules (`PanelFooter`)
@@ -853,11 +925,11 @@ pub enum Note {
     Problem(String),
     Translated,
     BigRewrite,
-    /// The keys at hand. `fixes`: ↓ goes to the first fix, to turn it off.
+    /// The keys at hand. `fixes`: ↓ goes to the first fix (or a tone's change), to turn it off, or
+    /// back on once they're all off (`Footer::left`).
     Keys { next_tone: bool, try_again: bool, fixes: bool },
-    /// The fixes being gone through: how many are still on (only told once one is off), and, when
-    /// the keyboard is on one, whether that one is off (what Space does to it) and why it was made.
-    Fixes { on: usize, of: usize, picked: Option<bool>, why: Option<String> },
+    /// The keyboard is on a fix: whether that one is off (what Space does to it), and why it was made.
+    Picked { off: bool, why: Option<String> },
     /// Model waking up, bottom left beside the disabled Checking… / Writing… button.
     Waking,
     None,
@@ -882,6 +954,9 @@ pub enum AppLabel {
 
 pub struct Footer {
     pub note: Note,
+    /// How many fixes are still on, of how many, once one is off. Only ever read aloud: on the
+    /// paper the marks show it, and a number says nothing about what to do next.
+    pub left: Option<(usize, usize)>,
     pub app: Option<AppLabel>,
     pub action: Action,
     /// Tab's hint at the right: a failed check's note has the left.
@@ -897,21 +972,24 @@ impl Panel {
         if let Phase::Done(a) = &self.phase { Some(a) } else { None }
     }
 
-    /// The fixes that can be turned off, in reading order. Fix only: a tone writes whole sentences
-    /// over, where one word put back would rarely fit the ones round it. None for a translation
-    /// (it isn't marked), or while an answer is still coming in.
+    /// The fixes, or a tone's changes, that can be turned off, in reading order. None for a
+    /// translation (it isn't marked), or while an answer is still coming in.
     pub fn changes(&self) -> Vec<Change> {
         match self.answer() {
-            Some(a) if a.fix && !a.translated && a.verdict != Some(Verdict::Unchanged)
+            Some(a) if !a.translated && a.verdict != Some(Verdict::Unchanged)
                 && adds_up(&self.original, &a.text, &a.segments) => a.changes().to_vec(),
             _ => vec![],
         }
     }
 
-    /// Why Iris made each of `changes` (this panel's own), where a rule is sure (`reasons`).
+    /// Why Iris made each of `changes` (this panel's own), where a rule is sure (`reasons`). A
+    /// tone's are to sound a certain way, not to put a mistake right, so no rule speaks for them.
     pub fn reasons(&self, changes: &[Change]) -> &[Option<crate::reasons::Reason>] {
         let Some(a) = self.answer() else { return &[] };
         a.whys.get_or_init(|| {
+            if !a.fix {
+                return changes.iter().map(|_| None).collect();
+            }
             // Each mark is read with the ones round it. Words that moved have one reason for them all.
             let marks = marks(&a.segments);
             // With the spaces and line breaks that changed too: a line can start there.
@@ -937,7 +1015,7 @@ impl Panel {
 
     /// Whether each of `changes` is turned off.
     pub fn skips(&self, changes: &[Change]) -> Vec<bool> {
-        changes.iter().map(|c| self.skipped.iter().any(|s| s.is(c))).collect()
+        changes.iter().map(|c| self.skipped.iter().any(|s| s.is(c, self.selected, &self.original))).collect()
     }
 
     /// Turns fix `i` off, or back on. Whether it's off now; none when there's no such fix.
@@ -947,11 +1025,11 @@ impl Panel {
         // What "copied" and "came out the same" were about has changed.
         self.copied = false;
         self.retry_note = None;
-        if let Some(at) = self.skipped.iter().position(|s| s.is(c)) {
+        if let Some(at) = self.skipped.iter().position(|s| s.is(c, self.selected, &self.original)) {
             self.skipped.remove(at);
             Some(false)
         } else {
-            self.skipped.push(Skip::of(c));
+            self.skipped.push(Skip::of(c, self.selected, &self.original));
             Some(true)
         }
     }
@@ -1025,13 +1103,13 @@ impl Panel {
             Note::Retry(r.clone())
         } else if clean {
             Note::LooksGood
-        } else if picked.is_some() || on < changes.len() {
+        } else if let Some(off) = picked {
             let why = self.picked.and_then(|i| self.reasons(&changes).get(i)?.as_ref()).map(|r| r.words());
-            Note::Fixes { on, of: changes.len(), picked, why }
+            Note::Picked { off, why }
         } else if let Some(a) = done {
             if a.translated {
                 Note::Translated
-            } else if a.fix && a.verdict == Some(Verdict::Heavy) {
+            } else if a.fix && a.verdict == Some(Verdict::Heavy) && !as_it_was {
                 Note::BigRewrite
             } else {
                 Note::Keys { next_tone: tones > 1, try_again: true, fixes: !changes.is_empty() }
@@ -1044,7 +1122,8 @@ impl Panel {
             Note::None
         };
         let next_tone = matches!(note, Note::Problem(_)) && tones > 1;
-        Footer { note, app, action, next_tone }
+        let left = (on < changes.len()).then_some((on, changes.len()));
+        Footer { note, left, app, action, next_tone }
     }
 }
 
@@ -1096,14 +1175,14 @@ pub fn states() -> Vec<State> {
     };
     let toned = |p: Panel| Panel { selected: 1, ..p };
     let minor = || fix(original, fixed, Some(Verdict::Minor));
-    // The fix with some of its changes turned off, and the keyboard on one.
-    let undone = |off: &[usize], picked: Option<usize>| {
-        let mut p = base(original, minor());
+    // An answer with some of its changes turned off, and the keyboard on one.
+    let turned_off = |mut p: Panel, off: &[usize], picked: Option<usize>| {
         for &i in off {
             p.toggle(i);
         }
         Panel { picked, ..p }
     };
+    let undone = |off: &[usize], picked: Option<usize>| turned_off(base(original, minor()), off, picked);
     let friendly_done = || Phase::Done(Answer::tone(original, friendly, false));
 
     vec![
@@ -1148,6 +1227,9 @@ pub fn states() -> Vec<State> {
         s("Fix · one fix turned off", undone(&[1], None)),
         s("Fix · a comma left out, the keyboard on it", undone(&[1, 2], Some(2))),
         s("Fix · every fix turned off", undone(&[0, 1, 2, 3], None)),
+        // The same on a tone.
+        s(&format!("{tone} · the keyboard on a change · long app name"), turned_off(long(toned(base(original, friendly_done()))), &[], Some(1))),
+        s(&format!("{tone} · one change turned off"), turned_off(toned(base(original, friendly_done())), &[1], None)),
     ]
 }
 
@@ -1179,8 +1261,8 @@ mod tests {
 
     #[test]
     fn every_state_shows_what_the_swift_check_expects() {
-        let s = states();
-        assert_eq!(s.len(), 36);
+        let mut s = states();
+        assert_eq!(s.len(), 38);
         let f = s[8].panel.footer();
         assert_eq!((f.note, f.action), (Note::LooksGood, Action::Done));
         assert_eq!(f.app, Some(AppLabel::NothingToChange("Slack".into())));
@@ -1189,6 +1271,10 @@ mod tests {
         let f = s[22].panel.footer();
         assert_eq!((f.note, f.action, f.app), (Note::Problem("too short. give me a sentence".into()), Action::None, None));
         assert_eq!(s[5].panel.footer().note, Note::BigRewrite);
+        // "Read it before replacing" goes once there's nothing left to replace.
+        let mut undone = s.swap_remove(5).panel;
+        (0..undone.changes().len()).for_each(|i| { undone.toggle(i); });
+        assert!(matches!(undone.footer(), Footer { note: Note::Keys { fixes: true, .. }, action: Action::Done, .. }));
         assert_eq!(s[4].panel.footer().action, Action::Copy);
     }
 
@@ -1266,6 +1352,59 @@ mod tests {
         assert_eq!(words("one\ntwo", "one two").len(), 1);
         assert!(words("one two", "one\n\ntwo").is_empty());
         assert_eq!(words("teh cat\n\n\n", "the cat\n"), pairs(&[("teh", "the")]));
+    }
+
+    /// The numbers in `s`, each with the marks inside it: "10:30", "1,000,000", "555-1234".
+    fn numbers(s: &str) -> Vec<String> {
+        super::words(s).into_iter().filter(|w| w.contains(char::is_numeric)).collect()
+    }
+
+    /// Whatever is undone, every number pasted is the writer's or Iris's, never half of each: undoing
+    /// "pay" in "from 1000000 , pay by" pasted "from 1, pay by".
+    #[test]
+    fn a_number_is_never_put_back_by_halves() {
+        let none_made_up = |from: &str, to: &str, off: &[usize]| {
+            let a = Answer::tone(from, to, false);
+            let all = a.changes().to_vec();
+            let skipped: Vec<bool> = (0..all.len()).map(|i| off.contains(&i)).collect();
+            let text = final_text(from, to, &a.segments, &all, &skipped).into_owned();
+            let known = [numbers(from), numbers(to)].concat();
+            for n in numbers(&text) {
+                assert!(known.contains(&n), "{n:?} is nobody's: {from:?} → {to:?}, {off:?} undone: {text:?}");
+            }
+            all.len()
+        };
+        for (from, to) in [
+            ("down from 1000000 , pay by friday", "Down from 1,000,000. Pay by Friday."),
+            ("meet at 1030 : bring 2,5 kg", "Meet at 10:30. Bring 2.5 kg"),
+            ("call 5551234 - thanks", "Call 555-1234. Thanks"),
+            ("due 12/31/2026 or 1 / 2", "Due 31/12/2026 or 1/2"),
+            ("i paid 1,000 and left", "I paid 1000, and left"),
+            ("价格1000元，请在1030：前付款", "价格1,000元。请在10:30前付款"),
+            ("it costs 1000000 euros , ok", "It costs 1\u{202f}000\u{202f}000 euros, okay"),
+        ] {
+            let n = none_made_up(from, to, &[]);
+            assert!(n > 0);
+            (0..n).for_each(|i| { none_made_up(from, to, &[i]); });
+            (0..n).for_each(|i| { none_made_up(from, to, &(0..n).filter(|k| *k != i).collect::<Vec<_>>()); });
+        }
+        let mut rng = fastrand::Rng::with_seed(0x1000000);
+        let vocab = ["1000000", "1,000,000", "1000", "1,000", "10:30", "1030", "2.5", "2,5", "5", "12/31/2026", "31/12/2026", "555-1234", "5551234", ",", ".", ":", "-", "/", "pay", "Pay", "by", "at"];
+        for _ in 0..4000 {
+            let some = |rng: &mut fastrand::Rng| (0..rng.usize(1..8)).map(|_| vocab[rng.usize(0..vocab.len())]).collect::<Vec<_>>();
+            // A mark sits against the word before it as often as not.
+            let text = |rng: &mut fastrand::Rng, w: &[&str]| w.iter().enumerate().map(|(i, w)| if i == 0 || (w.len() == 1 && !w.contains(char::is_numeric) && rng.bool()) { w.to_string() } else { format!(" {w}") }).collect::<String>();
+            let a = some(&mut rng);
+            let mut b = a.clone();
+            for _ in 0..rng.usize(1..4) {
+                let i = rng.usize(0..b.len());
+                if rng.bool() { b[i] = vocab[rng.usize(0..vocab.len())] } else { b.insert(i, vocab[rng.usize(0..vocab.len())]) }
+            }
+            let (from, to) = (text(&mut rng, &a), text(&mut rng, &b));
+            let n = none_made_up(&from, &to, &[]);
+            let off: Vec<usize> = (0..n).filter(|_| rng.bool()).collect();
+            none_made_up(&from, &to, &off);
+        }
     }
 
     #[test]
@@ -1346,11 +1485,11 @@ mod tests {
     fn nothing_to_turn_off_where_it_makes_no_sense() {
         let mut p = panel("i recieve it", "I receive it");
         assert_eq!(p.changes().len(), 2);
-        // Still coming in, a tone, a translation, nothing to fix.
+        // Still coming in, a translation (Fix's or a tone's), nothing to fix.
         let done = p.phase.clone();
         p.phase = Phase::Generating("I rec".into());
         assert_eq!((p.changes().len(), p.toggle(0), p.text()), (0, None, None));
-        for a in [Answer::tone(&p.original, "I receive it", false), Answer::fix(&p.original, "I receive it", None, true),
+        for a in [Answer::tone(&p.original, "I receive it", true), Answer::fix(&p.original, "I receive it", None, true),
                   Answer::fix(&p.original, &p.original, Some(Verdict::Unchanged), false)] {
             p.phase = Phase::Done(a);
             assert_eq!((p.changes().len(), p.toggle(0)), (0, None));
@@ -1371,20 +1510,24 @@ mod tests {
         p.retry_note = Some("Came out the same".into());
         assert_eq!(p.toggle(1), Some(true));
         let f = p.footer();
-        assert_eq!((f.note, f.action), (Note::Fixes { on: 2, of: 3, picked: None, why: None }, Action::Replace));
+        // Undone with the mouse, the row stays as it was: how many are left is only read aloud.
+        assert_eq!((f.note, f.left, f.action), (Note::Keys { next_tone: true, try_again: true, fixes: true }, Some((2, 3)), Action::Replace));
         p.picked = Some(1);
-        assert_eq!(p.footer().note, Note::Fixes { on: 2, of: 3, picked: Some(true), why: Some("spelling".into()) });
+        assert_eq!(p.footer().note, Note::Picked { off: true, why: Some("spelling".into()) });
         p.toggle(0);
         p.toggle(2);
         let f = p.footer();
         assert_eq!((f.action, f.app), (Action::Done, Some(AppLabel::NothingToChange("Slack".into()))));
+        p.picked = None;
+        // The person did it, and sees it: the keys stay, and ↓ is the way to have one back.
+        let f = p.footer();
+        assert_eq!((f.note, f.left), (Note::Keys { next_tone: true, try_again: true, fixes: true }, Some((0, 3))));
         assert_eq!(p.text().unwrap(), p.original.as_str());
         // And back on, all of them.
         for i in 0..3 {
             assert_eq!(p.toggle(i), Some(false));
         }
-        p.picked = None;
-        assert_eq!((p.footer().action, p.text().unwrap().as_ref()), (Action::Replace, "I receive the box"));
+        assert_eq!((p.footer().action, p.footer().left, p.text().unwrap().as_ref()), (Action::Replace, None, "I receive the box"));
         assert!(p.skipped.is_empty());
         // A number left over from an answer with more fixes says nothing.
         p.picked = Some(7);
@@ -1396,11 +1539,20 @@ mod tests {
         let mut p = panel("ask Abhijyan about teh box", "ask Abhijeet about the box");
         p.toggle(0);
         let fix = p.phase.clone();
-        // A tone in between is whole, and Fix comes back as it was left.
-        p.phase = Phase::Done(Answer::tone(&p.original, "Could you ask Abhijeet?", false));
-        assert_eq!(p.text().unwrap(), "Could you ask Abhijeet?");
-        p.phase = fix;
+        // A tone in between is whole, even where it changes the same word the same way, and each
+        // comes back as it was left.
+        let tone = Phase::Done(Answer::tone(&p.original, "ask Abhijeet about the box, please", false));
+        (p.selected, p.phase) = (1, tone.clone());
+        assert_eq!(p.text().unwrap(), "ask Abhijeet about the box, please");
+        assert_eq!(p.toggle(1), Some(true));
+        assert_eq!(p.text().unwrap(), "ask Abhijeet about teh box, please");
+        p.selected = 2;
+        assert_eq!(p.text().unwrap(), "ask Abhijeet about the box, please");
+        (p.selected, p.phase) = (0, fix);
         assert_eq!(p.text().unwrap(), "ask Abhijyan about the box");
+        (p.selected, p.phase) = (1, tone);
+        assert_eq!(p.text().unwrap(), "ask Abhijeet about teh box, please");
+        p.selected = 0;
         // Try again: the same fix in the same place stays off; a new one for the word comes on.
         p.phase = Phase::Done(Answer::fix(&p.original, "please ask Abhijeet about the box", Some(Verdict::Minor), false));
         assert_eq!(p.text().unwrap(), "please ask Abhijyan about the box");
@@ -1408,6 +1560,72 @@ mod tests {
         assert_eq!(p.text().unwrap(), "ask Abhishek about the box");
         // The answer itself, which Quick Fix and the next panel may be given, never changed.
         assert_eq!(p.answer().unwrap().text, "ask Abhishek about the box");
+    }
+
+    /// Someone pressed ↓ on Professional and nothing happened: undoing was for Fix alone.
+    #[test]
+    fn a_tones_changes_are_undone_one_by_one() {
+        let from = "I've been waiting on the design for the login page and there's no update since monday, can you check with priya";
+        let to = "I have been waiting on the design for the login page, and there has been no update since Monday. Could you check with Priya?";
+        let mut p = panel(from, to);
+        (p.selected, p.phase) = (1, Phase::Done(Answer::tone(from, to, false)));
+        assert_eq!(p.footer().note, Note::Keys { next_tone: true, try_again: true, fixes: true });
+        let words: Vec<_> = p.changes().into_iter().map(|c| (c.from, c.to)).collect();
+        assert_eq!(words[0], ("I've".into(), "I have".into()));
+        assert_eq!(p.toggle(0), Some(true));
+        assert_eq!(p.text().unwrap(), to.replace("I have", "I've"));
+        p.picked = Some(1);
+        // No rule says why: a tone's change isn't a mistake put right.
+        assert_eq!(p.footer().note, Note::Picked { off: false, why: None });
+        assert_eq!(p.footer().left, Some((words.len() - 1, words.len())));
+        assert_eq!(p.reasons(&p.changes()).len(), words.len());
+        for i in 1..words.len() {
+            p.toggle(i);
+        }
+        assert_eq!((p.footer().action, p.text().unwrap().as_ref()), (Action::Done, from));
+        assert_eq!(p.kept_words(), vec![], "a tone's words aren't offered as ones to never change");
+        // Words a tone moved are one change, as Fix's are: half of it would say them twice.
+        let (from, to) = ("i have explained this issue in this thread and still people are asking me the same questions",
+                          "I have explained this issue in this thread, and people are still asking me the same questions.");
+        (p.original, p.phase, p.skipped) = (from.into(), Phase::Done(Answer::tone(from, to, false)), vec![]);
+        let i = p.changes().iter().position(|c| c.moved == ["still"]).expect("“still” moved");
+        p.toggle(i);
+        assert_eq!(p.text().unwrap(), "I have explained this issue in this thread, and still people are asking me the same questions.");
+    }
+
+    /// Found by a review: ⌘R put the word somewhere else, and it came in undone.
+    #[test]
+    fn a_word_moved_somewhere_else_is_a_new_change() {
+        let from = "We will tomorrow discuss the budget with Sam.";
+        let (first, then) = ("We will discuss the budget tomorrow with Sam.", "We will discuss the budget with Sam tomorrow.");
+        let mut p = panel(from, first);
+        assert_eq!((p.changes().len(), p.toggle(0)), (1, Some(true)));
+        assert_eq!(p.text().unwrap(), from);
+        p.phase = Phase::Done(Answer::fix(from, then, Some(Verdict::Minor), false));
+        assert_eq!(p.changes()[0].moved, ["tomorrow"]);
+        assert_eq!(p.text().unwrap(), then);
+        p.phase = Phase::Done(Answer::fix(from, first, Some(Verdict::Minor), false));
+        assert_eq!(p.text().unwrap(), from, "the one that was undone is still off");
+    }
+
+    #[test]
+    fn trying_again_keeps_a_move_undone_whichever_side_its_space_is_on() {
+        let from = "We will tomorrow discuss the budget with Sam.";
+        let to = "We will discuss the budget tomorrow with Sam.";
+        let mut p = panel(from, to);
+        assert_eq!(p.toggle(0), Some(true));
+        // The same move, and a full stop that became "!" elsewhere, which lands the words the
+        // other side of the space.
+        p.phase = Phase::Done(Answer::fix(from, &to.replace('.', "!"), Some(Verdict::Minor), false));
+        assert_eq!(p.text().unwrap(), from.replace('.', "!"));
+        // A word only added is the same.
+        let (from, to) = ("I sent report to Sam.", "I sent the report to Sam.");
+        for (first, then) in [(to.to_string(), to.replace('.', "!")), (to.replace('.', "!"), to.to_string())] {
+            let mut p = panel(from, &first);
+            assert_eq!(p.toggle(0), Some(true));
+            p.phase = Phase::Done(Answer::fix(from, &then, Some(Verdict::Minor), false));
+            assert!(!p.text().unwrap().contains("the report"), "{}", p.text().unwrap());
+        }
     }
 
     #[test]

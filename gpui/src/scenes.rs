@@ -24,6 +24,15 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let shown = opening::panel_state();
             opening::scene(at, &script, &shown, &look, paper_h.get(), paper_h.clone(), Some(&rig)).into_any_element()
         }
+        // `answer-break-opening`: the panel opening (at `--at`) on a line that fills the paper, and from
+        // 3 s folding away as Esc puts it. `-note`: with the translated note and a Chinese app's name.
+        #[cfg(feature = "tooling")]
+        "answer-break-opening" | "answer-break-opening-note" => {
+            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+            let (w, h, rgba) = opening::rig_rgba(at, &opening::AWAY, scale);
+            let shown = answer_break(if name.ends_with("note") { "note" } else { "worst" })?.swap_remove(0).2;
+            opening::scene(at, &opening::AWAY, &shown, &look, paper_h.get(), paper_h.clone(), Some(&riso::image(w, h, rgba))).into_any_element()
+        }
         // `loading-beats-<width>`: all 4 waking beats stacked on one sheet at `<width>` pt.
         #[cfg(feature = "tooling")]
         _ if name.starts_with("loading-beats-") => {
@@ -91,6 +100,33 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 col = col.child(panel::panel(&p, &look));
             }
             panel::set_width(panel::WIDTH);
+            col.into_any_element()
+        }
+        // `answer-break-<demo|worst|narrow|one|undone|all-undone|crossed|marks|scripts|note|empty|long>`: a tone's answer with the hardest text
+        // and names people really have, on the widest and the narrowest paper.
+        #[cfg(feature = "tooling")]
+        _ if name.starts_with("answer-break-") => {
+            let rows = answer_break(&name["answer-break-".len()..])?;
+            let mut col = div().flex().flex_col().gap(px(20.0)).p(px(24.0)).size_full().bg(crate::riso::col(crate::riso::hue::GROUND));
+            for (w, room, p) in rows {
+                panel::set_width(w);
+                panel::set_max_body(room);
+                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+                col = col.child(panel::panel(&p, &look));
+            }
+            panel::set_width(panel::WIDTH);
+            panel::set_max_body(f32::INFINITY);
+            col.into_any_element()
+        }
+        // `footers`: the panel's bottom row in every state it has, `FOOTER_PITCH` apart, to hold a
+        // ruler to: whatever stands in it, its words stand on one line.
+        #[cfg(feature = "tooling")]
+        "footers" => {
+            let mut col = div().flex().flex_col().size_full().bg(crate::riso::col(crate::riso::ink::PAPER));
+            for (p, waited) in footers() {
+                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: waited, waking_exit: None };
+                col = col.child(div().flex().flex_col().flex_none().justify_center().h(px(FOOTER_PITCH)).child(panel::footer(&p, &look)));
+            }
             col.into_any_element()
         }
         // `loading-break-ui`: worst-case stress sheet for the waking footer across widths, tones,
@@ -950,4 +986,179 @@ fn general_worst_case() -> crate::settings::Values {
     v.hide_menu_bar_icon = true;
     v.flower_forced_visible = true;
     v
+}
+
+#[cfg(feature = "tooling")]
+const FOOTER_PITCH: f32 = 60.0;
+
+/// The panels whose bottom rows `footers` shows, and how long the model has been waking: every
+/// state, each thing said while it wakes, a reason of each length, and an app whose name Iris's own
+/// letters can't write.
+#[cfg(feature = "tooling")]
+fn footers() -> Vec<(crate::model::Panel, Option<f32>)> {
+    use crate::model::{Answer, Panel, Phase, Verdict};
+    let mut out: Vec<(Panel, Option<f32>)> = crate::model::states().into_iter().map(|s| (s.panel, None)).collect();
+    let (fixed, waking) = (out[1].0.clone(), out[12].0.clone());
+    out.extend([1.6, 3.9, 6.1, 8.4].map(|t| (waking.clone(), Some(t))));
+    let (from, to) = ("i recieve alot of mail and its look fine but one thing need to change , its a apple", "I receive a lot of mail and it looks fine, but one thing needs to change, it's an apple");
+    let picked = Panel { original: from.into(), phase: Phase::Done(Answer::fix(from, to, Some(Verdict::Minor), false)), ..fixed.clone() };
+    out.extend((0..picked.changes().len()).map(|i| (Panel { picked: Some(i), ..picked.clone() }, None)));
+    out.push((Panel { app_name: Some("微信".into()), ..fixed }, None));
+    out
+}
+
+/// The panels of `answer-break-<kind>`: how wide the paper is, the answer's room, and the panel.
+#[cfg(feature = "tooling")]
+fn answer_break(kind: &str) -> Option<Vec<(f32, f32, crate::model::Panel)>> {
+    use crate::model::{Answer, Panel, Phase, Verdict};
+    let tone = |draft: &str, answer: &str, app: &str| Panel {
+        original: draft.into(),
+        selected: 1,
+        phase: Phase::Done(Answer::tone(draft, answer, false)),
+        app_name: Some(app.into()),
+        ..opening::panel_state()
+    };
+    // A first line that fills the paper to its last letter, a change at the end of it.
+    const FULL: (&str, &str) = (
+        "Your own Mac already has 0.12.2, so you won't see the card. I've removed the temporary files and test machines I made for this release, and there's nothing left for you to do.",
+        "Your own Mac already has 0.12.2, so you won't see the card. I have removed the temporary files and the test machines I made for this release, and there is nothing left for you to do.",
+    );
+    // Words with nowhere to break: an address, a link, a file, a German compound.
+    const UNBREAKABLE: (&str, &str) = (
+        "ask bartholomew.fitzgerald@northwind-industries-holdings.example.com about https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved, he dont have IMG_20250914_183022_HDR_portrait_edited_edited.HEIC or the Benachrichtigungseinstellungen",
+        "Please ask bartholomew.fitzgerald@northwind-industries-holdings.example.com about https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved. He does not have IMG_20250914_183022_HDR_portrait_edited_edited.HEIC or the Benachrichtigungseinstellungen.",
+    );
+    // Letters wider than Iris's own, in the middle of its lines.
+    const SCRIPTS: (&str, &str) = (
+        "hey Đặng Thị Ngọc Hân 👩🏽‍💻, can you and 王秀英 check the “Paramètres de confidentialité” page — نور الهدى عبد الرحمن said its broken 🎉🎉, and Seán O'Brien-Ó Súilleabháin wants it fixed by friday…",
+        "Hello Đặng Thị Ngọc Hân 👩🏽‍💻, could you and 王秀英 please check the “Paramètres de confidentialité” page? نور الهدى عبد الرحمن said it is broken 🎉🎉, and Seán O'Brien-Ó Súilleabháin would like it fixed by Friday…",
+    );
+    // A change whose old word and new one have somebody's name between them, once the Mac turns the
+    // Arabic round.
+    const TURNED: (&str, &str) = (
+        "Please send the final pricing and the updated contract directly to محمد بكرة.",
+        "Please send the final pricing and the updated contract directly to محمد tomorrow.",
+    );
+    let free = f32::INFINITY;
+    Some(match kind {
+        "demo" => vec![(panel::WIDTH, free, Panel { selected: 1, phase: Phase::Done(opening::answer(1)), ..opening::panel_state() })],
+        "worst" => {
+            let mut named = tone(SCRIPTS.0, SCRIPTS.1, "Visual Studio Code - Insiders");
+            named.tones = ["Fix", "Senior Product Design Engineer", "Benachrichtigungseinstellungen", "Paramètres de confidentialité", "Clearer"].map(String::from).to_vec();
+            vec![
+                (panel::WIDTH, free, tone(FULL.0, FULL.1, "T3 Code (Nightly)")),
+                (panel::WIDTH, free, tone(UNBREAKABLE.0, UNBREAKABLE.1, "Microsoft Outlook")),
+                (panel::WIDTH, free, named),
+                // The keyboard's rings, with a name that isn't part of the change between them.
+                (panel::WIDTH, free, Panel { picked: Some(0), ..tone(TURNED.0, TURNED.1, "Slack") }),
+            ]
+        }
+        "narrow" => vec![
+            (420.0, free, tone(FULL.0, FULL.1, "Microsoft Outlook")),
+            (panel::MIN_WIDTH, free, tone(UNBREAKABLE.0, UNBREAKABLE.1, "Slack")),
+            (panel::MIN_WIDTH, free, tone(SCRIPTS.0, SCRIPTS.1, "T3 Code (Nightly)")),
+        ],
+        "one" => vec![
+            (panel::WIDTH, free, tone("ok", "Okay.", "Slack")),
+            (panel::WIDTH, free, Panel { original: "i agree".into(), selected: 0, phase: Phase::Done(Answer::fix("i agree", "I agree", Some(Verdict::Minor), false)), ..opening::panel_state() }),
+        ],
+        // One change undone with the mouse (the row stays as it was), one with the keyboard, then every
+        // one, when ↓ is the way to have one back.
+        "undone" => {
+            let undone = |app: &str, every: bool, picked: Option<usize>| {
+                let mut p = tone(FULL.0, FULL.1, app);
+                let all = p.changes().len();
+                for i in if every { 0..all } else { 1..2 } {
+                    p.toggle(i);
+                }
+                p.picked = picked;
+                (panel::WIDTH, free, p)
+            };
+            vec![
+                undone("Notepad", false, None),
+                undone("Notepad", false, Some(1)),
+                undone("Slack", true, None),
+                undone("Notepad", true, Some(1)),
+                undone("T3 Code (Nightly)", true, Some(1)),
+            ]
+        }
+        // Every change undone in the longest words and the narrowest paper: as full as a panel gets.
+        "all-undone" => {
+            let undone = |w: f32, (from, to): (&str, &str), app: &str| {
+                let mut p = tone(from, to, app);
+                (0..p.changes().len()).for_each(|i| { p.toggle(i); });
+                (w, free, p)
+            };
+            vec![undone(panel::WIDTH, UNBREAKABLE, "Slack"), undone(panel::WIDTH, SCRIPTS, "Slack"), undone(panel::WIDTH, TURNED, "Slack"), undone(panel::MIN_WIDTH, SCRIPTS, "Slack")]
+        }
+        // The pencil through words that go, on what's hard to cross out: most of a sentence, a comma,
+        // one letter, Arabic, Hindi, blank lines; then the same with all but one put back.
+        "crossed" => {
+            let long = tone(
+                "so basically what i wanted to say is that the thing with the invoices is still not fixed, and nobody told محمد بكرة about it, he keep asking me every day — the teams' files too. मै कल आउंगा, ok",
+                "The problem with the invoices has not been fixed yet, and nobody told محمد غدا about it. He keeps asking me every day; the team files too. मैं कल आऊँगा. Okay",
+                "Slack",
+            );
+            let (from, to) = ("Hi Sam,\n\n\ni will recieve the parcel tomorow , then send you the bill.\n\nThanks", "Hi Sam,\nI will receive the parcel tomorrow, then send you the bill, as we agreed.\n\nThanks");
+            let lines = || Panel { selected: 0, phase: Phase::Done(Answer::fix(from, to, Some(Verdict::Minor), false)), ..tone(from, to, "Slack") };
+            let mut back = lines();
+            (0..back.changes().len()).filter(|i| *i != 1).for_each(|i| { back.toggle(i); });
+            vec![(panel::WIDTH, free, long), (panel::WIDTH, free, lines()), (panel::WIDTH, free, back)]
+        }
+        // What's smallest to cross out: figures, spaces, one mark at a time, an emoji. As answered, one put
+        // back with the keyboard on it, then every one.
+        "marks" => {
+            let every = |w: f32, p: Panel| {
+                let mut q = p.clone();
+                (0..p.changes().len()).for_each(|i| { q.toggle(i); });
+                (w, free, q)
+            };
+            let spaces = tone("Hi Sam ,thanks  for the file .I will  look at it to morrow", "Hi Sam, thanks for the file. I will look at it tomorrow", "Slack");
+            let mut one = spaces.clone();
+            one.toggle(0);
+            one.picked = Some(0);
+            let figures = tone("the total is $12345678.9 for 1284 user, from 1000000 , pay by 1030 or call 5551234 - thanks", "The total is $12,345,678.90 for 1,284 users, from 1,000,000. Pay by 10:30 or call 555-1234. Thanks", "Microsoft Excel");
+            let put_in = tone("well lets go now yes ok wait no the teams plan is good end", "Well, lets go: now; yes! ok? wait… no - the team's plan is \"good\" end.", "Slack");
+            let taken_out = tone("We should , maybe go now. or - later ; ok ? \"yes\" he said... and stop.", "We should maybe go now or later ok yes he said and stop", "Slack");
+            let emoji = tone("🎉 great job team 👩🏽‍💻👩🏽‍💻 lets go 🚀🚀🚀 see u 🫶", "Great job, team 👩🏽‍💻. Let's go 🚀! See you soon 🙂", "Slack");
+            vec![
+                every(panel::WIDTH, figures),
+                (panel::WIDTH, free, spaces.clone()),
+                (panel::WIDTH, free, one),
+                every(panel::WIDTH, spaces),
+                every(panel::WIDTH, put_in),
+                (panel::WIDTH, free, taken_out),
+                every(panel::WIDTH, emoji),
+            ]
+        }
+        // Letters that hang low, wide marks that fill a corner of their square, and lines read from the
+        // right: as answered, then every change undone.
+        "scripts" => [
+            ("انا ذهبت الى السوق امس و اشتريت الخبز من Tesco Express ثم رجعت الي البيت", "أنا ذهبت إلى السوق أمس واشتريت الخبز من Tesco Express ثم رجعت إلى البيت."),
+            ("שלום דנה, תשלחי לי את הקובץ Q3-report.pdf עד מחר בבוקר תודה", "שלום דנה, אשמח אם תשלחי לי את הקובץ Q3-report.pdf עד מחר בבוקר. תודה רבה!"),
+            ("你好很高兴认识你 你叫什么名字 太好了我买了苹果香蕉", "你好，很高兴认识你。你叫什么名字？太好了！我买了苹果、香蕉"),
+            ("chào Đặng Thị Ngọc Hân, em gửi anh báo cáo nhé. ขอบคุณมากครับที่ช่วย मै कल आउंगा", "Kính chào Đặng Thị Ngọc Hân, em xin gửi anh báo cáo ạ. ขอบพระคุณอย่างสูงที่ช่วยเหลือ मैं कल आऊँगा।"),
+        ].into_iter().flat_map(|(from, to)| {
+            let p = tone(from, to, "Slack");
+            let mut undone = p.clone();
+            (0..p.changes().len()).for_each(|i| { undone.toggle(i); });
+            [(panel::WIDTH, free, p), (panel::WIDTH, free, undone)]
+        }).collect(),
+        // The bottom row's words the system draws, not Iris's own pictures: the note, and a name in
+        // letters Iris's font hasn't got.
+        "note" => {
+            let (draft, answer) = ("bhai order kal tak aa jayega, customer ko bol do", "The order will arrive by tomorrow, tell the customer.");
+            let translated = |app: &str| Panel { phase: Phase::Done(Answer::tone(draft, answer, true)), ..tone(draft, answer, app) };
+            vec![(panel::WIDTH, free, translated("微信")), (panel::WIDTH, free, translated("Microsoft Outlook")), (480.0, free, translated("微信"))]
+        }
+        "empty" => vec![
+            (panel::WIDTH, free, tone("Sounds good.", "Sounds good.", "Slack")),
+            (panel::WIDTH, free, Panel { app_name: None, app_bundle: None, ..tone("ok", "Okay.", "") }),
+        ],
+        "long" => {
+            let (draft, answer) = (vec![UNBREAKABLE.0, FULL.0, SCRIPTS.0].join("\n\n"), vec![UNBREAKABLE.1, FULL.1, SCRIPTS.1].join("\n\n"));
+            vec![(panel::WIDTH, panel::max_body(900.0), tone(&[draft.as_str(); 4].join("\n\n"), &[answer.as_str(); 4].join("\n\n"), "Slack"))]
+        }
+        _ => return None,
+    })
 }

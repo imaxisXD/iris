@@ -1,15 +1,19 @@
-//! A single mark on the panel's paper: one fix (`model::Change`), which can be pointed at, clicked
+//! A single mark on the panel's paper: one fix, or one change of a tone's (`model::Change`; "fix" is
+//! both below, and `model::One` is what people read), which can be pointed at, clicked
 //! off and on again, and reached from the keyboard (↓ ↑ to it, Space to turn it off). `panel.rs`
 //! prints Iris's words and the writer's; this draws what says a mark can be touched, and hears it.
 //!
 //! What each state looks like (DESIGN.md, "Turning one fix off"):
-//! - **On:** as the panel has always drawn it: the writer's word struck, Iris's on the pink plate.
-//! - **Off:** the writer's own words, not struck, with a row of pen dots under them: the dots a
-//!   proofreader puts under a word to say "leave this as it was". Words Iris only wanted to add
-//!   have nothing to put back, so a small pen caret stands where they would have gone.
+//! - **On:** the writer's word crossed out in blue pencil (`parts::pencil_line`), Iris's on the pink
+//!   plate.
+//! - **Off:** the other way round: the writer's own words as they were, and Iris's crossed out. One
+//!   rule, so nothing to learn: what's crossed out isn't pasted. A word Iris only took out has
+//!   nothing beside it to cross out, so back again it's a word like any other. Under a mark or a
+//!   space that's crossed out, a patch of the worn ink (`worn_screen_tile` in `panel.rs`).
 //! - **Blank lines Iris took out** leave no word either way: the Return key's bent arrow at the end
-//!   of the line above, struck while they're gone, over the dots when they're back.
-//! - **Pointed at:** the grey pen wash every control has. **On the keyboard's fix:** the pen ring.
+//!   of the line above, crossed out while they're gone, whole when they're back.
+//! - **Pointed at:** the grey pen wash every control has. **On the keyboard's fix:** a box
+//!   round it, the same blue pencil pressed lightly.
 //!
 //! **For anything that hangs off a mark** (a word on why the fix was made): `pointed` says which
 //! fix the pointer or the keyboard is on, by its place in `Panel::changes`, and `bounds` says where
@@ -18,7 +22,7 @@
 use gpui::{AnyElement, AnyView, App, AppContext, Bounds, Context, Div, InteractiveElement, IntoElement, ParentElement, Pixels, Render, Role, SharedString, StatefulInteractiveElement, Styled, Toggled, Window, div, px};
 
 use crate::interact::{Act, Live};
-use crate::model::{Change, Panel};
+use crate::model::{Change, One, Panel};
 use crate::parts::*;
 use crate::pen::Pen;
 use crate::riso::{self, Plate, col, hue, ink, over};
@@ -30,8 +34,6 @@ const REACH: f32 = 20.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum On {
     Words,
-    /// The blank where Iris's words were left out. The number is where the caret points.
-    Gap(f32),
     /// The room kept for the blank lines' sign.
     Lines,
 }
@@ -52,6 +54,8 @@ pub struct Piece {
     /// Turned off by the writer.
     pub off: bool,
     pub on: On,
+    /// Letters stand right against it, to its left and to its right.
+    pub tight: (bool, bool),
 }
 
 /// The name a fix's mark goes by in `Live` (hover, press, where it was drawn).
@@ -76,25 +80,26 @@ pub fn bounds(live: &Live, index: usize) -> Vec<Bounds<Pixels>> {
 #[allow(dead_code)]
 const MOST_PARTS: usize = 8;
 
-/// What a press on the mark does, in the words the footer uses, and Iris's word once it's off
-/// (it's no longer on the paper to read).
-pub fn help(c: &Change, off: bool) -> String {
+/// What a press on the mark does, in the words the footer uses, and which word comes back once it's
+/// off.
+pub fn help(c: &Change, one: One, off: bool) -> String {
+    let ([undo, _], [again, _]) = (one.undo(), one.again());
     if let Some(lines) = blank_lines(c) {
-        return if off { format!("Fix it again: take out {lines}") } else { format!("Undo this fix: put {lines} back") };
+        return if off { format!("{again}: take out {lines}") } else { format!("{undo}: put {lines} back") };
     }
     if !off {
-        return "Undo this fix".into();
+        return undo.into();
     }
     if !c.moved.is_empty() {
         return match crate::reasons::moved(&c.moved) {
-            crate::reasons::Reason::Moved(w) => format!("Fix it again: move “{w}”"),
-            _ => "Fix it again: change the order".into(),
+            crate::reasons::Reason::Moved(w) => format!("{again}: move “{w}”"),
+            _ => format!("{again}: change the order"),
         };
     }
     match (c.to.trim(), c.from.trim()) {
-        ("", "") => "Fix it again".into(),
-        ("", from) => format!("Fix it again: take out “{from}”"),
-        (to, _) => format!("Fix it again: “{to}”"),
+        ("", "") => again.into(),
+        ("", from) => format!("{again}: take out “{from}”"),
+        (to, _) => format!("{again}: “{to}”"),
     }
 }
 
@@ -110,18 +115,19 @@ fn blank_lines(c: &Change) -> Option<String> {
 }
 
 /// The fix read aloud: what it changes and why, as a tick box that's ticked while the fix is on.
-pub fn spoken(c: &Change, why: Option<&str>) -> String {
-    let what = match (blank_lines(c), c.from.trim(), c.to.trim()) {
-        _ if !c.moved.is_empty() => format!("Fix: {}", moved(c)),
-        (Some(lines), ..) => format!("Fix: take out {lines}"),
-        (_, "", "") => "Fix: spaces".into(),
-        (_, "", to) => format!("Fix: add {}", said(to)),
-        (_, from, "") => format!("Fix: take out {}", said(from)),
-        (_, from, to) => format!("Fix: {} to {}", said(from), said(to)),
+pub fn spoken(c: &Change, one: One, why: Option<&str>) -> String {
+    let does = match (blank_lines(c), c.from.trim(), c.to.trim()) {
+        _ if !c.moved.is_empty() => moved(c),
+        (Some(lines), ..) => format!("take out {lines}"),
+        (_, "", "") => "spaces".into(),
+        (_, "", to) => format!("add {}", said(to)),
+        (_, from, "") => format!("take out {}", said(from)),
+        (_, from, to) => format!("{} to {}", said(from), said(to)),
     };
+    let what = match one { One::Fix => "Fix", One::Change => "Change" };
     match why {
-        Some(why) => format!("{what}. Why: {why}"),
-        None => what,
+        Some(why) => format!("{what}: {does}. Why: {why}"),
+        None => format!("{what}: {does}"),
     }
 }
 
@@ -188,17 +194,15 @@ fn said(s: &str) -> String {
 }
 
 /// One mark's part on a line, to lay under the words at the paragraph's origin: the wash, the
-/// dots or caret, the keyboard's ring, and what it hears. `act` turns the fix off or on; none in
+/// blank lines' sign, the keyboard's ring, and what it hears. `act` turns the fix off or on; none in
 /// a snapshot and on an answer that's leaving. `why`: the reason for the fix, shown on a note
-/// beside the pointer (the keyboard's is in the footer, `Note::Fixes`).
-pub fn piece(live: &Live, p: Piece, c: &Change, picked: bool, why: Option<String>, act: Option<Act>, scale: f32) -> AnyElement {
+/// beside the pointer (the keyboard's is in the footer, `Note::Picked`).
+#[allow(clippy::too_many_arguments)]
+pub fn piece(live: &Live, p: Piece, c: &Change, one: One, picked: bool, why: Option<String>, act: Option<Act>, scale: f32) -> AnyElement {
     // The words' line is `LINE` tall in a `LINE + LINE_GAP` pitch: the whole pitch is the mark's,
     // so there's no dead strip between two lines.
     let pitch = LINE + LINE_GAP;
-    // A word has a blank either side to take the ring and the wash. A left-out mark's own blank is
-    // all it has, with letters right against it: its ring stays inside, and is drawn steadier.
-    let gap = matches!(p.on, On::Gap(_));
-    let (pad, ring_out) = if gap { (0.0, -0.4) } else { (2.0, 1.5) };
+    let pad = 2.0;
     let w = p.w + 2.0 * pad;
     let x = p.x - pad;
     let reach = w.max(REACH);
@@ -211,31 +215,37 @@ pub fn piece(live: &Live, p: Piece, c: &Change, picked: bool, why: Option<String
         face = face.child(at(crate::controls::wash(83 + p.index as i64, w, pitch - 1.0, hover, false), inset, 0.0));
     }
     if p.on == On::Lines {
-        face = face.child(at(lines_sign(!p.off, scale), inset + pad + (p.w - SIGN.0) / 2.0, 1.0));
-    }
-    if p.off {
-        face = face.child(match p.on {
-            On::Gap(tip) => at(caret(p.index as i64, scale), inset + (tip - x) - CARET.0 / 2.0, LINE - 1.5),
-            On::Words | On::Lines => at(dots(p.index as i64, p.w, scale), inset + pad, LINE - 0.5),
-        });
+        let x = inset + pad + (p.w - SIGN.0) / 2.0;
+        face = face.child(at(lines_sign(!p.off, scale), x, 1.0));
+        if !p.off {
+            face = face.child(at(pencil_line("↵", SIGN.0, 13.5, 1.0, scale), x, 1.0 + 13.0));
+        }
     }
     if picked {
-        let (jitter, pen) = if gap { (0.25, 1.4) } else { (0.6, 1.6) };
-        let ring = hand_outline(61, jitter, 3.0, w + 2.0 * ring_out, pitch + 1.0, col(hue::I10), pen);
-        face = face.child(at(ring, inset - ring_out, -0.5));
+        // A word has a blank either side to take the ring. A comma has letters right against it: there the
+        // ring stops between the two, and is drawn steadier, so it never runs through one.
+        let out = |tight: bool| if tight { 0.2 } else { pad + 1.5 };
+        let (left, right) = (out(p.tight.0), out(p.tight.1));
+        let (jitter, pen) = if p.tight == (false, false) { (0.6, 1.6) } else { (0.25, 1.4) };
+        let ring = hand_outline(61, jitter, 3.0, p.w + left + right, pitch + 1.0, col(ink::PENCIL_SOFT), pen);
+        face = face.child(at(ring, inset + pad - left, -0.5));
     }
 
     let name = id(p.index, p.part);
-    let mut el = div().absolute().left(z(x - inset)).top(z(p.y - 1.0)).w(z(reach)).h(z(pitch))
-        .child(face)
+    let el = div().absolute().left(z(x - inset)).top(z(p.y - 1.0)).w(z(reach)).h(z(pitch)).child(face);
+    // An answer on its way out is only a picture: the one fading in over it has the tick boxes.
+    if act.is_none() && live.view.is_some() {
+        return el.into_any_element();
+    }
+    let mut el = el
         .child(crate::interact::bounds_marker(live, &name))
         .id(SharedString::from(name.clone()));
     // One tick box a fix, on its first line, however many lines it takes.
     if p.part == 0 {
-        el = el.role(Role::CheckBox).aria_label(spoken(c, why.as_deref())).aria_toggled(if p.off { Toggled::False } else { Toggled::True });
+        el = el.role(Role::CheckBox).aria_label(spoken(c, one, why.as_deref())).aria_toggled(if p.off { Toggled::False } else { Toggled::True });
     }
     let (Some(act), true) = (act, live.view.is_some()) else { return el.into_any_element() };
-    let then = help(c, p.off);
+    let then = help(c, one, p.off);
     el.cursor_pointer()
         .on_hover(live.hover_handler(&name, None))
         .tooltip(move |_: &mut Window, cx: &mut App| tip(why.clone(), then.clone(), cx))
@@ -247,40 +257,10 @@ pub fn piece(live: &Live, p: Piece, c: &Change, picked: bool, why: Option<String
 const LINE: f32 = crate::panel::LINE;
 const LINE_GAP: f32 = crate::panel::LINE_GAP;
 
-/// A round pen dot, a touch out of true.
-fn dot(p: &mut Pen, x: f32, y: f32, r: f32) {
-    // A quadratic a corner: near enough a circle at a point across.
-    p.m(x - r, y);
-    p.q(x - r, y - r, x, y - r);
-    p.q(x + r, y - r, x + r, y);
-    p.q(x + r, y + r, x, y + r);
-    p.q(x - r, y + r, x - r, y);
-    p.z();
-}
-
-/// The row of dots under a word left as it was, `w` points long.
-fn dots(seed: i64, w: f32, scale: f32) -> AnyElement {
-    const STEP: f32 = 5.0;
-    let n = ((w - 1.0) / STEP).round().max(2.0) as usize;
-    let step = (w - 3.0) / (n - 1).max(1) as f32;
-    let (pw, ph) = (w.ceil() + 4.0, 6.0);
-    let plate = Plate { w: pw, h: ph, scale };
-    let img = riso::cached_bgra(format!("fix-dots-{}-{w:.1}", seed.rem_euclid(7)), &plate, || {
-        let mut path = Pen::new();
-        for i in 0..n {
-            // The hand's own unevenness, the same every time it's drawn.
-            let j = |k: i64| ((seed * 31 + i as i64 * 17 + k * 7).rem_euclid(13)) as f32 / 13.0 - 0.5;
-            dot(&mut path, 2.0 + 1.5 + i as f32 * step + j(1) * 0.7, 3.0 + j(2) * 0.8, 1.05 + j(3) * 0.25);
-        }
-        fill_plate_bgra(&plate, &path, col(ink::ESPRESSO))
-    });
-    sized(w, 6.0).child(at(printed(pw, ph, &img), -2.0, -1.0)).into_any_element()
-}
-
 const SIGN: (f32, f32) = (17.0, 17.0);
 
-/// The Return key's bent arrow, for blank lines: `struck` while Iris has them out, as the
-/// writer's words are.
+/// The Return key's bent arrow, for blank lines: `struck` while Iris has them out, its ink worn
+/// light as the writer's words are.
 fn lines_sign(struck: bool, scale: f32) -> AnyElement {
     let (w, h) = SIGN;
     let plate = Plate { w, h, scale };
@@ -292,29 +272,7 @@ fn lines_sign(struck: bool, scale: f32) -> AnyElement {
         path.m(6.3, 8.7);
         path.q(4.6, 10.3, 3.1, 11.7);
         path.q(4.9, 13.0, 6.5, 14.6);
-        // As high as the strike through a word.
-        if struck {
-            path.m(0.6, 7.6);
-            path.q(8.4, 7.0, 16.4, 7.3);
-        }
-        stroke_plate_bgra(&plate, &path, 1.3, col(ink::ESPRESSO))
-    });
-    printed(w, h, &img)
-}
-
-const CARET: (f32, f32) = (9.0, 7.0);
-
-/// The caret where words Iris wanted to add were left out.
-fn caret(seed: i64, scale: f32) -> AnyElement {
-    let (w, h) = CARET;
-    let plate = Plate { w, h, scale };
-    let img = riso::cached_bgra(format!("fix-caret-{}", seed.rem_euclid(5)), &plate, || {
-        let lean = (seed.rem_euclid(5) - 2) as f32 * 0.18;
-        let mut path = Pen::new();
-        path.m(1.8, h - 1.4);
-        path.q(3.5, 3.6, w / 2.0 + lean, 1.2);
-        path.q(5.7, 3.4, w - 1.7, h - 1.7);
-        stroke_plate_bgra(&plate, &path, 1.5, col(ink::ESPRESSO))
+        stroke_plate_bgra(&plate, &path, 1.3, col(if struck { ink::WORN } else { ink::INK }))
     });
     printed(w, h, &img)
 }
@@ -325,13 +283,19 @@ mod tests {
 
     #[test]
     fn blank_lines_are_named_in_words() {
-        let c = |from: &str, to: &str| Change { segs: vec![0..1], at: 0, from: from.into(), to: to.into(), moved: vec![] };
-        assert_eq!(spoken(&c("\n\n", ""), None), "Fix: take out 2 blank lines");
-        assert_eq!(help(&c("\r\n", ""), false), "Undo this fix: put a blank line back");
-        assert_eq!(help(&c("\n", ""), true), "Fix it again: take out a blank line");
+        let c = |from: &str, to: &str| Change { segs: vec![0..1], at: 0, also: vec![], from: from.into(), to: to.into(), moved: vec![] };
+        let (fix, tone) = (One::Fix, One::Change);
+        assert_eq!(spoken(&c("\n\n", ""), fix, None), "Fix: take out 2 blank lines");
+        assert_eq!(help(&c("\r\n", ""), fix, false), "Undo this fix: put a blank line back");
+        assert_eq!(help(&c("\n", ""), fix, true), "Redo this fix: take out a blank line");
         // Spaces, and two lines run into one, aren't blank lines.
-        assert_eq!(spoken(&c("  ", " "), None), "Fix: spaces");
-        assert_eq!(spoken(&c("\n", " "), None), "Fix: spaces");
-        assert_eq!(help(&c("teh", "the"), false), "Undo this fix");
+        assert_eq!(spoken(&c("  ", " "), fix, None), "Fix: spaces");
+        assert_eq!(spoken(&c("\n", " "), fix, None), "Fix: spaces");
+        assert_eq!(help(&c("teh", "the"), fix, false), "Undo this fix");
+        // A tone changes how it's said: nothing in it is a mistake.
+        assert_eq!(spoken(&c("I've", "I have"), tone, None), "Change: I've to I have");
+        assert_eq!(help(&c("I've", "I have"), tone, false), "Undo this change");
+        assert_eq!(help(&c("I've", "I have"), tone, true), "Redo this change: “I have”");
+        assert_eq!(help(&c("\n", ""), tone, true), "Redo this change: take out a blank line");
     }
 }

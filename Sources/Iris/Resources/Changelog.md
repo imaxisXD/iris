@@ -12,6 +12,24 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.13.0 · Say it your way
+date: 2026-12-23
+
+## Keep your own words in every tone
+Like most of what Professional did, but not all of it? Click a marked word to put yours back, in any tone, just as you can in Fix. Each tone remembers what you undid while the panel is open.
+
+## Crossed out means it won't be pasted
+Words that go are now crossed out by hand in blue pencil. Undo a change and the line moves from your word to Iris's, so you still see both and can change your mind. Press ↓, and the change you're on gets a soft blue box round it.
+
+- Put back a number, a time or a phone number Iris rewrote, and all of it comes back just as you typed it.
+- The bottom of the panel now always shows the key for undoing one change, whichever app you're in: press ↓ to go to it, then Space.
+- Undo a change and the keys at the bottom stay where they were, instead of a count like “3 of 4 fixes” taking their place.
+- Iris's handwritten notes at the bottom of the panel now line up with the keys and buttons beside them.
+- A long line keeps its last letters while the panel opens, and stays clear of the paper's edge.
+- Arabic and Thai letters on an answer's last line show whole, tails and all.
+- An Arabic or Hebrew name in an English sentence stays in its place when it runs onto the next line.
+- The note on a translated answer is shorter, so its last word isn't cut off on Windows.
+
 # 0.12.2 · Back where it was
 date: 2026-12-23
 

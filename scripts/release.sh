@@ -1,6 +1,7 @@
 #!/bin/zsh
-# Builds a prebuilt Iris for other Macs: dist/Iris-<version>.zip, which runs without Xcode,
-# the Metal Toolchain or a checkout. It doesn't publish anything; it prints the command that
+# Builds a prebuilt Iris for other Macs: dist/Iris-<version>.dmg, which people download, and
+# dist/Iris-<version>.zip, which Iris updates itself from. Both run without Xcode, the Metal
+# Toolchain or a checkout. It doesn't publish anything; it prints the command that
 # would. Signing is $SIGN_IDENTITY (ad hoc by default; a Developer ID with NOTARY_PROFILE notarizes).
 #   scripts/release.sh          the changelog's newest issue (CHANGELOG-RULES.md)
 #   scripts/release.sh 0.2.0    the same, checked: it must be the newest issue
@@ -45,6 +46,8 @@ if [[ "$SIGN_IDENTITY" == "-" && "$ALLOW_ADHOC" != "1" ]]; then
   fail "refusing ad-hoc signing (SIGN_IDENTITY=-): an ad-hoc release cannot self-update later. Set SIGN_IDENTITY=\"Iris Local Signing\" or \"Developer ID Application: …\" (or pass --allow-adhoc for a throwaway local build)."
 fi
 
+command -v uv >/dev/null || fail "uv is missing (brew install uv); the disk image needs it."
+
 TREE="$ROOT/.build/release-tree"
 iris_worktree_at "$TREE" "$COMMIT"
 # Tracked, untracked or ignored: --others without --exclude-standard lists them all.
@@ -87,10 +90,13 @@ if [[ -f "$HOME/.config/iris/update-keys/iris-policy-primary.pem" ]] && command 
     || fail "shipped binary failed --verify-policy self-check!"
 fi
 
-DIST="$ROOT/dist"
-ZIP="$DIST/Iris-$VERSION.zip"
-mkdir -p "$DIST"
-rm -f "$ZIP"
+# Made here and moved to dist/ at the very end, so a release that fails partway leaves nothing
+# there that looks finished.
+STAGE="$TREE/build/release"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+ZIP="$STAGE/Iris.zip"
+DMG="$STAGE/Iris.dmg"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
 
 if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* && -n "${NOTARY_PROFILE:-}" ]]; then
@@ -108,15 +114,24 @@ fi
 echo "→ What Gatekeeper will say on another Mac:"
 spctl --assess --type execute --verbose=2 "$APP" 2>&1 | sed 's/^/    /' || true
 
-SHA=$(shasum -a 256 "$ZIP" | awk '{print $1}')
-SIZE=$(du -h "$ZIP" | awk '{print $1}')
-# The same zip under a name that never changes, for the README's link to the latest download
-# (releases/latest/download/Iris.zip).
-cp "$ZIP" "$DIST/Iris.zip"
-echo "✓ $ZIP ($SIZE), and the same as $DIST/Iris.zip"
-echo "  sha256 $SHA"
+"$TREE/scripts/build-dmg.sh" "$APP" "$DMG"
+if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* && -n "${NOTARY_PROFILE:-}" ]]; then
+  xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$DMG"
+fi
+
+# Each under two names: its version, and one that never changes, for links to the latest download
+# (releases/latest/download/Iris.dmg and Iris.zip).
+DIST="$ROOT/dist"
+mkdir -p "$DIST"
+for kind in dmg zip; do
+  cp "$STAGE/Iris.$kind" "$DIST/Iris-$VERSION.$kind"
+  mv -f "$STAGE/Iris.$kind" "$DIST/Iris.$kind"
+  echo "✓ $DIST/Iris-$VERSION.$kind ($(du -h "$DIST/Iris.$kind" | awk '{print $1}')), and the same as $DIST/Iris.$kind"
+  echo "  sha256 $(shasum -a 256 "$DIST/Iris.$kind" | awk '{print $1}')"
+done
 echo "  Nothing is published. To publish it as a GitHub release:"
 echo "    git tag v$VERSION $SHORT && git push origin v$VERSION"
-echo "    gh release create v$VERSION \"$ZIP\" \"$DIST/Iris.zip\" --draft --title \"Iris $VERSION\" --notes \"…\""
+echo "    gh release create v$VERSION \"$DIST/Iris-$VERSION.zip\" \"$DIST/Iris.zip\" \"$DIST/Iris-$VERSION.dmg\" \"$DIST/Iris.dmg\" --draft --title \"Iris $VERSION\" --notes \"…\""
 echo "  Then publish the signed update feed (after the Mac zip and both Windows installers, x64 and arm64, each signed with gpui/windows/sign-release.py, are live):"
 echo "    uv run --with cryptography python3 scripts/publish-update-feed.py --platform all --latest $VERSION --level recommended --push"
