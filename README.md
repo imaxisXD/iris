@@ -2,7 +2,7 @@
 
 **Iris fixes your grammar and changes your tone right where you write: chat, email, notes, your browser.** Press its keys in a text box, read what Iris would change, and press **Replace**. It runs on your own computer, so your messages never go to a server.
 
-<a href="https://github.com/imaxisXD/iris/releases/latest/download/Iris.zip"><img src="docs/images/download.png" width="400" alt="Download Iris for Mac: Apple Silicon, macOS 15 or later."></a>
+<a href="https://github.com/imaxisXD/iris/releases/latest/download/Iris.dmg"><img src="docs/images/download.png" width="400" alt="Download Iris for Mac: Apple Silicon, macOS 15 or later."></a>
 <a href="https://github.com/imaxisXD/iris/releases/latest/download/Iris-Setup-x64.exe"><img src="docs/images/download-windows.png" width="400" alt="Download Iris for Windows: free beta, Windows 10 or 11."></a>
 
 <p align="center"><img src="docs/images/demo.gif" width="880" alt="A flower grows beside a chat box and a paper panel unrolls with the fixes marked in pink. Replace is pressed, the message in the box is corrected, and a small note says how to undo it."></p>
@@ -100,8 +100,8 @@ The model is downloaded once, from Hugging Face, during setup.
 
 ## Install on a Mac
 
-1. **[Download Iris for Mac](https://github.com/imaxisXD/iris/releases/latest/download/Iris.zip)** and open the zip.
-2. Drag **Iris** into your **Applications** folder.
+1. **[Download Iris for Mac](https://github.com/imaxisXD/iris/releases/latest/download/Iris.dmg)** and open it. A window opens with Iris in it.
+2. In that window, drag **Iris** onto the **Applications** folder.
 3. Open it. The first time, macOS asks you to confirm it:
 
 <img src="docs/images/open-anyway.jpg" alt="Three drawn steps. One: macOS says Iris was not opened, click Done. Two: in System Settings, Privacy and Security, scroll down to Security and click Open Anyway. Three: confirm, once.">
