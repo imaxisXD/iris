@@ -21,8 +21,11 @@ pub const MIN_WIDTH: f32 = 280.0;
 /// Room around the paper for its shadow (`PanelView.margin`).
 pub const MARGIN: (f32, f32, f32) = (26.0, 12.0, 44.0);
 const SUB: f32 = 13.5;
-const LINE: f32 = 17.0;
-const LINE_GAP: f32 = 5.0;
+/// Room round the answer's words where they'd be cut (scrolling, or the paper changing height),
+/// for the pen ring on a fix at their edge.
+const EDGE: f32 = 5.0;
+pub const LINE: f32 = 17.0;
+pub const LINE_GAP: f32 = 5.0;
 /// The paper without its answer: the tones, the rules and the bottom row (measured live as
 /// `panel_chrome_h`; this is its usual height).
 pub const CHROME: f32 = 137.0;
@@ -83,6 +86,12 @@ fn viewport() -> f32 {
     MAX_BODY.get() + BELOW_ANSWER
 }
 
+/// How tall an answer `whole` points tall is to scroll through: past its last line there's room
+/// for the ring and the dots on a fix there, as `EDGE` leaves at the other sides.
+fn scroll_height(whole: f32) -> f32 {
+    if whole > viewport() { whole + EDGE } else { whole }
+}
+
 /// The answer's room on a screen `screen_h` points tall: the paper grows with the answer to
 /// about half the screen (never less than the panel's own window holds), and a longer answer
 /// scrolls inside it.
@@ -104,6 +113,8 @@ pub struct Look<'a> {
     pub scale: f32,
     pub icon: &'a dyn Fn(&str) -> Option<(Vec<u8>, u32)>,
     pub pick: Option<&'a dyn Fn(usize) -> crate::interact::Act>,
+    /// What a click on fix `i`'s mark does: turns it off, or on again (`marks`).
+    pub fix: Option<&'a dyn Fn(usize) -> crate::interact::Act>,
     /// What a click on the button does (live only).
     pub act: Option<crate::interact::Act>,
     /// Optional quiet update strip below the footer: `(lead_text, action_label, on_click)`.
@@ -245,7 +256,8 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
     };
     let scrolls = !(height_moving || swap.is_some()) && nat_h > MAX_BODY.get() + 0.5;
     let body = if height_moving || swap.is_some() {
-        let mut stage = div().relative().w(z(tw)).h(z(cur_h.max(0.0))).overflow_hidden();
+        // Cut a little outside the words, so the ring round a fix at their edge stays whole.
+        let mut stage = sized(tw, cur_h.max(0.0));
         let vis_in = Some((0.0, cur_h.max(0.0) + 44.0));
         let (in_alpha, in_dy) = match swap {
             Some((out_panel, elapsed)) => {
@@ -255,14 +267,14 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
                 if l.reduce_motion {
                     let a = ds_curve((elapsed / 0.14).clamp(0.0, 1.0));
                     if a < 0.996 {
-                        stage = stage.child(at(content_view(&out_panel, scale, vis_out).opacity(1.0 - a), 0.0, out_scroll));
+                        stage = stage.child(at(content_view(&out_panel, scale, vis_out, None).opacity(1.0 - a), 0.0, out_scroll));
                     }
                     (a, 0.0)
                 } else {
                     let out_k = ds_curve((elapsed / 0.095).clamp(0.0, 1.0));
                     let in_k = ds_curve((elapsed / 0.16).clamp(0.0, 1.0));
                     if out_k < 0.996 {
-                        stage = stage.child(at(content_view(&out_panel, scale, vis_out).opacity(1.0 - out_k), 0.0, out_scroll - 1.5 * out_k));
+                        stage = stage.child(at(content_view(&out_panel, scale, vis_out, None).opacity(1.0 - out_k), 0.0, out_scroll - 1.5 * out_k));
                     }
                     (in_k, 2.5 * (1.0 - in_k))
                 }
@@ -270,11 +282,14 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
             None => (1.0, 0.0),
         };
         let incoming = if in_alpha < 0.996 {
-            content_view(p, scale, vis_in).opacity(in_alpha)
+            content_view(p, scale, vis_in, look.fix).opacity(in_alpha)
         } else {
-            content_view(p, scale, vis_in)
+            content_view(p, scale, vis_in, look.fix)
         };
-        stage.child(at(incoming, 0.0, in_dy)).into_any_element()
+        let stage = stage.child(at(incoming, 0.0, in_dy));
+        sized(tw, cur_h.max(0.0))
+            .child(at(div().w(z(tw + 2.0 * EDGE)).h(z(cur_h.max(0.0) + EDGE)).overflow_hidden().child(at(stage, EDGE, EDGE)), -EDGE, -EDGE))
+            .into_any_element()
     } else if scrolls {
         let handle = answer_scroll(p, &swap_key, nat_h, &l);
         let room = viewport();
@@ -282,21 +297,24 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
         // more below, the top once some has scrolled up out of view; each fades in over its
         // first line of travel. Paper over the words, so the grain printed over the paper keeps
         // its tooth through it.
-        let travel = (nat_h - room).max(0.0);
+        let travel = (scroll_height(nat_h) - room).max(0.0);
         let y = (-f32::from(handle.offset().y) / zoom()).clamp(0.0, travel);
         let fade = |a: f32, down: bool| {
             let (clear, paper) = (gpui::Rgba { a: 0.0, ..col(ink::PAPER) }, gpui::Rgba { a: 0.95 * a, ..col(ink::PAPER) });
             let (from, to) = if down { (clear, paper) } else { (paper, clear) };
-            div().absolute().left_0().w(z(tw)).h(z(FADE))
+            // As wide as the clip, and from its top: a mark at the edge reaches past the words.
+            div().absolute().left(z(-EDGE)).w(z(tw + 2.0 * EDGE)).h(z(if down { FADE } else { FADE + EDGE }))
                 .bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(from, 0.0), gpui::linear_color_stop(to, 1.0)))
         };
         div().relative().w(z(tw)).h(z(room))
-            .child(div().id("answer-scroll").w(z(tw)).h(z(room)).overflow_y_scroll().track_scroll(&handle).child(content_view(p, scale, Some((y, y + room)))))
-            .child(fade((y / (LINE + LINE_GAP)).min(1.0), false).top_0())
+            .child(at(div().id("answer-scroll").w(z(tw + 2.0 * EDGE)).h(z(room + EDGE)).pl(z(EDGE)).pt(z(EDGE))
+                .pb(z(scroll_height(nat_h) - nat_h)).overflow_y_scroll().track_scroll(&handle)
+                .child(content_view(p, scale, Some((y, y + room)), look.fix)), -EDGE, -EDGE))
+            .child(fade((y / (LINE + LINE_GAP)).min(1.0), false).top(z(-EDGE)))
             .child(fade(((travel - y) / (LINE + LINE_GAP)).min(1.0), true).bottom_0())
             .into_any_element()
     } else {
-        content_view(p, scale, None).into_any_element()
+        content_view(p, scale, None, look.fix).into_any_element()
     };
 
     let paper = div().relative().flex().flex_col().w(z(pw)).overflow_hidden().bg(col(ink::PAPER))
@@ -304,7 +322,7 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
         .child(div().pl(z(16.0)).pr(z(16.0)).pt(z(14.0)).pb(z(10.0)).child(tabs))
         .child(div().pl(z(6.0)).child(pen_rule(11, pw - 12.0, over(hue::I12, 0.85, ink::PAPER), 1.2)))
         .child(div().relative().pl(z(16.0)).pr(z(16.0)).pt(z(14.0)).pb(z(if scrolls { 0.0 } else { BELOW_ANSWER })).child(div().id("answer").role(Role::Label).aria_label(spoken(p)).child(body))
-            .children(scrollbar(&swap_key, nat_h, &l, scale).map(|bar| at(bar, 16.0 + tw + 3.0, 14.0))))
+            .children(scrollbar(&swap_key, scroll_height(nat_h), &l, scale).map(|bar| at(bar, 16.0 + tw + 3.0, 14.0))))
         .child(div().pl(z(16.0)).child(pen_rule(29, tw, over(hue::I12, 0.3, ink::PAPER), 1.0)))
         .child(footer(p, look))
         .children(look.update_strip.as_ref().map(|(lead, action, on_click)| {
@@ -371,12 +389,12 @@ fn scrollbar(swap_key: &str, whole: f32, _l: &crate::interact::Live, scale: f32)
         let shown = (s.key == swap_key).then(|| (-f32::from(s.handle.offset().y) / zoom()).clamp(0.0, travel)).unwrap_or(0.0);
         (s.handle.clone(), shown)
     });
-    ink_scrollbar_at("answer-scrollbar", "Scroll the answer", &handle, room, travel, shown, scale)
+    ink_scrollbar_at("answer-scrollbar", "Scroll the answer", &handle, room, travel, shown, false, scale)
 }
 
 /// Scrolls the answer `dy` points (down when positive), when it scrolls (↑ ↓ in the panel).
 pub fn scroll_answer(p: &Panel, dy: f32) {
-    let travel = natural_height(p) - viewport();
+    let travel = scroll_height(natural_height(p)) - viewport();
     if !(travel > 0.0) {
         return;
     }
@@ -390,6 +408,42 @@ pub fn scroll_answer(p: &Panel, dy: f32) {
         }
         s.handle.set_offset(point(z(0.0), z(-y)));
     });
+}
+
+/// Where ↓ or ↑ goes from the fix the keyboard is on: `Some` with the next one in view (none:
+/// ↑ off the first), or `None` when there's none in view that way, so a long answer scrolls.
+pub fn step_fix(p: &Panel, down: bool) -> Option<Option<usize>> {
+    let count = p.changes().len();
+    if count == 0 {
+        return None;
+    }
+    let tops: Vec<f32> = {
+        let wrapped = cached_wrap(&runs(p), text_w(), subtitle());
+        let pieces = mark_pieces(&wrapped, 0..wrapped.lines.len(), text_w());
+        pieces.iter().filter(|m| m.part == 0).map(|m| m.y).collect()
+    };
+    let (whole, room) = (natural_height(p), viewport());
+    let travel = if whole > MAX_BODY.get() + 0.5 { (scroll_height(whole) - room).max(0.0) } else { 0.0 };
+    let y = if travel > 0.0 { SCROLL.with(|s| -f32::from(s.borrow().handle.offset().y) / zoom()).clamp(0.0, travel) } else { 0.0 };
+    // The words fade into the paper over the last line shown, until the end is reached.
+    let bottom = if y >= travel - 0.5 { f32::INFINITY } else { y + MAX_BODY.get() };
+    step_among(&tops, p.picked, down, y, bottom)
+}
+
+/// `step_fix`'s rule, given the top of each fix's first line and the part of the answer in view.
+fn step_among(tops: &[f32], picked: Option<usize>, down: bool, top: f32, bottom: f32) -> Option<Option<usize>> {
+    let seen = |i: usize| tops.get(i).is_some_and(|&y| y + 1.0 >= top && y + LINE <= bottom + 1.0);
+    match (picked.filter(|&i| seen(i)), down) {
+        // On its last fix ↓ stays put, unless there's more to scroll to.
+        (Some(i), true) if i + 1 == tops.len() && bottom.is_infinite() => Some(Some(i)),
+        (Some(i), true) => seen(i + 1).then_some(Some(i + 1)),
+        (Some(0), false) => Some(None),
+        (Some(i), false) => seen(i - 1).then_some(Some(i - 1)),
+        // Not on one, or it was scrolled away: the nearest in view, from the way you're going.
+        (None, true) => (0..tops.len()).find(|&i| seen(i)).map(Some),
+        (None, false) if picked.is_some() => (0..tops.len()).rev().find(|&i| seen(i)).map(Some),
+        (None, false) => None,
+    }
 }
 
 /// How far the answer `p` was scrolled, in points (0 when it fit), so its copy fading out as the
@@ -657,38 +711,114 @@ fn body_swap_key(p: &Panel, selected: usize) -> String {
 
 // MARK: - The answer
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// What a run of the answer is printed as. All but plain words belong to a fix, by its place in
+/// `Answer::changes` (`UNMARKED` when there's no mark to touch: a line break, or spaces taken out).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Ink {
     Plain,
-    Struck,
-    Added,
+    Struck(u32),
+    /// The space Iris sets between the writer's struck word and its own.
+    Between(u32),
+    Added(u32),
+    /// The writer's own words, back again: a fix turned off.
+    Kept(u32),
+    /// Where Iris's words would have gone, had the fix not been turned off. No letters.
+    Gap(u32),
+    /// Room for the sign that blank lines were taken out here (`marks`), or are back when `off`.
+    Lines { fix: u32, off: bool },
 }
 
-/// `resultText`: the diff inline, Iris's words marked, removed words struck, as borrowed runs.
-fn runs(p: &Panel) -> Vec<(&str, Ink)> {
-    let Some(a) = p.answer() else { return vec![] };
-    // `resultText`: plain when there's nothing to mark, for a translation, and when Settings ›
-    // General › Show what changed is off.
-    if a.verdict == Some(crate::model::Verdict::Unchanged) || a.translated || !crate::app::with_settings(|s| s.show_changes) {
-        return vec![(a.text.as_str(), Ink::Plain)];
-    }
-    let mut out = Vec::with_capacity(a.segments.len() + 4);
-    for (i, seg) in a.segments.iter().enumerate() {
-        match seg {
-            Seg::Same(s) => out.push((s.as_str(), Ink::Plain)),
-            Seg::Removed(s) => {
-                if s.chars().all(char::is_whitespace) {
-                    continue;
-                }
-                out.push((s.as_str(), Ink::Struck));
-                if matches!(a.segments.get(i + 1), Some(Seg::Added(_))) {
-                    out.push((" ", Ink::Plain));
-                }
-            }
-            Seg::Added(s) => out.push((s.as_str(), Ink::Added)),
+const UNMARKED: u32 = u32::MAX;
+
+impl Ink {
+    /// The fix this run belongs to, if it has a mark to touch.
+    fn fix(self) -> Option<u32> {
+        match self {
+            Ink::Plain => None,
+            Ink::Struck(i) | Ink::Between(i) | Ink::Added(i) | Ink::Kept(i) | Ink::Gap(i) | Ink::Lines { fix: i, .. } => (i != UNMARKED).then_some(i),
         }
     }
+}
+
+/// Whether an answer's changes are marked (`resultText`): not when there's nothing to mark, for a
+/// translation, or when Settings › General › Show what changed is off.
+fn shows_marks(a: &crate::model::Answer) -> bool {
+    a.verdict != Some(crate::model::Verdict::Unchanged) && !a.translated && crate::app::with_settings(|s| s.show_changes)
+}
+
+/// `resultText`: the diff inline, Iris's words marked, removed words struck, as borrowed runs. A
+/// fix the writer turned off is their own words again. Without the struck words and the spaces set
+/// beside them, and the room for the blank lines' sign, it reads as `Panel::text`, letter for
+/// letter: what's shown is what's pasted.
+fn runs(p: &Panel) -> Vec<(&str, Ink)> {
+    let Some(a) = p.answer() else { return vec![] };
+    let marked = shows_marks(a);
+    let changes = if p.skipped.is_empty() { vec![] } else { p.changes() };
+    let off = p.skips(&changes);
+    let any_off = off.contains(&true);
+    if !marked && !any_off {
+        return vec![(a.text.as_str(), Ink::Plain)];
+    }
+    let all_off = any_off && !off.contains(&false);
+    let mut out = Vec::with_capacity(a.segments.len() + 4);
+    let mut spans = crate::model::change_spans(&a.segments).enumerate().peekable();
+    let mut i = 0;
+    while i < a.segments.len() {
+        if let Seg::Same(s) = &a.segments[i] {
+            out.push((s.as_str(), Ink::Plain));
+            i += 1;
+            continue;
+        }
+        // This run of changes, and the fix it is.
+        let (n, end) = match spans.next_if(|(_, (r, _))| r.start == i) {
+            Some((n, (r, _))) => (n as u32, r.end),
+            None => (UNMARKED, (i..a.segments.len()).find(|&j| matches!(a.segments[j], Seg::Same(_))).unwrap_or(a.segments.len())),
+        };
+        let kept = if n == UNMARKED { all_off } else { off.get(n as usize).copied().unwrap_or(false) };
+        // Nothing of the writer's to put back that can be seen (Iris only added words, or put them
+        // where a line ended): the caret keeps the fix's place, so it can be turned on again.
+        let drawn = |s: &String| s.contains(|c| !matches!(c, '\n' | '\r'));
+        // Only blank lines went: no word to mark, so their sign ends the line above them.
+        let lines = marked && n != UNMARKED && a.segments[i..end].iter().all(|seg| match seg {
+            Seg::Added(s) => !drawn(s),
+            s => s.text().trim().is_empty(),
+        });
+        if lines {
+            if out.last().is_some_and(|(s, _): &(&str, Ink)| !s.ends_with(['\n', '\r'])) {
+                out.push((" ", Ink::Between(UNMARKED)));
+            }
+            out.push(("  ", Ink::Lines { fix: n, off: kept }));
+        } else if kept && marked && n != UNMARKED && !a.segments[i..end].iter().any(|seg| matches!(seg, Seg::Removed(s) if drawn(s))) {
+            out.push(("", Ink::Gap(n)));
+        }
+        for (j, seg) in a.segments[i..end].iter().enumerate() {
+            match seg {
+                Seg::Removed(s) if kept => {
+                    out.push((s.as_str(), if marked && !lines { Ink::Kept(n) } else { Ink::Plain }));
+                }
+                Seg::Added(s) if !kept => out.push((s.as_str(), if marked { Ink::Added(n) } else { Ink::Plain })),
+                Seg::Removed(s) if marked && !s.chars().all(char::is_whitespace) => {
+                    out.push((s.as_str(), Ink::Struck(n)));
+                    if matches!(a.segments[i..end].get(j + 1), Some(Seg::Added(_))) {
+                        out.push((" ", Ink::Between(n)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        i = end;
+    }
     out
+}
+
+/// A fix's stretch of one line, in bytes: empty where Iris's words were left out.
+#[derive(Clone, Debug)]
+struct LineMark {
+    fix: u32,
+    bytes: std::ops::Range<usize>,
+    off: bool,
+    /// The blank lines' sign, not words.
+    lines: bool,
 }
 
 #[derive(Clone)]
@@ -699,6 +829,11 @@ struct WrappedLine {
     /// Non-ASCII `Ink::Added` byte ranges deferred until this line enters the visible viewport.
     lazy_added: Vec<(usize, usize)>,
     lazy_markers: OnceCell<Vec<(f32, f32)>>,
+    /// The fixes on this line, in reading order.
+    marks: Vec<LineMark>,
+    /// Where each of `marks` is (x, width) and what it stands on, worked out once the line is in
+    /// view.
+    mark_spans: OnceCell<Vec<(f32, f32, crate::marks::On)>>,
 }
 
 impl WrappedLine {
@@ -709,7 +844,24 @@ impl WrappedLine {
             markers: Vec::new(),
             lazy_added: Vec::new(),
             lazy_markers: OnceCell::new(),
+            marks: Vec::new(),
+            mark_spans: OnceCell::new(),
         }
+    }
+
+    /// Where each of the line's fixes is: (x, width), and what it stands on.
+    fn fix_spans(&self, max_w: f32) -> &[(f32, f32, crate::marks::On)] {
+        use crate::marks::On;
+        self.mark_spans.get_or_init(|| {
+            self.marks.iter().map(|m| {
+                if m.bytes.is_empty() {
+                    let (x, w, tip) = blank_beside(&self.text, m.bytes.start, max_w);
+                    return (x, w, On::Gap(tip));
+                }
+                let (x, w) = span_of(&self.text, &m.bytes, max_w);
+                (x, w, if m.lines { On::Lines } else { On::Words })
+            }).collect()
+        })
     }
 
     fn marker_spans(&self, max_w: f32) -> &[(f32, f32)] {
@@ -949,6 +1101,10 @@ fn wrap_lines_raw<'a>(runs: &'a [(&'a str, Ink)], max_w: f32, ts: Ts) -> Vec<Vec
                 gs.push((g, ink));
             }
         }
+        // No letters, but it has a place on the line.
+        if s.is_empty() && matches!(ink, Ink::Gap(_)) {
+            gs.push(("", ink));
+        }
     }
     if gs.is_empty() {
         return vec![];
@@ -1177,25 +1333,38 @@ fn cached_wrap(runs: &[(&str, Ink)], max_w: f32, ts: Ts) -> Rc<WrappedPara> {
             let mut struck = Vec::new();
             let mut markers = Vec::new();
             let mut lazy_added = Vec::new();
+            let mut marks: Vec<LineMark> = Vec::new();
             let mut byte = 0usize;
             let mut i = 0usize;
             while i < line.len() {
                 let kind = line[i].1;
-                let (start_col, start_byte) = (i, byte);
+                let start_byte = byte;
                 while i < line.len() && line[i].1 == kind {
                     byte += line[i].0.len();
                     i += 1;
                 }
                 match kind {
-                    Ink::Struck => struck.push(start_byte..byte),
-                    Ink::Added => {
+                    Ink::Struck(_) => struck.push(start_byte..byte),
+                    Ink::Added(_) => {
+                        // A column a byte on an ASCII line.
                         if ascii_fast {
-                            markers.push((start_col as f32 * adv, i as f32 * adv));
+                            markers.push((start_byte as f32 * adv, byte as f32 * adv));
                         } else {
                             lazy_added.push((start_byte, byte));
                         }
                     }
-                    Ink::Plain => {}
+                    Ink::Plain | Ink::Between(_) | Ink::Kept(_) | Ink::Gap(_) | Ink::Lines { .. } => {}
+                }
+                if let Some(fix) = kind.fix() {
+                    match marks.last_mut() {
+                        Some(m) if m.fix == fix && m.bytes.end == start_byte => m.bytes.end = byte,
+                        _ => marks.push(LineMark {
+                            fix,
+                            bytes: start_byte..byte,
+                            off: matches!(kind, Ink::Kept(_) | Ink::Gap(_) | Ink::Lines { off: true, .. }),
+                            lines: matches!(kind, Ink::Lines { .. }),
+                        }),
+                    }
                 }
             }
             lines.push(WrappedLine {
@@ -1204,6 +1373,8 @@ fn cached_wrap(runs: &[(&str, Ink)], max_w: f32, ts: Ts) -> Rc<WrappedPara> {
                 markers,
                 lazy_added,
                 lazy_markers: OnceCell::new(),
+                marks,
+                mark_spans: OnceCell::new(),
             });
         }
         lines
@@ -1225,6 +1396,70 @@ fn cached_wrap(runs: &[(&str, Ink)], max_w: f32, ts: Ts) -> Rc<WrappedPara> {
         }
     });
     wrapped
+}
+
+/// Where `bytes` of `line` end to the eye: spaces hanging past the end of the line aren't counted,
+/// so a strike stops at its word, as the ring round it does.
+fn shown_end(line: &str, bytes: &std::ops::Range<usize>) -> usize {
+    let shown = if bytes.end == line.len() { bytes.start + line[bytes.clone()].trim_end().len() } else { bytes.end };
+    if shown == bytes.start { bytes.end } else { shown }
+}
+
+/// Where `bytes` of `line` stand: (x, width), no wider than 0 for an empty stretch (`shown_end`).
+fn span_of(line: &str, bytes: &std::ops::Range<usize>, max_w: f32) -> (f32, f32) {
+    let adv = SUB * MONO_ADVANCE;
+    let end = shown_end(line, bytes);
+    if line.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        let x = (bytes.start as f32 * adv).min(max_w);
+        return (x, (end as f32 * adv).min(max_w) - x);
+    }
+    if bytes.is_empty() {
+        let x = match shape_line(subtitle(), line) {
+            Some(shaped) => f32::from(shaped.x_for_index(bytes.start)),
+            None => line[..bytes.start].graphemes(true).map(|g| fallback_grapheme_w(g, adv)).sum(),
+        };
+        return (x.min(max_w), 0.0);
+    }
+    let spans = shaped_marker_spans(line, &[(bytes.start, end)], max_w);
+    let x0 = spans.iter().map(|s| s.0).fold(f32::INFINITY, f32::min);
+    let x1 = spans.iter().map(|s| s.1).fold(0.0, f32::max);
+    if x0.is_finite() { (x0, (x1 - x0).max(0.0)) } else { (0.0, 0.0) }
+}
+
+/// The place on `line` of a fix with no letters, at byte `at`: (x, width), and where its caret
+/// points. The blank beside it, so the keyboard's ring never runs through a letter: the space a
+/// left-out comma would have stood against, or the paper past the end of the line. Where letters
+/// stand on both sides, or the line fills the paper, the whole letters round it.
+fn blank_beside(line: &str, at: usize, max_w: f32) -> (f32, f32, f32) {
+    // Less is a space hanging past the edge.
+    const LEAST: f32 = 5.0;
+    let adv = SUB * MONO_ADVANCE;
+    let (gap, _) = span_of(line, &(at..at), max_w);
+    let next = line[at..].graphemes(true).next().map(|g| (g, at..at + g.len()));
+    let prev = line[..at].graphemes(true).next_back().map(|g| (g, at - g.len()..at));
+    let blank = |side: &Option<(&str, std::ops::Range<usize>)>| {
+        let (_, bytes) = side.as_ref().filter(|(g, _)| is_ws_grapheme(g))?;
+        let (x, w) = span_of(line, bytes, max_w);
+        (w >= LEAST).then_some((x, w, x + w / 2.0))
+    };
+    if let Some(found) = blank(&next) {
+        return found;
+    }
+    if next.is_none() {
+        let rtl = prev.as_ref().is_some_and(|(g, _)| g.chars().any(is_rtl_char));
+        let x = if rtl { gap - adv } else { gap };
+        if x >= 1.0 - EDGE && x + adv <= max_w + EDGE - 2.0 {
+            return (x, adv, x + adv / 2.0);
+        }
+    }
+    if let Some(found) = blank(&prev) {
+        return found;
+    }
+    let letter = |g: Option<(usize, &str)>| g.map(|(i, g)| span_of(line, &(i..i + g.len()), max_w));
+    let before = letter(line[..at].grapheme_indices(true).rfind(|(_, g)| !is_ws_grapheme(g)));
+    let after = letter(next.filter(|(g, _)| !is_ws_grapheme(g)).map(|(g, r)| (r.start, g)));
+    let (x0, x1) = [before, after].into_iter().flatten().fold((f32::INFINITY, 0.0f32), |(a, b), (x, w)| (a.min(x), b.max(x + w)));
+    if x0 < x1 { (x0, x1 - x0, gap) } else { (gap, adv, gap) }
 }
 
 /// Computes visual horizontal `(x0, x1)` spans for `added_ranges` on one line using GPUI's shaped
@@ -1255,31 +1490,34 @@ fn shaped_marker_spans(line: &str, added_ranges: &[(usize, usize)], max_w: f32) 
         return out;
     };
 
-    let mut glyphs: Vec<(f32, usize)> = shaped
+    let glyphs: Vec<(f32, usize)> = shaped
         .runs
         .iter()
         .flat_map(|r| r.glyphs.iter().map(|g| (f32::from(g.position.x), g.index)))
         .collect();
+    glyph_spans(glyphs, added_ranges, f32::from(shaped.width()).min(max_w), max_w)
+}
+
+/// The stretches of a line `line_w` wide that `ranges` take up, from where its glyphs stand
+/// (x, byte).
+fn glyph_spans(mut glyphs: Vec<(f32, usize)>, ranges: &[(usize, usize)], line_w: f32, max_w: f32) -> Vec<(f32, f32)> {
     if glyphs.is_empty() {
         return vec![];
     }
     glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    // Group glyphs sharing the same visual x (e.g. base glyph + combining diacritic) into columns.
-    let line_w = f32::from(shaped.width()).min(max_w);
+    // Glyphs sharing the same visual x (a letter and its accent) make one column. A vowel sign
+    // with no width of its own (Hindi's "मै") stands where the next letter or space starts: that
+    // column is the later glyph's, or a mark would run on over the space.
     let mut cols: Vec<(f32, bool)> = Vec::new();
     let mut k = 0;
     while k < glyphs.len() {
-        let x0 = glyphs[k].0;
-        let mut marked = false;
+        let (x0, mut owner) = glyphs[k];
         while k < glyphs.len() && (glyphs[k].0 - x0).abs() < 0.05 {
-            let idx = glyphs[k].1;
-            if added_ranges.iter().any(|&(s, e)| idx >= s && idx < e) {
-                marked = true;
-            }
+            owner = owner.max(glyphs[k].1);
             k += 1;
         }
-        cols.push((x0, marked));
+        cols.push((x0, ranges.iter().any(|&(s, e)| owner >= s && owner < e)));
     }
 
     let mut spans: Vec<(f32, f32)> = Vec::new();
@@ -1306,6 +1544,17 @@ fn shaped_marker_spans(line: &str, added_ranges: &[(usize, usize)], max_w: f32) 
 /// Virtualizes long scrolling paragraphs (`> 20` lines) to the visible viewport + 2-line overscan
 /// and paints all markers in a single `canvas` using ONE shared 96×96 pink screen texture.
 fn paragraph_view(runs: &[(&str, Ink)], color: Rgb8, scale: f32, visible: Option<(f32, f32)>) -> Div {
+    paragraph_with_marks(runs, color, scale, visible, |_| None)
+}
+
+/// `paragraph_view`, with `mark` drawing each fix in view under the words (`marks::piece`).
+fn paragraph_with_marks(
+    runs: &[(&str, Ink)],
+    color: Rgb8,
+    scale: f32,
+    visible: Option<(f32, f32)>,
+    mark: impl Fn(crate::marks::Piece) -> Option<AnyElement>,
+) -> Div {
     let tw = text_w();
     let wrapped = cached_wrap(runs, tw, subtitle());
     let total_lines = wrapped.lines.len();
@@ -1326,14 +1575,24 @@ fn paragraph_view(runs: &[(&str, Ink)], color: Rgb8, scale: f32, visible: Option
     };
     let mut para = div().flex().flex_col().gap(z(LINE_GAP)).w(z(tw)).overflow_hidden();
     let mut marker_rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut strikes: Vec<(f32, f32, f32)> = Vec::new();
     for (n, line) in wrapped.lines[first..last].iter().enumerate() {
         let line_idx = first + n;
+        // GPUI draws a strike from one letter to the next in the order they're written, so it
+        // loses it in a line that runs right to left: ours, from where the words stand.
+        let ours = !line.struck.is_empty() && line.text.chars().any(is_rtl_char);
+        if ours {
+            let struck: Vec<(usize, usize)> = line.struck.iter().map(|r| (r.start, shown_end(&line.text, r))).collect();
+            let y = line_idx as f32 * pitch + strike_y(&line.text);
+            strikes.extend(shaped_marker_spans(&line.text, &struck, tw).into_iter().map(|(x0, x1)| (x0, y, x1 - x0)));
+        }
         let highlights: Vec<_> = line
             .struck
             .iter()
+            .filter(|_| !ours)
             .map(|r| {
                 (
-                    r.clone(),
+                    r.start..shown_end(&line.text, r),
                     HighlightStyle {
                         color: Some(col(ink::ESPRESSO).into()),
                         strikethrough: Some(StrikethroughStyle { thickness: z(1.0), color: Some(col(ink::ESPRESSO).into()) }),
@@ -1359,6 +1618,10 @@ fn paragraph_view(runs: &[(&str, Ink)], color: Rgb8, scale: f32, visible: Option
     if first > 0 || last < total_lines {
         with_markers = with_markers.h(z(total_h));
     }
+    // What says a fix can be touched goes under its pink, which is printed over everything.
+    for piece in mark_pieces(&wrapped, first..last, tw) {
+        with_markers = with_markers.children(mark(piece));
+    }
     if !marker_rects.is_empty() {
         let tile = marker_screen_tile(scale);
         let k = zoom();
@@ -1374,11 +1637,44 @@ fn paragraph_view(runs: &[(&str, Ink)], color: Rgb8, scale: f32, visible: Option
         .h(z(total_h));
         with_markers = with_markers.child(markers_layer);
     }
-    if first > 0 {
+    let with_words = if first > 0 {
         with_markers.child(at(para, 0.0, first as f32 * pitch))
     } else {
         with_markers.child(para)
+    };
+    with_words.children(strikes.into_iter().map(|(x, y, w)| at(div().w(z(w)).h(z(1.0)).bg(col(ink::ESPRESSO)), x, y)))
+}
+
+/// How far down its line GPUI strikes a word out, for the lines where Iris does it.
+fn strike_y(line: &str) -> f32 {
+    let (up, down) = shape_line(subtitle(), line).map_or((0.8 * SUB, 0.2 * SUB), |l| (f32::from(l.ascent), f32::from(l.descent)));
+    (up * 0.5 + (LINE - up - down) / 2.0 + up) * 0.5
+}
+
+/// The marks on `lines` of the wrapped answer. A fix's first line is its part 0 wherever it is, so
+/// a mark scrolled half out of view keeps its name.
+fn mark_pieces(wrapped: &WrappedPara, lines: std::ops::Range<usize>, tw: f32) -> Vec<crate::marks::Piece> {
+    let mut out = Vec::new();
+    // The last fix met, and how many lines it has been on so far.
+    let mut met: Option<(u32, usize)> = None;
+    for (n, line) in wrapped.lines[..lines.end].iter().enumerate() {
+        for (k, m) in line.marks.iter().enumerate() {
+            let part = match met {
+                Some((fix, seen)) if fix == m.fix => seen,
+                _ => 0,
+            };
+            met = Some((m.fix, part + 1));
+            if n >= lines.start {
+                let (x, w, on) = line.fix_spans(tw)[k];
+                out.push(crate::marks::Piece { index: m.fix as usize, part, parts: 0, x, y: n as f32 * (LINE + LINE_GAP), w, off: m.off, on });
+            }
+        }
     }
+    let last_of = |index: usize, out: &[crate::marks::Piece]| out.iter().rev().find(|p| p.index == index).map_or(0, |p| p.part);
+    for i in 0..out.len() {
+        out[i].parts = last_of(out[i].index, &out) + 1;
+    }
+    out
 }
 
 /// One shared 96×96 pt pink riso screen tile (at 62% opacity, straight BGRA), reused across every
@@ -1457,7 +1753,16 @@ pub(crate) fn printed_marker(x: f32, y: f32, w: f32, h: f32, scale: f32) -> gpui
     .into_any_element()
 }
 
-fn content_view(p: &Panel, scale: f32, visible: Option<(f32, f32)>) -> Div {
+/// The answer's words alone, for the component sheet.
+#[cfg(feature = "tooling")]
+pub fn answer(p: &Panel, scale: f32) -> Div {
+    content_view(p, scale, None, None)
+}
+
+/// What turns fix `i` off or on (`Look::fix`); none while the answer is only leaving.
+type FixAct<'a> = Option<&'a dyn Fn(usize) -> crate::interact::Act>;
+
+fn content_view(p: &Panel, scale: f32, visible: Option<(f32, f32)>, fix: FixAct) -> Div {
     let tw = text_w();
     match &p.phase {
         Phase::Preparing => {
@@ -1500,7 +1805,14 @@ fn content_view(p: &Panel, scale: f32, visible: Option<(f32, f32)>) -> Div {
             div().w(z(tw)).min_h(z(held)).child(shown)
         }
         Phase::Done(a) => {
-            let mut c = div().flex().flex_col().gap(z(12.0)).child(paragraph_view(&runs(p), hue::I12, scale, visible));
+            let changes = p.changes();
+            let live = crate::interact::get().unwrap_or_else(crate::interact::Live::still);
+            let why = p.reasons(&changes);
+            let words = paragraph_with_marks(&runs(p), hue::I12, scale, visible, |piece| {
+                let c = changes.get(piece.index)?;
+                Some(crate::marks::piece(&live, piece, c, p.picked == Some(piece.index), why.get(piece.index)?.as_ref().map(|r| r.words()), fix.map(|f| f(piece.index)), scale))
+            });
+            let mut c = div().flex().flex_col().gap(z(12.0)).child(words);
             if a.translated {
                 let wrote_full = format!("You wrote: {}", p.original);
                 let (lines, truncated) = you_wrote_lines(&p.original);
@@ -1590,11 +1902,21 @@ fn cut_middle(s: &str, ts: Ts, room: f32) -> String {
     best.unwrap_or_else(|| cut_end(s, ts, room))
 }
 
+/// The bottom row's rules (`Panel::footer`), less the hint to pick a fix when none is marked:
+/// there'd be nothing to see it on.
+fn foot(p: &Panel) -> crate::model::Footer {
+    let mut f = p.footer();
+    if let Note::Keys { fixes, .. } = &mut f.note {
+        *fixes &= p.answer().is_some_and(shows_marks);
+    }
+    f
+}
+
 fn footer(p: &Panel, look: &Look) -> Div {
     let scale = look.scale;
     let pw = width();
     let tw = text_w();
-    let f = p.footer();
+    let f = foot(p);
     let answered = p.answer().is_some();
     let working = matches!(p.phase, Phase::Preparing | Phase::Generating(_));
 
@@ -1710,27 +2032,70 @@ fn footer(p: &Panel, look: &Look) -> Div {
             }
             Some((e, w))
         }
-        Note::Keys { next_tone, try_again } => {
-            let next_w = key_hint_w(&crate::keys::key("⇥"), "Next tone");
-            let retry_w = key_hint_w(&crate::keys::command_chip("R"), "Try again");
+        Note::Keys { next_tone, try_again, fixes } => {
             let avail = (tw - right_w - 20.0).max(0.0);
-            let show_next = *next_tone && next_w <= avail;
-            let show_retry = *try_again && (retry_w + if show_next { next_w + 12.0 } else { 0.0 }) <= avail;
-            if !show_next && !show_retry {
-                None
-            } else {
-                let mut r = div().flex().flex_row().flex_none().gap(z(12.0));
-                let mut w = 0.0;
-                if show_next {
-                    r = r.child(key_hint(&crate::keys::key("⇥"), "Next tone", scale));
-                    w += next_w;
+            // The app's name keeps its room before the fixes' hint takes any: the marks can be
+            // clicked, and say so themselves.
+            let app_w = app.as_ref().map_or(0.0, |(_, name, icon)| tape_w(0.0, *icon) + measured_w(martian(10.5, 430), name) + 12.0);
+            let hints = [
+                (*next_tone, crate::keys::key("⇥"), "Next tone", 0.0),
+                (*try_again, crate::keys::command_chip("R"), "Try again", 0.0),
+                (*fixes, crate::keys::key("↓"), "Pick fixes", app_w),
+            ];
+            let (mut r, mut w) = (div().flex().flex_row().flex_none().gap(z(12.0)), 0.0);
+            for (_, key, label, spare) in hints.iter().filter(|h| h.0) {
+                let more = key_hint_w(key, label) + if w > 0.0 { 12.0 } else { 0.0 };
+                if w + more + spare <= avail {
+                    r = r.child(key_hint(key, label, scale));
+                    w += more;
                 }
-                if show_retry {
-                    r = r.child(key_hint(&crate::keys::command_chip("R"), "Try again", scale));
-                    w += retry_w + if show_next { 12.0 } else { 0.0 };
-                }
-                Some((r, w))
             }
+            (w > 0.0).then_some((r, w))
+        }
+        Note::Fixes { on, of, picked, why } => {
+            const GAP: f32 = 14.0;
+            let (mut r, mut w) = (div().flex().flex_row().flex_none().items_center().gap(z(GAP)), 0.0);
+            let avail = (tw - right_w - 20.0).max(0.0);
+            let counts = if on < of { fixes_notes(*on, *of) } else { vec![] };
+            let labels: &[&str] = match picked {
+                Some(true) => &["Fix it again", "Fix it"],
+                Some(false) => &["Undo this fix", "Undo"],
+                None => &[],
+            };
+            let key = crate::keys::key("space");
+            // Each wording at its own size, then a little smaller, before a shorter one.
+            let sizes: Vec<(&str, f32)> = counts.iter().flat_map(|c| [(c.as_str(), 20.0), (c.as_str(), 17.5)]).collect();
+            let count_ws: Vec<f32> = sizes.iter().map(|(c, size)| done_note_w(c, *size)).collect();
+            let label_ws: Vec<f32> = labels.iter().map(|l| key_hint_w(&key, l)).collect();
+            // Why the keyboard's fix was made takes the count's place, when it fits whole beside
+            // what Space does.
+            let reason = why.as_ref().and_then(|why| {
+                let ww = brush_w(why, WHY);
+                label_ws.iter().position(|label| ww + GAP + label <= avail).map(|label| (why, ww, label))
+            });
+            let (count, label) = match reason {
+                Some((_, _, label)) => (None, Some(label)),
+                None => count_and_key(&count_ws, &label_ws, GAP, avail),
+            };
+            if let Some((why, ww, _)) = reason {
+                r = r.child(div().flex_none().whitespace_nowrap().child(styled(brush(WHY), hue::I12).child(why.clone())));
+                w += ww;
+            }
+            if let Some(i) = count {
+                let (shown, size) = sizes[i];
+                // Cut only when even the shortest has no room.
+                let (e, ew, was_cut) = done_note_fit(shown, size, avail, scale);
+                if was_cut || shown != counts[0] {
+                    note_tooltip = Some(counts[0].clone());
+                }
+                r = r.child(e);
+                w += ew;
+            }
+            if let Some(i) = label {
+                r = r.child(key_hint(&key, labels[i], scale));
+                w += label_ws[i] + if w > 0.0 { GAP } else { 0.0 };
+            }
+            (w > 0.0).then_some((r, w))
         }
         _ => None,
     };
@@ -1745,12 +2110,15 @@ fn footer(p: &Panel, look: &Look) -> Div {
 
     let tape_ts = martian(10.5, 430);
     let badge_nat = badge_words.map(badge_w);
+    let says_why = matches!(&f.note, Note::Fixes { picked: Some(_), why: Some(_), .. });
     let app_metrics = app.as_ref().map(|(_, name, has_icon)| {
         let fixed_part = tape_w(0.0, *has_icon);
         let text_nat = measured_w(tape_ts, name);
         let nat = fixed_part + text_nat;
         // Minimum readable tape (~4 chars); below this we omit the tape rather than show "…".
-        let min_w = (fixed_part + 28.0).min(nat);
+        // Beside why a fix was made it's whole or not there: ↓ through the fixes would cut the
+        // name shorter and longer again.
+        let min_w = if says_why { nat } else { (fixed_part + 28.0).min(nat) };
         (fixed_part, nat, min_w)
     });
 
@@ -1937,11 +2305,53 @@ fn update_strip_row(
 /// streaming (avoiding 5 KB Accessibility/UIA tree mutations 60×/sec), or the draft on failure.
 fn spoken(p: &Panel) -> String {
     match &p.phase {
-        Phase::Done(a) => a.text.clone(),
+        Phase::Done(_) => p.text().unwrap_or_default().into_owned(),
         Phase::Generating(_) => if p.fix_selected() { "Checking…".into() } else { "Writing…".into() },
         Phase::Preparing => p.original.clone(),
         Phase::Failed(_) => p.original.clone(),
     }
+}
+
+/// The size of the brush line on why the keyboard's fix was made.
+const WHY: f32 = 18.0;
+
+/// How many fixes are still on, once one is off: Iris's words, in brush.
+fn fixes_note(on: usize, of: usize) -> String {
+    if on == 0 { "just as you wrote it".into() } else { format!("{} of {} fixes", grouped(on), grouped(of)) }
+}
+
+/// `fixes_note`, and shorter ways to say it on a narrow panel, the best first.
+fn fixes_notes(on: usize, of: usize) -> Vec<String> {
+    let count = format!("{} of {}", grouped(on), grouped(of));
+    let mut v = vec![fixes_note(on, of), format!("{count} fixes"), count];
+    v.dedup();
+    v
+}
+
+/// 1284 as "1,284".
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(','); }
+        out.push(d);
+    }
+    out
+}
+
+/// Which wording of the count and of the Space key to show in `avail` points, given how wide each
+/// is, the best first. With the keyboard on a fix the key says what it does before anything else:
+/// it's the one way to find out, and the count is still read aloud.
+fn count_and_key(counts: &[f32], keys: &[f32], gap: f32, avail: f32) -> (Option<usize>, Option<usize>) {
+    for (k, key) in keys.iter().enumerate() {
+        if let Some(c) = counts.iter().position(|c| c + gap + key <= avail) {
+            return (Some(c), Some(k));
+        }
+    }
+    if let Some(k) = keys.iter().position(|k| *k <= avail) {
+        return (None, Some(k));
+    }
+    (counts.iter().position(|c| *c <= avail).or(counts.len().checked_sub(1)), None)
 }
 
 /// What VoiceOver reads for the note at the bottom left.
@@ -1952,12 +2362,22 @@ fn note_words(n: &Note) -> String {
         Note::Retry(r) => r.clone(),
         Note::LooksGood => "Looks good, nothing to fix".into(),
         Note::Problem(words) => format!("{words}. Your text wasn't changed."),
-        Note::Keys { next_tone, try_again } => {
+        Note::Fixes { on, of, picked, why } => {
+            let mut v = Vec::new();
+            if on < of { v.push(fixes_note(*on, *of)); }
+            v.extend(why.clone());
+            if let Some(off) = picked {
+                v.push(format!("Space to {}", if *off { "fix it again" } else { "undo this fix" }));
+            }
+            v.join(", ")
+        }
+        Note::Keys { next_tone, try_again, fixes } => {
             let mut v = Vec::new();
             if *next_tone { v.push("Tab for the next tone"); }
             if *try_again {
                 v.push(if crate::keys::is_mac() { "Command R to try again" } else { "Control R to try again" });
             }
+            if *fixes { v.push("Down arrow to pick fixes"); }
             v.join(", ")
         }
         _ => String::new(),
@@ -1968,6 +2388,29 @@ fn note_words(n: &Note) -> String {
 mod tests {
     use super::{LINE, LINE_GAP, body_height, body_swap_key};
     use crate::model::{Answer, Phase, Verdict};
+
+    /// Settings › Show what changed off: nothing is marked, so there's no fix to point ↓ at.
+    #[test]
+    fn no_hint_to_pick_a_fix_when_none_is_marked() {
+        let p = crate::opening::panel_state();
+        let picks = |p: &crate::model::Panel| matches!(super::foot(p).note, crate::model::Note::Keys { fixes: true, .. });
+        assert!(picks(&p) && super::step_fix(&p, true) == Some(Some(0)));
+        crate::app::set_for_tests(|s| s.show_changes = false);
+        assert!(!picks(&p) && super::step_fix(&p, true).is_none());
+        assert!(super::note_words(&super::foot(&p).note).contains("Tab"), "the other keys keep their hints");
+        crate::app::set_for_tests(|s| s.show_changes = true);
+    }
+
+    #[test]
+    fn every_reason_fits_beside_what_space_does() {
+        // What's left of the full panel's bottom row by Replace, as `footer` works it out.
+        let replace = crate::controls::button(&crate::controls::Button::primary("Replace").reserve("Checking…").key_chip("↵"), 2.0, crate::interact::act(|_, _| {})).1;
+        let room = super::text_w() - replace - 20.0 - super::key_hint_w(&crate::keys::key("space"), "Undo this fix") - 14.0;
+        for why in crate::reasons::written_out() {
+            let w = super::brush_w(why, super::WHY);
+            assert!(w <= room, "{why}: {w} points, and there's room for {room}");
+        }
+    }
 
     #[test]
     fn body_height_matches_line_count_and_phases() {
@@ -2027,6 +2470,128 @@ mod tests {
         assert!(body_height(&p) > h_plain + 20.0);
     }
 
+    /// What's shown is what's pasted, whichever fixes are off: the runs without the struck words
+    /// (and the space set beside them) are `Panel::text`, on made-up drafts and edits.
+    #[test]
+    fn the_paper_reads_as_what_replace_pastes() {
+        use super::Ink;
+        let vocab = ["i", "I", "teh", "the", "recieve", "receive", "its", "it", "look", "looks", "Abhijyan", "Abhijeet", "fine", "fine,",
+                     "👩🏽‍💻", "नमस्ते", "東京", "東京に", "it’s", ",", ".", "", "\n", "\r\n", "\n\n\n"];
+        let mut rng = fastrand::Rng::with_seed(0x51C1_F1E5);
+        let mut tried = 0;
+        for _ in 0..600 {
+            let draft: Vec<&str> = (0..rng.usize(1..14)).map(|_| vocab[rng.usize(0..vocab.len())]).collect();
+            let mut fixed = draft.clone();
+            for _ in 0..rng.usize(1..6) {
+                let i = rng.usize(0..fixed.len().max(1));
+                match rng.usize(0..3) {
+                    0 if fixed.len() > 1 => { fixed.remove(i.min(fixed.len() - 1)); }
+                    1 => fixed.insert(i, vocab[rng.usize(0..vocab.len())]),
+                    _ => fixed[i] = vocab[rng.usize(0..vocab.len())],
+                }
+            }
+            let (from, to) = (draft.join(" "), fixed.join(" "));
+            let mut p = crate::opening::panel_state();
+            p.original = from.clone();
+            p.phase = Phase::Done(Answer::fix(&from, &to, Some(Verdict::Minor), false));
+            let n = p.changes().len();
+            let shown = |p: &crate::model::Panel| -> String {
+                super::runs(p).iter().filter(|(_, ink)| !matches!(ink, Ink::Struck(_) | Ink::Between(_) | Ink::Lines { .. })).map(|(s, _)| *s).collect()
+            };
+            assert_eq!(shown(&p), to, "{from:?} → {to:?}");
+            for _ in 0..4 {
+                if n == 0 { break; }
+                p.toggle(rng.usize(0..n));
+                assert_eq!(shown(&p), p.text().unwrap(), "{from:?} → {to:?}, off {:?}", p.skipped);
+                tried += 1;
+            }
+            // All of them off is the draft, whatever order they went in, and every one has a mark.
+            for i in 0..n {
+                if !p.skips(&p.changes())[i] { p.toggle(i); }
+            }
+            if n > 0 {
+                assert_eq!(p.text().unwrap(), from);
+                assert_eq!(shown(&p), from);
+            }
+            let wrapped = super::cached_wrap(&super::runs(&p), super::text_w(), crate::parts::subtitle());
+            let mut marked: Vec<usize> = super::mark_pieces(&wrapped, 0..wrapped.lines.len(), super::text_w()).iter().map(|m| m.index).collect();
+            marked.dedup();
+            assert_eq!(marked, (0..n).collect::<Vec<_>>(), "a mark each: {from:?} → {to:?}");
+        }
+        assert!(tried > 1000, "{tried}");
+    }
+
+    /// The keyboard's ring on a left-out mark goes round the blank beside it, or whole letters:
+    /// never through one. A column is 8.1 points in the tests, as it is on the panel.
+    #[test]
+    fn a_left_out_marks_ring_never_cuts_a_letter() {
+        let adv = super::SUB * super::MONO_ADVANCE;
+        let on = |line: &str, at: usize, max_w: f32| {
+            let (x, w, tip) = super::blank_beside(line, at, max_w);
+            let round = |v: f32| (v / adv * 10.0).round() / 10.0;
+            (round(x), round(w), round(tip))
+        };
+        assert_eq!(on("Well yes", 4, 588.0), (4.0, 1.0, 4.5), "the space the comma would stand against");
+        assert_eq!(on("I going", 2, 588.0), (1.0, 1.0, 1.5), "a word left out after the space");
+        assert_eq!(on("the end", 7, 588.0), (7.0, 1.0, 7.5), "past the end, on the paper");
+        assert_eq!(on("the end", 7, 7.0 * adv), (6.0, 1.0, 7.0), "no paper left: the whole last letter");
+        assert_eq!(on("the end ", 7, 7.0 * adv), (6.0, 1.0, 7.0), "nor with a space hanging off it");
+        let (both, one) = (super::blank_beside("东京", 3, 588.0).1, super::span_of("东京", &(0..3), 588.0).1);
+        assert!((both - 2.0 * one).abs() < 0.01, "letters both sides: both of them");
+        assert_eq!(on("", 0, 588.0), (0.0, 1.0, 0.5));
+    }
+
+    /// Hindi's vowel signs have no width of their own: "मै" ends where the space starts.
+    #[test]
+    fn a_mark_ends_with_its_last_letter() {
+        // म at 0, ै with no width at 8, the space at 8, क at 16; the word is bytes 0 to 6.
+        let glyphs = vec![(0.0, 0), (8.0, 3), (8.0, 6), (16.0, 7)];
+        assert_eq!(super::glyph_spans(glyphs.clone(), &[(0, 6)], 24.0, 588.0), vec![(0.0, 8.0)]);
+        assert_eq!(super::glyph_spans(glyphs, &[(7, 10)], 24.0, 588.0), vec![(16.0, 24.0)]);
+        // A letter and its accent share a place, and both are the word's.
+        assert_eq!(super::glyph_spans(vec![(0.0, 0), (0.0, 1), (8.0, 3)], &[(0, 3)], 16.0, 588.0), vec![(0.0, 8.0)]);
+        // Right to left, the first letters stand last.
+        assert_eq!(super::glyph_spans(vec![(16.0, 0), (8.0, 2), (0.0, 3)], &[(0, 2)], 24.0, 588.0), vec![(16.0, 24.0)]);
+    }
+
+    #[test]
+    fn a_narrow_footer_keeps_the_key_and_a_whole_count() {
+        assert_eq!(super::fixes_notes(1283, 1284), ["1,283 of 1,284 fixes", "1,283 of 1,284"]);
+        assert_eq!(super::fixes_notes(0, 4), ["just as you wrote it", "0 of 4 fixes", "0 of 4"]);
+        assert_eq!([0, 999, 1000, 12345, 1234567].map(super::grouped), ["0", "999", "1,000", "12,345", "1,234,567"]);
+        let (counts, keys) = ([120.0, 80.0], [150.0, 90.0]);
+        let fit = |avail| super::count_and_key(&counts, &keys, 14.0, avail);
+        assert_eq!(fit(300.0), (Some(0), Some(0)));
+        assert_eq!(fit(250.0), (Some(1), Some(0)), "a shorter count before a shorter key");
+        assert_eq!(fit(190.0), (Some(1), Some(1)));
+        assert_eq!(fit(160.0), (None, Some(0)), "the key before the count");
+        assert_eq!(fit(85.0), (Some(1), None));
+        assert_eq!(fit(10.0), (Some(1), None), "cut, with the whole of it in the tooltip");
+        assert_eq!(super::count_and_key(&counts, &[], 14.0, 100.0), (Some(1), None));
+        assert_eq!(super::count_and_key(&[], &keys, 14.0, 100.0), (None, Some(1)));
+        assert_eq!(super::count_and_key(&[], &[], 14.0, 100.0), (None, None));
+    }
+
+    /// ↓ goes from fix to fix, and scrolls when the next one is out of sight.
+    #[test]
+    fn down_and_up_go_through_the_fixes_in_view() {
+        let pitch = LINE + LINE_GAP;
+        let tops = [0.0, 0.0, 2.0 * pitch, 9.0 * pitch];
+        let short = |picked, down| super::step_among(&tops, picked, down, 0.0, f32::INFINITY);
+        assert_eq!(short(None, true), Some(Some(0)));
+        assert_eq!(short(Some(0), true), Some(Some(1)));
+        assert_eq!(short(Some(3), true), Some(Some(3)), "the last one stays");
+        assert_eq!(short(Some(0), false), Some(None), "off the first");
+        assert_eq!(short(None, false), None);
+        // Five lines in view: the last fix is below, so ↓ scrolls until it comes in.
+        let long = |picked, down, y: f32| super::step_among(&tops, picked, down, y, y + 5.0 * pitch);
+        assert_eq!(long(Some(1), true, 0.0), Some(Some(2)));
+        assert_eq!(long(Some(2), true, 0.0), None);
+        assert_eq!(long(Some(2), true, 5.0 * pitch), Some(Some(3)), "scrolled past it: the next in view");
+        assert_eq!(long(None, true, 3.0 * pitch), None);
+        assert_eq!(long(Some(3), false, 5.0 * pitch), None, "up scrolls back to the one before");
+    }
+
     #[test]
     fn body_swap_key_is_stable_across_streamed_tokens() {
         let mut p = crate::opening::panel_state();
@@ -2044,6 +2609,12 @@ mod tests {
         assert_eq!(body_swap_key(&p, 1), k0);
         p.phase = Phase::Done(Answer::tone(&p.original, "Hi, I've reviewed the PR.", false));
         assert_ne!(k1, body_swap_key(&p, 1));
+
+        // Turning a fix off is the same answer: no cross-fade, and a long one keeps its place.
+        let mut p = crate::model::states()[1].panel.clone();
+        let k = body_swap_key(&p, 0);
+        p.toggle(1);
+        assert_eq!(k, body_swap_key(&p, 0));
     }
 
     #[test]
@@ -2068,6 +2639,16 @@ mod tests {
             let h = body_height(&p);
             assert!(h.is_finite() && h >= 0.0, "draft={draft:?} -> h={h}");
         }
+    }
+
+    #[test]
+    fn a_strike_stops_at_its_word_at_the_end_of_a_line() {
+        // "its look" broken over two lines: the space after "its" hangs past the line's end.
+        assert_eq!(super::shown_end("the PR and its ", &(11..15)), 14);
+        assert_eq!(super::shown_end("look it looks fine", &(0..5)), 5, "a space inside the line is struck with its words");
+        assert_eq!(super::shown_end("its", &(0..3)), 3);
+        assert_eq!(super::shown_end("done ", &(4..5)), 5, "a space that's the whole fix keeps its strike");
+        assert_eq!(super::shown_end("मै ", &(0.."मै ".len())), "मै".len());
     }
 
     #[test]

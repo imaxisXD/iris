@@ -33,42 +33,89 @@ thread_local! {
     static PRETEND_READ_ONLY: Cell<bool> = const { Cell::new(false) };
     static PRETEND_LOGIN: Cell<Option<bool>> = const { Cell::new(None) };
     static PRETEND_NO_MODEL: Cell<bool> = const { Cell::new(false) };
+    static PRETEND_ALLOW_STUCK: Cell<bool> = const { Cell::new(false) };
+    static PRETEND_SHORTCUT_TAKEN: Cell<bool> = const { Cell::new(false) };
+    static PRETEND_TRY_IT: Cell<bool> = const { Cell::new(false) };
+    /// `pretend granted`: being allowed plays its moment, which tests otherwise skip.
+    static PRETEND_GRANT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// `pretend untrusted|trusted|no-model|downloading|hello|off` (control socket, under test only).
+/// `pretend untrusted|allow-stuck|trusted|no-model|downloading|shortcut-taken|try-it|hello|off` (control socket, under test only).
 pub fn pretend(what: &str) -> bool {
     match what {
         "hello" => {
             PRETEND_HELLO.set(true);
             PRETEND_HELLO_EPOCH.set(PRETEND_HELLO_EPOCH.get().wrapping_add(1));
             PRETEND_UNTRUSTED.set(true);
+            PRETEND_ALLOW_STUCK.set(false);
             PRETEND_NO_MODEL.set(false);
+            PRETEND_SHORTCUT_TAKEN.set(false);
             PRETEND_DOWNLOAD.set(None);
         }
         "untrusted" => {
             PRETEND_HELLO.set(false);
             PRETEND_UNTRUSTED.set(true);
+            PRETEND_ALLOW_STUCK.set(false);
+            PRETEND_SHORTCUT_TAKEN.set(false);
+        }
+        "allow-stuck" => {
+            PRETEND_HELLO.set(false);
+            PRETEND_UNTRUSTED.set(true);
+            PRETEND_ALLOW_STUCK.set(true);
+            PRETEND_SHORTCUT_TAKEN.set(false);
         }
         "trusted" => {
             PRETEND_HELLO.set(false);
             PRETEND_UNTRUSTED.set(false);
+            PRETEND_ALLOW_STUCK.set(false);
+            PRETEND_SHORTCUT_TAKEN.set(false);
+        }
+        // Allowed just now, with the bloom and the butterflies: as if the Mac had said yes, so
+        // setup finds out the way it does from the Mac, on its next look (`poll`).
+        "granted" => {
+            PRETEND_HELLO.set(false);
+            PRETEND_GRANT.set(true);
         }
         "no-model" => {
             PRETEND_HELLO.set(false);
+            PRETEND_ALLOW_STUCK.set(false);
+            PRETEND_SHORTCUT_TAKEN.set(false);
             PRETEND_NO_MODEL.set(true);
             PRETEND_DOWNLOAD.set(None);
         }
         "downloading" => {
             PRETEND_HELLO.set(false);
+            PRETEND_ALLOW_STUCK.set(false);
+            PRETEND_SHORTCUT_TAKEN.set(false);
             PRETEND_NO_MODEL.set(true);
             PRETEND_DOWNLOAD.set(Some(0.37));
         }
-        "read-only" => PRETEND_READ_ONLY.set(true),
+        "shortcut-taken" => {
+            PRETEND_HELLO.set(false);
+            PRETEND_UNTRUSTED.set(false);
+            PRETEND_ALLOW_STUCK.set(false);
+            PRETEND_NO_MODEL.set(false);
+            PRETEND_DOWNLOAD.set(None);
+            PRETEND_SHORTCUT_TAKEN.set(true);
+        }
+        // Allowed, with the model here, and never tried: the Try it step with nothing wrong.
+        "try-it" => {
+            pretend("off");
+            PRETEND_TRY_IT.set(true);
+        }
+        "read-only" => {
+            PRETEND_SHORTCUT_TAKEN.set(false);
+            PRETEND_READ_ONLY.set(true);
+        }
         "off" => {
+            PRETEND_TRY_IT.set(false);
+            PRETEND_GRANT.set(false);
             PRETEND_HELLO.set(false);
             PRETEND_READ_ONLY.set(false);
             PRETEND_UNTRUSTED.set(false);
+            PRETEND_ALLOW_STUCK.set(false);
             PRETEND_NO_MODEL.set(false);
+            PRETEND_SHORTCUT_TAKEN.set(false);
             PRETEND_DOWNLOAD.set(None);
         }
         _ => return false,
@@ -93,7 +140,13 @@ pub fn chosen_id(cx: &App) -> Option<String> {
 }
 
 fn failure_of(f: &brain::ModelFailure) -> Failure {
+    let drive = || f.drive.clone();
     match f.kind.as_str() {
+        // About the drive the person chose: said with its name, and the way past is another place.
+        "noRoom" if !f.drive.is_empty() => Failure::NoRoomOn { drive: drive(), needed: f.needed.clone(), free: f.free.clone() },
+        "away" => Failure::Away { drive: if f.drive.is_empty() { "that drive".into() } else { drive() } },
+        "cantHold" => Failure::CantHold { drive: if f.drive.is_empty() { "that drive".into() } else { drive() } },
+        "noAccess" => Failure::NotAllowed { drive: if f.drive.is_empty() { "that drive".into() } else { drive() } },
         "noRoom" => Failure::NoRoom { needed: Cow::Owned(f.needed.clone()), free: Cow::Owned(f.free.clone()) },
         "offline" => Failure::Offline,
         "notDownloaded" => Failure::NotDownloaded,
@@ -134,7 +187,8 @@ pub fn chosen_on_disk(cx: &App) -> bool {
 
 fn facts_with_trusted(trusted: bool, tried: bool, back_from_settings_untrusted: bool, cx: &App) -> Facts {
     let chosen = chosen_id(cx);
-    let finished_before = crate::app::with_settings(|s| s.onboarded);
+    let finished_before = crate::app::with_settings(|s| s.onboarded)
+        && !(under_test() && (PRETEND_SHORTCUT_TAKEN.get() || PRETEND_TRY_IT.get()));
     let (on_disk, activity) = match brain::get(cx) {
         Some(b) => {
             let b = b.read(cx);
@@ -169,6 +223,10 @@ fn facts_with_trusted(trusted: bool, tried: bool, back_from_settings_untrusted: 
         Some(f) if under_test() => Activity::Downloading(f),
         _ => activity,
     };
+    // The chosen drive isn't connected. Someone who finished setup hasn't lost the model: setup
+    // never comes back for it (the shortcut says the drive is away). Someone still in setup is
+    // told so at the model step, never offered a download somewhere else.
+    let (on_disk, activity) = away_facts(crate::live_place::away(cx), finished_before, on_disk, activity);
     Facts {
         trusted,
         model_on_disk: on_disk,
@@ -176,6 +234,16 @@ fn facts_with_trusted(trusted: bool, tried: bool, back_from_settings_untrusted: 
         tried,
         finished_before,
         back_from_settings_untrusted,
+        app_by_app: crate::app_access::asks(),
+    }
+}
+
+/// What a chosen drive that isn't connected (`away`: its name) does to what setup reads.
+pub(crate) fn away_facts(away: Option<String>, finished_before: bool, on_disk: bool, activity: Activity) -> (bool, Activity) {
+    match away {
+        Some(_) if finished_before => (true, activity),
+        Some(drive) if !on_disk && matches!(activity, Activity::None | Activity::Failed(_)) => (false, Activity::Failed(Failure::Away { drive })),
+        _ => (on_disk, activity),
     }
 }
 
@@ -210,6 +278,7 @@ pub fn slip_line_for(p: &Progress, cx: &App) -> Option<String> {
     let numbered = |what: &str| format!("Step {} of {}: {what}.", step.number(), crate::setup::steps().len());
     Some(match step {
         Step::Allow if p.is_returning() => "Iris lost its permission to read text. Allow it again.".into(),
+        Step::Allow if p.0.app_by_app => numbered("let Iris in, in System Settings"),
         Step::Allow => numbered("allow Iris to read the box you type in"),
         Step::Model => match &p.0.activity {
             Activity::Failed(f) => {
@@ -396,11 +465,16 @@ pub struct SetupLive {
     os_trusted: bool,
     /// Last effective `is_trusted()` seen by `poll`, for rising-edge grant celebration detection.
     trusted: bool,
+    /// Since when macOS hasn't been letting a tap twice or a hold through (`watch_listener`).
+    listener_out: Option<Instant>,
     preloaded: bool,
     practice: Entity<crate::text_field::TextField>,
     intro_done: bool,
     hello_epoch: u64,
     allow_granted_at: Option<Instant>,
+    /// On Macs that ask app by app: `Only some apps` is chosen, and when it changed.
+    only_some: bool,
+    reach_at: Instant,
     shown_step: Option<Option<Step>>,
     shown_station: Option<Station>,
     shown_sky_station: Option<crate::setup_storyboard::SkyStation>,
@@ -433,6 +507,8 @@ pub struct SetupLive {
     yours_tone: Option<(usize, Instant)>,
     // Done finale:
     finale_at: Option<Instant>,
+    /// Opens, turns round and closes the error band.
+    band: crate::setup_storyboard::Band<setup::BandSays>,
     scroll: ScrollHandle,
     focus: FocusHandle,
     start: Instant,
@@ -444,6 +520,15 @@ pub struct SetupLive {
 }
 
 const GRANT_BLOOM_MS: u64 = 1600;
+/// How often the Try it step looks at the tap twice / hold listener, and how long it may be out
+/// before the page says so.
+const LISTENER_LOOK: Duration = Duration::from_millis(1000);
+
+/// How long being allowed is celebrated before the next step: longer where the butterflies come in
+/// with names to read.
+fn grant_ms() -> u64 {
+    if crate::app_access::asks() { crate::setup_storyboard::timing::allow_apps::GRANT } else { GRANT_BLOOM_MS }
+}
 
 impl SetupLive {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -475,6 +560,18 @@ impl SetupLive {
                     }
                     cx.background_executor().timer(Duration::from_millis(800)).await;
                     if this.update(cx, |v, cx| v.poll(cx)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
+        // Tap twice and hold: the switch in System Settings tells nobody when it's turned on.
+        if cfg!(target_os = "macos") {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(LISTENER_LOOK).await;
+                    if this.update(cx, |v, cx| v.watch_listener(cx)).is_err() {
                         return;
                     }
                 }
@@ -530,11 +627,15 @@ impl SetupLive {
             sent_to_settings: false,
             os_trusted,
             trusted: start_facts.trusted,
+            listener_out: None,
             preloaded: false,
             practice,
             intro_done,
             hello_epoch: PRETEND_HELLO_EPOCH.get(),
             allow_granted_at: None,
+            only_some: false,
+            // Long ago: the page opens with its choice already made.
+            reach_at: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
             shown_step: None,
             shown_station: None,
             shown_sky_station: None,
@@ -561,6 +662,7 @@ impl SetupLive {
             yours_switch_at: now,
             yours_tone: None,
             finale_at: None,
+            band: Default::default(),
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             start: now,
@@ -583,10 +685,15 @@ impl SetupLive {
     }
 
     fn facts(&self, cx: &App) -> Facts {
-        facts_with_trusted(self.is_trusted(), self.tried, self.back_untrusted, cx)
+        let back_untrusted = self.back_untrusted || (under_test() && PRETEND_ALLOW_STUCK.get());
+        facts_with_trusted(self.is_trusted(), self.tried, back_untrusted, cx)
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
+        if PRETEND_GRANT.get() {
+            PRETEND_UNTRUSTED.set(false);
+            PRETEND_ALLOW_STUCK.set(false);
+        }
         self.os_trusted = textbridge::is_trusted();
         let now = self.is_trusted();
         if now != self.trusted {
@@ -598,10 +705,20 @@ impl SetupLive {
                 // Quick Fix (TapTwice / Hold) works immediately on Step 3 and the whole first session.
                 crate::hotkey::refresh();
             }
-            if now && !was && !under_test() && !crate::driven::on() && !self.reduce_motion && crate::keys::is_mac() {
+            let plays = PRETEND_GRANT.take() || (!under_test() && !crate::driven::on());
+            if now && !was {
+                crate::live_guide::allowed(cx);
+                // Nothing is left to press in System Settings, which often covers this window: come
+                // back in front of it, so the butterflies are seen. Not with only some apps
+                // allowed: more are being added there.
+                if self.sent_to_settings && crate::app_access::asks() && !crate::app_access::only_some() && !under_test() {
+                    cx.defer(show);
+                }
+            }
+            if now && !was && plays && !self.reduce_motion && crate::keys::is_mac() {
                 self.allow_granted_at = Some(Instant::now());
                 cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_millis(GRANT_BLOOM_MS + 40)).await;
+                    cx.background_executor().timer(Duration::from_millis(grant_ms() + 40)).await;
                     let _ = this.update(cx, |v, cx| {
                         v.allow_granted_at = None;
                         cx.notify();
@@ -618,8 +735,32 @@ impl SetupLive {
         self.preload_if_ready(cx);
     }
 
+    /// On the Try it step: another go at listening for taps and holds, until macOS allows it. Off
+    /// that step, and once they reach Iris, this is one read of a remembered value.
+    fn watch_listener(&mut self, cx: &mut Context<Self>) {
+        let on_step = self.shown_station == Some(Station::TryIt);
+        if on_step {
+            crate::hotkey::retry_listener();
+        }
+        let out = on_step && !crate::hotkey::tap_listener_ready();
+        if out || self.listener_out.is_some() {
+            self.listener_out = if out { self.listener_out.or_else(|| Some(Instant::now())) } else { None };
+            cx.notify();
+        }
+    }
+
+    /// What the page is told: a listener that starts a moment after the permission is no trouble.
+    fn listener(&self) -> crate::hotkey::ListenerStatus {
+        if under_test() || self.listener_out.is_some_and(|t| t.elapsed() >= LISTENER_LOOK) {
+            crate::hotkey::listener_status()
+        } else {
+            crate::hotkey::ListenerStatus::Ready
+        }
+    }
+
     fn came_back(&mut self, cx: &mut Context<Self>) {
         self.poll(cx);
+        crate::hotkey::retry_listener();
         if self.sent_to_settings && !self.trusted {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(1500)).await;
@@ -633,7 +774,8 @@ impl SetupLive {
             })
             .detach();
         }
-        if matches!(self.facts(cx).activity, Activity::Failed(Failure::NoRoom { .. })) {
+        if matches!(self.facts(cx).activity, Activity::Failed(Failure::NoRoom { .. } | Failure::NoRoomOn { .. })) {
+            crate::live_place::clear_note(cx);
             brain::load(true);
         }
     }
@@ -689,11 +831,28 @@ impl SetupLive {
                 if !under_test() {
                     textbridge::request_trust();
                 }
-                open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
+                if crate::app_access::asks() {
+                    let help = if self.only_some { crate::app_access::Help::Some } else { crate::app_access::Help::Every };
+                    crate::live_guide::open(help, cx);
+                } else {
+                    open_url(crate::app_access::mac::LINK);
+                }
+            }
+            Act::PickReach(some) => {
+                if self.only_some != some {
+                    self.only_some = some;
+                    self.reach_at = Instant::now();
+                    // The note beside System Settings, if it's out, says the other three.
+                    crate::live_guide::change(if some { crate::app_access::Help::Some } else { crate::app_access::Help::Every }, cx);
+                }
             }
             Act::Relaunch => relaunch(cx),
+            Act::ChangePlace => crate::live_place::choose(window, cx),
             Act::Download | Act::TryAgain => {
                 PRETEND_NO_MODEL.set(false);
+                crate::live_place::clear_note(cx);
+                // A drive plugged back in since: looked at before the model is asked for.
+                crate::live_place::refresh(cx);
                 crate::update_watch::check_before_setup_download(cx, |_| brain::load(true));
             }
             Act::StopDownload => crate::confirm::ask(
@@ -713,6 +872,7 @@ impl SetupLive {
                 "ms-settings:storagesense"
             }),
             Act::Use(i) => {
+                crate::live_place::clear_note(cx);
                 crate::app::change(|s| s.model = Some(setup::model_id(i).to_string()));
                 self.model_pick_at = Instant::now();
                 brain::configure(cx);
@@ -767,6 +927,7 @@ impl SetupLive {
                 self.yours_tone = Some((ti.min(3), Instant::now()));
             }
             Act::ChangeShortcut => crate::open_settings(crate::settings::Page::Shortcuts, cx),
+            Act::OpenInputMonitoring => crate::hotkey::open_input_monitoring(),
             Act::Done => {
                 if !crate::app::settings().onboarded {
                     crate::app::change(|s| s.onboarded = true);
@@ -813,18 +974,21 @@ impl SetupLive {
         let rest_pose = self.reduce_motion || crate::driven::on();
         let grant_elapsed = self.allow_granted_at.and_then(|t0| {
             let dt = t0.elapsed().as_secs_f64();
-            (dt < GRANT_BLOOM_MS as f64 / 1000.0).then_some(dt)
+            (dt < grant_ms() as f64 / 1000.0).then_some(dt)
         });
         let burst_elapsed = self.burst_at.and_then(|t0| {
             let dt = t0.elapsed().as_secs_f64();
             (dt < 1.15).then_some(dt)
         });
         let light_mode = s.light_mode_active();
+        setup::set_place(crate::live_place::shown(cx));
         SetupState {
             id: "live",
             facts: self.facts(cx),
-            shortcut_taken: crate::app::shortcut_taken(),
+            shortcut_taken: crate::app::shortcut_taken() || (under_test() && PRETEND_SHORTCUT_TAKEN.get()),
+            listener: self.listener(),
             practice: self.tried.then(|| self.practice.read(cx).content.clone()),
+            only_some: self.only_some,
             live: Some(Live {
                 chosen,
                 recommended,
@@ -837,6 +1001,7 @@ impl SetupLive {
                 intro_done: self.intro_done,
                 allow_just_granted: grant_elapsed.is_some(),
                 grant_elapsed,
+                reach_elapsed: self.reach_at.elapsed().as_secs_f64(),
                 gaze: self.gaze,
                 burst_elapsed,
                 plate_h: Some(self.plate_current),
@@ -855,12 +1020,13 @@ impl SetupLive {
                 hover_cta_elapsed: self.hover_cta_at.elapsed().as_secs_f64(),
                 session_max_open: self.session_max_open,
                 light_mode,
+                band: None,
             }),
         }
     }
 }
 
-fn relaunch(cx: &mut App) {
+pub(crate) fn relaunch(cx: &mut App) {
     let bundle = std::env::current_exe().ok().and_then(|exe| exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(|p| p.to_path_buf()));
     let Some(bundle) = bundle else {
         news("setup: not in an app bundle, can't reopen");
@@ -883,12 +1049,14 @@ impl Drop for SetupLive {
     fn drop(&mut self) {
         setup::set_on_act(None);
         OPEN.with(|o| *o.borrow_mut() = None);
+        crate::live_guide::setup_closed();
     }
 }
 
 impl Render for SetupLive {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::riso::let_go_of_last_frame(window);
+        self.reduce_motion = crate::live_slip::reduce_motion();
         // Support `pretend hello` sent after SetupLive is already open (for tests & recordings).
         let ep = PRETEND_HELLO_EPOCH.get();
         if under_test() && PRETEND_HELLO.get() && ep != self.hello_epoch {
@@ -899,7 +1067,7 @@ impl Render for SetupLive {
             self.demo_at = Instant::now();
             self.demo_manual = false;
         }
-        if self.allow_granted_at.is_some_and(|t0| t0.elapsed() >= Duration::from_millis(GRANT_BLOOM_MS)) {
+        if self.allow_granted_at.is_some_and(|t0| t0.elapsed() >= Duration::from_millis(grant_ms())) {
             self.allow_granted_at = None;
         }
 
@@ -992,7 +1160,13 @@ impl Render for SetupLive {
             self.demo_at = Instant::now();
         }
 
+        // What's wrong, asked once a frame; the band keeps its last words until it has closed.
+        let band_t = self.start.elapsed().as_secs_f64();
+        self.band.say(setup::band_says(&state), band_t, rest_pose);
+        let band_live = self.band.moving(band_t);
+
         if let Some(live) = state.live.as_mut() {
+            live.band = self.band.now(band_t);
             live.plate_h = Some(self.plate_current);
             live.gaze = self.gaze;
             live.demo_tone = self.demo_tone;
@@ -1022,6 +1196,7 @@ impl Render for SetupLive {
         let demo_swipe_live = !rest_pose && st == Station::Hello && self.demo_at.elapsed() < Duration::from_millis(750);
         let model_pick_live = !rest_pose && st == Station::Model && self.model_pick_at.elapsed() < Duration::from_millis(750);
         let grant_live = !rest_pose && self.allow_granted_at.is_some();
+        let reach_live = !rest_pose && st == Station::Allow && self.reach_at.elapsed() < Duration::from_millis(560);
         let finale_intro_live = !rest_pose
             && st == Station::Done
             && self.finale_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(3600));
@@ -1035,7 +1210,9 @@ impl Render for SetupLive {
             || demo_swipe_live
             || model_pick_live
             || grant_live
-            || finale_intro_live;
+            || reach_live
+            || finale_intro_live
+            || band_live;
         self.raf_active = need_raf;
         if need_raf {
             window.request_animation_frame();
@@ -1086,5 +1263,37 @@ impl Render for SetupLive {
             .child(page)
             .children(crate::windows_chrome(scale, window.is_maximized()))
             .child(crate::confirm::layer(window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{away_facts, brain, failure_of};
+    use crate::setup::{Activity, Failure};
+
+    #[test]
+    fn a_drive_that_is_away_never_brings_setup_back() {
+        let away = || Some("Samsung T7".to_string());
+        // Finished setup before: the model counts as theirs, so setup stays closed and the
+        // shortcut gets to say the drive is away.
+        assert!(away_facts(away(), true, false, Activity::None).0);
+        // Still in setup: the model step says the drive is away, and offers no download.
+        let (on_disk, activity) = away_facts(away(), false, false, Activity::None);
+        assert!(!on_disk);
+        assert_eq!(activity, Activity::Failed(Failure::Away { drive: "Samsung T7".into() }));
+        // A download under way keeps its own state; no drive away changes nothing.
+        assert_eq!(away_facts(away(), false, false, Activity::Downloading(0.3)).1, Activity::Downloading(0.3));
+        assert_eq!(away_facts(None, true, false, Activity::None), (false, Activity::None));
+        assert_eq!(away_facts(None, false, true, Activity::Ready), (true, Activity::Ready));
+    }
+
+    #[test]
+    fn the_helpers_drive_failures_keep_the_drives_name() {
+        let f = |kind: &str, drive: &str| brain::ModelFailure { kind: kind.into(), sentence: String::new(), can_retry: false, needed: "5.3 GB".into(), free: "3.1 GB".into(), drive: drive.into() };
+        assert_eq!(failure_of(&f("noRoom", "Samsung T7")), Failure::NoRoomOn { drive: "Samsung T7".into(), needed: "5.3 GB".into(), free: "3.1 GB".into() });
+        assert!(matches!(failure_of(&f("noRoom", "")), Failure::NoRoom { .. }), "the computer's own drive keeps Open Storage Settings");
+        assert_eq!(failure_of(&f("away", "drive D:")), Failure::Away { drive: "drive D:".into() });
+        assert_eq!(failure_of(&f("cantHold", "drive D:")), Failure::CantHold { drive: "drive D:".into() });
+        assert!(matches!(failure_of(&f("noAccess", "drive D:")), Failure::NotAllowed { .. }));
     }
 }

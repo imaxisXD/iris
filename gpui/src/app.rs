@@ -21,7 +21,7 @@ use gpui::*;
 
 use crate::store::{self, Settings};
 
-/// Reactive signal bumped whenever `app::change` or `set_shortcut_taken` mutates shared app state,
+/// Reactive signal bumped whenever `app::change` or `notify_settings` changes shared app state,
 /// so Settings, the menu bar slip, and the tray tooltip stay live-synced across windows.
 pub struct SettingsSignal(pub u64);
 struct SettingsSignalHandle(Entity<SettingsSignal>);
@@ -30,7 +30,7 @@ impl Global for SettingsSignalHandle {}
 thread_local! {
     /// The settings as they stand (saved on every change).
     static SETTINGS: RefCell<Settings> = RefCell::new(Settings::default());
-    /// Main-thread notifier bridge so `app::change` / `set_shortcut_taken` can wake GPUI observers
+    /// Main-thread notifier bridge so `app::change` / `notify_settings` can wake GPUI observers
     /// without requiring `&mut App` at every call site or re-entering an active `cx` borrow.
     static SETTINGS_NOTIFY: RefCell<Option<(AsyncApp, Entity<SettingsSignal>)>> = const { RefCell::new(None) };
 }
@@ -83,20 +83,23 @@ pub fn reopen_default_window(cx: &mut App) {
     }
 }
 
-thread_local! {
-    /// Another app holds the open shortcut (`openShortcutTaken`).
-    static TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// Wakes Settings and the menu bar slip when shared non-persisted state (such as global shortcut
+/// listener readiness) changes.
+pub fn notify_settings() {
+    bump_settings_signal();
 }
 
-pub fn set_shortcut_taken(t: bool) {
-    let changed = TAKEN.with(|x| x.replace(t) != t);
-    if changed {
-        bump_settings_signal();
-    }
-}
-
+/// Something else answers to the Open shortcut (`openShortcutTaken`): setup's last step.
 pub fn shortcut_taken() -> bool {
-    TAKEN.with(|x| x.get())
+    crate::hotkey::conflicts()[0].is_some()
+}
+
+/// Says under the menu bar flower that something else answers to Iris's shortcuts.
+pub fn tell_conflict(cx: &mut App) {
+    let hidden = cfg!(target_os = "macos") && !crate::menubar::is_visible();
+    if let Some(news) = crate::slip::conflict_hint(crate::hotkey::conflicts(), hidden) {
+        crate::live_hint::show(vec![], Some("shortcut taken".into()), Some(crate::words::ws(news)), cx);
+    }
 }
 
 /// Borrows the settings without cloning (preferred on render and hot paths).
@@ -118,6 +121,25 @@ pub fn change(f: impl FnOnce(&mut Settings)) {
     });
     tell_keys();
     bump_settings_signal();
+}
+
+/// Changes this test's own settings: nothing is saved, and no other test sees it.
+#[cfg(test)]
+pub fn set_for_tests(f: impl FnOnce(&mut Settings)) {
+    SETTINGS.with(|s| f(&mut s.borrow_mut()));
+}
+
+/// Switching the model folder commits a move. Drain older saves first, and only publish
+/// the new folder after the one synchronous write succeeded. A queued save here could
+/// overwrite the rollback or race the same temporary file.
+pub fn save_model_folder(folder: Option<crate::place::ModelFolder>) -> std::io::Result<()> {
+    let mut next = settings();
+    next.model_folder = folder;
+    store::flush_saves();
+    next.save()?;
+    SETTINGS.with(|s| *s.borrow_mut() = next);
+    bump_settings_signal();
+    Ok(())
 }
 
 /// Tells the slip which keys the shortcuts are, as the settings have them: on every load and
@@ -260,12 +282,11 @@ pub fn run() {
         }
         // Another app holds the shortcut: said under the menu bar flower, where Iris lives, a
         // moment after launch once the flower has its place (and kept in the slip after).
-        if shortcut_taken() {
-            let keys = with_settings(|s| crate::keys::trigger_inline(s.open_shortcut));
+        // Not for one of macOS's own: that may well work, and the slip and Settings say it.
+        if crate::hotkey::conflicts().iter().flatten().any(|c| c.by == crate::hotkey::Holder::App) {
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let _ = cx.update(|cx| crate::live_hint::show(vec![], Some("shortcut taken".into()),
-                    Some(crate::words::ws(format!("Another app uses {keys}. Open me to change it."))), cx));
+                let _ = cx.update(tell_conflict);
             })
             .detach();
         }
@@ -390,15 +411,57 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
             crate::live_setup::show(cx);
             "ok".into()
         }
-        // `pretend untrusted|trusted|no-model|off`: what setup reads, made up (never saved).
+        // `pretend untrusted|trusted|no-model|listener-blocked|listener-accessibility|listener-ok|
+        // conflict-app|conflict-system|conflict-quick|conflict-both|conflict-off|layout-French|layout-off|off`:
+        // what setup and shortcuts read, made up (never saved).
         Some("pretend") => {
-            if crate::live_setup::pretend(words.next().unwrap_or("")) { cx.refresh_windows(); "ok".into() } else { "error: pretend untrusted|trusted|no-model|downloading|read-only|off".into() }
+            let what = words.next().unwrap_or("");
+            // `pretend place-moving|place-away|place-no-room|place-cant-hold|place-not-allowed|
+            // place-drive|place-moved|place-off`: where the model is kept, made up.
+            let ok = if let Some(place) = what.strip_prefix("place-") {
+                crate::live_place::pretend(place, cx)
+            } else if what == "off" {
+                let _ = crate::app_access::pretend("off");
+                let _ = crate::terminals::pretend("off");
+                let _ = crate::hotkey::pretend_listener_status("off");
+                let _ = crate::hotkey::pretend_conflict("off");
+                let _ = crate::hotkey::pretend_layout("off");
+                crate::live_setup::pretend("off")
+            } else if what.starts_with("conflict-") {
+                crate::hotkey::pretend_conflict(what)
+            } else if let Some(layout) = what.strip_prefix("layout-") {
+                crate::hotkey::pretend_layout(layout)
+            } else if what.starts_with("listener-") {
+                crate::hotkey::pretend_listener_status(what)
+            } else if crate::terminals::pretend(what) {
+                true
+            } else if crate::app_access::pretend(what) {
+                crate::app::notify_settings();
+                true
+            } else {
+                crate::live_setup::pretend(what)
+            };
+            if ok { cx.refresh_windows(); "ok".into() } else { "error: pretend untrusted|trusted|no-model|downloading|read-only|in-terminal|listener-blocked|listener-accessibility|listener-ok|conflict-<who>|layout-<name>|app-by-app|app-closed|app-asking|app-open|reach-<every|some>|granted|off|place-<state>".into() }
         }
+        // `pick-folder <path>`: what the next Change (where the model is kept) picks, in place of
+        // the folder picker, which never opens under test.
+        Some("pick-folder") => {
+            crate::live_place::pick_next(line.splitn(2, ' ').nth(1).unwrap_or("").trim());
+            "ok".into()
+        }
+        // `place`: where the model is kept now, and what's being said about it.
+        Some("place") => format!("{:?}", crate::live_place::shown(cx)),
         // `hover|press <control> on|off`: as if the pointer were on (or pressing) a control, in
         // every live window; `controls` lists their names.
         Some(what @ ("hover" | "press")) => {
-            let id = words.next().unwrap_or("").to_string();
-            let on = words.next() != Some("off");
+            // Names can have spaces ("Where Iris can help-1").
+            let rest = line.trim_start()[what.len()..].trim();
+            let (id, on) = match rest.rsplit_once(' ') {
+                Some((id, "on")) => (id, true),
+                Some((id, "off")) => (id, false),
+                _ => (rest, true),
+            };
+            let id = id.to_string();
             if crate::interact::poke(what, &id, on, cx) { "ok".into() } else { format!("no control {id:?} (yet: it shows once drawn)") }
         }
         // The component workbench (every control, every state), on the test display.
@@ -449,6 +512,12 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
                 "ok".into()
             }
             None => "error: quick-fix <pid>".into(),
+        },
+        // `select-box <pid>`: everything in that app's text box selected, as a person drags over it.
+        #[cfg(target_os = "macos")]
+        Some("select-box") => match words.next().and_then(|p| p.parse().ok()) {
+            Some(pid) if crate::textbridge::select_box_for_test(pid) => "ok".into(),
+            _ => "error: select-box <pid>, an app with a text box".into(),
         },
         Some("key") => {
             let name = words.next().unwrap_or("");

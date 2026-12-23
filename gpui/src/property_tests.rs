@@ -245,6 +245,8 @@ fn prop_panel_footer_priority_and_single_tone_tab_rule() {
             can_replace,
             copied,
             retry_note: retry_note.clone(),
+            skipped: vec![],
+            picked: None,
         };
         let f = p.footer();
 
@@ -433,6 +435,8 @@ fn prop_opening_screen_place_arrival_and_panel_height() {
             can_replace: true,
             copied: false,
             retry_note: None,
+            skipped: vec![],
+            picked: None,
         };
         let h = panel::body_height(&p);
         assert!(h >= prev_h - 1e-4, "body_height shrank during streaming: {h} < {prev_h}");

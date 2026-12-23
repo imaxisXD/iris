@@ -131,8 +131,79 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
         return [cacheDirectory, Self.cacheDirectory(for: drafter.name)]
     }
 
+    /// The folder the models are in: the one the person chose, else Hugging Face's own cache.
+    /// Laid out the same way either way, so the same checks and loads read both.
+    static var hubDirectory: URL { ModelPlace.chosen?.folder ?? usualHubDirectory }
+    public static var usualHubDirectory: URL { HubCache.default.cacheDirectory }
+
+    static func cacheFolderName(for repoID: String) -> String {
+        "models--" + repoID.replacingOccurrences(of: "/", with: "--")
+    }
+
     static func cacheDirectory(for repoID: String) -> URL {
-        HubCache.default.cacheDirectory.appendingPathComponent("models--" + repoID.replacingOccurrences(of: "/", with: "--"))
+        hubDirectory.appendingPathComponent(cacheFolderName(for: repoID))
+    }
+
+    private var repositories: [(name: String, revision: String)] {
+        [configuration, drafter].compactMap { $0 }.compactMap {
+            guard case .id(_, let revision) = $0.id else { return nil }
+            return ($0.name, revision)
+        }
+    }
+
+    /// What moving this model to another folder takes along, as paths inside the models folder:
+    /// the pinned snapshot of the model and its drafter, and the lists of what's in them.
+    public var movedPaths: [String] {
+        repositories.flatMap { repo in
+            let folder = Self.cacheFolderName(for: repo.name)
+            return ["\(folder)/snapshots/\(repo.revision)", ".metadata/\(folder)/\(repo.revision).json"]
+        }
+    }
+
+    /// What the model leaves behind once it has moved: everything Iris or Hugging Face's client
+    /// keeps for it.
+    public var ownPaths: [String] {
+        repositories.flatMap { repo in
+            let folder = Self.cacheFolderName(for: repo.name)
+            return [folder, ".metadata/\(folder)", ".locks/\(folder)"]
+        }
+    }
+
+    /// The biggest single file it puts on a drive (the weights), for drives that can't hold one
+    /// that big.
+    public var largestFileBytes: Int64 { modelBytes }
+
+    /// Files known for this model (and its drafter, if any), relative to `hubDirectory` with
+    /// native separators, for `hello.models[].files`.
+    public var knownFiles: [ModelFiles.KnownFile] {
+        let hub = Self.hubDirectory
+        return repositories.flatMap { repo in
+            ModelFiles.knownFiles(in: hub, repoFolderName: Self.cacheFolderName(for: repo.name), revision: repo.revision)
+        }
+    }
+
+    /// Bytes already on disk under `root` for this model's pinned snapshot(s) (both completed
+    /// files and `.part` resumes), subtracted from the free-space check when resuming.
+    public func downloadedBytesOnDisk(in root: URL) -> Int64 {
+        let fm = FileManager.default
+        var total: Int64 = 0
+        for repo in repositories {
+            let snapshot = root
+                .appendingPathComponent(Self.cacheFolderName(for: repo.name))
+                .appendingPathComponent("snapshots")
+                .appendingPathComponent(repo.revision)
+            guard let enumerator = fm.enumerator(at: snapshot, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else {
+                continue
+            }
+            for case let url as URL in enumerator {
+                if let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                   vals.isRegularFile == true, let sz = vals.fileSize, sz > 0
+                {
+                    total += Int64(sz)
+                }
+            }
+        }
+        return total
     }
 
     /// Pinned Hugging Face commit SHA for this model choice.
@@ -196,6 +267,7 @@ extension ModelFailure {
         switch error {
         case EngineError.notEnoughDisk(let needed, let free): self = .noRoom(needed: needed, free: free)
         case EngineError.notDownloaded: self = .notDownloaded
+        case let place as ModelPlaceError: self.init(place)
         case _ where ModelFailure.isOffline(error): self = .offline
         default: self = .other
         }
@@ -208,7 +280,7 @@ extension ProblemNote {
     public init(_ error: Error, draft: String) {
         if let rewrite = error as? RewriteError {
             self.init(rewrite, draft: draft)
-        } else if error is EngineError || ModelFailure.isOffline(error) {
+        } else if error is EngineError || error is ModelPlaceError || ModelFailure.isOffline(error) {
             self.init(ModelFailure(error))
         } else {
             self = .unknown
@@ -351,6 +423,21 @@ public actor Engine: TextGenerator {
     /// The drafter load under way, stamped with the model load it belongs to.
     var drafterTask: Task<Void, Never>?
     private var drafterLoad: UUID?
+    /// The model whose drafter is currently being downloaded to disk (`hello.models[].busy`).
+    private var downloadingDrafterChoice: ModelChoice?
+    /// Background deferred shader warmup task, awaited on `unloadAndWait()`.
+    private var warmupTask: Task<Void, Never>?
+    /// Hold flag (`op: "hold"`): refuses loads, checks, prewarms, and deletes while moving models.
+    public private(set) var isHeld: Bool = false
+    /// True while `setPlace` is draining the previous folder so concurrent loads can't slip in.
+    private var switchingPlace: Bool = false
+    /// Models currently writing files to disk (main model download or background drafter download).
+    public var busyChoices: Set<ModelChoice> {
+        var out: Set<ModelChoice> = []
+        if let main = isDownloadingChoice { out.insert(main) }
+        if let dr = downloadingDrafterChoice { out.insert(dr) }
+        return out
+    }
     /// Which load ID completed full speculative + lookup shader warmup, and whether warmup was
     /// deferred because a user check was already running when the model/drafter finished loading.
     private var shadersWarmedLoad: UUID?
@@ -408,6 +495,46 @@ public actor Engine: TextGenerator {
     public func reportNotDownloaded(for choice: ModelChoice) {
         guard case .empty = residency, preferredChoice == choice else { return }
         setState(.failed(.notDownloaded), for: choice)
+    }
+
+    /// Holds or releases the engine for a folder move. Turning hold on cancels loads, downloads
+    /// (including the drafter's), and warmup, unloads the model, and waits until no file in the
+    /// model folder is open and every curl process has exited.
+    public func setHeld(_ on: Bool) async {
+        if on {
+            isHeld = true
+            await unloadAndWait()
+        } else {
+            isHeld = false
+        }
+    }
+
+    /// The folder the models are in from now on (nil: the usual one). Another folder lets go of
+    /// the model and waits until nothing still reads or writes the old one BEFORE switching the
+    /// folder; clears `failed(.away)` even when the path is unchanged; and ends any hold.
+    public func setPlace(_ place: ModelPlace?) async {
+        let sameFolder = place?.folder.standardizedFileURL == ModelPlace.chosen?.folder.standardizedFileURL
+        if !sameFolder {
+            switchingPlace = true
+            await unloadAndWait()
+            ModelPlace.chosen = place
+            switchingPlace = false
+        } else {
+            ModelPlace.chosen = place
+        }
+        ModelFiles.invalidateCache()
+        isHeld = false
+        if case .failed(.away) = state {
+            setState(.idle, for: nil)
+        }
+    }
+
+    /// Re-reads the current model folder on disk and clears `failed(.away)` if it is back.
+    public func refreshPlace() {
+        ModelFiles.invalidateCache()
+        if ModelPlace.chosen?.isThere ?? true, case .failed(.away) = state {
+            setState(.idle, for: nil)
+        }
     }
 
     public func setIdleUnload(minutes: Int) {
@@ -507,6 +634,14 @@ public actor Engine: TextGenerator {
         let upstream: HubClient
         let localFilesOnly: Bool
 
+        /// Reads from the folder the models are in. With one the person chose, nothing comes
+        /// through here from the network: `DriveDownload` writes straight to that drive first.
+        init(localFilesOnly: Bool) {
+            let place = ModelPlace.chosen
+            upstream = place.map { HubClient(cache: HubCache(cacheDirectory: $0.folder)) } ?? HubClient()
+            self.localFilesOnly = localFilesOnly || place != nil
+        }
+
         func download(
             id: String,
             revision: String?,
@@ -593,6 +728,7 @@ public actor Engine: TextGenerator {
     /// Safe to call repeatedly and concurrently.
     @discardableResult
     public func load(_ choice: ModelChoice, allowDownload: Bool = false) async throws -> ModelContainer {
+        if isHeld || switchingPlace { throw CancellationError() }
         switch residency {
         case .loaded(let loaded, let container, _) where loaded == choice: return container
         case .loading(let loading, _, let id, let loadAllowsDownload) where loading == choice:
@@ -603,6 +739,14 @@ public actor Engine: TextGenerator {
         default: break
         }
 
+        // The chosen folder's drive isn't connected: say that, never "not downloaded", and never
+        // start a download anywhere else (even on `load` with `allowDownload: false` at launch).
+        if configurationOverride == nil, let place = ModelPlace.chosen {
+            do { try place.checkThere() } catch {
+                setState(.failed(ModelFailure(error)), for: choice)
+                throw error
+            }
+        }
         let alreadyOnDisk = configurationOverride != nil || choice.isDownloaded
         if !allowDownload, !alreadyOnDisk { throw EngineError.notDownloaded }
         if configurationOverride == nil {
@@ -620,7 +764,7 @@ public actor Engine: TextGenerator {
         let id = UUID()
         let loadAllowsDownload = !alreadyOnDisk && allowDownload
         setState(alreadyOnDisk ? .loading : .downloading(0), for: choice)
-        let downloader = HubDownloader(upstream: HubClient(), localFilesOnly: !loadAllowsDownload && configurationOverride == nil)
+        let downloader = HubDownloader(localFilesOnly: !loadAllowsDownload && configurationOverride == nil)
         let configuration = configurationOverride ?? choice.configuration
         // The drafter only works with Gemma loaded through MLXVLM, whose Gemma 4 hands the
         // drafter its hidden state and K/V; other models load as plain language models.
@@ -650,7 +794,7 @@ public actor Engine: TextGenerator {
                     await Gemma4AssistantRegistration.register()
                     do {
                         var context: MTPDrafterContext? = try await MTPDrafterModelFactory.shared.load(
-                            from: HubDownloader(upstream: HubClient(), localFilesOnly: true),
+                            from: HubDownloader(localFilesOnly: true),
                             using: LanguageModelTokenizerLoader(strict: true),
                             configuration: drafterConfiguration!)
                         if let loaded = context {
@@ -672,6 +816,12 @@ public actor Engine: TextGenerator {
 
             let container: ModelContainer
             do {
+                if loadAllowsDownload, let place = ModelPlace.chosen,
+                   case .id(let repo, let revision) = configuration.id {
+                    try await DriveDownload.fetch(repo: repo, revision: revision, to: place) { fraction in
+                        Task { await self.reportDownload(fraction, load: id) }
+                    }
+                }
                 if useVLM {
                     // Scoped to this load task so overlapping loads can't clobber each other.
                     // Always strip vision encoder layers for Iris's Gemma 4 models, even when
@@ -748,7 +898,7 @@ public actor Engine: TextGenerator {
             scheduleIdleUnload()
             Task { await self.acquireWiredMemory(for: container, load: id) }
             if let drafterConfiguration, self.drafter == nil {
-                loadDrafter(drafterConfiguration, load: id)
+                loadDrafter(drafterConfiguration, for: choice, load: id)
             }
             if shadersWarmedLoad != id {
                 needsShaderWarmup = true
@@ -761,9 +911,13 @@ public actor Engine: TextGenerator {
             // If a local-only load failed because model files disappeared or are incomplete,
             // surface `.notDownloaded` rather than a generic failure. Not for a load that was let go
             // of (its model deleted meanwhile): that isn't trouble to show anyone.
-            let resolvedError: Error = (isCurrentLoad(id) && !loadAllowsDownload && configurationOverride == nil && !(error is CancellationError) && !choice.isDownloaded)
-                ? EngineError.notDownloaded
-                : error
+            // On a drive the person chose, it may be the drive: gone, full, or not Iris's to write to.
+            let placeError = (error is CancellationError || configurationOverride != nil)
+                ? nil : ModelPlace.chosen.flatMap { ModelPlaceError.reading(error, at: $0) }
+            let resolvedError: Error = placeError
+                ?? ((isCurrentLoad(id) && !loadAllowsDownload && configurationOverride == nil && !(error is CancellationError) && !choice.isDownloaded)
+                    ? EngineError.notDownloaded
+                    : error)
             if isCurrentLoad(id) {
                 residency = .empty
                 if drafterLoad == id {
@@ -832,18 +986,34 @@ public actor Engine: TextGenerator {
             return
         }
         needsShaderWarmup = false
-        Task { await self.warmUpShaders(load: loadedID) }
+        warmupTask = Task { await self.warmUpShaders(load: loadedID) }
     }
 
     /// Fetches (first time) and loads the drafter after Gemma is ready, so it never delays
     /// the first request; requests use it from the moment it's in.
-    private func loadDrafter(_ configuration: ModelConfiguration, load id: UUID) {
+    private func loadDrafter(_ configuration: ModelConfiguration, for choice: ModelChoice, load id: UUID) {
         drafterLoad = id
+        let alreadyCached: Bool = {
+            guard case .id(_, let rev) = configuration.id else { return false }
+            return ModelFiles.complete(in: ModelChoice.cacheDirectory(for: configuration.name), revision: rev)
+        }()
+        if !alreadyCached {
+            downloadingDrafterChoice = choice
+        }
         drafterTask = Task {
+            defer {
+                if self.downloadingDrafterChoice == choice {
+                    self.downloadingDrafterChoice = nil
+                }
+            }
             await Gemma4AssistantRegistration.register()
             do {
+                if let place = ModelPlace.chosen, case .id(let repo, let revision) = configuration.id,
+                   !ModelFiles.complete(in: ModelChoice.cacheDirectory(for: repo), revision: revision) {
+                    try await DriveDownload.fetch(repo: repo, revision: revision, to: place) { _ in }
+                }
                 var context: MTPDrafterContext? = try await MTPDrafterModelFactory.shared.load(
-                    from: HubDownloader(upstream: HubClient(), localFilesOnly: false),
+                    from: HubDownloader(localFilesOnly: false),
                     using: LanguageModelTokenizerLoader(strict: true),
                     configuration: configuration)
                 guard !Task.isCancelled, drafterLoad == id, isLoaded(id: id), let loaded = context else {
@@ -1127,6 +1297,14 @@ public actor Engine: TextGenerator {
 
     private func checkDiskSpace(for choice: ModelChoice) throws {
         guard !choice.isDownloaded else { return }
+        if let place = ModelPlace.chosen {
+            // Subtract bytes already downloaded on this drive (completed files and `.part`
+            // resumes) so resuming a partial download isn't refused for needing the full size.
+            let already = choice.downloadedBytesOnDisk(in: place.folder)
+            let remaining = max(0, choice.downloadBytes - already)
+            return try place.checkRoom(bytes: remaining, largest: choice.largestFileBytes,
+                                       spare: 500_000_000, free: place.freeBytes())
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let free = (try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage ?? Int64.max
@@ -1150,11 +1328,14 @@ public actor Engine: TextGenerator {
         drafterTask = nil
         drafterLoad = nil
         drafter = nil
+        downloadingDrafterChoice = nil
+        warmupTask?.cancel()
+        warmupTask = nil
         shadersWarmedLoad = nil
         needsShaderWarmup = false
         prefixes.clear()
         if hadModel { MLX.Memory.clearCache() }
-        if notify { setState(.idle, for: nil) }
+        if notify && state != .idle { setState(.idle, for: nil) }
     }
 
     /// Frees the model. Waits for nothing: callers that need it simply load again.
@@ -1162,9 +1343,35 @@ public actor Engine: TextGenerator {
         resetResidency(notify: true)
     }
 
+    /// Frees the model and waits until any in-flight load, drafter download/load, shader warmup,
+    /// curl child process, and active generation/prewarm have completely finished and released
+    /// every file handle in the model folder.
+    public func unloadAndWait() async {
+        let inFlightLoad: Task<ModelContainer, Error>? = if case .loading(_, let task, _, _) = residency { task } else { nil }
+        let inFlightDrafter = drafterTask
+        let inFlightWarmup = warmupTask
+        resetResidency(notify: true)
+        CurlDownload.terminateAll()
+        _ = try? await inFlightLoad?.value
+        await inFlightDrafter?.value
+        await inFlightWarmup?.value
+        // Wait for any running generation or prewarm holding a local ModelContainer / mmap'd file
+        // to observe the unload bump and unwind.
+        let deadline = Date().addingTimeInterval(5.0)
+        while activeRequests > 0 && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        if await gate.acquire() {
+            gate.release()
+        }
+        CurlDownload.terminateAll()
+        MLX.Memory.clearCache()
+    }
+
     /// Makes sure the preferred model is loaded; one that isn't on disk throws `notDownloaded`.
     /// Not part of any time limit.
     public func ensureReady() async throws {
+        if isHeld || switchingPlace { throw CancellationError() }
         beginActivity()
         defer { endActivity() }
         _ = try await load(preferredChoice)
@@ -1175,7 +1382,7 @@ public actor Engine: TextGenerator {
     /// Loads the model and prefills the fixed part of a prompt, so the next request with
     /// the same `cacheKey` only has to read the user's text. Cheap to call repeatedly.
     public func prewarm(_ turns: [PromptTurn], cacheKey: String) async {
-        guard activeGenerations == 0 else { return }
+        guard !isHeld, !switchingPlace, activeGenerations == 0 else { return }
         beginActivity()
         defer { endActivity() }
         do {

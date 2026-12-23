@@ -240,7 +240,20 @@ pub fn rows_with_update(shortcut_taken: bool, setup_complete: bool, model_ready:
 
 /// `SlipRows.build` using the exact `Engine` state so the model row matches Settings › Model & memory
 /// (`Download model`, `Stop download`, `Free model memory`, or `Load model now`).
+#[cfg(any(test, feature = "tooling"))]
 pub fn rows_for_engine(shortcut_taken: bool, setup_complete: bool, engine: Engine, update_label: Option<&str>) -> Vec<Vec<Command>> {
+    rows_for_engine_with_listener(shortcut_taken, false, setup_complete, engine, update_label)
+}
+
+/// Same as `rows_for_engine`, also inserting a `Fix shortcut…` jump to Settings › Shortcuts when
+/// a configured double-tap/hold shortcut isn't reaching Iris yet.
+pub fn rows_for_engine_with_listener(
+    shortcut_taken: bool,
+    listener_blocked: bool,
+    setup_complete: bool,
+    engine: Engine,
+    update_label: Option<&str>,
+) -> Vec<Vec<Command>> {
     use std::borrow::Cow;
     let c = |id, title: &'static str, keys: Vec<String>, key_prefix, key_suffix, icon| Command {
         id,
@@ -270,6 +283,8 @@ pub fn rows_for_engine(shortcut_taken: bool, setup_complete: bool, engine: Engin
     let mut check = vec![c("check", "Check text", ok, op, os, Some(Icon::Tones))];
     if shortcut_taken {
         check.insert(0, c("shortcut", "Change shortcut…", vec![], None, None, Some(Icon::Shortcuts)));
+    } else if listener_blocked {
+        check.insert(0, c("shortcut", "Fix shortcut…", vec![], None, None, Some(Icon::Shortcuts)));
     }
     let (qk, qp, qs) = match quick_trigger() {
         Some(q) => trigger_row_parts(q),
@@ -280,8 +295,52 @@ pub fn rows_for_engine(shortcut_taken: bool, setup_complete: bool, engine: Engin
     vec![check, vec![model], vec![settings, update], quit]
 }
 
-pub fn shortcut_taken_line() -> String {
-    format!("Another app uses {}, so it does nothing in Iris. Change it here.", crate::keys::spoken_trigger(open_trigger()))
+/// The slip's notice when something else answers to Iris's shortcuts.
+pub fn conflict_line(conflicts: crate::hotkey::Conflicts) -> Option<String> {
+    use crate::hotkey::Holder;
+    let c = match conflicts {
+        [Some(a), Some(b)] => {
+            return Some(if a.by == Holder::App && b.by == Holder::App {
+                "Other apps use both your shortcuts, so they do nothing in Iris. Change them here.".into()
+            } else {
+                "Both your shortcuts are used for something else. Change them here.".into()
+            });
+        }
+        [a, b] => a.or(b)?,
+    };
+    let keys = crate::keys::spoken_trigger(c.trigger);
+    Some(match c.by {
+        Holder::App => format!("Another app uses {keys}, so it does nothing in Iris. Change it here."),
+        Holder::System => format!("macOS uses {keys} for something else. Change it here."),
+    })
+}
+
+/// The same news from the menu bar flower, when it has just happened. With the flower `hidden`,
+/// there's nothing in the menu bar to open: Iris itself is.
+pub fn conflict_hint(conflicts: crate::hotkey::Conflicts, hidden: bool) -> Option<String> {
+    let (news, them) = match conflicts {
+        [Some(_), Some(_)] => ("Both your shortcuts are used for something else.".into(), "them"),
+        [a, b] => {
+            let c = a.or(b)?;
+            let who = match c.by {
+                crate::hotkey::Holder::App => "Another app",
+                crate::hotkey::Holder::System => "macOS",
+            };
+            (format!("{who} uses {}.", crate::keys::trigger_inline(c.trigger)), "it")
+        }
+    };
+    Some(format!("{news} Open {} to change {them}.", if hidden { "Iris from Applications" } else { "me" }))
+}
+
+/// Slip notice when macOS isn't delivering global modifier/key events for a configured Tap twice
+/// or Hold shortcut (covers both Open Iris and Quick Fix).
+pub fn listener_blocked_line(open: crate::store::Trigger, quick: Option<crate::store::Trigger>) -> Option<String> {
+    let trig = if open.needs_tap_listener() {
+        Some(open)
+    } else {
+        quick.filter(|q| q.needs_tap_listener())
+    }?;
+    Some(format!("{} doesn't reach Iris yet. Fix it in Settings.", crate::keys::trigger_inline(trig)))
 }
 
 fn non_blank(opt: &Option<String>) -> Option<&str> {
@@ -1538,6 +1597,41 @@ mod tests {
         assert!(blur(&[], 0, 0, 3.0).is_empty());
         assert_eq!(blur(&[1.0, 0.5], 2, 1, 0.0), vec![1.0, 0.5]);
         assert_eq!(blur(&[1.0, 0.5], 2, 1, f32::NAN), vec![1.0, 0.5]);
+    }
+
+    #[test]
+    fn a_taken_shortcut_names_the_keys_and_who_has_them() {
+        use crate::hotkey::{Action, Conflict, Holder};
+        use crate::store::{KeyCombo, Trigger};
+        let quick = Trigger::Keys(KeyCombo::QUICK_FIX);
+        let c = |by| Some(Conflict { action: Action::QuickFix, trigger: quick, by });
+        let line = |both| conflict_line(both).unwrap();
+        let (app, mac) = (line([None, c(Holder::App)]), line([None, c(Holder::System)]));
+        assert!(app.starts_with("Another app uses ") && mac.starts_with("macOS uses "), "{app} / {mac}");
+        assert!(line([c(Holder::App); 2]).starts_with("Other apps use both"));
+        assert!(line([c(Holder::App), c(Holder::System)]).starts_with("Both your shortcuts"));
+        assert_eq!(conflict_line([None; 2]), None);
+        let hint = |hidden| conflict_hint([None, c(Holder::App)], hidden).unwrap();
+        assert!(hint(false).contains(&crate::keys::trigger_inline(quick)) && hint(false).ends_with("Open me to change it."));
+        assert!(hint(true).ends_with("Open Iris from Applications to change it."), "no flower to open");
+        assert!(conflict_hint([c(Holder::App); 2], false).unwrap().ends_with("Open me to change them."));
+    }
+
+    #[test]
+    fn listener_blocked_line_covers_open_and_quick_fix_gestures() {
+        use crate::store::{KeyCombo, SingleKey, Trigger};
+        let keys = Trigger::Keys(KeyCombo::OPEN);
+        let qf_tap = Trigger::TapTwice(SingleKey::LeftControl);
+        let open_tap = Trigger::TapTwice(SingleKey::RightOption);
+        // Keys-only shortcuts never show a gesture listener notice.
+        assert_eq!(listener_blocked_line(keys, None), None);
+        assert_eq!(listener_blocked_line(keys, Some(Trigger::Keys(KeyCombo::QUICK_FIX))), None);
+        // Default Quick Fix gesture is surfaced when Open Iris is a chord.
+        let qf_line = listener_blocked_line(keys, Some(qf_tap)).unwrap();
+        assert!(qf_line.contains("doesn't reach Iris yet. Fix it in Settings."), "got: {qf_line}");
+        // Open Iris gesture takes precedence when both are gestures.
+        let open_line = listener_blocked_line(open_tap, Some(qf_tap)).unwrap();
+        assert!(open_line.contains("right") && open_line.contains("twice"), "got: {open_line}");
     }
 }
 

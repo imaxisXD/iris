@@ -71,6 +71,10 @@ public struct ProblemNote: Equatable, Sendable {
         let (note, lead): (String, String) = switch failure {
         case .notDownloaded: ("i need my model first. \(place.0)", "i need my model first")
         case .noRoom: ("no room for my model on \(place.1)", "no room for my model")
+        case .noRoomOn: ("no room for my model on that drive", "no room for my model")
+        case .away: ("i can't find my model's drive. plug it in?", "my model's drive is away")
+        case .cantHold: ("that drive can't hold my model", "that drive can't hold my model")
+        case .noAccess: ("i'm not allowed on my model's drive", "not allowed on that drive")
         case .offline: ("no internet for my model. one more go?", "no internet")
         case .other: ("couldn't finish that. one more go?", "couldn't get the model")
         }

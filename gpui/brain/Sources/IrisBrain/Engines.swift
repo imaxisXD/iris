@@ -24,6 +24,16 @@ struct ModelInfo {
     let downloadBytes: Int64
     let modelBytes: Int64
     let downloaded: Bool
+    /// True while this model (or its drafter) is currently being written to disk.
+    let busy: Bool
+    /// What the app copies to move this model to another folder, and what it removes from the old
+    /// one after, both as paths inside the models folder (native separators).
+    let movedPaths: [String]
+    let ownPaths: [String]
+    /// The biggest single file it puts on a drive.
+    let largestFileBytes: Int64
+    /// Known files for this model (`path`, `bytes`, `sha256` when known).
+    let files: [ModelFiles.KnownFile]
 }
 
 enum BrainState {
@@ -46,6 +56,15 @@ protocol BrainEngine: Sendable {
     func chooseStarting(setUpBefore: Bool) async
     func setIdleUnload(minutes: Int) async
     func setLightMode(_ on: Bool) async
+    /// The folder the models are in (nil: the usual one). Returns once nothing reads the old one.
+    func setPlace(_ place: ModelPlace?) async
+    /// Holds or releases the engine for a folder move (`op: "hold"`).
+    func setHeld(_ on: Bool) async
+    func isHeld() async -> Bool
+    /// Re-reads the folder and clears `failed(.away)` if it is back (`op: "refresh"`).
+    func refreshPlace() async
+    /// Where the models are unless the person chose another folder.
+    var usualFolder: URL { get }
     func isLightMode() async -> Bool
     /// Active inference backend for `hello`: `"mlx"`, `"vulkan"`, or `"cpu"`.
     func backendKind() async -> String
@@ -181,6 +200,16 @@ struct MLXBrainEngine: BrainEngine {
 
     func setIdleUnload(minutes: Int) async { await Engine.shared.setIdleUnload(minutes: minutes) }
 
+    func setPlace(_ place: ModelPlace?) async { await Engine.shared.setPlace(place) }
+
+    func setHeld(_ on: Bool) async { await Engine.shared.setHeld(on) }
+
+    func isHeld() async -> Bool { await Engine.shared.isHeld }
+
+    func refreshPlace() async { await Engine.shared.refreshPlace() }
+
+    var usualFolder: URL { ModelChoice.usualHubDirectory }
+
     func setLightMode(_ on: Bool) async {
         lightModeBox.set(on)
         await Engine.shared.setLightMode(on)
@@ -222,28 +251,38 @@ struct MLXBrainEngine: BrainEngine {
         return false
     }
 
-    func unload() async { await Engine.shared.unload() }
+    func unload() async { await Engine.shared.unloadAndWait() }
 
-    // `ModelDialogs.delete`: the chosen model is let go of first, then its folders (and
-    // its drafter's, unless another model on disk still needs it) are removed.
+    // `ModelDialogs.delete`: the chosen model is let go of first, then its folders (models--,
+    // .metadata, and .locks for both the model and its drafter) are removed.
     func delete(_ id: String) async {
+        guard !(await Engine.shared.isHeld) else { return }
         guard let choice = ModelChoice(rawValue: id) else { return }
         if await Engine.shared.preferredChoice == choice {
-            await Engine.shared.unload()
+            await Engine.shared.unloadAndWait()
         } else {
             await Engine.shared.clearFailure(for: choice)
         }
-        for folder in choice.cacheDirectories {
-            do { try FileManager.default.removeItem(at: folder) } catch CocoaError.fileNoSuchFile {
-            } catch { log("delete: couldn't remove \(folder.path): \(error)") }
+        let hub = ModelPlace.chosen?.folder ?? ModelChoice.usualHubDirectory
+        for rel in choice.ownPaths {
+            let target = hub.appendingPathComponent(rel)
+            do { try FileManager.default.removeItem(at: target) } catch CocoaError.fileNoSuchFile {
+            } catch { log("delete: couldn't remove \(target.path): \(error)") }
         }
+        ModelFiles.invalidateCache()
     }
 
     func models() async -> [ModelInfo] {
         let downloading = await Engine.shared.isDownloadingChoice
+        let busy = await Engine.shared.busyChoices
         return ModelChoice.offered.map {
             ModelInfo(id: $0.rawValue, downloadSize: $0.downloadSize, downloadBytes: $0.downloadBytes,
-                      modelBytes: $0.modelBytes, downloaded: downloading != $0 && $0.isDownloaded)
+                      modelBytes: $0.modelBytes, downloaded: downloading != $0 && $0.isDownloaded,
+                      busy: busy.contains($0),
+                      movedPaths: $0.movedPaths.map { ModelPlace.nativeRelativePath($0) },
+                      ownPaths: $0.ownPaths.map { ModelPlace.nativeRelativePath($0) },
+                      largestFileBytes: $0.largestFileBytes,
+                      files: $0.knownFiles)
         }
     }
 
@@ -294,6 +333,16 @@ struct LlamaBrainEngine: BrainEngine {
 
     func setIdleUnload(minutes: Int) async { await LlamaEngine.shared.setIdleUnload(minutes: minutes) }
 
+    func setPlace(_ place: ModelPlace?) async { await LlamaEngine.shared.setPlace(place) }
+
+    func setHeld(_ on: Bool) async { await LlamaEngine.shared.setHeld(on) }
+
+    func isHeld() async -> Bool { await LlamaEngine.shared.isHeld }
+
+    func refreshPlace() async { await LlamaEngine.shared.refreshPlace() }
+
+    var usualFolder: URL { LlamaEngine.modelsDirectory }
+
     func setLightMode(_ on: Bool) async {
         lightModeBox.set(on)
         await LlamaEngine.shared.setLightMode(on)
@@ -331,7 +380,12 @@ struct LlamaBrainEngine: BrainEngine {
             // download size and what download progress `fraction` scales against (whereas
             // `LlamaModel.modelBytes` is llama-server's RAM working set).
             ModelInfo(id: $0.rawValue, downloadSize: $0.downloadSize, downloadBytes: $0.downloadBytes,
-                      modelBytes: $0.downloadBytes, downloaded: downloading != $0 && $0.isDownloaded)
+                      modelBytes: $0.downloadBytes, downloaded: downloading != $0 && $0.isDownloaded,
+                      busy: downloading == $0,
+                      movedPaths: $0.movedPaths.map { ModelPlace.nativeRelativePath($0) },
+                      ownPaths: $0.ownPaths.map { ModelPlace.nativeRelativePath($0) },
+                      largestFileBytes: $0.downloadBytes,
+                      files: $0.knownFiles)
         }
     }
 

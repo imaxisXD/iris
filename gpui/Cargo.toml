@@ -57,13 +57,13 @@ opt-level = 3
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSURL", "NSData", "NSGeometry", "NSString", "NSArray", "NSObject", "NSBundle", "NSDictionary", "NSProcessInfo"] }
+objc2-foundation = { version = "0.3", features = ["NSAttributedString", "NSRange", "NSURL", "NSData", "NSGeometry", "NSString", "NSArray", "NSObject", "NSBundle", "NSDictionary", "NSProcessInfo", "NSValue"] }
 accessibility-sys = "0.2"
 core-foundation = "0.10"
 core-graphics = "0.24"
 foreign-types = "0.5"
 objc2-core-graphics = { version = "0.3", features = ["CGColorSpace", "CGImage"] }
-objc2-app-kit = { version = "0.3", features = ["block2", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSWorkspace", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSResponder", "NSImage", "NSWindow", "NSScreen", "NSApplication", "NSEvent", "NSOpenPanel", "NSSavePanel", "NSPanel"] }
+objc2-app-kit = { version = "0.3", features = ["block2", "NSAttributedString", "NSFont", "NSFontDescriptor", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSWorkspace", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSResponder", "NSImage", "NSWindow", "NSScreen", "NSApplication", "NSEvent", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSSpellChecker"] }
 
 [dev-dependencies]
 tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "3f4b3532778f99844921abcd95fda77709a819b8" }

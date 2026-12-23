@@ -832,8 +832,10 @@ pub struct OpeningView {
     pub captured: Option<crate::textbridge::Captured>,
     /// Its controls' hover and press, as they move.
     pub anim: Rc<std::cell::RefCell<crate::interact::Anim>>,
-    /// Where the drawing sits in its window: moved when the window was kept on the screen.
-    pub shift: (f32, f32),
+    /// How far across its window the drawing sits: moved when the window was kept on the screen.
+    pub shift: f32,
+    /// How far down its window the scene starts (`opening::Stand`).
+    pub above: f32,
     /// When the shortcut that opened it was pressed, until the panel has started to unroll
     /// (then it's said, for tests and `IRIS_NEWS`: how long a press takes to show something).
     pub pressed: Option<Instant>,
@@ -844,8 +846,9 @@ pub struct OpeningView {
     /// When there was first something else to read with the flower shut: a failure, or the
     /// model waking up.
     pub readable: Option<f64>,
-    /// How tall this window has been asked to be (it grows for a long answer, never shrinks).
-    pub asked_h: f32,
+    /// The window this one has been asked to grow into (it grows for a long answer, never
+    /// shrinks): drawn for once it's there.
+    pub growing: Option<opening::Stand>,
     /// Whether an 8 Hz waiting tick is already scheduled (prevents 60 FPS spin while streaming).
     pub tick_scheduled: bool,
     /// Target `t` for a one-shot wake timer while the panel is folded waiting for `unfold_at`.
@@ -1142,12 +1145,13 @@ impl OpeningView {
             prefetch_gen: 0,
             captured: None,
             anim: Default::default(),
-            shift: (0.0, 0.0),
+            shift: 0.0,
+            above: 0.0,
             pressed: PRESSED.with(|p| p.take()),
             full: true,
             bloomed: None,
             readable: None,
-            asked_h: 0.0,
+            growing: None,
             tick_scheduled: false,
             unfold_timer_target: None,
             last_partial_notify: None,
@@ -1591,6 +1595,7 @@ impl OpeningView {
         // A new answer coming: "copied" was about the last one (`clearCopiedFlash`).
         self.panel.copied = false;
         self.panel.retry_note = None;
+        self.panel.picked = None;
         self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
         let prev_retry_text = if retry {
             match &self.panel.phase {
@@ -1723,6 +1728,7 @@ impl OpeningView {
             return;
         }
         self.panel.selected = tone;
+        self.panel.picked = None;
         self.tab_debounce_gen = self.tab_debounce_gen.wrapping_add(1);
         self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
         if let Some(brain) = crate::brain::get(cx) {
@@ -1817,9 +1823,11 @@ impl OpeningView {
         self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
         self.cancel_in_flight();
         if replaced
-            && let (Some(captured), Phase::Done(answer)) = (self.captured.clone(), &self.panel.phase)
+            && let (Some(captured), Some(text)) = (self.captured.clone(), self.panel.text())
         {
-            crate::flow::replace_and_say(captured, answer.text.clone(), answer.keep.clone(), crate::flow::Said::Replaced, cx);
+            // The text as it's shown, the fixes turned off left out of it.
+            let (text, kept) = (text.into_owned(), self.panel.kept_words());
+            crate::flow::replace_and_say(captured, text, self.panel.keep(), kept, crate::flow::Said::Replaced, cx);
         }
         news(if replaced { "panel replaced" } else { "panel put away" });
         // Replaced: the paste's keys must reach the app, not the panel (`close(immediately:)`).
@@ -1828,6 +1836,25 @@ impl OpeningView {
         // straight back, without it) and the flower wilts on in it.
         if replaced {
             crate::give_up_keys(window);
+        } else {
+            // Put away: once the key that did it is up, or a held Esc or Return would go on
+            // repeating into the app. Looked up, since macOS never tells this panel of a key-up.
+            #[cfg(windows)]
+            let captured = self.captured.clone();
+            cx.spawn_in(window, async move |_, cx| {
+                while crate::textbridge::closing_key_down() {
+                    cx.background_executor().timer(Duration::from_millis(8)).await;
+                }
+                let handed = cx.update(|window, _| crate::hand_back_keys(window)).unwrap_or(false);
+                // The Alt in the shortcut can leave the app's menu bar with the keyboard.
+                #[cfg(windows)]
+                if handed && let Some(captured) = captured {
+                    cx.background_executor().spawn(async move { crate::textbridge::leave_menu(&captured) }).await;
+                }
+                #[cfg(not(windows))]
+                let _ = handed;
+            })
+            .detach();
         }
         let wait = if !opening::show_flower() {
             if replaced { 0.05 } else { 0.25 }
@@ -1862,14 +1889,21 @@ impl OpeningView {
         }
         match self.panel.footer().action {
             model::Action::Replace => self.go(true, window, cx),
-            model::Action::Done => self.go(false, window, cx),
+            model::Action::Done => {
+                let kept = self.panel.kept_words();
+                let frame = self.captured.as_ref().and_then(|c| c.field_frame);
+                self.go(false, window, cx);
+                // Nothing is said when every fix was turned off, so the question can come at once.
+                crate::learn_words::offer(kept, frame, false, cx);
+            }
             model::Action::Copy => {
-                let Phase::Done(answer) = &self.panel.phase else { return };
-                let text = answer.text.clone();
+                let Some(text) = self.panel.text() else { return };
                 put_on_clipboard(&text);
+                let kept = self.panel.kept_words();
                 let frame = self.captured.as_ref().and_then(|c| c.field_frame);
                 self.go(false, window, cx);
                 crate::notes_live::show(crate::toast::Message::copied(), None, frame, cx);
+                crate::learn_words::offer(kept, frame, true, cx);
             }
             model::Action::TryAgain => {
                 let tone = self.panel.selected;
@@ -1885,8 +1919,8 @@ impl OpeningView {
         if self.went.is_some() || !self.open() {
             return;
         }
-        let Phase::Done(answer) = &self.panel.phase else { return };
-        put_on_clipboard(&answer.text.clone());
+        let Some(text) = self.panel.text() else { return };
+        put_on_clipboard(&text);
         news("panel copied");
         self.panel.copied = true;
         self.copied_gen = self.copied_gen.wrapping_add(1);
@@ -1904,8 +1938,38 @@ impl OpeningView {
         cx.notify();
     }
 
+    /// Turns fix `i` off, or on again: its mark clicked, or Space on it.
+    fn toggle_fix(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.went.is_some() || !self.open() {
+            return;
+        }
+        if let Some(off) = self.panel.toggle(i) {
+            news(&format!("fix {} {}", i + 1, if off { "off" } else { "on" }));
+            cx.notify();
+        }
+    }
+
+    /// ↓ and ↑: to the next fix in view or the one before, else a line up or down a long answer,
+    /// which brings the next one into view.
+    fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        match crate::panel::step_fix(&self.panel, down) {
+            Some(to) => {
+                if self.panel.picked != to {
+                    // The keyboard's hint takes the note's place.
+                    self.panel.copied = false;
+                    self.panel.retry_note = None;
+                    self.panel.picked = to;
+                    news(&to.map_or("no fix picked".into(), |i| format!("fix {} picked", i + 1)));
+                }
+            }
+            None => crate::panel::scroll_answer(&self.panel, if down { 22.0 } else { -22.0 }),
+        }
+        cx.notify();
+    }
+
     /// A key in the panel (`PanelController.handle`): Tab, ⇧Tab, Left/Right and 1–6 move through
-    /// the tones, Return replaces, Escape puts it away, ⌘R tries again, ⌘C copies.
+    /// the tones, ↓ ↑ through the fixes and Space turns one off or on, Return replaces, Escape puts
+    /// it away, ⌘R tries again, ⌘C copies.
     pub fn key(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.went.is_some() {
             return false;
@@ -1921,10 +1985,11 @@ impl OpeningView {
                 }
             }
             "enter" | "return" => self.accept(window, cx),
-            // A long answer scrolls a line at a time (← → are the tones).
-            "up" | "down" => {
-                crate::panel::scroll_answer(&self.panel, if name == "up" { -22.0 } else { 22.0 });
-                cx.notify();
+            "up" | "down" => self.step(name == "down", cx),
+            "space" => {
+                if let Some(i) = self.panel.picked {
+                    self.toggle_fix(i, cx);
+                }
             }
             "cmd-c" => self.copy(cx),
             "escape" => self.go(false, window, cx),
@@ -2005,6 +2070,19 @@ impl Render for OpeningView {
                 crate::interact::act(move |_, cx| e.update(cx, |v, cx| v.pick(i, cx)))
             }
         };
+        let fix_fn = {
+            let e = entity.clone();
+            move |i: usize| -> crate::interact::Act {
+                let e = e.clone();
+                crate::interact::act(move |_, cx| {
+                    e.update(cx, |v, cx| {
+                        // The pointer has it now, not the keyboard.
+                        v.panel.picked = None;
+                        v.toggle_fix(i, cx);
+                    })
+                })
+            }
+        };
         let act = {
             let e = entity.clone();
             crate::interact::act(move |window, cx| e.update(cx, |v, cx| v.accept(window, cx)))
@@ -2020,7 +2098,7 @@ impl Render for OpeningView {
             });
             (lead, action_label, on_click)
         });
-        let look = crate::panel::Look { scale, icon: &crate::app_icon, pick: Some(&pick_fn), act: Some(act), update_strip, preparing_elapsed, waking_exit };
+        let look = crate::panel::Look { scale, icon: &crate::app_icon, pick: Some(&pick_fn), fix: Some(&fix_fn), act: Some(act), update_strip, preparing_elapsed, waking_exit };
         let body = crate::interact::build(&self.anim, reduce, window, cx, || {
             opening::scene(t, &script, &self.panel, &look, self.paper_h.get(), self.paper_h.clone(), rig.as_ref())
         });
@@ -2131,20 +2209,18 @@ impl Render for OpeningView {
                     cx.stop_propagation();
                 }
             }))
-            .child(div().relative().left(px(self.shift.0)).top(px(self.shift.1)).child(body))
+            .child(div().relative().left(px(self.shift)).child(body))
             .child(done)
     }
 }
 
 impl OpeningView {
     /// The room this window gives the paper, read from its size now (so the drawing always
-    /// matches the window it's in), and, when the answer is about to outgrow it, a taller window:
-    /// grown towards the paper's open side, as far as the screen allows, once per need. Past the
-    /// screen's edge the paper slides over the box instead (`opening::place`), as Swift's did.
+    /// matches the window it's in), and, when the answer is about to outgrow it, a taller window
+    /// (`Stand::grown_for`), once per need.
     fn room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let b = window.bounds();
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
-        let grown = (h - opening::SCENE.1).max(0.0);
         let ((_ox, oy), visible) = match self.cached_screen {
             Some((prev, origin, vis)) if prev == b => (origin, vis),
             _ => {
@@ -2156,36 +2232,30 @@ impl OpeningView {
         };
         let [_, vy, vw, vh] = visible;
         let (oy, vy, vw, vh) = (oy as f32, vy as f32, vw as f32, vh as f32);
-        let below = opening::below();
-        let sy = self.shift.1;
+        // Grown as asked (to the nearest pixel): from this frame on the scene starts further down.
+        if let Some(g) = self.growing.take_if(|g| h >= g.h - 1.5) {
+            self.above = g.above;
+        }
+        let stand = opening::Stand { y: oy, h, above: self.above };
         crate::panel::set_width(crate::panel::width_for_screen(vw));
         crate::opening::set_show_flower(vw >= 740.0);
         crate::panel::set_max_body(crate::panel::max_body(vh));
-        opening::set_room(opening::Room {
-            above: if below { 0.0 } else { grown },
-            below: if below { grown } else { 0.0 },
-            top: (vy + 8.0).max(oy) - oy - sy,
-            bottom: (vy + vh - 8.0).min(oy + h) - oy - sy,
-        });
-        if self.went.is_some() {
+        opening::set_room(stand.room(vy, vh));
+        if self.went.is_some() || self.growing.is_some() {
             return;
         }
         let chrome = self.anim.borrow().panel_chrome_h.unwrap_or(crate::panel::CHROME);
         let paper = chrome + crate::panel::body_height(&self.panel);
-        if opening::more_room(paper, sy, grown).is_none() {
+        if stand.grown_for(paper, vy, vh).is_none() {
             return;
         }
         // Once a streamed answer outgrows the initial window, grow directly to the screen-capped
         // maximum paper height in ONE OS window resize instead of resizing every 2 lines.
         let max_paper = chrome + crate::panel::max_body(vh);
-        let Some((up, down)) = opening::more_room(max_paper.max(paper), sy, grown) else { return };
-        let up = up.min((oy - vy).max(0.0));
-        let down = down.min((vy + vh - oy - h).max(0.0));
-        let want = h + up + down;
-        if up + down < 1.0 || want <= self.asked_h + 0.5 {
-            return;
-        }
-        self.asked_h = want;
+        let Some(want) = stand.grown_for(max_paper.max(paper), vy, vh) else { return };
+        self.growing = Some(want);
+        let up = want.above - stand.above;
+        let down = want.h - stand.h - up;
         news(&format!("panel window grows {up:.0} up, {down:.0} down"));
         crate::grow_window(window, up as f64, down as f64, cx);
     }
@@ -2193,7 +2263,7 @@ impl OpeningView {
 
 /// The person's clipboard gets `text` (`TextBridge.copyToClipboard`); under test a clipboard of
 /// the test's own, never the Mac's.
-fn put_on_clipboard(text: &str) {
+pub fn put_on_clipboard(text: &str) {
     if crate::textbridge::under_test() {
         crate::text_field::set_test_clipboard(text);
     } else {

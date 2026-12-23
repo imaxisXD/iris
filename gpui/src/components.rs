@@ -49,7 +49,29 @@ fn build(scale: f32) -> Div {
     let rest = |f: &dyn Fn() -> AnyElement| live::forcing(Interaction::REST, f);
     let focused = |f: &dyn Fn() -> AnyElement| live::forcing(Interaction::FOCUSED, f);
 
+    // A mark on the panel's paper (`marks`): one fix on, pointed at, the keyboard on it, off, and a
+    // comma left out.
+    let mark = |from: &str, to: &str, off: bool, picked: bool, w: f32| {
+        let mut p = crate::model::Panel {
+            original: from.into(),
+            phase: crate::model::Phase::Done(crate::model::Answer::fix(from, to, Some(crate::model::Verdict::Minor), false)),
+            picked: picked.then_some(0),
+            ..crate::opening::panel_state()
+        };
+        if off {
+            p.toggle(0);
+        }
+        div().flex_none().w(z(w)).h(z(22.0)).child(crate::panel::answer(&p, scale)).into_any_element()
+    };
+    let marks = div().flex().flex_row().gap(z(14.0)).items_center()
+        .child(cell(rest(&|| mark("its look", "it looks", false, false, 148.0)), "A fix · on"))
+        .child(cell(live::forcing(Interaction::HOVER, || mark("its look", "it looks", false, false, 148.0)), "hover"))
+        .child(cell(rest(&|| mark("its look", "it looks", false, true, 148.0)), "keyboard's on it"))
+        .child(cell(rest(&|| mark("its look", "it looks", true, false, 76.0)), "off"))
+        .child(cell(rest(&|| mark("fine but", "fine, but", true, false, 76.0)), "left out"));
+
     let third = div().flex().flex_row().gap(z(14.0)).items_center()
+        .child(cell(crate::marks::note("the “s” goes on “looks”", "Undo this fix").into_any_element(), "A fix · pointed at, why"))
         .child(cell(rest(&|| controls::button(&Button::ghost("Remove"), scale, nothing()).0), "Ghost"))
         .child(cell(rest(&|| controls::button(&Button::new("Yes, delete", controls::Kind::DestructiveConfirm), scale, nothing()).0), "Final confirm"))
         .child(cell(rest(&|| div().flex().flex_row().gap(z(2.0))
@@ -111,6 +133,7 @@ fn build(scale: f32) -> Div {
     div().w(z(700.0)).p(z(24.0)).bg(col(hue::I1)).flex().flex_col().gap(z(18.0))
         .child(state_row("Primary", &primary))
         .child(state_row("Secondary", &secondary))
+        .child(marks)
         .child(third)
         .child(keycaps)
         .child(focus_row)

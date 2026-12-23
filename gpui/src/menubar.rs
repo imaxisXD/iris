@@ -288,7 +288,10 @@ pub fn status_tooltip(cx: &gpui::App) -> String {
     }
     let chosen = crate::live_setup::chosen_id(cx);
     let chosen_on_disk = crate::live_setup::chosen_on_disk(cx);
+    let away = crate::live_place::away(cx).is_some();
     let state = match crate::brain::get(cx) {
+        // The chosen drive isn't connected: said as that, never as "not downloaded".
+        Some(b) if away && !matches!(b.read(cx).engine, crate::brain::Engine::Ready(_) | crate::brain::Engine::Loading(_)) => "the model's drive isn't connected",
         Some(b) => {
             let b = b.read(cx);
             if !b.alive {

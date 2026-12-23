@@ -119,6 +119,7 @@ fn show_under_flower(keys: Vec<String>, lead: Option<String>, detail: Option<Str
     let options = crate::notes_live::popup_options(origin, size(px(ww), px(wh)));
     let build = move |window: &mut Window, cx: &mut App| {
         crate::no_system_shadow(window);
+        crate::never_takes_keys(window);
         cx.new(|_| HintView { keys, lead, detail, tail_offset, born: Instant::now(), leaving: None })
     };
     crate::winopen::open(cx, Some(&OPENING), options, build, |handle, cx| {

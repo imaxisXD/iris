@@ -17,7 +17,7 @@ use crate::slip::{self, Engine, Slip, rows};
 pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option<AnyElement> {
     Some(match name {
         "opening-full" | "opening-quick" | "opening-away" => {
-            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
             let script = match name { "opening-quick" => opening::QUICK, "opening-away" => opening::AWAY, _ => opening::FULL };
             let (w, h, rgba) = opening::rig_rgba(at, &script, scale);
             let rig = riso::image(w, h, rgba);
@@ -34,7 +34,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 // Settled mid-beat hold (`b * BEAT_DUR + 1.35`, past the 0.90 s handoff) shows
                 // each beat cleanly at rest; beat 0 uses `None` for the exact snapshot rest frame.
                 let t = if b == 0 { None } else { Some(b as f32 * crate::loading_note::BEAT_DUR + 1.35) };
-                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, act: None, update_strip: None, preparing_elapsed: t, waking_exit: None };
+                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: t, waking_exit: None };
                 let mut p = opening::panel_state();
                 p.original = "hey, i have checked the PR and its look fine but one thing need to change before merge @lead".into();
                 p.phase = crate::model::Phase::Preparing;
@@ -47,7 +47,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         _ if name == "loading-at" || name.starts_with("loading-at-") => {
             let pw: f32 = name.strip_prefix("loading-at-").and_then(|s| s.parse().ok()).unwrap_or(panel::WIDTH);
             panel::set_width(pw);
-            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, act: None, update_strip: None, preparing_elapsed: Some(at as f32), waking_exit: None };
+            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: Some(at as f32), waking_exit: None };
             let mut p = opening::panel_state();
             p.original = "hey, i have checked the PR and its look fine but one thing need to change before merge @lead".into();
             p.phase = crate::model::Phase::Preparing;
@@ -87,7 +87,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                     phase: crate::model::Phase::Failed(crate::model::Failure { note: crate::brain::note_or_catch_all(Some(note.to_string()), can_retry).into(), can_retry }),
                     ..opening::panel_state()
                 };
-                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
                 col = col.child(panel::panel(&p, &look));
             }
             panel::set_width(panel::WIDTH);
@@ -121,7 +121,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let l1 = panel::Look {
                 scale,
                 icon: &crate::app_icon,
-                pick: None,
+                pick: None, fix: None,
                 act: None,
                 update_strip: Some(("Update needed".into(), "Install".into(), noop.clone())),
                 preparing_elapsed: Some(t_panel),
@@ -141,7 +141,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let l2 = panel::Look {
                 scale,
                 icon: &crate::app_icon,
-                pick: None,
+                pick: None, fix: None,
                 act: None,
                 update_strip: Some(("Update ready".into(), "Install".into(), noop.clone())),
                 preparing_elapsed: Some(7.4),
@@ -160,7 +160,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let l3 = panel::Look {
                 scale,
                 icon: &crate::app_icon,
-                pick: None,
+                pick: None, fix: None,
                 act: None,
                 update_strip: Some(("Update needed".into(), "Install".into(), noop)),
                 preparing_elapsed: Some(7.4),
@@ -178,7 +178,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let l4 = panel::Look {
                 scale,
                 icon: &crate::app_icon,
-                pick: None,
+                pick: None, fix: None,
                 act: None,
                 update_strip: None,
                 preparing_elapsed: None,
@@ -189,6 +189,16 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         }
         "slips" => slips_sheet(scale).into_any_element(),
         "toasts" => crate::toast::sheet(scale).into_any_element(),
+        // The note beside System Settings (`guide`, `guide-some`, `guide-add`, `guide-stop`).
+        "guide" | "guide-some" | "guide-add" | "guide-stop" => {
+            let help = match name {
+                "guide" => crate::app_access::Help::Every,
+                "guide-some" => crate::app_access::Help::Some,
+                "guide-add" => crate::app_access::Help::Add("Notes".into()),
+                _ => crate::app_access::Help::StopAsking("TextEdit".into()),
+            };
+            div().size_full().bg(crate::riso::col(crate::riso::hue::I3)).child(crate::setup::allow_apps::note(&help, -1.0, (at > 0.0).then_some(at), crate::interact::act(|_, _| {}), scale)).into_any_element()
+        }
         // One message alone on paper (`toast-<id>`), for comparing with Swift's `--toast-states`.
         _ if name.starts_with("toast-") => {
             let (_, m) = crate::toast::states().into_iter().find(|(id, _)| *id == &name["toast-".len()..])?;
@@ -372,11 +382,19 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             v.last_install_error = Some("Couldn't replace Iris in Applications. Download the new copy instead.".into());
             crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
         }
-        "settings-shortcuts-taken" => {
+        "settings-shortcuts-taken" | "settings-shortcuts-taken-by-macos" | "settings-shortcuts-taken-both" => {
             let page = crate::settings::Page::Shortcuts;
             let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
             let mut v = crate::settings::Values::default();
-            v.shortcut_taken = true;
+            let by = if name.ends_with("macos") { crate::hotkey::Holder::System } else { crate::hotkey::Holder::App };
+            let taken = |action, trigger| Some(crate::hotkey::Conflict { action, trigger, by });
+            v.conflicts[0] = taken(crate::hotkey::Action::Open, v.open_shortcut);
+            if name.ends_with("both") {
+                // The widest keys there are: control option shift command F12.
+                let wide = crate::store::Trigger::Keys(crate::store::KeyCombo { key_code: 111, modifiers: 0x1B00 });
+                v.quick_fix = Some(wide);
+                v.conflicts[1] = taken(crate::hotkey::Action::QuickFix, wide);
+            }
             crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
         }
         // Dev-only `$break-ui` stress scenes for the unified update garden across Settings › Updates
@@ -574,6 +592,8 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let id = &name["setup-story-".len()..];
             let base_id = match id {
                 "1-allow-grant" => "1-allow",
+                "1-allow-apps-grant" => "1-allow-apps",
+                "1-allow-apps-some-grant" => "1-allow-apps-some",
                 "0-hello-hover" => "0-hello",
                 other => other,
             };
@@ -582,6 +602,17 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let viewport = crate::settings::asked_size().unwrap_or((crate::setup::WIDTH, crate::settings::TITLE_BAR + crate::setup::HEIGHT));
             let scroll = gpui::ScrollHandle::new();
             crate::setup::live_window(&state, viewport, crate::setup::GARDEN_T + at.max(0.001), scale, &scroll).into_any_element()
+        }
+        // Setup's error band part-way open or closed, `--at <seconds>` after it starts
+        // (`--scene setup-tear-1-allow-stuck --at 0.08`, `setup-untear-3-try-shortcut-taken --at 0.05`).
+        #[cfg(feature = "tooling")]
+        _ if name.starts_with("setup-tear-") || name.starts_with("setup-untear-") => {
+            let opening = name.starts_with("setup-tear-");
+            let id = name.trim_start_matches("setup-tear-").trim_start_matches("setup-untear-");
+            let state = crate::setup::tear_scrub(id, opening, at)?;
+            let viewport = crate::settings::asked_size().unwrap_or((crate::setup::WIDTH, crate::settings::TITLE_BAR + crate::setup::HEIGHT));
+            let scroll = gpui::ScrollHandle::new();
+            crate::setup::live_window(&state, viewport, crate::setup::GARDEN_T + 10.0, scale, &scroll).into_any_element()
         }
         // The README's picture of Words (`ReadmeImages`): the page with sample words in it.
         "readme-words" => {
@@ -660,6 +691,11 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                     v.open_shortcut = Trigger::TapTwice(easy);
                     v.quick_fix = Some(Trigger::Hold(hold_key));
                     v.bench.note_text = "now try it".into();
+                }
+                "blocked" => {
+                    let easy = crate::keys::easy_tap_twice();
+                    v.open_shortcut = Trigger::TapTwice(easy);
+                    v.listener_status = crate::hotkey::ListenerStatus::NeedsInputMonitoring;
                 }
                 "nudge" => {
                     v.bench = BenchState {
@@ -756,6 +792,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                     recommended: crate::model_compare::recommended(crate::model_compare::mac_memory_gb()).into(),
                     crossing: None,
                     garden_t: 1000.0 + at,
+                    place: crate::live_place::Shown::usual(),
                 });
             }
             crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
@@ -800,7 +837,7 @@ fn slips_sheet(scale: f32) -> gpui::Div {
     let base = |engine, groups, highlighted| Slip { engine, groups, highlighted, busy: vec![], setup_line: None, setup_garden: None, update_line: None, problem_line: None, updating: None, page: None };
     let resting = base(Engine::Idle, rows(false, true, false), Some("check"));
     let downloading = Slip { busy: vec!["model"], ..base(Engine::Downloading(0.42), rows(false, true, false), None) };
-    let taken = Slip { problem_line: Some(slip::shortcut_taken_line()), ..base(Engine::Ready, rows(true, true, true), Some("check")) };
+    let taken = Slip { problem_line: slip::conflict_line([Some(crate::hotkey::Conflict { action: crate::hotkey::Action::Open, trigger: crate::store::Trigger::Keys(crate::store::KeyCombo::OPEN), by: crate::hotkey::Holder::App }), None]), ..base(Engine::Ready, rows(true, true, true), Some("check")) };
     let setup = Slip { setup_line: Some("Step 2 of 3: get the model.".into()), ..base(Engine::Idle, rows(false, false, false), Some("check")) };
     let updating = Slip { updating: Some(0.8), ..base(Engine::Ready, rows(false, true, true), None) };
     let t = 1000.0;

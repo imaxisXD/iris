@@ -97,16 +97,6 @@ import Testing
         #expect(out == ": hello")
     }
 
-    /// CE-SW-07 (FIXED): `FixNotes.reason` classifies `"i'm" -> "I'm"` as `.capitalI` (excluded from
-    /// `WordWatch.candidates`), and `WordWatch.candidates` never admits deleted words (`to == ""`).
-    @Test func ce_sw07_fixNotesAndWordWatchExcludeContractionIAndDeletedWords() {
-        let changes1 = FixNotes.changes(WordDiff.diff("i'm ready", "I'm ready"))
-        #expect(WordWatch.candidates(changes1).isEmpty)
-
-        let changes2 = FixNotes.changes(WordDiff.diff("Hi Abhijyan there", "Hi there"))
-        #expect(WordWatch.candidates(changes2).allSatisfy { !$0.to.isEmpty })
-    }
-
     /// CE-SW-08 (FIXED / Z3 PROVED-36): Bounded Myers O(ND) diff keeps a 2-typo 1,001-word draft
     /// (with edits at first and last word) as `.minor` with `changedWords == 2`.
     @Test func ce_sw08_wordDiffMyersPreservesMinorVerdictOnLongTwoTypoDraft() {

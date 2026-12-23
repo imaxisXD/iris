@@ -13,6 +13,8 @@
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSRemovableVolumesUsageDescription</key><string>Iris keeps its model in the folder you chose on this drive.</string>
+    <key>NSNetworkVolumesUsageDescription</key><string>Iris keeps its model in the folder you chose on this drive.</string>
     <key>NSHumanReadableCopyright</key><string>Free and open source. On-device only.</string>
 </dict>
 </plist>

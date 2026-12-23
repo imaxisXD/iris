@@ -281,6 +281,7 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
                 recommended: b.recommended.clone().unwrap_or_else(|| dynamic_rec.into()),
                 crossing: m.crossing.clone(),
                 garden_t,
+                place: crate::live_place::shown(cx),
             });
             (m.recording.clone(), m.bench.clone(), update_check, update_progress, model)
         });
@@ -303,7 +304,8 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
             login_problem: crate::login_item::problem(),
             hide_menu_bar_icon: s.hide_menu_bar_icon,
             flower_forced_visible,
-            shortcut_taken: crate::app::shortcut_taken(),
+            conflicts: crate::hotkey::conflicts(),
+            listener_status: crate::hotkey::listener_status(),
             demo: Some((NOTES[i], t)),
             demo_keys: crate::keys::labelled_trigger_caps(demo_trig),
             demo_gesture,
@@ -580,8 +582,15 @@ pub fn open(origin: Point<Pixels>, page: Page, cx: &mut App) {
     open_bounds(Bounds { origin, size: size(px(settings::WIDTH), px(settings::TITLE_BAR + settings::LIVE_H)) }, page, cx)
 }
 
+/// A chosen drive that came or went since it was last looked at, and how much room there is now.
+fn look_at_the_drive(cx: &mut App) {
+    crate::live_place::refresh(cx);
+    crate::live_place::usual_room(cx);
+}
+
 /// Opens Settings at `page` inside `bounds` (screen points), resizable with minimum bounds.
 pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) {
+    look_at_the_drive(cx);
     let w: f32 = bounds.size.width.into();
     let h: f32 = bounds.size.height.into();
     let options = WindowOptions {
@@ -603,16 +612,18 @@ pub fn open_bounds(bounds: Bounds<Pixels>, page: Page, cx: &mut App) {
             // System Settings meanwhile. Leaving Settings closes any open dropdown slip.
             cx.observe_window_activation(window, |_, window, cx| {
                 if window.is_window_active() {
+                    look_at_the_drive(cx);
                     let me = cx.entity().downgrade();
                     crate::login_item::refresh_async(cx, move |cx| {
                         let _ = me.update(cx, |_, cx| cx.notify());
                     });
-                    if !crate::hotkey::tap_listener_ready() {
+                    if !crate::hotkey::tap_listener_ready() && !crate::pages::shortcuts::is_recording() {
                         crate::hotkey::refresh();
+                    } else {
+                        crate::hotkey::recheck(false, cx);
                     }
                     cx.notify();
                 } else {
-                    #[cfg(windows)]
                     if crate::pages::shortcuts::is_recording() {
                         crate::pages::shortcuts::stop(None);
                     }

@@ -192,7 +192,7 @@ public enum LlamaModel: String, CaseIterable, Sendable {
     func pruneLegacyFiles() {
         let fm = FileManager.default
         for oldName in legacyFileNames {
-            let oldURL = LlamaEngine.modelsDirectory.appendingPathComponent(oldName)
+            let oldURL = LlamaEngine.filesDirectory.appendingPathComponent(oldName)
             try? fm.removeItem(at: oldURL)
             try? fm.removeItem(at: oldURL.appendingPathExtension("part"))
         }
@@ -209,7 +209,19 @@ public enum LlamaModel: String, CaseIterable, Sendable {
 
     var url: URL { URL(string: "https://huggingface.co/\(repo)/resolve/\(revision)/\(fileName)")! }
 
-    public var file: URL { LlamaEngine.modelsDirectory.appendingPathComponent(fileName) }
+    public var file: URL { LlamaEngine.filesDirectory.appendingPathComponent(fileName) }
+
+    /// What moving this model to another folder takes along, as paths inside it: the file, and a
+    /// download that stopped part way.
+    public var movedPaths: [String] { [fileName, fileName + ".part"] }
+
+    /// Everything of this model's that a folder it moved out of still has.
+    public var ownPaths: [String] { movedPaths + legacyFileNames.flatMap { [$0, $0 + ".part"] } }
+
+    /// File entry for `hello.models[].files`.
+    public var knownFiles: [ModelFiles.KnownFile] {
+        [ModelFiles.KnownFile(path: fileName, bytes: downloadBytes, sha256: sha256)]
+    }
 
     public var isDownloaded: Bool {
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value
@@ -341,6 +353,12 @@ public actor LlamaEngine {
         #endif
     }
 
+    /// Where the model files themselves are: the folder the person chose, else `modelsDirectory`.
+    /// What Iris keeps beside them to start faster (saved prompts, the warm-up and graphics
+    /// notes) stays in `modelsDirectory`: it's small, and reading it off a slow or missing drive
+    /// would undo the point of it.
+    public static var filesDirectory: URL { ModelPlace.chosen?.folder ?? modelsDirectory }
+
     private(set) var state: LlamaState = .idle
     private(set) var stateModel: LlamaModel?
     private var preferred: LlamaModel = LlamaModel.starting(onDisk: \.isDownloaded)
@@ -354,6 +372,18 @@ public actor LlamaEngine {
     private var lightMode = LlamaBudget.recommendedLightMode(memoryGB: LlamaModel.memoryGB)
     private var lastUse = Date()
     private var idleTimer: Task<Void, Never>?
+    /// Hold flag (`op: "hold"`): refuses loads, checks, prewarms, and deletes while moving models.
+    public private(set) var isHeld: Bool = false
+    /// True while `setPlace` is unloading the old folder so a concurrent `load` cannot slip in.
+    private var switchingPlace: Bool = false
+    /// Cleared before `LlamaRuntime.start` when the last failure was the chosen drive, so a pulled
+    /// drive never leaves a stale `loading.breadcrumb` that disables Vulkan GPU offload.
+    private var clearBreadcrumbBeforeNextStart: Bool = false
+
+    private static func clearLoadingBreadcrumb() {
+        let breadcrumb = modelsDirectory.appendingPathComponent("loading.breadcrumb")
+        try? FileManager.default.removeItem(at: breadcrumb)
+    }
 
     public var preferredModel: LlamaModel { preferred }
 
@@ -454,6 +484,49 @@ public actor LlamaEngine {
         }
     }
 
+    /// Holds or releases the engine for a folder move. Turning hold on cancels downloads and
+    /// loads, unloads the model, and waits until every file and curl process is released.
+    public func setHeld(_ on: Bool) async {
+        if on {
+            isHeld = true
+            await unload()
+        } else {
+            isHeld = false
+        }
+    }
+
+    /// The folder the model files are in from now on (nil: the usual one). Another folder lets go
+    /// of the model first while blocking concurrent loads, clears `failed(.away)` even when the
+    /// path is unchanged, and ends any hold.
+    public func setPlace(_ place: ModelPlace?) async {
+        let sameFolder = place?.folder.standardizedFileURL == ModelPlace.chosen?.folder.standardizedFileURL
+        if !sameFolder {
+            switchingPlace = true
+            await unload()
+            ModelPlace.chosen = place
+            switchingPlace = false
+        } else {
+            ModelPlace.chosen = place
+        }
+        isHeld = false
+        if let place, !place.isThere {
+            // The chosen drive is currently away: any leftover loading.breadcrumb from a crash
+            // while mmap'd off this drive must not disable the GPU when the drive returns.
+            Self.clearLoadingBreadcrumb()
+            clearBreadcrumbBeforeNextStart = true
+        }
+        if case .failed(.away) = state {
+            set(.idle, for: nil)
+        }
+    }
+
+    /// Re-reads the current model folder and clears `failed(.away)` if it is back.
+    public func refreshPlace() {
+        if ModelPlace.chosen?.isThere ?? true, case .failed(.away) = state {
+            set(.idle, for: nil)
+        }
+    }
+
     public func setLightMode(_ on: Bool) async {
         guard on != lightMode else { return }
         lightMode = on
@@ -479,8 +552,17 @@ public actor LlamaEngine {
 
     /// Gets the model on disk (when allowed) and loaded.
     public func load(_ model: LlamaModel, allowDownload: Bool) async throws {
+        if isHeld || switchingPlace { throw CancellationError() }
         if model != preferred { await setPreferred(model) }
         if case .ready(let m) = state, m == model, runtime != nil { return }
+        // The chosen folder's drive isn't connected: say that, never "not downloaded", and never
+        // start a download anywhere else (even on `load` with `allowDownload: false` at launch).
+        do { try ModelPlace.chosen?.checkThere() } catch {
+            Self.clearLoadingBreadcrumb()
+            clearBreadcrumbBeforeNextStart = true
+            set(.failed(ModelFailure(llama: error)), for: model)
+            throw error
+        }
         // Never silently join an in-flight download when the caller forbade downloads.
         if !allowDownload && !model.isDownloaded { throw LlamaError.notDownloaded }
         if let loading { return try await loading.value }
@@ -505,6 +587,10 @@ public actor LlamaEngine {
             // A download that finished as it was cancelled doesn't say "loading" after `unload`.
             try Task.checkCancellation()
             set(.loading, for: model)
+            if clearBreadcrumbBeforeNextStart {
+                Self.clearLoadingBreadcrumb()
+                clearBreadcrumbBeforeNextStart = false
+            }
             // Cancelling this task (`unload`) fires the load's own cancel token.
             let started = try await LlamaRuntime.start(
                 model: model, budget: budget(for: model), memoryGB: LlamaModel.memoryGB,
@@ -527,8 +613,14 @@ public actor LlamaEngine {
                 if loads == seq && loading == nil && runtime == nil { set(.idle, for: nil) }
                 throw error
             }
-            set(.failed(ModelFailure(llama: error)), for: model)
-            throw error
+            // On a drive the person chose, it may be the drive: gone, full, or not Iris's to write to.
+            let resolved = ModelPlace.chosen.flatMap { ModelPlaceError.reading(error, at: $0) } ?? error
+            if resolved is ModelPlaceError {
+                Self.clearLoadingBreadcrumb()
+                clearBreadcrumbBeforeNextStart = true
+            }
+            set(.failed(ModelFailure(llama: resolved)), for: model)
+            throw resolved
         }
     }
 
@@ -547,6 +639,7 @@ public actor LlamaEngine {
         runtime = nil
         idleTimer?.cancel()
         set(.idle, for: nil)
+        CurlDownload.terminateAll()
         // The model and its session are freed on their own thread (an answer in flight stops
         // within one graph node first), and saved prefixes finish writing: the file can go.
         await loaded?.shutdown()
@@ -554,10 +647,12 @@ public actor LlamaEngine {
         // exits (on Windows holding it open, so Delete can't remove it), and a starting model load
         // is let go of by its own task. Then a Delete, a new download or quitting follows safely.
         _ = try? await inFlight?.value
+        CurlDownload.terminateAll()
     }
 
     /// Lets go of a model's file, any partial download, and its saved prompt states (Settings' Delete).
     public func delete(_ model: LlamaModel) async {
+        guard !isHeld, !switchingPlace else { return }
         // `unload` waits for a cancelled download to let go of its file.
         if preferred == model {
             await unload()
@@ -567,6 +662,7 @@ public actor LlamaEngine {
         let fm = FileManager.default
         try? fm.removeItem(at: model.file)
         try? fm.removeItem(at: model.file.appendingPathExtension("part"))
+        try? fm.removeItem(at: model.file.appendingPathExtension("part").appendingPathExtension("lock"))
         model.pruneLegacyFiles()
         let slotsRoot = Self.modelsDirectory.appendingPathComponent("slots")
         if let dirs = try? fm.contentsOfDirectory(at: slotsRoot, includingPropertiesForKeys: nil) {
@@ -725,11 +821,18 @@ public struct LlamaGenerator: TextGenerator {
 /// a file that ends at another size or fails hash check is thrown away.
 enum Download {
     static func fetch(_ model: LlamaModel, progress: @escaping @Sendable (Double) -> Void) async throws {
-        try FileManager.default.createDirectory(at: LlamaEngine.modelsDirectory, withIntermediateDirectories: true)
-        if let free = try? LlamaEngine.modelsDirectory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
-           Int64(free) < model.downloadBytes + 500_000_000 {
-            let gb = { (b: Int64) in String(format: "%.1f GB", Double(b) / 1_000_000_000) }
-            throw ModelDownloadRoom(needed: gb(model.downloadBytes), free: gb(Int64(free)))
+        // The rest of a download that stopped is all the room it still needs.
+        let have = CurlDownload.size(of: model.file.appendingPathExtension("part")) ?? 0
+        let remaining = model.downloadBytes - min(have, model.downloadBytes)
+        if let place = ModelPlace.chosen {
+            try place.checkRoom(bytes: remaining, largest: model.downloadBytes,
+                                spare: 100_000_000, free: place.freeBytes())
+        } else {
+            try FileManager.default.createDirectory(at: LlamaEngine.modelsDirectory, withIntermediateDirectories: true)
+            let needed = remaining + 500_000_000
+            if let free = ModelPlace.freeBytes(at: LlamaEngine.modelsDirectory), free < needed {
+                throw ModelDownloadRoom(needed: ModelPlace.formatBytes(needed), free: ModelPlace.formatBytes(free))
+            }
         }
         guard let curl = curlBinary else {
             throw LlamaError.noServer("download: curl not found")
@@ -740,95 +843,54 @@ enum Download {
     /// Windows' own curl.exe (in every Windows 10 since 1803), or the Mac's. Swift's networking
     /// on Windows had Hugging Face's CDN reset the connection in a Windows 11 VM where curl.exe
     /// fetched the same file; curl also picks up where a broken download stopped.
-    static var curlBinary: URL? {
-        #if os(Windows)
-        let root = ProcessInfo.processInfo.environment["SystemRoot"] ?? "C:\\Windows"
-        let path = URL(fileURLWithPath: root).appendingPathComponent("System32").appendingPathComponent("curl.exe")
-        #else
-        let path = URL(fileURLWithPath: "/usr/bin/curl")
-        #endif
-        return FileManager.default.fileExists(atPath: path.path) ? path : nil
-    }
+    static var curlBinary: URL? { CurlDownload.binary }
 
     /// The file through curl into "<name>.part" (kept, so another try resumes), progress read from
-    /// its size, then renamed once it's whole.
+    /// its size, hash-verified on `.part` BEFORE renaming so quitting mid-hash never leaves an
+    /// unverified file at the final name.
     static func withCurl(_ curl: URL, model: LlamaModel, progress: @escaping @Sendable (Double) -> Void) async throws {
-        let part = model.file.appendingPathExtension("part")
-        let p = Process()
-        p.executableURL = curl
-        p.arguments = ["-L", "--fail", "--silent", "--show-error", "--retry", "5", "--retry-delay", "2",
-                       "-C", "-", "-o", part.path, model.url.absoluteString]
-        // curl's error line goes to a file read once it has exited: nothing to drain while it
-        // runs (a pipe left unread can fill and stall it on Windows) and no reader racing a close.
-        let fm = FileManager.default
-        let errorsURL = fm.temporaryDirectory.appendingPathComponent("iris-curl-\(UUID().uuidString).txt")
-        _ = fm.createFile(atPath: errorsURL.path, contents: nil)
-        let errors = try FileHandle(forWritingTo: errorsURL)
-        var errorsOpen = true
-        defer {
-            if errorsOpen { try? errors.close() }
-            try? fm.removeItem(at: errorsURL)
-        }
-        p.standardError = errors
-        p.standardOutput = FileHandle.nullDevice
-        try p.run()
+        let said = LastFraction()
+        let part: URL
         do {
-            try await withTaskCancellationHandler {
-                var last = -1.0
-                while p.isRunning {
-                    try await Task.sleep(nanoseconds: 300_000_000)
-                    let have = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? NSNumber)?.int64Value ?? 0
-                    let f = min(1, Double(have) / Double(model.downloadBytes))
-                    if f - last >= 0.005 { last = f; progress(f) }
-                }
-            } onCancel: { p.terminate() }
-        } catch {
-            if p.isRunning { p.terminate() }
-            p.waitUntilExit()
-            throw error
-        }
-        p.waitUntilExit()
-        // Closed before reading: Windows may not share a file still open for writing.
-        try? errors.close()
-        errorsOpen = false
-        let said = String(decoding: ((try? Data(contentsOf: errorsURL)) ?? Data()).prefix(4096), as: UTF8.self)
-        guard p.terminationStatus == 0 else {
-            // curl's own codes for no connection: 6 (host), 7 (connect), 28 (timed out), 35 (TLS), 56 (receive).
-            if [6, 7, 28, 35, 56].contains(p.terminationStatus) {
-                throw URLError(.notConnectedToInternet)
+            part = try await CurlDownload.fetch(model.url, toPartOf: model.file, bytes: model.downloadBytes, curl: curl) { have in
+                let f = min(1, Double(have) / Double(model.downloadBytes))
+                if said.moved(to: f) { progress(f) }
             }
-            throw LlamaError.noServer("download: curl \(p.terminationStatus) \(said.prefix(200))")
-        }
-        try? FileManager.default.removeItem(at: model.file)
-        try FileManager.default.moveItem(at: part, to: model.file)
-        guard model.isDownloaded else {
-            try? FileManager.default.removeItem(at: model.file)
+        } catch CurlDownload.Failure.wrongSize {
+            throw LlamaError.badDownload
+        } catch let err as CurlDownload.Failure {
+            if let place = ModelPlace.chosen, let mapped = ModelPlaceError.reading(err, at: place) {
+                throw mapped
+            }
+            if case .stopped(let status, let words) = err {
+                throw LlamaError.noServer("download: curl \(status) \(words)")
+            }
             throw LlamaError.badDownload
         }
-        try checkHash(model)
+        try checkHash(part, expected: model.sha256)
+        try CurlDownload.finish(part, as: model.file)
         model.pruneLegacyFiles()
     }
 
-    /// The whole file's SHA-256 against the one Hugging Face lists, with the system's own tool
-    /// (certutil on Windows, shasum on a Mac): a file that doesn't match is thrown away.
-    static func checkHash(_ model: LlamaModel) throws {
-        let p = Process()
-        #if os(Windows)
-        let root = ProcessInfo.processInfo.environment["SystemRoot"] ?? "C:\\Windows"
-        p.executableURL = URL(fileURLWithPath: root).appendingPathComponent("System32").appendingPathComponent("certutil.exe")
-        p.arguments = ["-hashfile", model.file.path, "SHA256"]
-        #else
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
-        p.arguments = ["-a", "256", model.file.path]
-        #endif
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        try p.run()
-        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).lowercased()
-        p.waitUntilExit()
-        guard text.replacingOccurrences(of: " ", with: "").contains(model.sha256) else {
-            try? FileManager.default.removeItem(at: model.file)
+    /// Progress is said in steps of half a percent.
+    private final class LastFraction: @unchecked Sendable {
+        private let lock = NSLock()
+        private var last = -1.0
+        func moved(to f: Double) -> Bool {
+            lock.withLock {
+                guard f - last >= 0.005 else { return false }
+                last = f
+                return true
+            }
+        }
+    }
+
+    /// Verifies `file`'s SHA-256 against `expected` before it is given its final name: a file
+    /// that doesn't match is removed so an interrupted or corrupt download is never accepted.
+    static func checkHash(_ file: URL, expected: String) throws {
+        let digest = try IrisSHA256.hashFile(at: file)
+        guard digest == expected.lowercased() else {
+            try? FileManager.default.removeItem(at: file)
             throw LlamaError.badDownload
         }
     }
@@ -848,6 +910,7 @@ extension ModelFailure {
     /// decode is `.other`: another try can help (a fresh load), and its words go to the log.
     public init(llama error: Error) {
         switch error {
+        case let place as ModelPlaceError: self.init(place)
         case let room as ModelDownloadRoom: self = .noRoom(needed: room.needed, free: room.free)
         case LlamaError.notDownloaded: self = .notDownloaded
         case LlamaError.unavailable, LlamaError.loadFailed, LlamaError.decodeFailed: self = .other
@@ -868,7 +931,7 @@ extension ProblemNote {
             case .contextFull, .contextNeedsExpansion: self.init(RewriteError.tooLong(limit: Rewriter.maxInputCharacters), draft: draft)
             case .cancelled, .stateError, .decodeFailed, .invalidArgument: self.init(ModelFailure.other)
             }
-        } else if error is LlamaError || error is ModelDownloadRoom || ModelFailure.isOffline(error) {
+        } else if error is LlamaError || error is ModelDownloadRoom || error is ModelPlaceError || ModelFailure.isOffline(error) {
             self.init(ModelFailure(llama: error))
         } else {
             self = .unknown

@@ -340,6 +340,8 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         (crate::keys::key("↵"), "Replace your text with the result"),
         (crate::keys::key("⇥"), next_tone.as_str()),
         ("1–6".to_string(), "Jump to a tone"),
+        (crate::keys::key("↓"), "Go to the next fix (↑ goes back)"),
+        (crate::keys::key("space"), "Undo that fix, or fix it again"),
         (crate::keys::command_chip("C"), "Copy the result"),
         (crate::keys::command_chip("R"), "Try again: write a new version"),
         (crate::keys::key("esc"), "Close without changing anything"),
@@ -406,38 +408,70 @@ fn try_bench(v: &Values, w: f32, scale: f32) -> Div {
         .child(at(scraps_el, 0.0, stage_h - overlap));
 
     // Footer below the scraps: ⌘ Z undoes a Replace.
-    let mut foot = column().w(z(w)).gap(z(6.0));
+    let foot = column().w(z(w)).gap(z(6.0));
     let undo_caps = crate::keys::command("Z");
     let undo_line = undo_caps.iter().fold(row().gap(z(4.0)).items_center(), |r, k| r.child(keycap(k, scale)))
         .child(t("undoes a Replace.", caption(), hue::I10))
         .id("settings-undo-keys")
         .aria_label(format!("{} Z undoes a Replace.", crate::keys::spoken_cap(&undo_caps[0])));
-    foot = foot.child(undo_line);
-
-    // If Tap twice or Hold is chosen and macOS blocked the event tap, offer setup directly.
-    let uses_gesture = v.open_shortcut.needs_tap_listener() || v.quick_fix.is_some_and(Trigger::needs_tap_listener);
-    if uses_gesture && !crate::hotkey::tap_listener_ready() {
-        let open_setup = act(|_, cx| crate::live_setup::show(cx));
-        let (btn, btn_w) = c::button(&Button::secondary("Open setup").compact(), scale, open_setup);
-        let text_w = (w - btn_w - 12.0).max(160.0);
-        let perm = row().w(z(w)).gap(z(12.0)).items_center().justify_between()
-            .child(para_out("Tap twice and hold need Iris's permission from setup.", caption(), hue::WARN_TEXT, text_w))
-            .child(div().flex_none().child(btn));
-        foot = foot.child(perm);
-    }
+    let foot = foot.child(undo_line);
 
     let mut page = column().w(z(w)).gap(z(12.0));
-    // If another app holds Open Iris (matches the menu bar slip's "Change shortcut…" warning),
-    // put the explanation right above Try Bench so it is visible immediately without scrolling.
-    if v.shortcut_taken {
-        let keys = crate::keys::trigger_inline(v.open_shortcut);
-        let msg = format!("Another app uses {keys}, so it does nothing in Iris. Click open iris below to pick another.");
+    // If something else answers to a shortcut (matches the menu bar slip's "Change shortcut…"
+    // warning), put the explanation right above Try Bench so it is visible immediately without
+    // scrolling. The shortcut's own card says it too (`trouble_with`), for whoever has scrolled.
+    for c in v.conflicts.into_iter().flatten() {
+        let keys = crate::keys::trigger_inline(c.trigger);
+        let card = if c.action == Action::Open { "open iris" } else { "quick fix" };
+        let msg = match c.by {
+            crate::hotkey::Holder::App => format!("Another app uses {keys}, so it does nothing in Iris. Click {card} below to pick another."),
+            crate::hotkey::Holder::System => format!("macOS uses {keys} for something else, so it may not reach Iris. Click {card} below to pick another."),
+        };
         page = page.child(
             para_out(&msg, caption(), hue::RED_TEXT, w)
-                .id("settings-shortcut-taken")
+                .id(format!("settings-shortcut-taken-{card}"))
                 .role(Role::Label)
                 .aria_label(msg.clone()),
         );
+    }
+    // If Tap twice or Hold is chosen (for either Open Iris or Quick Fix) and macOS isn't
+    // delivering global modifier/key events yet, explain clearly above Try Bench with the exact
+    // next step right beside it.
+    if [ACTION_OPEN, ACTION_QUICK_FIX].into_iter().any(|a| not_listening(v, a)) {
+        let (msg, action_btn): (&str, Option<(&str, &str, Act)>) = match v.listener_status {
+            // Any Mac. 27.3 lets them through at once, though it says Iris has to quit first; older
+            // ones aren't known to, so reopening stays as the last resort.
+            crate::hotkey::ListenerStatus::NeedsInputMonitoring => (
+                "Tapping twice and holding don't reach Iris yet. Turn on Iris under Input Monitoring in System Settings. If Iris isn't listed, press + and choose it from Applications. If this message stays after that, quit and reopen Iris.",
+                Some(("Open System Settings", "shortcuts-open-input-monitoring", act(|_, _| crate::hotkey::open_input_monitoring()))),
+            ),
+            crate::hotkey::ListenerStatus::NeedsRelaunch => (
+                "Tapping twice and holding need Iris to reopen before macOS lets them through.",
+                Some(("Reopen Iris", "shortcuts-reopen-iris", act(|_, cx| crate::live_setup::relaunch(cx)))),
+            ),
+            // Windows only, where Iris tries again every few seconds (`hotkey::win`).
+            crate::hotkey::ListenerStatus::Unavailable => (
+                "Tapping twice and holding don't reach Iris yet. Iris keeps trying. If this message stays, quit and reopen Iris, or pick keys pressed together instead.",
+                None,
+            ),
+            crate::hotkey::ListenerStatus::NeedsAccessibility | crate::hotkey::ListenerStatus::Ready => (
+                "Tap twice and hold need Iris's permission from setup.",
+                Some(("Open setup", "shortcuts-open-setup", act(|_, cx| crate::live_setup::show(cx)))),
+            ),
+        };
+        let perm = if let Some((btn_label, btn_id, on_click)) = action_btn {
+            let (btn, btn_w) = c::button(&Button::secondary(btn_label).compact().id(btn_id), scale, on_click);
+            let text_w = (w - btn_w - 12.0).max(160.0);
+            row().w(z(w)).gap(z(12.0)).items_center().justify_between()
+                .id("settings-listener-blocked")
+                .child(para_out(msg, caption(), hue::WARN_TEXT, text_w).id("settings-listener-blocked-msg").role(Role::Label).aria_label(msg))
+                .child(div().flex_none().child(btn))
+        } else {
+            row().w(z(w))
+                .id("settings-listener-blocked")
+                .child(para_out(msg, caption(), hue::WARN_TEXT, w).id("settings-listener-blocked-msg").role(Role::Label).aria_label(msg))
+        };
+        page = page.child(perm);
     }
     page.child(deck).child(foot)
 }
@@ -804,9 +838,60 @@ fn mini_panel(answer: &str, words: usize, w: f32, h: f32, scale: f32, on_replace
 
 // MARK: - The two "you press" scraps
 
+/// Why a saved shortcut isn't reaching Iris, as its own card says it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Trouble {
+    /// Another app keeps the keys: they're crossed out.
+    Taken,
+    /// macOS lists the keys as its own: they may still work.
+    MacosToo,
+    /// It's tapped or held, and the listener isn't running.
+    NotListening,
+}
+
+impl Trouble {
+    fn lead(self) -> &'static str {
+        match self {
+            Trouble::Taken => "another app uses that",
+            Trouble::MacosToo => "macOS uses that too",
+            Trouble::NotListening => "not reaching Iris yet",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Trouble::Taken => "It does nothing in Iris.",
+            Trouble::MacosToo => "It may not reach Iris.",
+            Trouble::NotListening => "See the top of this page.",
+        }
+    }
+}
+
+fn saved_trigger(v: &Values, action: i64) -> Option<Trigger> {
+    if action == ACTION_OPEN { Some(v.open_shortcut) } else { v.quick_fix }
+}
+
+fn not_listening(v: &Values, action: i64) -> bool {
+    v.listener_status != crate::hotkey::ListenerStatus::Ready && saved_trigger(v, action).is_some_and(Trigger::needs_tap_listener)
+}
+
+fn trouble_with(v: &Values, action: i64) -> Option<Trouble> {
+    match v.conflicts[(action - 1) as usize].map(|c| c.by) {
+        Some(crate::hotkey::Holder::App) => Some(Trouble::Taken),
+        Some(crate::hotkey::Holder::System) => Some(Trouble::MacosToo),
+        None => not_listening(v, action).then_some(Trouble::NotListening),
+    }
+}
+
+/// Whether the rail marks this page: one of the shortcuts isn't reaching Iris.
+pub fn needs_a_look(v: &Values) -> bool {
+    [ACTION_OPEN, ACTION_QUICK_FIX].into_iter().any(|a| trouble_with(v, a).is_some())
+}
+
 /// One taped `"you press"` paper scrap overlapping Try Bench's bottom edge, fixed at `SCRAP_H`.
 fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, scale: f32) -> Div {
-    let saved = if action == ACTION_OPEN { Some(v.open_shortcut) } else { v.quick_fix };
+    let saved = saved_trigger(v, action);
+    let trouble = trouble_with(v, action);
     let rec = v.recording.as_ref().filter(|r| r.action == action);
     let is_listening = rec.is_some_and(|r| r.listening);
     let held_mods = rec.map_or(0, |r| r.held_mods);
@@ -842,7 +927,11 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
     } else if is_off {
         off_trigger_row(inner_w, scale)
     } else if let Some(trig) = saved {
-        trigger_visual(trig, action, inner_w, KeyFace::Chosen, scale)
+        if trouble == Some(Trouble::Taken) {
+            crossed_trigger_row(trig, action, inner_w, ink::RED, scale)
+        } else {
+            trigger_visual(trig, action, inner_w, KeyFace::Chosen, scale)
+        }
     } else {
         off_trigger_row(inner_w, scale)
     };
@@ -968,6 +1057,7 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
         let side_word = crate::keys::single_key_side_word(easy);
         let btn_label = format!("Use {side_word} twice");
         let switch = act(move |window, _| {
+            stop(None);
             let candidate = Trigger::TapTwice(easy);
             let other = crate::app::with_settings(|s| s.quick_fix_shortcut);
             if let Some(problem) = Problem::check_trigger(candidate, other, false) {
@@ -1017,7 +1107,8 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
         let prompt = if is_off { "Click to set keys" } else { "Click to change" };
         let foot_row = row().w(z(inner_w)).h(z(26.0)).items_center().justify_between()
             .child(t(prompt, caption(), hue::I10));
-        if !is_off {
+        // No Try for a shortcut that isn't getting through: it would play as if it worked.
+        if !is_off && !matches!(trouble, Some(Trouble::Taken | Trouble::NotListening)) {
             let act_kind = if action == ACTION_OPEN { Action::Open } else { Action::QuickFix };
             let bench_entity = v.fields.as_ref().map(|f| f.bench.entity.clone());
             let test_act = act(move |window, cx| {
@@ -1028,15 +1119,28 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
             let (try_btn, try_w) = c::button(&Button::ghost("Try").compact().id(format!("bench-try-{action}")), scale, test_act);
             overlay_btn = Some((try_btn, w - 14.0 - try_w, 110.0));
         }
+        let says = match trouble {
+            Some(tr) => {
+                let lead_h = line_box(16.5, BRUSH_LINE);
+                let color = if tr == Trouble::Taken { hue::RED_TEXT } else { hue::WARN_TEXT };
+                column().w(z(inner_w)).gap(z(3.0))
+                    .child(t(tr.lead(), toast::brush_line(16.5, lead_h), color))
+                    .child(t(tr.detail(), caption(), hue::I11))
+            }
+            None => para_out(desc, caption(), hue::I11, inner_w),
+        };
         column().w(z(inner_w)).h(z(78.0)).justify_between()
-            .child(para_out(desc, caption(), hue::I11, inner_w))
+            .child(says)
             .child(foot_row)
     };
 
     let l = live::get().unwrap_or_else(Live::still);
     let scrap_id = format!("scrap-{action}");
     let spoken = match saved {
-        Some(t) => format!("{tape_title}, {}. Click to change.", crate::keys::spoken_trigger(t)),
+        Some(t) => {
+            let trouble = trouble.map_or(String::new(), |tr| format!(" {}. {}", tr.lead(), tr.detail()));
+            format!("{tape_title}, {}.{trouble} Click to change.", crate::keys::spoken_trigger(t))
+        }
         None => format!("{tape_title}, off. Click to set."),
     };
     let focus_handle = v.fields.as_ref().map(|f| f.keys[(action - 1) as usize].clone());
@@ -1333,18 +1437,35 @@ fn heard_key(action: i64, e: &gpui::KeyDownEvent, window: &mut gpui::Window) {
         window.refresh();
         return;
     }
-    let Some(code) = crate::keys::key_code(&k.key) else { return };
-    let combo = KeyCombo { key_code: code, modifiers: mods_from_gpui(m) };
+    let combo = match crate::hotkey::take_pressed() {
+        #[cfg(target_os = "macos")]
+        Some(pressed) if !crate::keys::can_record(pressed.key_code) => return,
+        Some(pressed) => pressed,
+        None => {
+            let Some(key_code) = crate::keys::key_code(&k.key) else { return };
+            KeyCombo { key_code, modifiers: mods_from_gpui(m) }
+        }
+    };
     commit_trigger(action, Trigger::Keys(combo));
     window.refresh();
+}
+
+/// What to say about a shortcut that something else already answers to: another app keeps it, so
+/// it's refused; macOS may, so it's a warning with "Use anyway".
+fn held_problem(by: crate::hotkey::Holder) -> Problem {
+    match by {
+        crate::hotkey::Holder::System => Problem::CommonConflict("macOS"),
+        crate::hotkey::Holder::App => Problem::TakenByAnotherApp,
+    }
 }
 
 /// Validates and saves a captured `Trigger` (from `Keys`, `TapTwice`, or `Hold`).
 fn commit_trigger(action: i64, trigger: Trigger) {
     let s = crate::app::settings();
-    let other = if action == ACTION_OPEN { s.quick_fix_shortcut } else { Some(s.open_shortcut) };
-    let is_qf = action == ACTION_QUICK_FIX;
-    if let Some(p) = Problem::check_trigger(trigger, other, is_qf) {
+    let (current, other) = if action == ACTION_OPEN { (Some(s.open_shortcut), s.quick_fix_shortcut) } else { (s.quick_fix_shortcut, Some(s.open_shortcut)) };
+    let held = || if Some(trigger) == current { None } else { crate::hotkey::held_by(trigger).map(held_problem) };
+    if let Some(p) = Problem::check_trigger(trigger, other, action == ACTION_QUICK_FIX).or_else(held) {
+        // A blocking problem stays listening, so the user can press another combo or Esc.
         let blocking = p.is_blocking();
         MOMENT.with(|m| {
             if let Some(r) = m.borrow_mut().recording.as_mut() {
@@ -1357,19 +1478,6 @@ fn commit_trigger(action: i64, trigger: Trigger) {
         if !blocking {
             stop(Some(action));
         }
-        return;
-    }
-    let current = if action == ACTION_OPEN { Some(s.open_shortcut) } else { s.quick_fix_shortcut };
-    if Some(trigger) != current && !crate::hotkey::is_available(trigger) {
-        // Stay listening on blocking TakenByAnotherApp so the user can press another combo or Esc.
-        MOMENT.with(|m| {
-            if let Some(r) = m.borrow_mut().recording.as_mut() {
-                r.attempted = Some(trigger);
-                r.problem = Some(Problem::TakenByAnotherApp);
-                r.pending = None;
-                r.held_mods = 0;
-            }
-        });
         return;
     }
     stop(Some(action));
@@ -1391,15 +1499,16 @@ pub fn save_trigger(action: i64, trigger: Option<Trigger>) -> bool {
     let current = if action == ACTION_OPEN { Some(s.open_shortcut) } else { s.quick_fix_shortcut };
     if let Some(t) = trigger
         && trigger != current
-        && !crate::hotkey::is_available(t)
+        && let Some(problem) = crate::hotkey::held_by(t).map(held_problem).filter(Problem::is_blocking)
     {
+        stop(None);
         MOMENT.with(|m| {
             m.borrow_mut().recording = Some(Recording {
                 action,
                 listening: false,
                 held_mods: 0,
                 attempted: Some(t),
-                problem: Some(Problem::TakenByAnotherApp),
+                problem: Some(problem),
                 pending: None,
             });
         });
@@ -1412,4 +1521,15 @@ pub fn save_trigger(action: i64, trigger: Option<Trigger>) -> bool {
     });
     crate::hotkey::refresh();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_macos_shortcut_can_be_used_anyway_but_another_apps_cannot() {
+        assert!(!held_problem(crate::hotkey::Holder::System).is_blocking());
+        assert!(held_problem(crate::hotkey::Holder::App).is_blocking());
+    }
 }

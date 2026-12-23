@@ -1061,12 +1061,12 @@ impl Render for UpdateCardView {
         let anim = self.anim.clone();
         let card = interact::build(&anim, reduce, window, cx, || update_card_view(&model, Some(&acts), scale));
 
-        let fit = canvas(|_, _, _| (), move |b, _, window, _| {
+        let fit = canvas(|_, _, _| (), move |b, _, window, cx| {
             let want = size(b.size.width, b.size.height);
             if (window.bounds().size.height - want.height).abs() > px(0.5)
                 || (window.bounds().size.width - want.width).abs() > px(0.5)
             {
-                window.resize(want);
+                crate::fit_without_keys(window, want, cx);
             }
         })
         .absolute()
@@ -1135,6 +1135,7 @@ pub fn open_card_then(mode: CardMode, on_bypass: Option<Rc<dyn Fn(&mut App)>>, c
     let is_failure = matches!(mode, CardMode::InstallFailed { .. });
     let build = move |window: &mut Window, cx: &mut App| {
         crate::no_system_shadow(window);
+        crate::never_takes_keys(window);
         cx.new(|cx| {
             let watch_st = crate::update_watch::state(cx);
             let install_st = update_install::state(cx);

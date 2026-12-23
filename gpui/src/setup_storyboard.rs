@@ -34,6 +34,11 @@
 //!  *  [GRANT] Cause → effect when macOS grants trust:
 //!  *             0ms  Spotlight switch locks ON; 60ms bud plays real `bloomed` rig;
 //!  *           340ms  first orange butterfly arrives; 1600ms advances to Act 2a
+//!  *  [APP BY APP] Macs from 27.3 (`allow_apps`), the things you write drawn in place of the switch:
+//!  *             `Only some apps`: a brush X pulls across three of them (0, 110, 200ms; two
+//!  *             strokes each); `Every app`: the three lift off together (120ms)
+//!  *             [GRANT] 340ms the orange butterfly as above, then three more with the names of
+//!  *             things you write (640, 860, 1040ms), names settling as each lands; 2700ms to 2a
 //!  *
 //!  * ── ACT 2a: MODEL ("THE SPECIMEN RACK") ───────────────────────────────────────
 //!  *    0ms   Living Plate settles cleanly (204 → 180pt); bloom + butterfly perch
@@ -60,6 +65,13 @@
 //!  *  125ms   Warm `I3` Practice box rises (+14pt → 0); hand-lettered `fix me` breathes
 //!  *  180ms   THE ONE LIVING BUD sprouts beside the box's bottom-left corner & gazes in
 //!  *  245ms   Tab/Return & Quick Fix keycap hints settle cleanly below
+//!  *
+//!  * ── ANY STEP: SOMETHING'S WRONG ("THE TEAR") ─────────────────────────────────
+//!  *    0ms   The page tears along one seam; its lower half slides down (~270ms)
+//!  *   40ms   A curled strip of page rips off left to right (~460ms), uncovering the sheet
+//!  *   90ms   The Oops sticker settles as the strip clears it (~200ms)
+//!  *  250ms   (Act 3) red dry brush pulls across the taken keys
+//!  *  [CLOSE] torn edges slide shut (~170ms); turns round mid-way at the speed it has
 //!  *
 //!  * ── ACT 4: DONE ("CURTAIN UP, ONE TAPED SHEET, THE FLOCK") ────────────────────
 //!  *    0ms   Living Plate curtain rises revealing the full Ready garden
@@ -131,6 +143,26 @@ pub mod timing {
         pub const CURSOR_RETURN: f64 = 3850.0;  // cursor returns cleanly to rest corner
     }
 
+    pub mod allow_apps {
+        pub const CROSS_AT: [f64; 3] = [0.0, 110.0, 200.0]; // each X starts
+        pub const STROKE: f64 = 150.0;          // one brush stroke across
+        pub const LIFT: f64 = 120.0;            // the three X's leave together
+        pub const FLY_AT: [f64; 3] = [640.0, 860.0, 1040.0]; // after the orange one
+        pub const FLIGHT: f64 = 680.0;          // from the plate's edge to its place
+        pub const NAME: f64 = 200.0;            // its name settles as it lands
+        pub const GRANT: u64 = 2700;            // then Act 2a (time to read the names)
+        // Pointing at one of the drawings, and staying on it: a butterfly comes and sits on it
+        pub const DWELL: f64 = 340.0;           // this long on one before it sets off
+        pub const LINGER: f64 = 240.0;          // off them this long before it leaves (gaps between)
+        pub const COME: f64 = 760.0;            // down from the meadow onto the drawing
+        pub const HOP: f64 = 520.0;             // from one drawing to the next
+        pub const LEAVE: f64 = 520.0;           // up and away
+        // `add one more app`, beside System Settings: round and round, a step at a time
+        pub const STEP: f64 = 1700.0;           // each thing to press
+        pub const RING: f64 = 320.0;            // the ring draws itself round it
+        pub const ADDED: f64 = 1050.0;          // into the second step, the app is on the list
+    }
+
     pub mod model {
         pub const HEADLINE: f64 = 60.0;         // GET ✻ THE MODEL riso snap
         pub const COLUMNS_BASE: f64 = 110.0;    // 3 brewer columns start shrinking wave
@@ -180,6 +212,13 @@ pub mod timing {
         pub const PRACTICE_BOX: f64 = 125.0;    // warm I3 practice box rises
         pub const WATCHING_BUD: f64 = 180.0;    // watching bud sprouts beside box corner
         pub const HINTS: f64 = 245.0;           // Tab / Return & Quick Fix lines settle
+    }
+
+    /// The error band on any step (after the seam starts to open; see `Band`).
+    pub mod band {
+        pub const RIP: f64 = 40.0;              // the strip starts to come off, from the left edge
+        pub const STICKER: f64 = 90.0;          // Shy Bud + Oops settles as the rip clears it
+        pub const STRIKE: f64 = 250.0;          // red dry brush over the taken keys (step 3)
     }
 
     pub mod finale {
@@ -279,6 +318,8 @@ pub struct AllowFrame {
     pub tap_ripple: f32,
     /// Extra downward gaze bias when the demo cursor clicks the Iris toggle.
     pub bud_peek_bias: (f64, f64),
+    /// Opacity of the demo's pointer, tap ring and `this one` note (gone once stuck or granted).
+    pub cue: f32,
 }
 
 /// Complete sampled frame for Act 2a (`2-model` Model).
@@ -458,21 +499,26 @@ pub fn welcome(act_elapsed: f64, rest: bool) -> WelcomeFrame {
     }
 }
 
-pub fn allow(act_elapsed: f64, loop_time: f64, granted: bool, stuck: bool, grant_elapsed: Option<f64>, rest: bool) -> AllowFrame {
+/// `stuck`: how far the error band has opened (0 none, 1 there), easing the demo loop into the
+/// held-on switch the stuck step shows.
+pub fn allow(act_elapsed: f64, loop_time: f64, granted: bool, stuck: f32, grant_elapsed: Option<f64>, rest: bool) -> AllowFrame {
+    let cue = if granted { 0.0 } else { 1.0 - stuck };
+    let still = granted || stuck >= 1.0;
     if rest {
         return AllowFrame {
             headline: HeadlineSample::REST,
             copy: EnterSample::REST,
             spotlight: EnterSample::REST,
-            switch_t: if granted || stuck { 1.0 } else { 0.0 },
+            switch_t: if still { 1.0 } else { 0.0 },
             cursor_progress: 0.0,
             cursor_press: 0.0,
             tap_ripple: 0.0,
             bud_peek_bias: (0.0, 0.25),
+            cue,
         };
     }
     let t = (act_elapsed * 1000.0).max(0.0);
-    let (switch_t, cursor_progress, cursor_press, tap_ripple, bud_peek) = if granted || stuck {
+    let (switch_t, cursor_progress, cursor_press, tap_ripple, bud_peek) = if still {
         let sw = match grant_elapsed {
             Some(ge) => curve::spring(ge, SWITCH_SPRING.visual_duration, SWITCH_SPRING.bounce) as f32,
             None => 1.0,
@@ -513,7 +559,8 @@ pub fn allow(act_elapsed: f64, loop_time: f64, granted: bool, stuck: bool, grant
             0.0
         };
         // Watching bud leans down slightly toward the Iris toggle whenever the switch pops ON!
-        let peek = (-0.18 * sw as f64, 0.25 + 0.30 * sw as f64);
+        let peek = (-0.18 * sw as f64 * (1.0 - stuck as f64), mix(0.25 + 0.30 * sw, -0.1, stuck) as f64);
+        let sw = mix(sw, 1.0, stuck);
         (sw, cursor_p, press, ripple, peek)
     };
 
@@ -526,7 +573,71 @@ pub fn allow(act_elapsed: f64, loop_time: f64, granted: bool, stuck: bool, grant
         cursor_press,
         tap_ripple,
         bud_peek_bias: bud_peek,
+        cue,
     }
+}
+
+/// The Allow step on a Mac that asks app by app: how far each brush X is drawn and how much of it
+/// shows, and each named butterfly's way in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AllowAppsFrame {
+    /// `0..1` of each X's two strokes; `cross_alpha` fades all three as they leave.
+    pub cross: [f32; 3],
+    pub cross_alpha: f32,
+    /// `0..1` along the way in (eased, at rest at 1), and the name's opacity.
+    pub fly: [f32; 3],
+    pub name: [f32; 3],
+}
+
+/// The picture of adding an app: which of the three is being pressed, how far its ring is drawn,
+/// and how much of the added app shows. `None`: held still, with the app added.
+pub fn add_app(t: Option<f64>) -> (Option<usize>, f32, f32) {
+    use timing::allow_apps as at;
+    let Some(t) = t else { return (None, 1.0, 1.0) };
+    let ms = (t * 1000.0).rem_euclid(at::STEP * 3.0);
+    let step = ((ms / at::STEP) as usize).min(2);
+    let ring = ease_out_at(ms, step as f64 * at::STEP, at::RING) as f32;
+    let app = ease_out_at(ms, at::STEP + at::ADDED, 200.0) as f32 * (1.0 - ease_out_at(ms, at::STEP * 3.0 - 180.0, 180.0) as f32);
+    (Some(step), ring, app)
+}
+
+/// Which drawing the visiting butterfly should be on, or on its way to. `pointed`: the one under the
+/// pointer, `since` seconds ago; `crossed`: Iris stays out of that one, so the butterfly does too;
+/// `now`: the one it's on.
+pub fn visitor_goes(pointed: Option<usize>, crossed: bool, since: f64, now: Option<usize>) -> Option<usize> {
+    use timing::allow_apps as at;
+    let ms = since * 1000.0;
+    match pointed.filter(|_| !crossed) {
+        // Out already: straight over.
+        Some(i) if now.is_some() || ms >= at::DWELL => Some(i),
+        Some(_) => None,
+        None if ms < at::LINGER => now,
+        None => None,
+    }
+}
+
+/// `since_pick`: seconds since `Every app` or `Only some apps` was chosen; `grant`: since allowed.
+pub fn allow_apps(some: bool, since_pick: f64, grant: Option<f64>, rest: bool) -> AllowAppsFrame {
+    use timing::allow_apps as at;
+    let t = since_pick * 1000.0;
+    let (cross, cross_alpha) = match (some, rest) {
+        (true, true) => ([1.0; 3], 1.0),
+        (false, true) => ([0.0; 3], 0.0),
+        (true, false) => (at::CROSS_AT.map(|a| ((t - a) / (2.0 * at::STROKE)).clamp(0.0, 1.0) as f32), 1.0),
+        (false, false) => {
+            let left = 1.0 - ease_out_at(t, 0.0, at::LIFT) as f32;
+            ([if left > 0.0 { 1.0 } else { 0.0 }; 3], left)
+        }
+    };
+    let (fly, name) = match grant {
+        None => ([0.0; 3], [0.0; 3]),
+        Some(_) if rest => ([1.0; 3], [1.0; 3]),
+        Some(g) => {
+            let g = g * 1000.0;
+            (at::FLY_AT.map(|a| ease_out_at(g, a, at::FLIGHT) as f32), at::FLY_AT.map(|a| ease_out_at(g, a + at::FLIGHT * 0.7, at::NAME) as f32))
+        }
+    };
+    AllowAppsFrame { cross, cross_alpha, fly, name }
 }
 
 pub fn model(act_elapsed: f64, pick_elapsed: f64, rest: bool) -> ModelFrame {
@@ -1743,6 +1854,346 @@ pub fn peel(act_elapsed: f64, has_prev_station: bool, rest: bool) -> PeelFrame {
     }
 }
 
+// MARK: - Error Band: the paper tears open (every onboarding step's problem)
+//
+/* ─────────────────────────────────────────────────────────
+ * THE TEAR — ERROR BAND STORYBOARD
+ *
+ * The rose sheet was always there, under the page, printed and
+ * finished. A strip of the page is torn off across it.
+ *
+ *    0ms   the page makes room: everything below slides down as one,
+ *          blank paper where the strip is (critically damped, ~275ms)
+ *   40ms   the strip rips off left → right. Its loose end has folded
+ *          over and trails ahead of the rip, longer as more comes off;
+ *          behind it, two torn edges and what was printed on the rose
+ *          sheet, uncovered in the order it's read
+ *   90ms   the Shy Bud sticker, just cleared, settles: 1.07 → 1.0, −4° → 0°
+ *  250ms   step 3 only: red dry brush pulls left → right over the keys
+ * ~480ms   the strip is off the right edge and gone
+ *
+ *  close   paper doesn't un-tear: the two torn edges slide together over
+ *          the sheet (settled in ~200ms), the ink fading with them
+ *  turn    either way, from wherever it is and at the speed it has; a
+ *          strip half off stays half off, and goes on from there
+ *  other   a different problem while it's open: nothing is torn again, the
+ *          words re-ink and the lip glides to the new height
+ * ───────────────────────────────────────────────────────── */
+
+pub const TEAR_OPEN_SPRING: SpringCfg = SpringCfg { visual_duration: 0.26, bounce: 0.0 };
+pub const TEAR_CLOSE_SPRING: SpringCfg = SpringCfg { visual_duration: 0.19, bounce: 0.0 };
+pub const BAND_INK_SPRING: SpringCfg = SpringCfg { visual_duration: 0.20, bounce: 0.0 };
+/// Slow to start, as paper is until it gives, and off the page before it would slow down again.
+pub const RIP_SPRING: SpringCfg = SpringCfg { visual_duration: 0.72, bounce: 0.0 };
+/// How far along its spring the strip is when it's off the page.
+const RIP_GONE: f64 = 0.86;
+/// The only part allowed to give a little: a sticker under a thumb, about 5% of its small travel.
+pub const STICKER_SPRING: SpringCfg = SpringCfg { visual_duration: 0.28, bounce: 0.30 };
+pub const STRIKE_SPRING: SpringCfg = SpringCfg { visual_duration: 0.24, bounce: 0.0 };
+
+/// How much bigger, and how far turned (degrees), the sticker is just before it's pressed on.
+pub const STICKER_LIFT: f32 = 0.07;
+pub const STICKER_TURN_DEG: f32 = -4.0;
+
+/// `a` at 0, `b` at 1, and exactly those values at the ends, so a settled band lays out as if it
+/// had never moved.
+#[inline]
+pub fn mix(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 0.0 {
+        a
+    } else if k >= 1.0 {
+        b
+    } else {
+        a + (b - a) * k
+    }
+}
+
+/// 0 before `from`, 1 after `to`, smooth between.
+#[inline]
+pub fn ramp(from: f32, to: f32, x: f32) -> f32 {
+    let u = ((x - from) / (to - from).max(1e-5)).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// The band at one moment. `open` is how much of its height shows (0..1, never past either end).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BandFrame {
+    pub open: f32,
+    /// How much of the strip over the sheet is torn off, left to right (1: all of it, and gone).
+    pub rip: f32,
+    /// Lead, sentence and buttons, and the strike's own opacity.
+    pub ink: f32,
+    /// The sticker's landing: 0 held above the sheet, 1 pressed on (a hair past 1 on the way).
+    pub land: f32,
+    /// How much of the red strike is painted, left to right.
+    pub strike: f32,
+    /// From the problem said before to this one (1 when there was none).
+    pub swap: f32,
+}
+
+impl BandFrame {
+    /// Open and still: every snapshot, and Reduce Motion.
+    pub const SHOWN: Self = Self { open: 1.0, rip: 1.0, ink: 1.0, land: 1.0, strike: 1.0, swap: 1.0 };
+    pub const HIDDEN: Self = Self { open: 0.0, rip: 0.0, ink: 0.0, land: 0.0, strike: 0.0, swap: 1.0 };
+
+    /// The torn lips show the moment there's any opening, and are gone when there's none.
+    pub fn lips(&self) -> f32 {
+        ramp(0.0, 0.08, self.open)
+    }
+    pub fn sticker_scale(&self) -> f32 {
+        1.0 + (1.0 - self.land) * STICKER_LIFT
+    }
+    pub fn sticker_turn(&self) -> f32 {
+        (1.0 - self.land) * STICKER_TURN_DEG
+    }
+    /// The sticker was under the strip all along: it's solid from the moment it's uncovered.
+    pub fn sticker_shows(&self) -> f32 {
+        ramp(0.0, 0.5, self.ink)
+    }
+    /// The words of a problem that took another's place ink in again; the rest of the band stays.
+    pub fn words(&self) -> f32 {
+        self.ink.min(ramp(0.1, 0.9, self.swap))
+    }
+    /// What the page shows only without the band is gone before what it shows only with it comes:
+    /// two versions of the same words are never legible on top of each other.
+    pub fn page_before(&self) -> f32 {
+        1.0 - ramp(0.0, 0.45, self.open)
+    }
+    pub fn page_after(&self) -> f32 {
+        ramp(0.45, 0.95, self.open)
+    }
+}
+
+/// One value on a damped spring that can be sent somewhere else at any moment and carries on from
+/// where it is, at the speed it has.
+#[derive(Clone, Copy, Debug)]
+struct Glide {
+    from: f64,
+    speed: f64,
+    to: f64,
+    at: f64,
+    cfg: SpringCfg,
+}
+
+impl Glide {
+    fn still(at: f64) -> Glide {
+        Glide { from: at, speed: 0.0, to: at, at: 0.0, cfg: TEAR_OPEN_SPRING }
+    }
+
+    /// `(value, speed)` at `now`.
+    fn at(&self, now: f64) -> (f64, f64) {
+        let t = now - self.at;
+        let e0 = self.from - self.to;
+        if t <= 0.0 {
+            return (self.from, self.speed);
+        }
+        let omega = std::f64::consts::TAU / self.cfg.visual_duration.max(1e-3);
+        let zeta = (1.0 - self.cfg.bounce).clamp(0.05, 1.0);
+        let (e, v) = if zeta >= 0.9999 {
+            let decay = (-omega * t).exp();
+            let c = self.speed + omega * e0;
+            (decay * (e0 + c * t), decay * (self.speed - omega * c * t))
+        } else {
+            let wd = omega * (1.0 - zeta * zeta).sqrt();
+            let decay = (-zeta * omega * t).exp();
+            let (sin, cos) = (wd * t).sin_cos();
+            let b = (self.speed + zeta * omega * e0) / wd;
+            (
+                decay * (e0 * cos + b * sin),
+                decay * (self.speed * cos - (zeta * omega * self.speed + omega * omega * e0) / wd * sin),
+            )
+        };
+        // Under a third of a pixel on a 100 pt band, and slower than anyone can see: there.
+        if e.abs() < 0.0015 && v.abs() < 0.05 { (self.to, 0.0) } else { (self.to + e, v) }
+    }
+
+    fn settled(&self, now: f64) -> bool {
+        self.at(now) == (self.to, 0.0)
+    }
+
+    fn send(&mut self, to: f64, now: f64, cfg: SpringCfg) {
+        let (from, speed) = self.at(now);
+        *self = Glide { from, speed, to, at: now, cfg };
+    }
+
+    /// The same after `wait` ms, when it's lying still; at once when it's already on its way.
+    fn send_after(&mut self, wait_ms: f64, to: f64, now: f64, cfg: SpringCfg) {
+        let (from, speed) = self.at(now);
+        let wait = if from.abs() < 1e-3 && speed.abs() < 1e-3 { wait_ms / 1000.0 } else { 0.0 };
+        *self = Glide { from, speed, to, at: now + wait, cfg };
+    }
+}
+
+/// What the band shows now, for whoever draws it.
+#[derive(Clone, Debug)]
+pub struct BandNow<C> {
+    pub says: C,
+    /// What it said just before, while the lip glides from that height to this one.
+    pub before: Option<C>,
+    pub frame: BandFrame,
+    /// False once the problem is over and the paper is closing: nothing on it can be pressed or
+    /// is read out any more.
+    pub alive: bool,
+}
+
+impl<C> BandNow<C> {
+    /// Open and still.
+    pub fn shown(says: C) -> Self {
+        BandNow { says, before: None, frame: BandFrame::SHOWN, alive: true }
+    }
+}
+
+/// Identity check for whether two band messages are the *same* underlying problem (so a free-space
+/// figure ticking `3.1 → 3.2 GB` updates the sentence cleanly in place instead of triggering a swap).
+pub trait SameProblem {
+    fn same_problem(&self, other: &Self) -> bool;
+}
+
+impl SameProblem for &'static str {
+    fn same_problem(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+/// Opens and closes the band for a live window, keeping the last problem's words until the paper
+/// has closed over them. `now` is any clock in seconds.
+#[derive(Debug)]
+pub struct Band<C> {
+    said: Option<C>,
+    before: Option<C>,
+    alive: bool,
+    /// Nothing asked yet: a window that opens on a problem opens with the band already there.
+    fresh: bool,
+    /// Shut, with the pictures being printed; the clock starts with the next frame, so the first
+    /// (slow) print is never the one that eats the start of the movement.
+    printing: bool,
+    open: Glide,
+    rip: Glide,
+    ink: Glide,
+    land: Glide,
+    strike: Glide,
+    swap: Glide,
+}
+
+impl<C> Default for Band<C> {
+    fn default() -> Self {
+        let shut = Glide::still(0.0);
+        Band { said: None, before: None, alive: false, fresh: true, printing: false, open: shut, rip: shut, ink: shut, land: shut, strike: shut, swap: Glide::still(1.0) }
+    }
+}
+
+impl<C: Clone + PartialEq + SameProblem> Band<C> {
+    /// Says what's wrong now (`None`: nothing), once a frame. `rest`: Reduce Motion or a check,
+    /// where it's simply there or not.
+    pub fn say(&mut self, now_wrong: Option<C>, now: f64, rest: bool) {
+        if rest || self.fresh {
+            self.fresh = false;
+            self.printing = false;
+            self.alive = now_wrong.is_some();
+            let there = Glide::still(if self.alive { 1.0 } else { 0.0 });
+            (self.open, self.rip, self.ink, self.land, self.strike) = (there, there, there, there, there);
+            self.swap = Glide::still(1.0);
+            self.before = None;
+            self.said = now_wrong;
+            return;
+        }
+        if self.printing {
+            self.printing = false;
+            if self.alive {
+                self.tear(now);
+            }
+        }
+        match now_wrong {
+            Some(c) => {
+                let shut = !self.alive && self.shut(now);
+                if self.said.as_ref().is_some_and(|s| !s.same_problem(&c)) && !shut {
+                    self.before = self.said.take();
+                    self.swap = Glide::still(0.0);
+                    self.swap.send(1.0, now, TEAR_OPEN_SPRING);
+                }
+                self.said = Some(c);
+                if shut {
+                    (self.alive, self.printing) = (true, true);
+                    self.before = None;
+                    let still = Glide::still(0.0);
+                    (self.open, self.rip, self.ink, self.land, self.strike) = (still, still, still, still, still);
+                } else if !self.alive {
+                    self.alive = true;
+                    self.tear(now);
+                }
+            }
+            None if self.alive => {
+                self.alive = false;
+                self.open.send(0.0, now, TEAR_CLOSE_SPRING);
+                self.ink.send(0.0, now, TEAR_CLOSE_SPRING);
+                self.land.send(0.0, now, TEAR_CLOSE_SPRING);
+                // Paper isn't un-torn: a strip half off stays half off while the page closes.
+                self.rip = Glide::still(self.ripped(now) * RIP_GONE);
+                // A brush stroke isn't unpainted: what's there fades with the ink.
+                self.strike = Glide::still(self.strike.at(now).0);
+            }
+            None if self.shut(now) => {
+                self.said = None;
+                self.before = None;
+                self.strike = Glide::still(0.0);
+            }
+            None => {}
+        }
+        if self.swap.settled(now) {
+            self.before = None;
+        }
+    }
+
+    fn tear(&mut self, now: f64) {
+        self.open.send(1.0, now, TEAR_OPEN_SPRING);
+        self.rip.send_after(timing::band::RIP, 1.0, now, RIP_SPRING);
+        // Everything on the sheet was printed there before the paper came off.
+        if self.open.from == 0.0 && self.ink.at(now).0 == 0.0 {
+            self.ink = Glide::still(1.0);
+        } else {
+            self.ink.send(1.0, now, BAND_INK_SPRING);
+        }
+        self.land.send_after(timing::band::STICKER, 1.0, now, STICKER_SPRING);
+        self.strike.send_after(timing::band::STRIKE, 1.0, now, STRIKE_SPRING);
+    }
+
+    /// How much of the strip is off, all of it once it has left the page.
+    fn ripped(&self, now: f64) -> f64 {
+        (self.rip.at(now).0 / RIP_GONE).clamp(0.0, 1.0)
+    }
+
+    /// Closed and done, not merely passing through nothing on its way back open.
+    fn shut(&self, now: f64) -> bool {
+        self.open.to == 0.0 && self.open.settled(now)
+    }
+
+    /// What to draw at `now`; nothing once it's shut.
+    pub fn now(&self, now: f64) -> Option<BandNow<C>> {
+        if !self.alive && self.shut(now) {
+            return None;
+        }
+        let unit = |g: &Glide| g.at(now).0.clamp(0.0, 1.0) as f32;
+        Some(BandNow {
+            says: self.said.clone()?,
+            before: self.before.clone(),
+            frame: BandFrame {
+                open: unit(&self.open),
+                rip: self.ripped(now) as f32,
+                ink: unit(&self.ink),
+                land: self.land.at(now).0.max(0.0) as f32,
+                strike: unit(&self.strike),
+                swap: unit(&self.swap),
+            },
+            alive: self.alive,
+        })
+    }
+
+    /// Whether the window has to keep drawing for it.
+    pub fn moving(&self, now: f64) -> bool {
+        self.printing || (self.rip.to == 1.0 && self.ripped(now) < 1.0) || [&self.open, &self.ink, &self.land, &self.strike, &self.swap].iter().any(|g| !g.settled(now))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2008,5 +2459,228 @@ mod tests {
         assert_eq!(man.active_idx, 2);
         assert_eq!(man.prev_idx, Some(0));
         assert!(!man.playing);
+    }
+
+    /// Runs a band frame by frame at 120 Hz, from `t0` for `secs`, giving each moment's frame.
+    fn band_frames(b: &mut Band<&'static str>, says: Option<&'static str>, t0: f64, secs: f64) -> Vec<(f64, Option<BandNow<&'static str>>)> {
+        (0..=(secs * 120.0).round() as usize)
+            .map(|i| {
+                let t = t0 + i as f64 / 120.0;
+                b.say(says, t, false);
+                (t - t0, b.now(t))
+            })
+            .collect()
+    }
+
+    fn closed_band() -> Band<&'static str> {
+        let mut b = Band::default();
+        b.say(None, 0.0, false);
+        b
+    }
+
+    #[test]
+    fn the_band_tears_open_smoothly_and_never_past_open() {
+        let mut b = closed_band();
+        let run = band_frames(&mut b, Some("away"), 1.0, 0.8);
+        assert_eq!(run[0].1.as_ref().unwrap().frame, BandFrame::HIDDEN, "the first frame only prints the pictures");
+        let opens: Vec<f32> = run.iter().map(|(_, n)| n.as_ref().unwrap().frame.open).collect();
+        for w in opens.windows(2) {
+            assert!(w[1] >= w[0] && w[1] <= 1.0, "{w:?}");
+            assert!(w[1] - w[0] < 0.10, "no frame jumps: {w:?}");
+        }
+        let there = run.iter().find(|(_, n)| n.as_ref().unwrap().frame.open >= 0.99).unwrap().0;
+        assert!((0.24..=0.30).contains(&there), "opens in {there}");
+        assert_eq!(run.last().unwrap().1.as_ref().unwrap().frame, BandFrame::SHOWN);
+        assert!(!b.moving(1.8), "still once it's open");
+    }
+
+    #[test]
+    fn the_strip_rips_off_behind_the_opening_and_everything_waits_for_it() {
+        let mut b = closed_band();
+        let run = band_frames(&mut b, Some("keys"), 0.0, 1.2);
+        let frames: Vec<(f64, BandFrame)> = run.iter().map(|(t, n)| (*t, n.as_ref().unwrap().frame)).collect();
+        let first = |pick: fn(&BandFrame) -> f32| frames.iter().find(|(_, f)| pick(f) > 0.01).unwrap().0;
+        let (open, rip, land, strike) = (first(|f| f.open), first(|f| f.rip), first(|f| f.land), first(|f| f.strike));
+        assert!(open < rip && rip < land && land < strike, "{open} {rip} {land} {strike}");
+        // Paper resists, then gives: never backwards, and slower at first than halfway.
+        let rips: Vec<f32> = frames.iter().map(|(_, f)| f.rip).collect();
+        assert!(rips.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < 0.06), "no jumps");
+        let at = |k: f32| frames.iter().find(|(_, f)| f.rip >= k).unwrap().0;
+        assert!(at(0.1) - rip > at(0.5) - at(0.4), "a slow start");
+        assert!((0.40..=0.54).contains(&at(1.0)), "off the page in {}", at(1.0));
+        assert!(frames.iter().filter(|(_, f)| f.rip > 0.0).all(|(_, f)| f.ink == 1.0), "already printed under the strip");
+        // The page has made its room before the rip is far across.
+        assert!(frames.iter().find(|(_, f)| f.rip >= 0.35).unwrap().1.open > 0.85);
+        let most = frames.iter().map(|(_, f)| f.land).fold(0.0f32, f32::max);
+        assert!(most > 1.01 && most < 1.08, "the sticker gives a little, not a bounce: {most}");
+    }
+
+    #[test]
+    fn a_strip_half_off_stays_half_off_and_goes_on_from_there() {
+        let mut b = closed_band();
+        band_frames(&mut b, Some("away"), 0.0, 0.2);
+        let half = b.now(0.2).unwrap().frame.rip;
+        assert!(half > 0.1 && half < 0.8, "{half}");
+        for i in 0..=8 {
+            let t = 0.2 + i as f64 / 120.0;
+            b.say(None, t, false);
+            assert!((b.now(t).unwrap().frame.rip - half).abs() < 1e-5, "paper isn't un-torn");
+        }
+        let back = 0.2 + 8.0 / 120.0;
+        b.say(Some("away"), back, false);
+        assert!((b.now(back).unwrap().frame.rip - half).abs() < 1e-5, "nor torn again from the start");
+        let run = band_frames(&mut b, Some("away"), back, 1.0);
+        assert_eq!(run.last().unwrap().1.as_ref().unwrap().frame, BandFrame::SHOWN);
+        // Shut for good, the next problem starts with a whole page.
+        band_frames(&mut b, None, 3.0, 0.6);
+        let again = band_frames(&mut b, Some("no room"), 4.0, 0.03);
+        assert!(again[0].1.as_ref().unwrap().frame.rip == 0.0);
+    }
+
+    #[test]
+    fn closing_keeps_the_last_words_until_the_paper_is_shut() {
+        let mut b = closed_band();
+        band_frames(&mut b, Some("away"), 0.0, 1.0);
+        let run = band_frames(&mut b, None, 2.0, 0.6);
+        let shown: Vec<&BandNow<&str>> = run.iter().filter_map(|(_, n)| n.as_ref()).collect();
+        assert!(shown.iter().all(|n| n.says == "away" && !n.alive), "same words, nothing to press");
+        assert!(shown.windows(2).all(|w| w[1].frame.open <= w[0].frame.open));
+        assert!(shown.iter().all(|n| n.frame.strike == 1.0 && n.frame.rip == 1.0), "a stroke fades, it isn't unpainted");
+        let near = run.iter().find(|(_, n)| n.as_ref().is_none_or(|n| n.frame.open <= 0.01)).unwrap().0;
+        assert!((0.17..=0.23).contains(&near), "closes in {near}");
+        assert!(run.last().unwrap().1.is_none(), "then it's gone");
+        assert!(!b.moving(2.6));
+    }
+
+    #[test]
+    fn the_band_turns_round_from_where_it_is_at_the_speed_it_has() {
+        // Cut the opening at several moments, close, then open again mid-close.
+        for cut in [0.03, 0.06, 0.12, 0.2] {
+            let mut b = closed_band();
+            band_frames(&mut b, Some("away"), 0.0, cut);
+            let before = b.open.at(cut);
+            b.say(None, cut, false);
+            assert_eq!(b.open.at(cut), before, "same place, same speed");
+            let mut last = b.now(cut).unwrap().frame.open;
+            for i in 1..=8 {
+                let t = cut + i as f64 / 120.0;
+                b.say(None, t, false);
+                let open = b.now(t).map_or(0.0, |n| n.frame.open);
+                assert!((open - last).abs() < 0.13, "cut {cut}: {last} → {open}");
+                last = open;
+            }
+            let back = cut + 8.0 / 120.0;
+            let before = b.open.at(back);
+            b.say(Some("away"), back, false);
+            assert_eq!(b.open.at(back), before);
+            assert!(b.now(back).unwrap().alive);
+            let run = band_frames(&mut b, Some("away"), back, 0.8);
+            assert!(run.iter().all(|(_, n)| n.as_ref().is_some_and(|n| n.says == "away")), "never dropped on the way");
+            assert_eq!(run.last().unwrap().1.as_ref().unwrap().frame, BandFrame::SHOWN);
+        }
+    }
+
+    #[test]
+    fn another_problem_while_open_keeps_the_paper_open() {
+        let mut b = closed_band();
+        band_frames(&mut b, Some("fat32"), 0.0, 1.0);
+        let run = band_frames(&mut b, Some("no room"), 2.0, 0.8);
+        let first = run[0].1.as_ref().unwrap();
+        assert_eq!((first.says, first.before, first.frame.open, first.frame.swap), ("no room", Some("fat32"), 1.0, 0.0));
+        assert!(run.iter().all(|(_, n)| { let f = n.as_ref().unwrap().frame; f.open == 1.0 && f.rip == 1.0 }), "nothing is torn twice");
+        let last = run.last().unwrap().1.as_ref().unwrap();
+        assert_eq!((last.before, last.frame), (None, BandFrame::SHOWN));
+    }
+
+    #[test]
+    fn reduce_motion_and_a_window_that_opens_on_a_problem_never_move() {
+        let mut b: Band<&str> = Band::default();
+        b.say(Some("away"), 5.0, false);
+        assert_eq!(b.now(5.0).unwrap().frame, BandFrame::SHOWN, "already there when the window opens");
+        assert!(!b.moving(5.0));
+
+        let mut b = closed_band();
+        for (says, t) in [(Some("away"), 1.0), (Some("no room"), 1.01), (None, 1.02), (Some("away"), 1.03)] {
+            b.say(says, t, true);
+            assert!(!b.moving(t), "no frames asked for");
+            assert_eq!(b.now(t).map(|n| (n.says, n.frame)), says.map(|s| (s, BandFrame::SHOWN)));
+        }
+        // Turned on halfway through a movement: straight to the end.
+        let mut b = closed_band();
+        band_frames(&mut b, Some("away"), 0.0, 0.1);
+        b.say(Some("away"), 0.1, true);
+        assert_eq!(b.now(0.1).unwrap().frame, BandFrame::SHOWN);
+    }
+
+    #[test]
+    fn page_words_leave_before_the_bands_come() {
+        for i in 0..=100 {
+            let f = BandFrame { open: i as f32 / 100.0, ..BandFrame::SHOWN };
+            assert!(f.page_before() == 0.0 || f.page_after() == 0.0, "both legible at {}", f.open);
+        }
+        assert_eq!((BandFrame::HIDDEN.page_before(), BandFrame::HIDDEN.page_after()), (1.0, 0.0));
+        assert_eq!((BandFrame::SHOWN.page_before(), BandFrame::SHOWN.page_after()), (0.0, 1.0));
+        assert_eq!((mix(32.7, 14.1, 0.0), mix(32.7, 14.1, 1.0)), (32.7, 14.1));
+    }
+
+    #[test]
+    fn a_stuck_allow_step_eases_the_switch_on_and_the_pointer_away() {
+        let (loose, half, stuck) = (allow(3.0, 0.4, false, 0.0, None, false), allow(3.0, 0.4, false, 0.5, None, false), allow(3.0, 0.4, false, 1.0, None, false));
+        assert_eq!((loose.switch_t, stuck.switch_t), (0.0, 1.0));
+        assert!((half.switch_t - 0.5).abs() < 1e-6);
+        assert_eq!((loose.cue, half.cue, stuck.cue), (1.0, 0.5, 0.0));
+    }
+
+    /// The Allow step's crosses and butterflies: they start at nothing, end at rest exactly as
+    /// Reduce Motion shows them, and never go back.
+    #[test]
+    fn allow_apps_ends_where_reduce_motion_rests() {
+        for some in [false, true] {
+            assert_eq!(allow_apps(some, 5.0, Some(5.0), false), allow_apps(some, 5.0, Some(5.0), true));
+        }
+        let all = timing::allow_apps::GRANT as f64 / 1000.0;
+        assert_eq!(allow_apps(true, 10.0, Some(all), false).name, [1.0; 3], "every name is read before the next step");
+        let start = allow_apps(true, 0.0, Some(0.0), false);
+        assert_eq!((start.cross, start.fly, start.name), ([0.0; 3], [0.0; 3], [0.0; 3]));
+        let mut before = start;
+        for i in 1..=300 {
+            let now = allow_apps(true, i as f64 / 100.0, Some(i as f64 / 100.0), false);
+            for k in 0..3 {
+                assert!(now.cross[k] >= before.cross[k] && now.fly[k] >= before.fly[k] - 1e-4 && now.name[k] >= before.name[k] - 1e-4);
+            }
+            before = now;
+        }
+        // Taken off again: they leave together.
+        assert_eq!(allow_apps(false, 0.0, None, false).cross_alpha, 1.0);
+        assert_eq!(allow_apps(false, 0.2, None, false).cross_alpha, 0.0);
+    }
+
+    /// Adding an app: each thing is ringed in turn, the app shows once + is pressed, and it's
+    /// gone again before the picture starts over.
+    #[test]
+    fn add_app_goes_round() {
+        let step = timing::allow_apps::STEP / 1000.0;
+        for i in 0..3 {
+            let (at, ring, _) = add_app(Some(step * (i as f64 + 0.5)));
+            assert_eq!((at, ring), (Some(i), 1.0));
+        }
+        assert_eq!(add_app(Some(step * 1.3)).2, 0.0, "not on the list before + is pressed");
+        assert_eq!(add_app(Some(step * 2.5)).2, 1.0);
+        assert!(add_app(Some(step * 3.0 - 0.001)).2 < 0.05);
+        assert_eq!(add_app(Some(step * 3.0 + 0.5)), add_app(Some(0.5)));
+        assert_eq!(add_app(None), (None, 1.0, 1.0), "held still, it's all there to read");
+    }
+
+    /// The butterfly comes only to someone who stays, goes straight over to the next drawing, waits
+    /// out the gap between two, and never lands on one that's crossed out.
+    #[test]
+    fn the_visitor_stays_out_of_what_is_crossed_out() {
+        assert_eq!(visitor_goes(Some(0), false, 0.1, None), None, "a pointer passing through");
+        assert_eq!(visitor_goes(Some(0), false, 0.4, None), Some(0));
+        assert_eq!(visitor_goes(Some(3), false, 0.0, Some(0)), Some(3));
+        assert_eq!(visitor_goes(None, false, 0.1, Some(3)), Some(3));
+        assert_eq!(visitor_goes(None, false, 0.3, Some(3)), None);
+        assert_eq!(visitor_goes(Some(1), true, 9.0, None), None);
+        assert_eq!(visitor_goes(Some(1), true, 9.0, Some(0)), None);
     }
 }

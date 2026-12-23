@@ -101,8 +101,22 @@ if ($wrong.Count -gt 0) { throw "the $Arch bundle has files of another architect
 if (Test-Path -LiteralPath (Join-Path $Out "llama")) { throw "$Out\llama exists: the bundle is one flat folder now (clear $Out and run this again)" }
 $servers = @(Get-ChildItem -LiteralPath $Out -Recurse -File -Filter "llama-server.exe")
 if ($servers.Count -gt 0) { throw "llama-server.exe is in the bundle: $($servers.FullName -join ', ')" }
+
+# Manifest of every file this installer owns, so moving Iris by running the installer again can
+# remove only Iris's own files from the previous folder without touching anything else there.
+$manifestPath = Join-Path $Out "iris-files.txt"
+$outRoot = (Resolve-Path -LiteralPath $Out).Path.TrimEnd('\', '/')
+$manifestEntries = @(
+  Get-ChildItem -LiteralPath $Out -Recurse -File |
+    Where-Object { $_.Name -ne "iris-files.txt" } |
+    ForEach-Object { $_.FullName.Substring($outRoot.Length + 1).Replace('/', '\') } |
+    Sort-Object -Unique
+) + @("iris-files.txt")
+[System.IO.File]::WriteAllLines($manifestPath, $manifestEntries, (New-Object System.Text.UTF8Encoding($false)))
+
 $files = @(Get-ChildItem -LiteralPath $Out -Recurse -File)
 $bytes = ($files | Measure-Object Length -Sum).Sum
 "llama.cpp: {0} DLLs, {1:N2} MB" -f $allow.Count, ((($allow | ForEach-Object { (Get-Item -LiteralPath (Join-Path $Out $_)).Length }) | Measure-Object -Sum).Sum / 1MB)
 "llama-server.exe: 0 in $Out"
+"manifest: $($manifestEntries.Count) entries in $manifestPath"
 "{0:N2} MB ({1:N0} bytes) in {2} files in {3}" -f ($bytes / 1MB), $bytes, $files.Count, $Out

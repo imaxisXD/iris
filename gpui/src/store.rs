@@ -268,6 +268,10 @@ pub struct Settings {
     /// for release installs; turning it off silences all background update checks and notices.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// The folder the person chose to keep the models in (another drive, say); none: the usual
+    /// place. See `place.rs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_folder: Option<crate::place::ModelFolder>,
 }
 
 fn default_true() -> bool {
@@ -326,6 +330,7 @@ impl Default for Settings {
             migrated_win_ctrl_alt: false,
             hide_menu_bar_icon: false,
             auto_check_updates: true,
+            model_folder: None,
         }
     }
 }
@@ -648,27 +653,180 @@ pub fn bundle_id() -> String {
     ID.get_or_init(read_bundle_id).clone()
 }
 
-/// Windows: the installed Iris runs from the installer's folder (%LOCALAPPDATA%\Programs\Iris);
+/// Windows: the installed Iris runs from Inno Setup's `InstallLocation` in HKCU (normalised),
+/// matching by volume id + folder inside the drive when a removable install drive returns under
+/// another letter, falling back to `%LOCALAPPDATA%\Programs\Iris` only when that key is absent;
 /// any other copy is a development one, with its own settings and its own shortcut.
 #[cfg(windows)]
 fn read_bundle_id() -> String {
-    let installed = std::env::var("LOCALAPPDATA").ok().map(|l| PathBuf::from(l).join("Programs").join("Iris"));
+    let (installed, installed_volume) = match read_inno_install_location() {
+        Some(loc) => (Some(loc), read_iris_install_volume()),
+        None => (
+            std::env::var("LOCALAPPDATA")
+                .ok()
+                .map(|l| PathBuf::from(l).join("Programs").join("Iris").to_string_lossy().into_owned()),
+            None,
+        ),
+    };
     let here = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()));
+    let here_volume = here
+        .as_deref()
+        .and_then(|h| crate::place::Disks::volume_of(&crate::place::RealDisks, h))
+        .and_then(|v| v.id);
     match (installed, here) {
-        (Some(i), Some(h)) if h.eq_ignore_ascii_case_path(&i) => "local.iris.app".into(),
+        (Some(i), Some(h))
+            if same_windows_install(&h.to_string_lossy(), here_volume.as_deref(), &i, installed_volume.as_deref()) =>
+        {
+            "local.iris.app".into()
+        }
         _ => "local.iris.gpui".into(),
     }
 }
 
 #[cfg(windows)]
-trait SamePath {
-    fn eq_ignore_ascii_case_path(&self, other: &std::path::Path) -> bool;
+fn read_hkcu_string(subkey: windows::core::PCWSTR, value: windows::core::PCWSTR) -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let mut buf = vec![0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            value,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as _),
+            Some(&mut size),
+        )
+    }
+    .ok()
+    .ok()?;
+    let n = (size as usize / 2).saturating_sub(1);
+    let raw = String::from_utf16_lossy(&buf[..n]);
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(windows)]
-impl SamePath for PathBuf {
-    fn eq_ignore_ascii_case_path(&self, other: &std::path::Path) -> bool {
-        self.to_string_lossy().eq_ignore_ascii_case(&other.to_string_lossy())
+fn read_inno_install_location() -> Option<String> {
+    use windows::core::w;
+    read_hkcu_string(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{E90833F5-BB4D-40A5-8000-F0B8D74BD218}_is1"),
+        w!("InstallLocation"),
+    )
+}
+
+#[cfg(windows)]
+fn read_iris_install_volume() -> Option<String> {
+    use windows::core::w;
+    read_hkcu_string(w!("Software\\Iris"), w!("InstallVolume"))
+}
+
+/// Normalises a Windows directory path for installed-copy comparison: trims quotes/spaces,
+/// strips `\\?\`, unifies slashes to `\`, drops trailing `\` (except a drive root like `c:\`),
+/// and lowercases.
+#[cfg(any(windows, test))]
+fn normalize_windows_dir(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').trim().to_string();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    s = s.replace('/', r"\");
+    // Collapse duplicate interior backslashes while preserving a leading `\\` if present.
+    let prefix = if s.starts_with(r"\\") { r"\\" } else { "" };
+    let body = s.strip_prefix(prefix).unwrap_or(&s);
+    let mut collapsed = String::with_capacity(s.len());
+    collapsed.push_str(prefix);
+    let mut prev_sep = false;
+    for ch in body.chars() {
+        if ch == '\\' {
+            if !prev_sep {
+                collapsed.push(ch);
+            }
+            prev_sep = true;
+        } else {
+            collapsed.push(ch);
+            prev_sep = false;
+        }
+    }
+    while collapsed.len() > 3 && collapsed.ends_with('\\') {
+        collapsed.pop();
+    }
+    collapsed.to_lowercase()
+}
+
+#[cfg(any(windows, test))]
+fn same_windows_dir(a: &str, b: &str) -> bool {
+    let na = normalize_windows_dir(a);
+    let nb = normalize_windows_dir(b);
+    !na.is_empty() && na == nb
+}
+
+/// Path inside a Windows drive (`e:\apps\iris` -> `Some("apps\\iris")`), for matching an install
+/// on a removable drive that returned under another drive letter.
+#[cfg(any(windows, test))]
+fn windows_drive_relative(raw: &str) -> Option<String> {
+    let n = normalize_windows_dir(raw);
+    let b = n.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        Some(n[3..].to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn same_windows_install(
+    here: &str,
+    here_volume: Option<&str>,
+    installed: &str,
+    installed_volume: Option<&str>,
+) -> bool {
+    if same_windows_dir(here, installed) {
+        return match (here_volume, installed_volume) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        };
+    }
+    match (
+        here_volume,
+        installed_volume,
+        windows_drive_relative(here),
+        windows_drive_relative(installed),
+    ) {
+        (Some(a), Some(b), Some(ra), Some(rb)) => a.eq_ignore_ascii_case(b) && ra == rb,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod windows_install_path_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_inno_install_location_for_matching() {
+        assert!(same_windows_dir(r"D:\Iris", r"D:\Iris\"));
+        assert!(same_windows_dir(r"\\?\D:\Iris", r"d:/iris/"));
+        assert!(same_windows_dir(r"C:\Users\Me\AppData\Local\Programs\Iris", r#""C:\Users\Me\AppData\Local\Programs\Iris\""#));
+        assert!(!same_windows_dir(r"C:\Users\Me\AppData\Local\Programs\Iris", r"D:\Iris\"));
+        assert_eq!(normalize_windows_dir(r"D:\"), r"d:\");
+    }
+
+    #[test]
+    fn matches_install_by_volume_id_across_drive_letters_and_rejects_swapped_drives() {
+        let vol_e = Some(r"\\?\Volume{11111111-1111-1111-1111-111111111111}\");
+        let vol_other = Some(r"\\?\Volume{22222222-2222-2222-2222-222222222222}\");
+        // Pre-0.11.0 install with no saved InstallVolume still matches by path.
+        assert!(same_windows_install(r"E:\Iris", vol_e, r"E:\Iris\", None));
+        // Removable drive returns under another letter: same volume id + same relative path matches.
+        assert!(same_windows_install(r"F:\Test Apps\Iris", vol_e, r"E:\Test Apps\Iris\", vol_e));
+        // Different folder on the same volume is still a development copy.
+        assert!(!same_windows_install(r"F:\Dev\Iris", vol_e, r"E:\Iris\", vol_e));
+        // A different drive mounted at the old letter is rejected when volume ids differ.
+        assert!(!same_windows_install(r"E:\Iris", vol_other, r"E:\Iris\", vol_e));
+        assert!(!same_windows_install(r"F:\Iris", vol_other, r"E:\Iris\", vol_e));
     }
 }
 

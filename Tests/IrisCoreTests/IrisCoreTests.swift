@@ -488,27 +488,6 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
     }
 }
 
-@Suite struct FixNotesTests {
-    @Test func namesTheSampleFixes() {
-        let original = "hey, i have checked the PR and its look fine but one thing need to change before merge"
-        let fixed = "hey, I have checked the PR and it looks fine, but one thing needs to change before merge"
-        let reasons = FixNotes.changes(WordDiff.diff(original, fixed)).map(\.reason)
-        #expect(reasons == [.capitalI, .verbForm, .comma, .agreement])
-    }
-
-    @Test func namesCommonKinds() {
-        #expect(FixNotes.reason(from: "dont", to: "don't") == .apostrophe)
-        #expect(FixNotes.reason(from: "", to: "the") == .article)
-        #expect(FixNotes.reason(from: "about", to: "") == .preposition)
-        #expect(FixNotes.reason(from: "recieve", to: "receive") == .spelling)
-        #expect(FixNotes.reason(from: "caféine", to: "caféïne") == .spelling)
-        #expect(FixNotes.reason(from: "accomodate", to: "accommodate") == .spelling)
-        #expect(FixNotes.reason(from: "abxxxcd", to: "abyyycd") == .wording)
-        #expect(FixNotes.reason(from: "went", to: "gone") == .wording)
-        #expect(FixNotes.reason(from: "monday", to: "Monday") == .capitalLetter)
-    }
-}
-
 @Suite struct StyleRulesTests {
     @Test func tonesCarryTheWritersRules() {
         let mode = Mode.builtInTones[0]
@@ -524,34 +503,6 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
         let plain = Rewriter.cacheKey(for: Rewriter.turns(for: "x", mode: mode), mode: mode)
         let styled = Rewriter.cacheKey(for: Rewriter.turns(for: "x", mode: mode, styleRules: ["no exclamation marks"]), mode: mode)
         #expect(plain != styled)
-    }
-}
-
-@Suite struct WordWatchTests {
-    let changes = FixNotes.changes(WordDiff.diff("Abhijyan, pls share the deck. one thing need fixing",
-                                                 "Abhijeet, please share the deck. One thing needs fixing"))
-
-    @Test func offersNamesNotGrammar() {
-        let words = WordWatch.candidates(changes).map(\.from)
-        #expect(words.contains("Abhijyan"))
-        #expect(!words.contains("need"))
-        #expect(WordWatch.candidates(changes, ignoring: ["Abhijyan"]).allSatisfy { $0.from != "Abhijyan" })
-    }
-
-    @Test func spotsAWordPutBack() {
-        let candidates = WordWatch.candidates(changes)
-        #expect(WordWatch.reverted(candidates, in: "Abhijeet, please share the deck.") == nil)
-        #expect(WordWatch.reverted(candidates, in: "Abhijyan, please share the deck.")?.from == "Abhijyan")
-        // "Abhijyanx" isn't the word.
-        #expect(WordWatch.reverted(candidates, in: "Abhijyanx, please share") == nil)
-    }
-
-    /// A paste that never landed leaves the writer's words in the box: that isn't putting
-    /// them back, so Iris waits to see its own version first.
-    @Test func waitsForIrisVersionToLand() {
-        let candidates = WordWatch.candidates(changes)
-        #expect(!WordWatch.landed(candidates, in: "Abhijyan, pls share the deck."))
-        #expect(WordWatch.landed(candidates, in: "Abhijeet, please share the deck."))
     }
 }
 

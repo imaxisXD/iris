@@ -5,7 +5,8 @@ import Foundation
 /// before generation, and puts them back afterwards.
 ///
 /// The model only ever sees `{{1}}`, `{{2}}`, ... so it cannot "fix" a name,
-/// break a link, or reword a code span.
+/// break a link, or reword a code span. Code pasted without backticks is found by `CodeSpotter`
+/// and goes the same way, a whole block to a placeholder.
 public struct Protector: Sendable {
     public struct Masked: Sendable, Equatable {
         public let text: String
@@ -25,6 +26,14 @@ public struct Protector: Sendable {
             self.text = text
             self.originals = originals
             self.shownIndices = shownIndices
+        }
+
+        /// Nothing is left for a model to write about: the whole message is code, links or names.
+        public var isAllProtected: Bool {
+            guard !originals.isEmpty else { return false }
+            var rest = text
+            for index in shownIndices { rest = rest.replacingOccurrences(of: Protector.placeholder(index), with: "") }
+            return !rest.contains { $0.isLetter || $0.isNumber }
         }
 
         public static func == (lhs: Masked, rhs: Masked) -> Bool {
@@ -58,6 +67,9 @@ public struct Protector: Sendable {
         "(?<![\\w&])#[\\w\\-]+",  // #channels
         ":[a-z0-9_+\\-]+:",  // :emoji:
     ]
+
+    /// Where "`[^`\\n]+`" stands in `builtInPatterns`.
+    private static let inlineCodePass = 2
 
     private static let builtInRegexes: [NSRegularExpression] = builtInPatterns.compactMap {
         try? NSRegularExpression(pattern: $0, options: [])
@@ -162,9 +174,13 @@ public struct Protector: Sendable {
         var originals: [String] = []
 
         func applyPass(_ regex: NSRegularExpression, passIndex: Int, isGlossaryOrLater: Bool) {
+            let whole = NSRange(location: 0, length: (text as NSString).length)
+            hide(regex.matches(in: text, range: whole).map(\.range), passIndex: passIndex, isGlossaryOrLater: isGlossaryOrLater)
+        }
+
+        func hide(_ ranges: [NSRange], passIndex: Int, isGlossaryOrLater: Bool) {
+            guard !ranges.isEmpty else { return }
             let ns = text as NSString
-            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-            guard !matches.isEmpty else { return }
 
             // Placeholders from earlier passes stay as they are; one a later built-in pattern
             // swallows whole (inside code, say) is expanded back to its true original text before
@@ -178,8 +194,7 @@ public struct Protector: Sendable {
             var rebuilt = ""
             rebuilt.reserveCapacity(text.utf8.count)
             var cursor = 0
-            for match in matches {
-                let range = match.range
+            for range in ranges {
                 let found = ns.substring(with: range)
                 if Self.isOurPlaceholder(found, count: before) { continue }
                 if !protectedRanges.isEmpty {
@@ -207,6 +222,11 @@ public struct Protector: Sendable {
         }
 
         for (passIndex, regex) in Self.builtInRegexes.enumerated() {
+            // Code without backticks: after the fenced blocks are out of the way, and before
+            // anything inside a line of code (its `quotes`, <T>, #if) can be taken for the message's.
+            if passIndex == Self.inlineCodePass {
+                hide(CodeSpotter.ranges(in: text).map { NSRange($0, in: text) }, passIndex: passIndex, isGlossaryOrLater: false)
+            }
             guard Self.mightMatchBuiltIn(passIndex: passIndex, in: text) else { continue }
             applyPass(regex, passIndex: passIndex, isGlossaryOrLater: false)
         }

@@ -10,7 +10,6 @@
 //   delete {model}             → hello (frees the model's folders on disk, as Settings' Delete does)
 //   check {id, text, mode:{id,label,instruction}, retry, background?, glossary, styleRules}
 //                              → {event:"partial_delta", id, offset, text, kind:"stream"|"patch"} … then finished | failed
-//                                (finished's result carries `keep`: words to watch after a Replace)
 //   cancel {id}
 //   prewarm {mode, glossary, styleRules}
 //   selftest {forceVariant?, modelPath?}
@@ -90,7 +89,17 @@ func encode(_ failure: ModelFailure) -> [String: Any] {
     let kind: String
     var extra: [String: Any] = [:]
     switch failure {
-    case .noRoom(let needed, let free): kind = "noRoom"; extra = ["needed": needed, "free": free]
+    case .noRoom(let needed, let free):
+        kind = "noRoom"
+        extra = ["needed": needed, "free": free]
+    case .noRoomOn(let drive, let needed, let free):
+        kind = "noRoom"
+        extra["drive"] = drive
+        if let needed { extra["needed"] = needed }
+        if let free { extra["free"] = free }
+    case .away(let drive): kind = "away"; extra = ["drive": drive]
+    case .cantHold(let drive): kind = "cantHold"; extra = ["drive": drive]
+    case .noAccess(let drive): kind = "noAccess"; extra = ["drive": drive]
     case .offline: kind = "offline"
     case .notDownloaded: kind = "notDownloaded"
     case .other: kind = "other"
@@ -132,7 +141,26 @@ func mode(_ any: Any?) -> Mode? {
     return Mode(id: id, label: d["label"] as? String ?? id, instruction: d["instruction"] as? String ?? "")
 }
 
+/// The folder the person chose for the models; nil for the usual one.
+func place(_ any: Any?) -> ModelPlace? {
+    guard let d = any as? [String: Any], let path = d["path"] as? String, !path.isEmpty else { return nil }
+    return ModelPlace(folder: URL(fileURLWithPath: path, isDirectory: true),
+                      drive: d["drive"] as? String ?? "that drive",
+                      largestFile: (d["largestFile"] as? NSNumber)?.int64Value)
+}
+
 // MARK: - The brain
+
+/// Lock-protected hold flag readable directly from the stdin thread so `check` and `prewarm`
+/// are refused immediately during `{"op":"hold","on":true}`.
+final class HoldState: @unchecked Sendable {
+    static let shared = HoldState()
+    private let lock = NSLock()
+    private var held = false
+
+    var isHeld: Bool { lock.withLock { held } }
+    func set(_ on: Bool) { lock.withLock { held = on } }
+}
 
 /// Lock-protected map of in-flight foreground & background check tasks so `cancel` and
 /// foreground preemption fire in <0.1 ms directly on the stdin reader thread without waiting
@@ -145,6 +173,21 @@ final class ActiveChecks: @unchecked Sendable {
 
     func hasActiveForeground() -> Bool {
         lock.withLock { !foreground.isEmpty }
+    }
+
+    /// Cancels every active foreground and background check and awaits their completion.
+    func cancelAllAndWait() async {
+        let tasks: [Task<Void, Never>] = lock.withLock {
+            var all = Array(foreground.values.map(\.task))
+            foreground.removeAll(keepingCapacity: true)
+            if let bg = background {
+                all.append(bg.task)
+                background = nil
+            }
+            return all
+        }
+        for t in tasks { t.cancel() }
+        for t in tasks { await t.value }
     }
 
     /// Registers a foreground check and immediately cancels any prior foreground OR background check.
@@ -209,19 +252,49 @@ final class ActiveChecks: @unchecked Sendable {
 actor ModelsReporter {
     static let shared = ModelsReporter()
     private var wasDownloading = false
+    private var folderToken = 0
+
+    func setFolderToken(_ token: Int) {
+        folderToken = token
+    }
 
     func sendModels() async {
-        let models: [[String: Any]] = await engine.models().map {
-            ["id": $0.id, "downloadSize": $0.downloadSize, "downloadBytes": $0.downloadBytes,
-             "modelBytes": $0.modelBytes, "downloaded": $0.downloaded]
+        // Capture folderToken BEFORE any await so an in-flight onState() snapshot started before
+        // configure's setFolderToken() can never emit the new token with stale `chosen`/`models`
+        // across an actor reentrancy boundary.
+        let token = folderToken
+        let models: [[String: Any]] = await engine.models().map { info in
+            let files: [[String: Any]] = info.files.map { f in
+                ["path": f.path, "bytes": f.bytes, "sha256": f.sha256 ?? NSNull()]
+            }
+            return [
+                "id": info.id,
+                "downloadSize": info.downloadSize,
+                "downloadBytes": info.downloadBytes,
+                "modelBytes": info.modelBytes,
+                "downloaded": info.downloaded,
+                "busy": info.busy,
+                "movedPaths": info.movedPaths,
+                "ownPaths": info.ownPaths,
+                "largestFileBytes": info.largestFileBytes,
+                "files": files,
+            ]
         }
         let chosen = await engine.chosen()
         let caps = await engine.capabilities()
+        let held = await engine.isHeld()
+        let folderThere = ModelPlace.chosen?.isThere ?? true
         Out.shared.send([
             "event": "hello",
             "models": models,
             "recommended": engine.recommended,
             "chosen": chosen,
+            // The folder in use, and the usual one (native OS separators).
+            "folder": (ModelPlace.chosen?.folder ?? engine.usualFolder).nativeFileSystemPath,
+            "usualFolder": engine.usualFolder.nativeFileSystemPath,
+            "folderToken": token,
+            "folderThere": folderThere,
+            "held": held,
             "backend": caps.backendId,
             "fast_prefetch": caps.supportsFastPrefetch,
             "capabilities": caps.toJSON(),
@@ -247,6 +320,18 @@ func startCheck(_ req: [String: Any]) {
     guard let id = req["id"] as? Int, let text = req["text"] as? String, let m = mode(req["mode"]) else { return }
     let retry = req["retry"] as? Bool ?? false
     let background = req["background"] as? Bool ?? false
+    if HoldState.shared.isHeld {
+        if !background {
+            let note = ProblemNote(
+                note: "moving my model. try in a moment",
+                lead: "moving the model",
+                detail: "Iris is moving its model right now. Try again once it finishes.",
+                canRetry: true
+            )
+            Out.shared.send(["event": "failed", "id": id, "problem": encode(note), "checkFailed": true])
+        }
+        return
+    }
     if background && ActiveChecks.shared.hasActiveForeground() {
         return
     }
@@ -304,16 +389,7 @@ func startCheck(_ req: [String: Any]) {
                 case .partialPatch(let p):
                     emitDelta(p, kind: "patch")
                 case .finished(let r):
-                    // The words a writer might put back (names, spellings Iris fixed), for
-                    // `LearnWords` to watch for after a Replace. Only meaningful on English Fix.
-                    var result = encode(r)
-                    if r.mode.isFix && !r.translated {
-                        result["keep"] = WordWatch.candidates(FixNotes.changes(r.segments), ignoring: glossary)
-                            .map { ["from": $0.from, "to": $0.to] }
-                    } else {
-                        result["keep"] = [] as [[String: String]]
-                    }
-                    Out.shared.send(["event": "finished", "id": id, "result": result])
+                    Out.shared.send(["event": "finished", "id": id, "result": encode(r)])
                 }
             }
         } catch {
@@ -344,11 +420,14 @@ actor Brain {
             await ModelsReporter.shared.sendModels()
 
         case "configure":
+            // The folder first: which models are on disk, and so which one Iris starts on, is
+            // read from it. Also clears failed(away) even when the path is unchanged and ends a hold.
+            await engine.setPlace(place(req["modelFolder"]))
+            HoldState.shared.set(false)
             // The model chosen in Settings, or (none chosen yet) the one the app would start
-            // on: a Google model already on this Mac for someone set up before, else the one
-            // that suits this Mac (`AppSettings.startingModel`).
+            // on. When the drive is away and model is null, keep the current choice (no chooseStarting).
             if let raw = req["model"] as? String, await engine.choose(raw) {
-            } else {
+            } else if ModelPlace.chosen?.isThere ?? true {
                 let setUpBefore = req["onboarded"] as? Bool ?? false
                 await engine.chooseStarting(setUpBefore: setUpBefore)
             }
@@ -358,9 +437,31 @@ actor Brain {
             if let light = req["lightMode"] as? Bool {
                 await engine.setLightMode(light)
             }
+            // Stamp the new folderToken only once place + choice have both settled, so an
+            // intermediate unload state event can never emit the new token prematurely.
+            if let token = (req["folderToken"] as? NSNumber)?.intValue {
+                await ModelsReporter.shared.setFolderToken(token)
+            }
+            await ModelsReporter.shared.sendModels()
+
+        case "hold":
+            let on = req["on"] as? Bool ?? true
+            if on {
+                HoldState.shared.set(true)
+                await ActiveChecks.shared.cancelAllAndWait()
+                await engine.setHeld(true)
+            } else {
+                await engine.setHeld(false)
+                HoldState.shared.set(false)
+            }
+            Out.shared.send(["event": "held", "on": on])
+
+        case "refresh":
+            await engine.refreshPlace()
             await ModelsReporter.shared.sendModels()
 
         case "load":
+            if HoldState.shared.isHeld { return }
             let id = req["model"] as? String
             let allow = req["allowDownload"] as? Bool ?? false
             Task {
@@ -376,6 +477,10 @@ actor Brain {
             await engine.unload()
 
         case "delete":
+            if HoldState.shared.isHeld {
+                await ModelsReporter.shared.sendModels()
+                return
+            }
             guard let raw = req["model"] as? String else { return }
             await engine.delete(raw)
             await ModelsReporter.shared.sendModels()
@@ -472,6 +577,7 @@ let processLine: (String) -> Void = { line in
         return
     }
     if op == "prewarm" {
+        if HoldState.shared.isHeld { return }
         guard let m = mode(req["mode"]) else { return }
         let glossary = req["glossary"] as? [String] ?? []
         let styleRules = req["styleRules"] as? [String] ?? []
@@ -483,6 +589,14 @@ let processLine: (String) -> Void = { line in
                               fixProtocol: fixProto,
                               timeLimitScale: engine.timeLimitScale)
             await rw.prewarm(mode: m)
+        }
+        return
+    }
+    if op == "hash" {
+        guard let id = (req["id"] as? NSNumber)?.intValue, let path = req["path"] as? String else { return }
+        Task.detached(priority: .utility) {
+            let digest = try? IrisSHA256.hashFile(at: URL(fileURLWithPath: path))
+            Out.shared.send(["event": "hashed", "id": id, "sha256": digest ?? NSNull()])
         }
         return
     }
@@ -498,8 +612,9 @@ let input = Thread {
         processLine(line)
         #endif
     }
-    // The app went away: so does the brain. The engine lets go of its model first (an answer in
-    // flight stops within one graph node, saved prompts finish writing), for at most 2 s.
+    // The app went away: so does the brain. Always stop any running curl first so it never
+    // outlives the helper as an orphan, and let engines that need teardown unload for at most 2 s.
+    CurlDownload.terminateAll()
     if engine.stopsBeforeExit {
         let unloaded = DispatchSemaphore(value: 0)
         Task {
@@ -508,6 +623,7 @@ let input = Thread {
         }
         _ = unloaded.wait(timeout: .now() + 2)
     }
+    CurlDownload.terminateAll()
     fflush(nil)
     #if os(Windows)
     // Not `exit`: its DLL_PROCESS_DETACH runs the C runtime's and libomp's teardown, which can

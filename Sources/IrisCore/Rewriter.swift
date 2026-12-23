@@ -318,6 +318,11 @@ public struct Rewriter: Checker {
 
         let editCfg = mode.isFix ? fixProtocol.editConfig : nil
         let masked = protector.mask(text, maskEditMarkers: editCfg != nil)
+        // A pasted function, or only a link: there's no writing in it to fix or change the tone of.
+        if masked.isAllProtected {
+            return RewriteResult(mode: mode, original: text, text: text, segments: [.same(text)],
+                                 verdict: mode.isFix ? .unchanged : nil, latencyMs: 0)
+        }
         let body = FixGuard.fastTrimWhitespace(masked.text)
         let trimmedDraft = FixGuard.fastTrimWhitespace(text)
         // A tone writes English whatever it's given; Fix has to be told to translate.
@@ -496,8 +501,7 @@ public struct Rewriter: Checker {
 
         let latency = Int(Date().timeIntervalSince(started) * 1000)
         if mode.isFix, !translating {
-            let verdict = FixGuard.evaluate(
-                original: text, corrected: FixGuard.replacingAddedDashes(in: finalText, keeping: text))
+            let verdict = FixGuard.evaluate(original: text, corrected: Self.guarded(finalText, original: text))
             return RewriteResult(mode: mode, original: text, text: verdict.text, segments: verdict.segments,
                                  verdict: verdict.kind, latencyMs: latency)
         }
@@ -508,6 +512,11 @@ public struct Rewriter: Checker {
         let foreign = mode.isFix ? fixForeign : await (foreignTask?.value ?? false)
         return RewriteResult(mode: mode, original: text, text: toned, segments: WordDiff.diff(text, toned),
                              verdict: nil, translated: foreign, latencyMs: latency)
+    }
+
+    /// A Fix as the writer sees it: none of the model's own dashes, and every number the writer's.
+    private static func guarded(_ fixed: String, original: String) -> String {
+        NumberGuard.keepingNumbers(of: original, in: FixGuard.replacingAddedDashes(in: fixed, keeping: original))
     }
 
     /// Runs sequential paragraph/line-aligned Hybrid Edit-only Fix windows on the same warm
@@ -664,7 +673,7 @@ public struct Rewriter: Checker {
         }
         let latency = Int(Date().timeIntervalSince(started) * 1000)
         let verdict = FixGuard.evaluate(
-            original: originalText, corrected: FixGuard.replacingAddedDashes(in: finalText, keeping: originalText))
+            original: originalText, corrected: Self.guarded(finalText, original: originalText))
         return RewriteResult(mode: .fix, original: originalText, text: verdict.text, segments: verdict.segments,
                              verdict: verdict.kind, latencyMs: latency)
     }

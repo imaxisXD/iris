@@ -70,6 +70,11 @@ impl Dictionaries {
         checkers.is_empty() || checkers.iter().any(|c| Self::flags(c, word).is_empty())
     }
 
+    /// Whether every dictionary Windows has knows the word (so also when it has none).
+    pub fn all_know(&self, word: &str) -> bool {
+        [&self.american, &self.british].into_iter().flatten().all(|c| Self::flags(c, word).is_empty())
+    }
+
     /// Counts how many word occurrences in `words` are unknown to BOTH `en-US` and `en-GB`,
     /// batching all unique words into at most ONE `ISpellChecker::Check` COM call per dictionary
     /// instead of `2 × N` per-word COM round-trips.

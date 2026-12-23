@@ -52,6 +52,7 @@ fn key_for(os: Os, name: &str) -> String {
         (Os::Windows, "⇥") => "Tab".into(),
         (Os::Windows, "⌫") => "Backspace".into(),
         (Os::Windows, "esc") => "Esc".into(),
+        (Os::Windows, "space") => "Space".into(),
         _ => name.into(),
     }
 }
@@ -73,23 +74,131 @@ fn caps_for(os: Os, k: KeyCombo) -> Vec<String> {
     out
 }
 
-/// The Carbon key code of a key as GPUI names it (`a`, `5`, `space`, `f3`…), for a recorded
-/// shortcut; none for keys a shortcut can't use (arrows, punctuation).
+/// What this Mac's keyboard prints on each typing key, by Carbon key code (0 to 50). A key code is
+/// a place on the keyboard, so the letter on it depends on the layout: code 0 is A in the US and
+/// Q in France. Filled by `hotkey` from the layout in use, and again when it changes. Empty on
+/// Windows, where a shortcut is registered by its letter, and under test (US letters).
+pub type Layout = Vec<Option<String>>;
+
+static LAYOUT: std::sync::RwLock<Layout> = std::sync::RwLock::new(Vec::new());
+
+/// Takes on a keyboard layout's letters. True when they differ from the ones before.
+#[cfg(target_os = "macos")]
+pub fn set_layout(layout: Layout) -> bool {
+    let mut now = LAYOUT.write().unwrap_or_else(|e| e.into_inner());
+    let changed = *now != layout;
+    *now = layout;
+    changed
+}
+
+fn with_layout<R>(f: impl FnOnce(&[Option<String>]) -> R) -> R {
+    f(&LAYOUT.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The label for one typing key from what it types alone and with Shift: its letter, or its digit
+/// where digits need Shift (France, where 7 types è), else whatever it prints.
+#[cfg(target_os = "macos")]
+pub fn printed_label(alone: &str, with_shift: &str) -> Option<String> {
+    let one = |s: &str| s.chars().count() == 1 && !s.chars().all(|c| c.is_whitespace() || c.is_control());
+    if !one(alone) {
+        return None;
+    }
+    if !alone.chars().all(|c| c.is_ascii_alphanumeric()) && one(with_shift) && with_shift.chars().all(|c| c.is_ascii_digit()) {
+        return Some(with_shift.to_string());
+    }
+    let upper = alone.to_uppercase();
+    Some(if one(&upper) { upper } else { alone.to_string() })
+}
+
+/// The keys Iris presses with ⌘ held: select all, copy, paste.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditKeys {
+    pub select_all: u16,
+    pub copy: u16,
+    pub paste: u16,
+}
+
+/// A, C and V where a US keyboard has them.
+#[cfg(any(target_os = "macos", test))]
+const US_EDIT_KEYS: EditKeys = EditKeys { select_all: 0, copy: 8, paste: 9 };
+
+#[cfg(target_os = "macos")]
+static EDIT_KEYS: std::sync::RwLock<EditKeys> = std::sync::RwLock::new(US_EDIT_KEYS);
+
+/// Where this Mac's keyboard has them, kept by `hotkey` as the layout changes.
+#[cfg(target_os = "macos")]
+pub fn edit_keys() -> EditKeys {
+    *EDIT_KEYS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_edit_keys(keys: EditKeys) {
+    *EDIT_KEYS.write().unwrap_or_else(|e| e.into_inner()) = keys;
+}
+
+/// A, C and V by what each key types with ⌘ held, which is how the app in front reads a shortcut:
+/// the A of a US keyboard is ⌘Q in France, and its V is ⌘K on Dvorak. A letter no key types keeps
+/// its US place.
+#[cfg(any(target_os = "macos", test))]
+pub fn edit_keys_in(with_cmd: impl Fn(u16) -> String) -> EditKeys {
+    let find = |letter: &str, us: u16| {
+        let types = |code: &u16| with_cmd(*code).eq_ignore_ascii_case(letter);
+        std::iter::once(us).chain(0..=50).find(types).unwrap_or(us)
+    };
+    EditKeys { select_all: find("a", US_EDIT_KEYS.select_all), copy: find("c", US_EDIT_KEYS.copy), paste: find("v", US_EDIT_KEYS.paste) }
+}
+
+const NAMED_KEYS: [(&str, u32); 17] = [
+    ("space", 49), ("enter", 36), ("tab", 48), ("escape", 53), ("backspace", 51),
+    ("f1", 122), ("f2", 120), ("f3", 99), ("f4", 118), ("f5", 96), ("f6", 97),
+    ("f7", 98), ("f8", 100), ("f9", 101), ("f10", 109), ("f11", 103), ("f12", 111),
+];
+
+/// The Carbon key code of a key as GPUI names it (`a`, `5`, `space`, `f3`…); none for keys a
+/// shortcut can't use (arrows, punctuation).
 pub fn key_code(key: &str) -> Option<u32> {
-    let named = [
-        ("space", 49), ("enter", 36), ("tab", 48), ("escape", 53), ("backspace", 51),
-        ("f1", 122), ("f2", 120), ("f3", 99), ("f4", 118), ("f5", 96), ("f6", 97),
-        ("f7", 98), ("f8", 100), ("f9", 101), ("f10", 109), ("f11", 103), ("f12", 111),
-    ];
-    if let Some((_, c)) = named.iter().find(|(n, _)| *n == key) {
+    with_layout(|l| key_code_in(l, key))
+}
+
+fn key_code_in(layout: &[Option<String>], key: &str) -> Option<u32> {
+    if let Some((_, c)) = NAMED_KEYS.iter().find(|(n, _)| *n == key) {
         return Some(*c);
     }
     let upper = key.to_uppercase();
-    (0..128).find(|c| key.chars().count() == 1 && key_name(*c) == upper)
+    (0..=50).find(|c| can_record_in(layout, *c) && key_name_in(layout, *c) == upper)
 }
 
-/// A Carbon key code's letter or name.
+/// Whether a key pressed while recording can be part of a shortcut: a letter, a digit, or a key
+/// Iris has a name for. Never punctuation, arrows or the number pad.
+#[cfg(target_os = "macos")]
+pub fn can_record(code: u32) -> bool {
+    with_layout(|l| can_record_in(l, code))
+}
+
+fn can_record_in(layout: &[Option<String>], code: u32) -> bool {
+    if NAMED_KEYS.iter().any(|(_, c)| *c == code) {
+        return true;
+    }
+    let name = key_name_in(layout, code);
+    code <= 50 && name.chars().count() == 1 && name.chars().all(char::is_alphanumeric)
+}
+
+/// The letter or name on the key at a Carbon key code, as this keyboard prints it.
 pub fn key_name(code: u32) -> String {
+    with_layout(|l| key_name_in(l, code))
+}
+
+fn key_name_in(layout: &[Option<String>], code: u32) -> String {
+    let named = NAMED_KEYS.iter().any(|(_, c)| *c == code);
+    match layout.get(code as usize) {
+        Some(Some(printed)) if !named => printed.clone(),
+        _ => us_key_name(code),
+    }
+}
+
+/// A Carbon key code's letter on a US keyboard, or its name.
+fn us_key_name(code: u32) -> String {
     const LETTERS: [(u32, &str); 36] = [(0, "A"), (11, "B"), (8, "C"), (2, "D"), (14, "E"), (3, "F"), (5, "G"), (4, "H"), (34, "I"), (38, "J"),
         (40, "K"), (37, "L"), (46, "M"), (45, "N"), (31, "O"), (35, "P"), (12, "Q"), (15, "R"), (1, "S"), (17, "T"), (32, "U"), (9, "V"),
         (13, "W"), (7, "X"), (16, "Y"), (6, "Z"), (29, "0"), (18, "1"), (19, "2"), (20, "3"), (21, "4"), (23, "5"), (22, "6"), (26, "7"), (28, "8"), (25, "9")];
@@ -497,25 +606,30 @@ impl Problem {
     }
 
     fn check_mac(combo: KeyCombo) -> Option<Problem> {
+        with_layout(|l| Self::check_mac_in(l, combo))
+    }
+
+    /// Menu commands go by the letter on the key, wherever this keyboard puts it.
+    fn check_mac_in(layout: &[Option<String>], combo: KeyCombo) -> Option<Problem> {
         use carbon::{CMD, CONTROL, OPTION, SHIFT};
         let mods = combo.modifiers & (CMD | SHIFT | OPTION | CONTROL);
         if mods & (CONTROL | OPTION | CMD) == 0 {
             return Some(Problem::NeedsModifier);
         }
-        // Carbon key codes: Space 49, Tab 48, Q 12, W 13, C 8, V 9, X 7, Z 6, A 0, S 1, H 4, M 46, K 40, B 11, I 34.
-        let reserved: [(u32, u32, &str); 14] = [
-            (49, CMD, "Spotlight"), (49, CONTROL, "switching input languages"), (49, CONTROL | OPTION, "switching input languages"),
-            (48, CMD, "switching apps"), (12, CMD, "Quit"), (13, CMD, "Close window"), (8, CMD, "Copy"), (9, CMD, "Paste"), (7, CMD, "Cut"),
-            (6, CMD, "Undo"), (0, CMD, "Select All"), (1, CMD, "Save"), (4, CMD, "Hide"), (46, CMD, "Minimize"),
+        let name = key_name_in(layout, combo.key_code);
+        let reserved: [(&str, u32, &str); 14] = [
+            ("Space", CMD, "Spotlight"), ("Space", CONTROL, "switching input languages"), ("Space", CONTROL | OPTION, "switching input languages"),
+            ("⇥", CMD, "switching apps"), ("Q", CMD, "Quit"), ("W", CMD, "Close window"), ("C", CMD, "Copy"), ("V", CMD, "Paste"), ("X", CMD, "Cut"),
+            ("Z", CMD, "Undo"), ("A", CMD, "Select All"), ("S", CMD, "Save"), ("H", CMD, "Hide"), ("M", CMD, "Minimize"),
         ];
-        if let Some(r) = reserved.iter().find(|r| r.0 == combo.key_code && r.1 == mods) {
+        if let Some(r) = reserved.iter().find(|r| r.0 == name && r.1 == mods) {
             return Some(Problem::ReservedBySystem(r.2));
         }
-        let common: [(u32, u32, &str); 5] = [
-            (49, OPTION, "ChatGPT and Raycast"), (49, CMD | OPTION, "Finder search"), (40, CMD, "Slack's quick switcher"),
-            (11, CMD, "Bold in Slack and most editors"), (34, CMD, "Italic in Slack and most editors"),
+        let common: [(&str, u32, &str); 5] = [
+            ("Space", OPTION, "ChatGPT and Raycast"), ("Space", CMD | OPTION, "Finder search"), ("K", CMD, "Slack's quick switcher"),
+            ("B", CMD, "Bold in Slack and most editors"), ("I", CMD, "Italic in Slack and most editors"),
         ];
-        if let Some(c) = common.iter().find(|c| c.0 == combo.key_code && c.1 == mods) {
+        if let Some(c) = common.iter().find(|c| c.0 == name && c.1 == mods) {
             return Some(Problem::CommonConflict(c.2));
         }
         None
@@ -566,6 +680,83 @@ mod tests {
         // Keys a shortcut can't use.
         assert_eq!(key_code("left"), None);
         assert_eq!(key_code("["), None);
+    }
+
+    /// A layout from the rows it changes: `(code, alone, with Shift)`.
+    #[cfg(target_os = "macos")]
+    fn layout(changes: &[(usize, &str, &str)]) -> Layout {
+        let mut l: Layout = (0..=50).map(|c| Some(us_key_name(c)).filter(|n| n.chars().count() == 1)).collect();
+        for (code, alone, shift) in changes {
+            l[*code] = printed_label(alone, shift);
+        }
+        l
+    }
+
+    /// The French keyboard: A and Q, Z and W change places, M sits on the US semicolon, and digits need Shift.
+    #[cfg(target_os = "macos")]
+    fn french() -> Layout {
+        layout(&[(0, "q", "Q"), (12, "a", "A"), (6, "w", "W"), (13, "z", "Z"), (41, "m", "M"), (46, ",", "?"),
+            (18, "&", "1"), (19, "é", "2"), (26, "è", "7")])
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_shortcut_shows_the_letter_printed_on_the_key_that_opens_iris() {
+        let fr = french();
+        // The key marked A on a French keyboard is where a US one has Q.
+        assert_eq!(key_code_in(&fr, "a"), Some(12));
+        assert_eq!(key_name_in(&fr, 12), "A");
+        assert_eq!(key_name_in(&fr, 0), "Q");
+        // The default's G is in the same place, so it reads the same.
+        assert_eq!(key_name_in(&fr, 5), "G");
+        // M can be used where it really is; the comma where US has M can't.
+        assert_eq!(key_code_in(&fr, "m"), Some(41));
+        assert!(can_record_in(&fr, 41) && !can_record_in(&fr, 46));
+        assert_eq!(key_name_in(&fr, 46), ",");
+        // Digits that need Shift are still called by their digit.
+        assert_eq!((key_name_in(&fr, 18), key_name_in(&fr, 26)), ("1".into(), "7".into()));
+        assert!(can_record_in(&fr, 18));
+        // Names never change with the layout, and the number pad and arrows stay out.
+        assert_eq!(key_name_in(&fr, 49), "Space");
+        assert!(can_record_in(&fr, 99) && !can_record_in(&fr, 83) && !can_record_in(&fr, 123));
+        // No layout known: US letters, as Windows and the snapshots use.
+        assert_eq!((key_name_in(&[], 0), key_code_in(&[], "a")), ("A".into(), Some(0)));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn menu_commands_are_refused_by_letter_on_every_keyboard() {
+        let fr = french();
+        let cmd = |key_code| KeyCombo { key_code, modifiers: carbon::CMD };
+        assert_eq!(Problem::check_mac_in(&fr, cmd(12)), Some(Problem::ReservedBySystem("Select All")));
+        assert_eq!(Problem::check_mac_in(&fr, cmd(0)), Some(Problem::ReservedBySystem("Quit")));
+        assert_eq!(Problem::check_mac_in(&[], cmd(12)), Some(Problem::ReservedBySystem("Quit")));
+        assert_eq!(printed_label("ß", "?"), Some("ß".into()));
+        assert_eq!(printed_label("", ""), None);
+    }
+
+    /// What each of `keys` types with ⌘ held (as macOS 26 has them), the rest as on a US keyboard.
+    fn with_cmd(keys: &'static [(u16, &'static str)]) -> impl Fn(u16) -> String {
+        const US: [(u16, &str); 6] = [(0, "a"), (7, "x"), (8, "c"), (9, "v"), (12, "q"), (3, "f")];
+        move |code| keys.iter().chain(&US).find(|k| k.0 == code).map_or(String::new(), |k| k.1.to_string())
+    }
+
+    #[test]
+    fn replace_presses_select_all_copy_and_paste_wherever_the_keyboard_has_them() {
+        let found = |keys| {
+            let k = edit_keys_in(with_cmd(keys));
+            (k.select_all, k.copy, k.paste)
+        };
+        assert_eq!(found(&[]), (0, 8, 9));
+        // France and Belgium: the US A is Q there, and ⌘Q quits the app.
+        assert_eq!(found(&[(0, "q"), (12, "a")]), (12, 8, 9));
+        // Dvorak, and the Dvorak that goes back to QWERTY while ⌘ is held.
+        assert_eq!(found(&[(8, "j"), (9, "k"), (34, "c"), (47, "v")]), (0, 34, 47));
+        assert_eq!(found(&[(0, "a"), (8, "c"), (9, "v")]), (0, 8, 9));
+        // Turkish F: C and V change places, so a copy would have pasted.
+        assert_eq!(found(&[(0, "u"), (3, "a"), (8, "v"), (9, "c")]), (3, 9, 8));
+        // A keyboard with Caps Lock on, and letters no key types: the US places.
+        assert_eq!(found(&[(0, "A"), (8, "ç"), (9, "ý")]), (0, 8, 9));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //!   `--live-panel`, `--live-slip`, `--live-setup`, `--live-settings`.
 
 mod app;
+mod app_access;
 mod appicon;
 mod brain;
 #[cfg(feature = "tooling")]
@@ -25,18 +26,24 @@ mod learn_words;
 mod letters;
 mod live;
 mod live_settings;
+mod live_guide;
 mod live_hint;
+mod live_place;
 mod live_setup;
 mod live_slip;
 mod loading_note;
 mod login_item;
+mod marks;
 #[allow(dead_code)]
 mod meadow_kit;
 mod menubar;
 mod menu_panel;
 mod mock;
+mod names;
 mod model;
 mod model_compare;
+mod model_move;
+mod place;
 mod monitor;
 mod notes_live;
 mod opening;
@@ -47,6 +54,8 @@ mod paste;
 mod parts;
 mod pen;
 mod raster;
+mod reasons;
+mod rich;
 mod riso;
 mod rig;
 #[cfg(feature = "tooling")]
@@ -54,9 +63,11 @@ mod scenes;
 mod settings;
 mod controls;
 mod driven;
+mod terminals;
 mod text_field;
 mod interact;
 mod setup;
+mod setup_error;
 mod setup_proof;
 mod setup_sky;
 mod setup_storyboard;
@@ -178,7 +189,7 @@ struct PanelView {
 #[cfg(feature = "tooling")]
 impl Render for PanelView {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let look = panel::Look { scale: window.scale_factor(), icon: &app_icon, pick: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+        let look = panel::Look { scale: window.scale_factor(), icon: &app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
         let body = panel::panel(&self.panel, &look);
         div()
             .size_full()
@@ -259,30 +270,63 @@ fn snap_scene(out: &str, scene: &str, w: f32, h: f32, at: f64, scale: f32) -> an
 
 // MARK: - Live
 
-/// GPUI makes its floating panel the key window when it opens, even when asked not to focus it,
-/// so key presses meant for the app in front would land in the panel. The real Iris panel takes
-/// keys on purpose (Tab, Return); a test panel opened beside someone's work must not. Unless
-/// `IRIS_TAKE_KEYS` is set, GPUI's panel class is told it can never be the key window.
+/// Under test: no Iris window may take the keyboard.
 #[cfg(target_os = "macos")]
-pub fn refuse_keys() {
-    use objc2::ffi::class_replaceMethod;
+static NO_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Its address marks a window nobody types in (`never_takes_keys`).
+#[cfg(target_os = "macos")]
+static NOT_TYPED_IN: u8 = 0;
+
+/// GPUI says all its windows can have the keyboard, and when Iris's panel goes, macOS hands it to
+/// any other floating one on screen: a note took what people typed after a Replace, ⌘Z too.
+/// Which ones really can is decided here instead.
+#[cfg(target_os = "macos")]
+fn decide_who_takes_keys() {
+    use objc2::ffi::{class_replaceMethod, objc_getAssociatedObject};
     use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
     use objc2::sel;
-    extern "C-unwind" fn no(_: &AnyObject, _: Sel) -> Bool {
-        Bool::NO
+    extern "C-unwind" fn can(window: &AnyObject, _: Sel) -> Bool {
+        let marked = unsafe { !objc_getAssociatedObject(window, (&raw const NOT_TYPED_IN).cast()).is_null() };
+        Bool::new(!marked && !NO_KEYS.load(std::sync::atomic::Ordering::Relaxed))
     }
+    static ONCE: std::sync::Once = std::sync::Once::new();
     // The panels and the slip (`GPUIPanel`), and Settings (`GPUIWindow`).
-    for name in [c"GPUIPanel", c"GPUIWindow"] {
-        let Some(class) = AnyClass::get(name) else { continue };
-        unsafe {
-            let imp: Imp = std::mem::transmute(no as extern "C-unwind" fn(&AnyObject, Sel) -> Bool);
-            class_replaceMethod(class as *const AnyClass as *mut AnyClass, sel!(canBecomeKeyWindow), imp, c"c@:".as_ptr());
+    ONCE.call_once(|| {
+        for name in [c"GPUIPanel", c"GPUIWindow"] {
+            let Some(class) = AnyClass::get(name) else { continue };
+            unsafe {
+                let imp: Imp = std::mem::transmute(can as extern "C-unwind" fn(&AnyObject, Sel) -> Bool);
+                class_replaceMethod(class as *const AnyClass as *mut AnyClass, sel!(canBecomeKeyWindow), imp, c"c@:".as_ptr());
+            }
         }
-    }
+    });
+}
+
+/// Under test no Iris window ever takes the keyboard: it's opened beside someone's work. The real
+/// panel takes keys on purpose (Tab, Return), as a test one does with `IRIS_TAKE_KEYS`.
+#[cfg(target_os = "macos")]
+pub fn refuse_keys() {
+    NO_KEYS.store(true, std::sync::atomic::Ordering::Relaxed);
+    decide_who_takes_keys();
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn refuse_keys() {}
+
+/// For a window nobody types in (a note, the keep-word question, the menu bar hint, the update
+/// card): macOS never gives it the keyboard. Clicks work all the same.
+pub fn never_takes_keys(window: &Window) {
+    #[cfg(target_os = "macos")]
+    if let Some(w) = ns_window(window) {
+        use objc2::ffi::{objc_setAssociatedObject, OBJC_ASSOCIATION_ASSIGN};
+        decide_who_takes_keys();
+        // Any value but none is the mark: the window itself, not retained.
+        unsafe { objc_setAssociatedObject(w, (&raw const NOT_TYPED_IN).cast(), w, OBJC_ASSOCIATION_ASSIGN) };
+    }
+    // Windows opens these without activating them.
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
 
 /// Starts the app the way every live mode does: no Dock icon and the fonts registered before any
 /// window needs them. System/secondary font resolution is deferred lazily until first window open
@@ -473,6 +517,8 @@ pub fn toggle_slip(frame: [f64; 4], cx: &mut App) {
     if close_slip(cx) {
         return;
     }
+    // A chosen drive that came or went since it was last looked at.
+    live_place::refresh(cx);
     let visible = visible_frame_at(frame[0] + frame[2] / 2.0, frame[1] + frame[3] / 2.0);
     slip::set_max_width(slip::max_width_for_screen(visible[2] as f32));
     let slip_w = live_slip::current_slip_width(cx);
@@ -707,6 +753,7 @@ pub fn give_up_keys(window: &Window) {
         unsafe {
             let key: Bool = msg_send![w, isKeyWindow];
             if key.as_bool() {
+                never_takes_keys(window); // it only wilts from here on
                 let _: () = msg_send![w, orderOut: std::ptr::null_mut::<AnyObject>()];
                 let _: () = msg_send![w, orderFront: std::ptr::null_mut::<AnyObject>()];
             }
@@ -714,6 +761,19 @@ pub fn give_up_keys(window: &Window) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = window;
+}
+
+/// `give_up_keys` for a panel put away with nothing to paste. After a Replace on Windows the paste
+/// brings the app to the front itself; here nothing else would until the window goes. Whether it
+/// did so here.
+pub fn hand_back_keys(window: &Window) -> bool {
+    give_up_keys(window);
+    #[cfg(windows)]
+    if win32_handle(window) == Some(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }) {
+        textbridge::activate(0); // the window Iris read, whatever the number
+        return true;
+    }
+    false
 }
 
 /// Grows `window` by `up` points at its top and `down` at its bottom, in one step from its frame
@@ -796,6 +856,40 @@ pub fn grow_window<V: 'static>(window: &Window, up: f64, down: f64, cx: &mut Con
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (window, up, down, cx);
+}
+
+/// Gives `window` the size of what it shows, from its top left corner, and leaves the keyboard
+/// where it is. On Windows GPUI's own `resize` also brings the window to the front with the
+/// keyboard: the update card took it from an open check just by growing a button.
+pub fn fit_without_keys(window: &mut Window, want: Size<Pixels>, cx: &App) {
+    #[cfg(not(windows))]
+    {
+        let _ = cx;
+        window.resize(want);
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER};
+        let Some(hwnd) = win32_handle(window) else { return };
+        let raw_hwnd = hwnd.0 as isize;
+        let k = window.scale_factor();
+        let (w, h) = ((f32::from(want.width) * k).round() as i32, (f32::from(want.height) * k).round() as i32);
+        // Just after this frame: `SetWindowPos` calls back into GPUI at once (`WM_SIZE`).
+        cx.spawn(async move |_| {
+            let hwnd = HWND(raw_hwnd as _);
+            let (mut outer, mut inner) = (RECT::default(), RECT::default());
+            unsafe {
+                if GetWindowRect(hwnd, &mut outer).is_err() || GetClientRect(hwnd, &mut inner).is_err() {
+                    return;
+                }
+                let (frame_w, frame_h) = (outer.right - outer.left - inner.right, outer.bottom - outer.top - inner.bottom);
+                let _ = SetWindowPos(hwnd, None, 0, 0, w + frame_w, h + frame_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+        })
+        .detach();
+    }
 }
 
 /// Where `window`'s top left is, in screen points from the top left of the first screen (GPUI
@@ -1021,7 +1115,12 @@ fn main() {
                     );
                     live_settings::open_bounds(Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) }, page, cx);
                 }
-                cx.on_window_closed(|cx, _| cx.quit()).detach();
+                // With its last window: a message or a note going away leaves the rest up.
+                cx.on_window_closed(|cx, _| {
+                    if cx.windows().is_empty() {
+                        cx.quit();
+                    }
+                }).detach();
             });
             return;
         }

@@ -44,6 +44,8 @@ pub struct Live {
     pub crossing: Option<String>,
     /// Clock for the status band's garden (`1000.0` when held still).
     pub garden_t: f64,
+    /// Where the model is kept, and what's being said about it (`live_place::shown`).
+    pub place: crate::live_place::Shown,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +90,9 @@ struct Look {
     previewing: Option<String>,
     recommended: String,
     garden_t: f64,
+    /// Where the model is kept (`IRIS_PLACE_STATE=drive|moving|moved|away|no-room|cant-hold|
+    /// not-allowed` draws the other states in a snapshot).
+    place: crate::live_place::Shown,
 }
 
 impl Look {
@@ -122,7 +127,37 @@ impl Look {
             _ => (Engine::Resting, "best", three(true, true, false), None, None),
         };
         let recommended = model_compare::recommended(model_compare::mac_memory_gb());
-        Look { engine, chosen: chosen.into(), offered, crossing, previewing, recommended: recommended.into(), garden_t: 1000.0 }
+        let place = std::env::var("IRIS_PLACE_STATE").ok().and_then(|n| crate::live_place::Shown::scene(&n))
+            .or_else(|| crate::live_place::Shown::scene("usual"))
+            .unwrap_or_else(crate::live_place::Shown::usual);
+        let mut look = Look { engine, chosen: chosen.into(), offered, crossing, previewing, recommended: recommended.into(), garden_t: 1000.0, place };
+        look.settle_away();
+        look
+    }
+
+    /// The chosen drive isn't connected: nothing reads as "on disk" or "to download", and the
+    /// band says which drive is away. A model already in memory keeps its own state.
+    fn settle_away(&mut self) {
+        let Some(drive) = self.away().map(str::to_string) else { return };
+        for m in &mut self.offered {
+            m.on_disk = false;
+        }
+        if !matches!(self.engine, Engine::Ready | Engine::Loading) {
+            self.engine = Engine::Failed(crate::place::away_sentence(&drive));
+        }
+    }
+
+    /// The chosen drive's name, when it isn't connected.
+    fn away(&self) -> Option<&str> {
+        match &self.place.state {
+            crate::live_place::State::Away { drive } => Some(drive),
+            _ => None,
+        }
+    }
+
+    /// Download and Delete wait: the drive is away, or the model is being moved.
+    fn files_held(&self) -> bool {
+        self.away().is_some() || self.place.is_moving()
     }
 
     fn live(l: &Live) -> Look {
@@ -159,7 +194,9 @@ impl Look {
             E::Failed { model, failure } if model.is_empty() || model == &chosen => Engine::Failed(failure.sentence.clone()),
             _ => Engine::Resting,
         };
-        Look { engine, chosen, offered, crossing: l.crossing.clone(), previewing: None, recommended, garden_t: l.garden_t }
+        let mut look = Look { engine, chosen, offered, crossing: l.crossing.clone(), previewing: None, recommended, garden_t: l.garden_t, place: l.place.clone() };
+        look.settle_away();
+        look
     }
 
     fn chosen_model(&self) -> Option<&OfferedModel> {
@@ -210,6 +247,13 @@ impl Look {
     }
     /// The command that applies now, at the band's top left (none while it wakes up).
     fn action(&self) -> Option<String> {
+        // Away: the way past it is under "Where the model is kept". Moving: nothing downloads.
+        if self.away().is_some() && !matches!(self.engine, Engine::Ready) {
+            return None;
+        }
+        if self.place.is_moving() && !self.on_disk(&self.chosen) {
+            return None;
+        }
         match self.engine {
             Engine::Resting | Engine::Failed(_) => Some(if self.on_disk(&self.chosen) { "Load model now".into() } else { format!("Download ({})", self.chosen_size()) }),
             Engine::Downloading(_) => Some("Stop download".into()),
@@ -287,8 +331,57 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         .child(hairline(865, w))
         .child(setting_row(light_title, Some(light_detail), light, 50.0, w));
     out.push(section_wrapped(1, "Which model", Some(crate::words::w("Each runs on this Mac. Download a model here once before using it.")), None, which, w, s));
-    out.push(section_wrapped(2, "Memory", None, None, memory, w, s));
+    out.push(section_wrapped(2, "Where the model is kept", Some(crate::words::w("On this Mac, or in a folder on another drive. Iris moves the model there, and nothing downloads again.")), None, place_section(&look.place, w, s), w, s));
+    out.push(section_wrapped(3, "Memory", None, None, memory, w, s));
     out
+}
+
+// MARK: - Where the model is kept
+
+/// One line of the section said for VoiceOver too (printed text has no voice of its own).
+fn place_words(id: &'static str, words: &str, colour: riso::Rgb8, w: f32) -> gpui::Stateful<Div> {
+    div().flex_none().id(id).role(Role::Label).aria_label(words.to_string()).child(para_out(words, caption(), colour, w))
+}
+
+/// Where the model is kept: the place and its free room with Change…, a move as it goes with
+/// Stop, what's wrong with a drive in the red pen with the way past it, and the way back to
+/// this Mac. Download and Delete above wait while a move runs.
+fn place_section(p: &crate::live_place::Shown, w: f32, scale: f32) -> Div {
+    use crate::controls::{self as ctl, Button};
+    use crate::interact::act;
+    use crate::live_place::State;
+    let mut col = column().w(z(w)).gap(z(12.0));
+    if let State::Moving { stopping, total, .. } = &p.state {
+        let (stop, sw) = ctl::button(&Button::secondary("Stop").compact().id("place-stop").label("Stop moving the model").enabled(!stopping), scale, act(|_, cx| crate::live_place::stop(cx)));
+        col = col.child(setting_row(&p.title(), None, stop, sw, w));
+        if *total > 0 && !stopping {
+            col = col.child(crate::slip::progress_track(p.fraction(), w, scale));
+        }
+        return col.child(place_words("place-moving", &p.moving_words().unwrap_or_default(), hue::I10, w));
+    }
+    let away = matches!(p.state, State::Away { .. });
+    let (change, cw) = ctl::button(
+        &Button::secondary(if away { "Choose another place…" } else { "Change…" }).compact().id("place-change").label("Change where the model is kept"),
+        scale,
+        act(|window, cx| crate::live_place::choose(window, cx)),
+    );
+    col = col.child(setting_row(&p.title(), if away { None } else { p.free.as_deref() }, change, cw, w));
+    match &p.state {
+        State::Away { drive } => col = col.child(place_words("place-problem", &crate::place::away_sentence(drive), hue::RED_TEXT, w)),
+        State::Bad { sentence, .. } => col = col.child(place_words("place-problem", sentence, hue::RED_TEXT, w)),
+        State::Good(words) => col = col.child(place_words("place-said", words, hue::I10, w)),
+        _ => {}
+    }
+    if !p.usual {
+        let (title, detail, button) = if away {
+            (crate::words::w("Keep it on this Mac instead"), crate::words::w("Downloads the model again, to this Mac."), crate::words::w("Use this Mac"))
+        } else {
+            (crate::words::w("Move back to this Mac"), "Moves the model. Nothing downloads again.", "Move back")
+        };
+        let (back, bw) = ctl::button(&Button::ghost(button).compact().id("place-back").label(title), scale, act(|window, cx| crate::live_place::move_back(window, cx)));
+        col = col.child(hairline(868, w)).child(setting_row(title, Some(detail), back, bw, w));
+    }
+    col
 }
 
 // MARK: - The band
@@ -438,7 +531,8 @@ fn model(look: &Look, offered: &OfferedModel, i: usize, big: bool, w: f32, scale
     }
     let (fig, unit) = offered.figure_and_unit();
     let model_size = offered.size();
-    let fig_el = stacked_figure_sized(&fig, unit, if on_disk { "on disk" } else { "to download" }, 21.0, scale);
+    let held = look.files_held();
+    let fig_el = stacked_figure_sized(&fig, unit, if on_disk { "on disk" } else if look.away().is_some() { "" } else { "to download" }, 21.0, scale);
     let fit_el = system_fit_strip(c.best_for, 800 + i as i64, scale);
     let mut details = column().w(z(mid_w)).gap(z(if big { 4.0 } else { 4.0 }))
         .child(title_row);
@@ -482,7 +576,7 @@ fn model(look: &Look, offered: &OfferedModel, i: usize, big: bool, w: f32, scale
         let forced = look.previewing.as_deref() == Some(c.id);
         let btn = use_model_button(&use_id, &format!("Use {}", c.name.to_lowercase()), forced, scale, choose.clone());
         buttons = buttons.child(isolate(format!("wrap-use-{}", c.id), btn.into_any_element()));
-    } else if !on_disk && !downloading && !loading {
+    } else if !on_disk && !downloading && !loading && !held {
         if chosen {
             let b = Button::primary(format!("Download ({model_size})")).icon("arrow.down").compact().id(dl_id.clone())
                 .label(format!("Download {} ({model_size})", c.name.to_lowercase()));
@@ -500,7 +594,7 @@ fn model(look: &Look, offered: &OfferedModel, i: usize, big: bool, w: f32, scale
             buttons = buttons.child(isolate(format!("wrap-dl-{}", c.id), btn.into_any_element()));
         }
     }
-    if on_disk && !(chosen && (downloading || loading)) {
+    if on_disk && !(chosen && (downloading || loading)) && !held {
         let id = c.id.to_string();
         let hover = {
             let id = id.clone();
@@ -782,6 +876,29 @@ mod tests {
     use super::*;
     use crate::brain::Engine as BrainEngine;
 
+    fn with_place(engine: BrainEngine, scene: &str) -> Look {
+        let mut look = live_state(engine, "best", &["best", "fast"]);
+        look.place = crate::live_place::Shown::scene(scene).unwrap();
+        look.settle_away();
+        look
+    }
+
+    #[test]
+    fn a_drive_that_is_away_offers_no_download_and_says_which_drive() {
+        let look = with_place(BrainEngine::Idle, "away");
+        assert_eq!(look.title(), "Something's off");
+        assert_eq!(look.detail(), "Iris keeps its model on Samsung T7, which isn't connected. Connect it and Iris carries on.");
+        assert_eq!(look.action(), None, "no Download, no Load: the way past it is in the section below");
+        assert!(look.files_held());
+    }
+
+    #[test]
+    fn download_and_delete_wait_while_the_model_moves() {
+        assert!(with_place(BrainEngine::Idle, "moving").files_held());
+        assert!(!with_place(BrainEngine::Idle, "drive").files_held());
+        assert!(!with_place(BrainEngine::Idle, "no-room").files_held());
+    }
+
     fn live_state(engine: BrainEngine, chosen: &str, on_disk: &[&str]) -> Look {
         let models = model_compare::catalog()
             .iter()
@@ -792,6 +909,7 @@ mod tests {
                 download_bytes: c.download_bytes,
                 model_bytes: c.model_bytes,
                 downloaded: on_disk.contains(&c.id),
+                ..Default::default()
             })
             .collect();
         Look::live(&Live {
@@ -801,6 +919,7 @@ mod tests {
             recommended: "best".into(),
             crossing: None,
             garden_t: 1000.0,
+            place: crate::live_place::Shown::usual(),
         })
     }
 
@@ -861,10 +980,12 @@ mod tests {
                 download_bytes: 2_000_000_000,
                 model_bytes: 1_800_000_000,
                 downloaded: false,
+                ..Default::default()
             }],
             recommended: "best".into(),
             crossing: None,
             garden_t: 1000.0,
+            place: crate::live_place::Shown::usual(),
         });
         assert_eq!(look.chosen_size(), "2.0 GB");
         assert_eq!(look.chosen_downloaded(0.5), "0.9 of 2.0 GB");
@@ -881,6 +1002,7 @@ mod tests {
                 recommended: legacy.into(),
                 crossing: None,
                 garden_t: 1000.0,
+                place: crate::live_place::Shown::usual(),
             });
             assert_eq!(look.recommended, expected);
             assert_eq!(look.chosen, expected);
@@ -896,6 +1018,7 @@ mod tests {
                 can_retry: true,
                 needed: String::new(),
                 free: String::new(),
+                drive: String::new(),
             },
         }
     }
@@ -934,6 +1057,7 @@ mod tests {
                     can_retry: false,
                     needed: String::new(),
                     free: String::new(),
+                    drive: String::new(),
                 },
             },
             "fast",

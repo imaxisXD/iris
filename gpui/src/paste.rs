@@ -3,7 +3,9 @@
 //! The person's clipboard is kept first; the answer goes on it marked transient (clipboard
 //! managers skip it); the app the text came from comes back to the front; once it has the
 //! keyboard, ⌘A (for a whole box) and ⌘V; and 450 ms later the clipboard is put back, unless
-//! something else wrote to it meanwhile. If the app never takes the keyboard back (it quit, or
+//! something else wrote to it meanwhile. A box with bold, links or lists in it keeps them: the
+//! answer's changes are made in the box's own copy of its text (`rich.rs`), and that's what is
+//! pasted, still in one go. If the app never takes the keyboard back (it quit, or
 //! something else came forward), nothing is pasted and the answer stays on the clipboard, so it
 //! never lands in another app. On Windows a whole box is read back after the keys: an app that
 //! finds the clipboard open in another program when it goes to read it pastes nothing and never
@@ -46,7 +48,7 @@ pub fn replace_then(captured: Captured, text: String, cx: &mut App, then: impl F
         return;
     }
     if textbridge::under_test() {
-        let ok = textbridge::write_for_test(&captured, &text);
+        let ok = !textbridge::shut_out(captured.pid) && textbridge::write_for_test(&captured, &text);
         news(&if ok { format!("replaced {}", if captured.scope == Scope::WholeField { "box" } else { "selection" }) } else { "replace failed".into() });
         then(ok, cx);
         return;
@@ -94,7 +96,7 @@ fn after_paste(untouched: bool, clipboard_ours: bool, sent_again: bool) -> After
 /// Whether a paste can be seen landing at all: only a whole box (pasting over a selection
 /// twice would write the answer twice), and only when the answer isn't what the box already
 /// holds (a box that looks untouched would say nothing).
-#[cfg(any(windows, test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn can_see_it_land(whole: bool, read: &str, answer: &str) -> bool {
     let plain = |t: &str| t.replace("\r\n", "\n").replace('\r', "\n").trim_end().to_string();
     whole && plain(read) != plain(answer)
@@ -118,10 +120,24 @@ const SECOND_LOOKS_MS: [u64; 10] = [10, 10, 15, 20, 25, 35, 45, 60, 80, 100];
 #[cfg(windows)]
 const UNREADABLE_LOOKS: usize = 4;
 
+/// Mac, after a paste with the box's formatting in it: false when the box still holds exactly
+/// what Iris read 350 ms later. An app that knows its own copy by some mark, and pastes what it
+/// remembers in place of what's on the clipboard, would leave the person with nothing fixed.
+#[cfg(target_os = "macos")]
+fn took_the_formatting(captured: &Captured) -> bool {
+    [15u64, 20, 30, 45, 60, 80, 100].into_iter().any(|ms| {
+        std::thread::sleep(Duration::from_millis(ms));
+        textbridge::current_text(captured).map(textbridge::clean).as_deref() != Some(captured.text.as_str())
+    })
+}
+
 /// Windows, after the paste keys: watches the box Iris read take the answer, and pastes once
 /// more when it's seen untouched. False when it's still untouched after that.
+///
+/// `plain`: the answer, when what was pasted had the box's formatting in it. An app that turned
+/// that down gets the words alone the second time.
 #[cfg(windows)]
-fn see_it_land(captured: &Captured, ours: isize) -> bool {
+fn see_it_land(captured: &Captured, ours: &mut isize, plain: Option<&str>) -> bool {
     use textbridge::PasteLook;
     let mut sent_again = false;
     loop {
@@ -145,7 +161,7 @@ fn see_it_land(captured: &Captured, ours: isize) -> bool {
         }
         let waited = keys.elapsed().as_millis();
         let again = if sent_again { " (pasted again)" } else { "" };
-        match after_paste(seen == PasteLook::Untouched, textbridge::clipboard_count() == ours, sent_again) {
+        match after_paste(seen == PasteLook::Untouched, textbridge::clipboard_count() == *ours, sent_again) {
             AfterPaste::Landed => {
                 let saw = if seen == PasteLook::Changed { "changed" } else { "not readable" };
                 news(&format!("paste: box {saw} after {waited} ms{again}"));
@@ -157,6 +173,9 @@ fn see_it_land(captured: &Captured, ours: isize) -> bool {
             }
             AfterPaste::SendAgain => {
                 news(&format!("paste: box untouched after {waited} ms; pasting again"));
+                if let Some(now) = plain.and_then(|text| textbridge::put_on_clipboard(text, true)) {
+                    *ours = now;
+                }
                 if !textbridge::select_all_and_paste(captured.pid, true) {
                     news("paste: focus lost before pasting again");
                     return false;
@@ -178,8 +197,13 @@ fn start_replace(captured: Captured, text: String, cx: &mut App, then: impl FnOn
             .background_executor()
             .spawn(async move {
                 let borrow = textbridge::begin_replace_borrow();
+                // The answer stays on the clipboard, for the person to paste.
+                if textbridge::shut_out(pid) {
+                    textbridge::put_on_clipboard(&text, false);
+                    return Err((borrow, false, "paste: the Mac keeps Iris out of this app now"));
+                }
                 let saved = Clipboard::take();
-                let Some(ours) = textbridge::put_on_clipboard(&text, true) else {
+                let Some(mut ours) = textbridge::put_on_clipboard(&text, true) else {
                     return Err((borrow, false, "paste: clipboard write failed; aborting replace"));
                 };
                 // Check focus IMMEDIATELY before calling `activate` or sleeping: Quick Fix never
@@ -207,16 +231,57 @@ fn start_replace(captured: Captured, text: String, cx: &mut App, then: impl FnOn
                     textbridge::put_on_clipboard(&text, false);
                     return Err((borrow, true, "paste: a menu has the keyboard"));
                 }
-                if !textbridge::select_all_and_paste(pid, whole) {
+                // The box's own copy, with only the words that changed changed. Everything is
+                // selected once: a second time selects the whole page in some apps (Notion).
+                if whole && !textbridge::select_all(pid) {
                     textbridge::put_on_clipboard(&text, false);
                     return Err((borrow, true, "paste: focus lost before paste"));
+                }
+                let copy = textbridge::rich_copy(pid);
+                let answered = copy.is_some();
+                let rich = copy.and_then(|copy| copy.carry(&captured.text, &text));
+                if rich.is_some() || textbridge::clipboard_count() != ours {
+                    let Some(now) = textbridge::put_rich_on_clipboard(&text, rich.as_ref(), true) else {
+                        return Err((borrow, true, "paste: clipboard write failed; aborting replace"));
+                    };
+                    ours = now;
+                }
+                news(if rich.is_some() { "paste: sent with the box's formatting" } else { "paste: plain text" });
+                if !textbridge::select_all_and_paste(pid, false) {
+                    textbridge::put_on_clipboard(&text, false);
+                    return Err((borrow, true, "paste: focus lost before paste"));
+                }
+                // A slow app answers the copy only now, writing the old text over the answer, and
+                // pastes that: the answer goes back on the clipboard, and into the box again.
+                if !answered && textbridge::clipboard_changed_within(ours, 400) {
+                    news("paste: the app's copy came late");
+                    let again = textbridge::put_on_clipboard(&text, whole);
+                    match again.filter(|_| whole && textbridge::select_all_and_paste(pid, true)) {
+                        Some(now) => ours = now,
+                        None => {
+                            textbridge::put_on_clipboard(&text, false);
+                            return Err((borrow, true, "paste: nothing was pasted"));
+                        }
+                    }
                 }
                 // Windows: a whole box is watched taking the answer, and pasted into once more
                 // when it's seen untouched.
                 #[cfg(windows)]
-                if can_see_it_land(whole, &captured.text, &text) && !see_it_land(&captured, ours) {
+                if can_see_it_land(whole, &captured.text, &text) && !see_it_land(&captured, &mut ours, rich.is_some().then_some(&*text)) {
                     textbridge::put_on_clipboard(&text, false);
                     return Err((borrow, true, "paste: nothing was pasted"));
+                }
+                // Mac: only a paste with formatting in it is watched; the words alone always land.
+                #[cfg(target_os = "macos")]
+                if rich.is_some() && can_see_it_land(whole, &captured.text, &text) && !took_the_formatting(&captured) {
+                    news("paste: the box still holds the old text; pasting the words alone");
+                    match textbridge::put_on_clipboard(&text, true) {
+                        Some(now) if textbridge::select_all_and_paste(pid, true) => ours = now,
+                        _ => {
+                            textbridge::put_on_clipboard(&text, false);
+                            return Err((borrow, true, "paste: focus lost before pasting again"));
+                        }
+                    }
                 }
                 Ok((borrow, saved, ours))
             })

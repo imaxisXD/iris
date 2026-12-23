@@ -257,9 +257,127 @@ pub fn measured_w(ts: Ts, s: &str) -> f32 {
     w
 }
 
-/// The width of a line of mono text: every glyph is one advance, plus the tracking.
+/// Display column width of a single Unicode scalar in a monospace font:
+/// 0 for combining marks, variation selectors, ZWJ, and emoji skin-tone modifiers;
+/// 2 for East Asian Wide / Fullwidth scripts (CJK, Kana, Hangul) and Emoji-presentation blocks;
+/// 1 otherwise (keeping Iris's text symbols like `✓`, `✻`, `→`, `⌘` at 1 column).
+pub fn char_display_cols(c: char) -> usize {
+    let u = c as u32;
+    if matches!(
+        u,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0100..=0xE01EF
+    ) {
+        return 0;
+    }
+    if is_wide_emoji(c)
+        || matches!(
+            u,
+            0x1100..=0x115F
+                | 0x2329..=0x232A
+                | 0x2E80..=0x303E
+                | 0x3041..=0x33FF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0xA4CF
+                | 0xAC00..=0xD7A3
+                | 0xF900..=0xFAFF
+                | 0xFE10..=0xFE19
+                | 0xFE30..=0xFE6F
+                | 0xFF00..=0xFF60
+                | 0xFFE0..=0xFFE6
+                | 0x20000..=0x3FFFD
+        )
+    {
+        return 2;
+    }
+    1
+}
+
+/// True for Emoji-presentation scalars (excluding text-default dingbats like `✓` U+2713 and `✻` U+273B).
+pub fn is_wide_emoji(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x231A..=0x231B
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x1F300..=0x1FAFF
+    )
+}
+
+/// Visual monospace column count of `s`, treating ZWJ emoji sequences and Regional Indicator flag
+/// pairs (`🇮🇳`) as single 2-column glyphs while preserving Indic ZWJ conjunct widths.
+pub fn str_display_cols(s: &str) -> usize {
+    let mut cols = 0usize;
+    let mut after_zwj = false;
+    let mut in_flag = false;
+    for c in s.chars() {
+        if c == '\u{200D}' {
+            after_zwj = true;
+            in_flag = false;
+            continue;
+        }
+        let u = c as u32;
+        if (0x1F1E6..=0x1F1FF).contains(&u) {
+            if in_flag {
+                in_flag = false; // second half of a flag pair shares the same 2-col glyph
+            } else {
+                cols += 2;
+                in_flag = true;
+            }
+            after_zwj = false;
+            continue;
+        }
+        in_flag = false;
+        let w = char_display_cols(c);
+        if after_zwj {
+            after_zwj = false;
+            if is_wide_emoji(c) {
+                continue;
+            }
+        }
+        cols += w;
+    }
+    cols
+}
+
+/// The width of a line of mono text: every display column is one advance, plus the tracking.
 pub fn mono_w(s: &str, size: f32, tracking: f32) -> f32 {
-    s.chars().count() as f32 * (size * MONO_ADVANCE + tracking)
+    str_display_cols(s) as f32 * (size * MONO_ADVANCE + tracking)
 }
 
 /// The width of brush words as SwiftUI sizes them: their advances, widened to take in ink that
@@ -410,7 +528,7 @@ fn pixmap_into_bgra(pm: tiny_skia::Pixmap) -> Vec<u8> {
     out
 }
 
-fn stroke_plate_bgra(plate: &Plate, path: &Pen, width: f32, color: Rgba) -> Vec<u8> {
+pub fn stroke_plate_bgra(plate: &Plate, path: &Pen, width: f32, color: Rgba) -> Vec<u8> {
     let (pw, ph) = plate.px();
     let mut pm = tiny_skia::Pixmap::new(pw, ph).unwrap();
     if let Some(p) = path.skia() {
@@ -428,7 +546,7 @@ fn stroke_plate_bgra(plate: &Plate, path: &Pen, width: f32, color: Rgba) -> Vec<
     pixmap_into_bgra(pm)
 }
 
-fn fill_plate_bgra(plate: &Plate, path: &Pen, color: Rgba) -> Vec<u8> {
+pub fn fill_plate_bgra(plate: &Plate, path: &Pen, color: Rgba) -> Vec<u8> {
     let (pw, ph) = plate.px();
     let mut pm = tiny_skia::Pixmap::new(pw, ph).unwrap();
     if let Some(p) = path.skia() {
@@ -943,6 +1061,24 @@ fn cut_brush(s: &str, size: f32, max_w: f32) -> (String, bool) {
     (best, true)
 }
 
+/// `s` in brush at `size`, no wider than `max_w`: a longer one loses its middle, so how it starts
+/// and how it ends can both still be told.
+pub fn brush_middle(s: &str, size: f32, max_w: f32) -> String {
+    if brush_w(s, size) <= max_w {
+        return s.to_string();
+    }
+    let g: Vec<&str> = s.graphemes(true).collect();
+    (2..g.len()).rev()
+        .map(|keep| format!("{}…{}", g[..keep.div_ceil(2)].concat(), g[g.len() - keep / 2..].concat()))
+        .find(|cut| brush_w(cut, size) <= max_w)
+        .unwrap_or_else(|| "…".into())
+}
+
+/// How wide `done_note` is.
+pub fn done_note_w(word: &str, size: f32) -> f32 {
+    size * 0.72 + 6.0 + brush_w(word, size)
+}
+
 /// `DoneNote`: a pink pen tick and Iris's word in brush, a degree off straight.
 pub fn done_note(word: &str, size: f32, scale: f32) -> (Div, f32) {
     let (tw, th) = (size * 0.72, size * 0.58);
@@ -972,7 +1108,7 @@ pub fn done_note(word: &str, size: f32, scale: f32) -> (Div, f32) {
 /// `done_note` bounded to `max_w`: steps down brush size gently before truncating on a grapheme
 /// boundary, returning `(element, width, was_truncated)`.
 pub fn done_note_fit(word: &str, size: f32, max_w: f32, scale: f32) -> (Div, f32, bool) {
-    let fits = |sz: f32| sz * 0.72 + 6.0 + brush_w(word, sz) <= max_w;
+    let fits = |sz: f32| done_note_w(word, sz) <= max_w;
     if fits(size) {
         let (e, w) = done_note(word, size, scale);
         return (e, w, false);
@@ -1173,10 +1309,15 @@ fn scale_to(rgba: &[u8], n: u32, m: u32) -> Vec<u8> {
 
 /// A small warm-paper tooltip showing full text for a truncated label on hover.
 pub fn tooltip_view(text: impl Into<String>, cx: &mut gpui::App) -> gpui::AnyView {
-    struct PaperTooltip(String);
+    tooltip_below(text, 0.0, cx)
+}
+
+/// `tooltip_view`, `drop` points under the pointer: for words, which it would otherwise cover.
+pub fn tooltip_below(text: impl Into<String>, drop: f32, cx: &mut gpui::App) -> gpui::AnyView {
+    struct PaperTooltip(String, f32);
     impl gpui::Render for PaperTooltip {
         fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-            div()
+            div().pt(px(self.1)).child(div()
                 .max_w(px(380.0))
                 .px(px(8.0))
                 .py(px(5.0))
@@ -1188,11 +1329,11 @@ pub fn tooltip_view(text: impl Into<String>, cx: &mut gpui::App) -> gpui::AnyVie
                 .text_size(px(11.0))
                 .line_height(px(15.0))
                 .text_color(col(hue::I12))
-                .child(self.0.clone())
+                .child(self.0.clone()))
         }
     }
     let text = text.into();
-    cx.new(|_| PaperTooltip(text)).into()
+    cx.new(|_| PaperTooltip(text, drop)).into()
 }
 
 pub fn tape_w(text_w: f32, icon: bool) -> f32 {
@@ -1251,18 +1392,54 @@ pub fn lines(ls: &[String], ts: Ts, c: Rgb8, pitch: f32) -> Div {
 /// Mono words broken into lines `w` wide as Core Text breaks them: greedily, then, when the last
 /// line would be one word alone, the word before it comes down to keep it company.
 pub fn push_out(s: &str, w: f32, size: f32) -> Vec<String> {
-    let fits = |line: &[&str]| mono_w(&line.join(" "), size, 0.0) <= w + 0.01;
-    let mut ls: Vec<Vec<&str>> = vec![];
-    for word in s.split(' ') {
+    let fits = |line: &[String]| mono_w(&line.join(" "), size, 0.0) <= w + 0.01;
+    let col_limit = (w / (size * MONO_ADVANCE)).floor().max(6.0) as usize;
+    let mut tokens: Vec<String> = Vec::new();
+    for raw in s.split(' ') {
+        if str_display_cols(raw) <= col_limit {
+            tokens.push(raw.to_string());
+        } else {
+            let mut chunk = String::new();
+            let mut cols = 0usize;
+            let mut after_zwj = false;
+            for c in raw.chars() {
+                let cw = if c == '\u{200D}' {
+                    after_zwj = true;
+                    0
+                } else if after_zwj {
+                    after_zwj = false;
+                    0
+                } else {
+                    char_display_cols(c)
+                };
+                if !chunk.is_empty() && cols + cw > col_limit && cw > 0 {
+                    tokens.push(std::mem::take(&mut chunk));
+                    cols = 0;
+                }
+                chunk.push(c);
+                cols += cw;
+            }
+            if !chunk.is_empty() {
+                tokens.push(chunk);
+            }
+        }
+    }
+    let mut ls: Vec<Vec<String>> = vec![];
+    for word in tokens {
+        let mut try_line = ls.last().cloned().unwrap_or_default();
+        try_line.push(word.clone());
         match ls.last_mut() {
-            Some(line) if fits(&[&line[..], &[word]].concat()) => line.push(word),
+            Some(line) if fits(&try_line) => line.push(word),
             _ => ls.push(vec![word]),
         }
     }
     let n = ls.len();
     if n >= 2 && ls[n - 1].len() == 1 && ls[n - 2].len() > 2 {
         let moved = ls[n - 2].pop().unwrap();
-        if fits(&[&[moved][..], &ls[n - 1][..]].concat()) {
+        let mut candidate = Vec::with_capacity(ls[n - 1].len() + 1);
+        candidate.push(moved.clone());
+        candidate.extend(ls[n - 1].iter().cloned());
+        if fits(&candidate) {
             ls[n - 1].insert(0, moved);
         } else {
             ls[n - 2].push(moved);
@@ -1781,9 +1958,12 @@ pub fn ink_scrollbar(
         return None;
     }
     let shown = (-f32::from(handle.offset().y) / zoom()).clamp(0.0, travel);
-    ink_scrollbar_at(id, aria, handle, room, travel, shown, scale)
+    ink_scrollbar_at(id, aria, handle, room, travel, shown, false, scale)
 }
 
+/// `stretching`: the page is changing height right now, so the thumb is cut from one long print
+/// instead of being printed again for every length on the way.
+#[allow(clippy::too_many_arguments)]
 pub fn ink_scrollbar_at(
     id: &'static str,
     aria: &'static str,
@@ -1791,6 +1971,7 @@ pub fn ink_scrollbar_at(
     room: f32,
     travel: f32,
     shown: f32,
+    stretching: bool,
     scale: f32,
 ) -> Option<AnyElement> {
     use gpui::{DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
@@ -1807,7 +1988,7 @@ pub fn ink_scrollbar_at(
     let live = crate::interact::get();
     let hv = live.as_ref().filter(|l| l.view.is_some()).map_or(0.0, |l| l.hover(id));
     let track = drawn(W, room, pen::hand_line_vertical(53, 0.5, W / 2.0, 0.0, room), Some(1.0), over(hue::I12, 0.3, ink::PAPER));
-    let stroke = scroll_thumb(len, scale);
+    let stroke = if stretching { scroll_thumb_cut(len, room, scale) } else { scroll_thumb(len, scale) };
     let mut bar = div().id(id).relative().w(z(W)).h(z(room)).cursor_pointer()
         .child(at(crate::controls::wash(59, W, room, hv, false), 0.0, 0.0))
         .child(at(track, 0.0, 0.0))
@@ -1867,6 +2048,20 @@ fn scroll_thumb(len: f32, scale: f32) -> AnyElement {
         riso::print(&plate, ink::INK, 61, &mask, 0.85)
     });
     printed(w, len, &img)
+}
+
+/// The thumb at `len` from the two ends of the longest one there can be (`room`).
+fn scroll_thumb_cut(len: f32, room: f32, scale: f32) -> AnyElement {
+    let (len, whole) = (len.round().max(12.0), room.round().max(12.0));
+    if len >= whole {
+        return scroll_thumb(len, scale);
+    }
+    let top = (len / 2.0).round();
+    let end = |h: f32, y: f32| sized(6.0, h).overflow_hidden().child(at(scroll_thumb(whole, scale), 0.0, y));
+    sized(6.0, len)
+        .child(at(end(top, 0.0), 0.0, 0.0))
+        .child(at(end(len - top, len - top - whole), 0.0, top))
+        .into_any_element()
 }
 
 /// Scrolls a `ScrollHandle` by keyboard navigation keys (`pagedown`, `pageup`, `home`, `end`,

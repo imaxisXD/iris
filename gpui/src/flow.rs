@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use gpui::*;
 
+use crate::app_access::{Asked, Refusal};
 use crate::brain::{self, Event, Mode};
 use crate::live::{self, OpeningView, news};
 use crate::model::Verdict;
@@ -45,6 +46,9 @@ pub fn open_panel(target: Option<i32>, cx: &mut App) {
     // Not set up yet: setup at its current step, never a panel that downloads.
     if !crate::live_setup::can_check(cx) {
         return crate::live_setup::show(cx);
+    }
+    if said_away(cx) {
+        return;
     }
     if !crate::live_setup::chosen_on_disk(cx) {
         let name = crate::live_setup::chosen_id(cx)
@@ -90,7 +94,17 @@ fn open_panel_unchecked(target: Option<i32>, cx: &mut App) {
     // background capture or window creation never skips `Phase::Preparing`.
     let cold = brain::get(cx).is_some_and(|b| !live::engine_ready_for_chosen(&b, cx));
     prewarm_for(bundle.as_deref(), false, cx);
-    capture_resolved(target, pid, bundle, cx, move |captured, cx| show(captured, cold, cx));
+    let pressed = Instant::now();
+    capture_resolved(target, pid, bundle, cx, move |captured, cx| {
+        // No panel there (`terminals`): the fix, to be pasted by the person.
+        if textbridge::keeps_the_keyboard(&captured) {
+            if !QUICK_FIXING.with(|q| q.replace(true)) {
+                fix_read(captured, live::open_panel().map(|h| h.window_id()), pressed, cx);
+            }
+            return;
+        }
+        show(captured, cold, cx)
+    });
 }
 
 /// The Quick Fix shortcut: Fix, pasted in place when that's certainly what you meant
@@ -99,6 +113,9 @@ pub fn quick_fix(target: Option<i32>, cx: &mut App) {
     crate::live::pressed();
     if !crate::live_setup::can_check(cx) {
         return crate::live_setup::show(cx);
+    }
+    if said_away(cx) {
+        return;
     }
     if !crate::live_setup::chosen_on_disk(cx) {
         let name = crate::live_setup::chosen_id(cx)
@@ -139,59 +156,62 @@ fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
     }
     let pressed = Instant::now();
     let panel_before = live::open_panel().map(|h| h.window_id());
-    capture_resolved(target, pid, bundle, cx, move |captured, cx| {
-        if let Some(cached) = live::get_cached_answer(&captured.text, &Mode::fix(), cx) {
-            let changed = cached.changed_words();
-            finish_quick_fix(captured, cached, changed, panel_before, pressed, cx);
-            return;
+    capture_resolved(target, pid, bundle, cx, move |captured, cx| fix_read(captured, panel_before, pressed, cx));
+}
+
+/// Fixes what was read, with no panel unless a person should look.
+fn fix_read(captured: Captured, panel_before: Option<gpui::WindowId>, pressed: Instant, cx: &mut App) {
+    if let Some(cached) = live::get_cached_answer(&captured.text, &Mode::fix(), cx) {
+        let changed = cached.changed_words();
+        finish_quick_fix(captured, cached, changed, panel_before, pressed, cx);
+        return;
+    }
+    let c = captured.clone();
+    let frame_for_toast = captured.field_frame;
+    let finished = std::rc::Rc::new(Cell::new(false));
+    let finished_cb = finished.clone();
+    // Dispatch inference FIRST so LLM prefill runs ahead of any toast window creation.
+    brain::check(&captured.text, &Mode::fix(), false, move |event, cx| match event {
+        Event::Partial(_) | Event::PartialPatch(_) => {}
+        Event::Finished(answer, changed) => {
+            finished_cb.set(true);
+            live::put_cached_answer(&c.text, &Mode::fix(), answer.clone(), cx);
+            finish_quick_fix(c.clone(), answer, changed, panel_before, pressed, cx);
         }
-        let c = captured.clone();
-        let frame_for_toast = captured.field_frame;
-        let finished = std::rc::Rc::new(Cell::new(false));
-        let finished_cb = finished.clone();
-        // Dispatch inference FIRST so LLM prefill runs ahead of any toast window creation.
-        brain::check(&captured.text, &Mode::fix(), false, move |event, cx| match event {
-            Event::Partial(_) | Event::PartialPatch(_) => {}
-            Event::Finished(answer, changed) => {
-                finished_cb.set(true);
-                live::put_cached_answer(&c.text, &Mode::fix(), answer.clone(), cx);
-                finish_quick_fix(c.clone(), answer, changed, panel_before, pressed, cx);
-            }
-            Event::Failed(problem) => {
-                finished_cb.set(true);
-                QUICK_FIXING.with(|q| q.set(false));
-                if panel_took_over(panel_before) {
-                    notes_live::dismiss(cx);
-                    news("quick fix landing left alone (panel)");
-                    return;
-                }
-                let c = c.clone();
-                // Another try can work when the check itself failed: show the panel with the failure
-                // and Try again right away (in Fix mode) rather than silently starting a fresh check.
-                if problem.check_failed && problem.can_retry {
-                    notes_live::dismiss(cx);
-                    let frame = c.field_frame;
-                    show_with(c, frame, move |captured, cx| OpeningView::with_problem(captured, problem, cx), cx);
-                } else {
-                    notes_live::show(Message::problem(&problem.lead, &problem.detail), None, c.field_frame, cx);
-                }
-            }
-        });
-        // Defer the "checking…" popup by 120 ms so instant clean (`✓`) or fast fixes finish
-        // without ever creating a popup window or Metal/D3D11 swapchain.
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
-            if finished.get() {
+        Event::Failed(problem) => {
+            finished_cb.set(true);
+            QUICK_FIXING.with(|q| q.set(false));
+            if panel_took_over(panel_before) {
+                notes_live::dismiss(cx);
+                news("quick fix landing left alone (panel)");
                 return;
             }
-            let _ = cx.update(|cx| {
-                if !finished.get() && !panel_took_over(panel_before) && QUICK_FIXING.with(|q| q.get()) {
-                    notes_live::show(Message::checking(), Some("checking"), frame_for_toast, cx);
-                }
-            });
-        })
-        .detach();
+            let c = c.clone();
+            // Another try can work when the check itself failed: show the panel with the failure
+            // and Try again right away (in Fix mode) rather than silently starting a fresh check.
+            if problem.check_failed && problem.can_retry && !textbridge::keeps_the_keyboard(&c) {
+                notes_live::dismiss(cx);
+                let frame = c.field_frame;
+                show_with(c, frame, move |captured, cx| OpeningView::with_problem(captured, problem, cx), cx);
+            } else {
+                notes_live::show(Message::problem(&problem.lead, &problem.detail), None, c.field_frame, cx);
+            }
+        }
     });
+    // Defer the "checking…" popup by 120 ms so instant clean (`✓`) or fast fixes finish
+    // without ever creating a popup window or Metal/D3D11 swapchain.
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+        if finished.get() {
+            return;
+        }
+        let _ = cx.update(|cx| {
+            if !finished.get() && !panel_took_over(panel_before) && QUICK_FIXING.with(|q| q.get()) {
+                notes_live::show(Message::checking(), Some("checking"), frame_for_toast, cx);
+            }
+        });
+    })
+    .detach();
 }
 
 fn finish_quick_fix(
@@ -214,6 +234,11 @@ fn finish_quick_fix(
         QUICK_FIXING.with(|q| q.set(false));
         news("quick fix landing clean");
         notes_live::show(Message::looks_good(), Some("clean"), c.field_frame, cx);
+    } else if textbridge::keeps_the_keyboard(&c) {
+        QUICK_FIXING.with(|q| q.set(false));
+        news("quick fix landing copy");
+        live::put_on_clipboard(&answer.text);
+        notes_live::show(Message::copied(), None, c.field_frame, cx);
     } else if heavy || !c.can_replace || answer.translated {
         QUICK_FIXING.with(|q| q.set(false));
         news("quick fix landing panel");
@@ -248,7 +273,7 @@ fn finish_quick_fix(
                     notes_live::show(Message::left_alone(), None, c.field_frame, cx);
                 } else {
                     news("quick fix landing paste");
-                    replace_and_say_then(c, text, keep, Said::Fixed(changed), cx, || {
+                    replace_and_say_then(c, text, keep, vec![], Said::Fixed(changed), cx, || {
                         QUICK_FIXING.with(|q| q.set(false));
                     });
                 }
@@ -261,7 +286,7 @@ fn finish_quick_fix(
         notes_live::show(Message::left_alone(), None, c.field_frame, cx);
     } else {
         news("quick fix landing paste");
-        replace_and_say_then(c, answer.text.clone(), answer.keep.clone(), Said::Fixed(changed), cx, || {
+        replace_and_say_then(c, answer.text.clone(), answer.keep.clone(), vec![], Said::Fixed(changed), cx, || {
             QUICK_FIXING.with(|q| q.set(false));
         });
     }
@@ -274,15 +299,18 @@ pub enum Said {
 }
 
 /// Pastes `text` over what `captured` read and says so by the text ("replaced", "fixed 3
-/// words", with ⌘Z unless that's turned off), or "copied" when it couldn't land.
-pub fn replace_and_say(captured: Captured, text: String, keep: Vec<(String, String)>, said: Said, cx: &mut App) {
-    replace_and_say_then(captured, text, keep, said, cx, || {});
+/// words", with ⌘Z unless that's turned off), or "copied" when it couldn't land. `keep`: the words
+/// to watch for being put back; `kept`: the ones whose fix was turned off in the panel, so Iris
+/// can offer to leave them alone.
+pub fn replace_and_say(captured: Captured, text: String, keep: Vec<(String, String)>, kept: Vec<(String, String)>, said: Said, cx: &mut App) {
+    replace_and_say_then(captured, text, keep, kept, said, cx, || {});
 }
 
 fn replace_and_say_then(
     captured: Captured,
     text: String,
     keep: Vec<(String, String)>,
+    kept: Vec<(String, String)>,
     said: Said,
     cx: &mut App,
     on_done: impl FnOnce() + 'static,
@@ -300,6 +328,7 @@ fn replace_and_say_then(
                 Said::Fixed(n) => Message::fixed(n, undo),
             };
             notes_live::show(m, Some("undo"), frame, cx);
+            crate::learn_words::offer(kept, frame, true, cx);
             crate::update_watch::on_replace_finished(cx);
         } else {
             notes_live::show(Message::copied(), None, None, cx);
@@ -385,6 +414,7 @@ fn capture_resolved(
                     // What Iris shows by this box stands over its window (`host_level`).
                     if !captured.own {
                         crate::host_level::set_host(captured.pid);
+                        ASKED.with_borrow_mut(|a| a.let_in(captured.app_name.as_deref().unwrap_or(&captured.pid.to_string())));
                     }
                     if crate::live_setup::pretend_read_only() {
                         captured.can_replace = false;
@@ -427,6 +457,8 @@ fn excluded_icon(bundle: Option<&str>) -> Option<crate::riso::Img> {
     Some(crate::riso::cached(format!("excluded-icon-{bundle}"), &plate, move || rgba))
 }
 
+thread_local!(static ASKED: std::cell::RefCell<Asked> = Default::default());
+
 /// A read that found nothing to check, said by the text (`captureOrExplain`).
 fn explain(e: CaptureError, cx: &mut App) {
     match e {
@@ -438,6 +470,34 @@ fn explain(e: CaptureError, cx: &mut App) {
         CaptureError::SecureField => notes_live::show(Message::password(), None, None, cx),
         CaptureError::NothingToCheck => {
             notes_live::show(Message::nothing_to_read_trigger(crate::app::with_settings(|s| s.open_shortcut)), None, None, cx)
+        }
+        // `app_access`: allowed, but not in this app.
+        CaptureError::NotAllowedHere { pid, app_name, asking } => {
+            crate::host_level::set_host(pid);
+            // An app without a name still has to be told from the others.
+            let key = app_name.clone().unwrap_or_else(|| pid.to_string());
+            let why = ASKED.with_borrow_mut(|a| a.refused(&key, asking.is_some()));
+            news(match why {
+                Refusal::Asking => "the Mac is asking about this app",
+                Refusal::AskedBefore => "not allowed in this app: the Mac asked before",
+                Refusal::NotListed => "not allowed in this app",
+            });
+            let name = app_name.as_deref();
+            match (asking, why) {
+                (Some(question), _) => return notes_live::show_under(Message::mac_asking(name), question, cx),
+                (None, Refusal::AskedBefore) => notes_live::show(Message::asked_before(name), None, None, cx),
+                (None, _) => notes_live::show(Message::not_allowed_here(name), None, None, cx),
+            }
+            // A slow Mac puts its question up later than the read waits: say the right thing then.
+            #[cfg(target_os = "macos")]
+            cx.spawn(async move |cx| {
+                let Some(question) = cx.background_executor().spawn(async { textbridge::mac_is_asking(2500) }).await else { return };
+                let _ = cx.update(|cx| {
+                    ASKED.with_borrow_mut(|a| a.refused(&key, true));
+                    notes_live::show_under(Message::mac_asking(app_name.as_deref()), question, cx)
+                });
+            })
+            .detach();
         }
         CaptureError::Excluded { pid, app_name, bundle_id } => {
             show_excluded(pid, app_name.as_deref(), bundle_id.as_deref(), None, cx);
@@ -510,22 +570,13 @@ fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Capt
     // shadow's, 900×460) is kept on the screen, its drawing shifted back by as much, so a box near
     // the screen's edge never hangs the window off it.
     let [vx, vy, vw, vh] = visible;
-    let (sw, sh) = (crate::opening::SCENE.0 as f64, crate::opening::SCENE.1 as f64);
+    let sw = crate::opening::SCENE.0 as f64;
     let nx = if vw >= sw { x.clamp(vx, vx + vw - sw) } else { vx };
-    let ny = if vh >= sh { y.clamp(vy, vy + vh - sh) } else { vy };
-    let shift = ((x - nx) as f32, (y - ny) as f32);
-    // Pre-size window height up front for long drafts (matching `OpeningView::room` geometry).
-    let (up, down) = crate::opening::more_room(paper_guess, shift.1, 0.0)
-        .map(|(u, d)| {
-            (
-                (u as f64).min((ny - vy).max(0.0)),
-                (d as f64).min((vy + vh - ny - sh).max(0.0)),
-            )
-        })
-        .unwrap_or((0.0, 0.0));
-    let init_y = ny - up;
-    let init_h = (sh + up + down) as f32;
-    let origin = point(px(nx as f32), px(init_y as f32));
+    // Sized up front for a long draft, by the rule `OpeningView::room` grows it by.
+    let stand = crate::opening::Stand::on_screen(y as f32, vy as f32, vh as f32);
+    let stand = stand.grown_for(paper_guess, vy as f32, vh as f32).unwrap_or(stand);
+    let (shift, above) = ((x - nx) as f32, stand.above);
+    let origin = point(px(nx as f32), px(stand.y));
     news(&format!("panel open: {} chars from {}", captured.text.chars().count(), captured.app_name.clone().unwrap_or_else(|| "an app".into())));
     // Over the window that holds the box, when that stands above Iris's own level.
     let host = (!captured.own).then_some(captured.pid);
@@ -534,12 +585,27 @@ fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Capt
             crate::host_level::raise(window, Some(pid), frame);
         }
     };
-    let make = move |cx: &mut Context<OpeningView>| OpeningView { shift, ..make(captured, cx) };
+    let make = move |cx: &mut Context<OpeningView>| OpeningView { shift, above, ..make(captured, cx) };
     let slot = Some(&live::PANEL_OPENING);
-    crate::open_opening_sized(origin, init_h, crate::takes_keys(), slot, dress, cx, make, |h, cx| {
+    crate::open_opening_sized(origin, stand.h, crate::takes_keys(), slot, dress, cx, make, |h, cx| {
         // Unless it closed itself in its first moments (then there's no panel to remember).
         if h.update(cx, |_, _, _| ()).is_ok() {
             live::set_open_panel(Some(h));
         }
     });
+}
+
+/// The chosen drive isn't connected: says so by the text (never "not downloaded", never setup)
+/// and looks for the drive again. True when it said so.
+fn said_away(cx: &mut App) -> bool {
+    if crate::live_place::away(cx).is_none() {
+        // Nothing chosen looks at nothing; a chosen drive is looked at off this thread.
+        crate::live_place::refresh(cx);
+        return false;
+    }
+    // Away as last seen: looked at again now, so a drive plugged back in works on this press.
+    crate::live_place::look_now(cx);
+    let Some(drive) = crate::live_place::away(cx) else { return false };
+    notes_live::show(Message::problem(crate::place::AWAY_LEAD, &crate::place::away_sentence(&drive)), None, None, cx);
+    true
 }

@@ -94,6 +94,75 @@ pub fn choice(labels: &[&str], selected: usize, title: &str, scale: f32, pick: i
     kit::named(c, title, Role::TabList, title).into_any_element()
 }
 
+/// The pen circle in front of each choice of `choice_marked`, and the room after it.
+const MARK: (f32, f32) = (17.0, 8.0);
+const MARKED_GAP: f32 = 24.0;
+
+/// How wide `choice_marked` is.
+pub fn choice_marked_w(labels: &[&str]) -> f32 {
+    labels.iter().map(|l| MARK.0 + MARK.1 + tone_tab_size(l).0).sum::<f32>() + MARKED_GAP * labels.len().saturating_sub(1) as f32
+}
+
+/// `choice` where it has to be plain at a glance that both can be pressed: a pen circle in front
+/// of each, pink with a tick in the chosen one, empty in the others. Pointed at, the circle
+/// grows a little and the tick starts to draw itself.
+pub fn choice_marked(labels: &[&str], selected: usize, title: &str, scale: f32, pick: impl Fn(usize) -> Act) -> AnyElement {
+    let l = live::get().unwrap_or_else(Live::still);
+    let id = format!("choice-{title}");
+    let before = MARK.0 + MARK.1;
+    let marker = tone_marker_live_gap(&l, &id, labels, selected, MARKED_GAP + before, scale);
+    let tab_h = tone_tab_size(labels.first().copied().unwrap_or("")).1;
+    let mut tabs = row().gap(z(MARKED_GAP));
+    for (i, label) in labels.iter().enumerate() {
+        let chosen = i == selected;
+        let curve = if l.reduce_motion { Curve::FAST } else { Curve::Ease(0.21) };
+        let k = l.track(&format!("choice-sel-{title}-{i}"), chosen as u8 as f32, curve);
+        let (words, still) = (label.to_string(), l.reduce_motion);
+        let el = pressable(&l, &format!("{title}-{i}"), before + tone_tab_size(label).0, tab_h, 0.97, Some(pick(i)), move |hover| {
+            sized(before, tab_h)
+                .child({
+                    let grown = 1.0 + if still { 0.0 } else { 0.14 * hover };
+                    let off = MARK.0 * (grown - 1.0) / 2.0;
+                    at(with_zoom(zoom() * grown, || choice_mark(i as i64, k, hover, still, scale)), -off, tab_h - MARK.0 - 4.5 - off)
+                })
+                .child(at(tone_tab_blend(&words, k, hover), before, 0.0))
+                .into_any_element()
+        });
+        tabs = tabs.child(el.cursor_pointer().role(Role::Tab).aria_label(label.to_string()).aria_selected(chosen));
+    }
+    let c = sized(choice_marked_w(labels), tab_h).child(at(marker, before, 0.0)).child(at(tabs, 0.0, 0.0));
+    kit::named(c, title, Role::TabList, title).into_any_element()
+}
+
+fn choice_mark(seed: i64, chosen: f32, hover: f32, still: bool, scale: f32) -> Div {
+    let s = MARK.0;
+    let ring = move || {
+        let points: Vec<[f32; 2]> = (0..9).map(|i| {
+            let a = i as f32 / 9.0 * std::f32::consts::TAU;
+            let r = s / 2.0 - 1.0 + ((seed * 5 + i) as f32 * 2.3).sin() * 0.28;
+            [s / 2.0 + a.cos() * r, s / 2.0 + a.sin() * r]
+        }).collect();
+        let mut p = Pen::catmull_rom(&points, true);
+        p.z();
+        p
+    };
+    let mut e = sized(s, s);
+    // Pointed at but not chosen: a light wash of the pink, and the tick begun.
+    let wash = chosen.max(hover * 0.34);
+    let begun = chosen.max(hover * 0.42);
+    if wash > 0.001 {
+        let plate = riso::Plate { w: s, h: s, scale };
+        let pink = riso::cached(format!("choice-mark-{seed}"), &plate, || riso::print(&plate, ink::PINK, 31 + seed, &plate.fill(&ring().skia().unwrap()), 1.0));
+        e = e.child(at(div().opacity(wash).child(printed(s, s, &pink)), -1.0, -0.6));
+    }
+    e = e.child(at(drawn(s, s, ring(), Some(1.5), col(live::mix(hue::I10, hue::I12, chosen.max(hover)))), 0.0, 0.0));
+    if begun > 0.001 {
+        let tick = drawn(13.0, 11.0, tick_trim(13.0, 11.0, if still { 1.0 } else { begun }), Some(2.2), col(hue::I12));
+        e = e.child(at(faded(tick, if still { begun } else { begun.max(hover * 0.55) }), 4.5, 0.5));
+    }
+    e
+}
+
 // MARK: - Dropdown
 
 /// The dropdown's hand chevron, turned `turn` of a half turn about its middle (it flips while
@@ -523,7 +592,7 @@ impl Button {
     fn key(&self) -> String {
         self.id.clone().unwrap_or_else(|| format!("{:?}-{}", self.kind, self.title))
     }
-    fn height(&self) -> f32 {
+    pub fn height(&self) -> f32 {
         if self.compact { 26.0 } else { 32.0 }
     }
     /// Brushed buttons (primary and secondary) keep 6 more points each side for the stroke's

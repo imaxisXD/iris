@@ -72,6 +72,8 @@ pub fn panel_state() -> Panel {
         can_replace: true,
         copied: false,
         retry_note: None,
+        skipped: vec![],
+        picked: None,
     }
 }
 
@@ -193,9 +195,9 @@ pub fn show_flower() -> bool {
     SHOW_FLOWER.get()
 }
 
-/// How much a live panel's window has grown past the scene (above the box when the paper is
-/// above it, below when it's below), and how far up and down the screen lets the paper go, in
-/// the scene's points.
+/// How much taller a live panel's window is than the scene, over it and under it, and how far up
+/// and down the paper may go, all from the window's own top. `below` is less than nothing when
+/// the window was moved up to stay on the screen: the scene's empty foot hangs off it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Room {
     pub above: f32,
@@ -218,22 +220,54 @@ pub fn set_room(r: Room) {
     ROOM.set(r);
 }
 
-/// The panel opens below its box.
-pub fn below() -> bool {
-    BELOW.get()
+/// Where a live panel's window stands, in screen points from the top: its top, its height, and
+/// how far down in it the scene starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stand {
+    pub y: f32,
+    pub h: f32,
+    pub above: f32,
 }
 
-/// A paper `paper_h` tall needs its window `(up, down)` points taller than it is (it has grown
-/// `grown` past the scene, and the drawing sits `shift_y` down in it), or `None` when it fits.
-/// Asked for two lines ahead, so the window is there before the paper reaches its edge.
-pub fn more_room(paper_h: f32, shift_y: f32, grown: f32) -> Option<(f32, f32)> {
-    const AHEAD: f32 = 44.0;
-    if BELOW.get() {
-        let need = shift_y + BELOW_TOP + paper_h + MARGIN.2 - SCENE.1;
-        (need > grown).then(|| (0.0, need + AHEAD - grown))
-    } else {
-        let need = paper_h + 10.0 + MARGIN.1 - shift_y - BOX.1;
-        (need > grown).then(|| (need + AHEAD - grown, 0.0))
+impl Stand {
+    /// The window for a scene whose top belongs at `scene_y` (`screen_place`), kept on a screen
+    /// whose room is `vy`, `vh`: moved to fit, with the scene still where it belongs.
+    pub fn on_screen(scene_y: f32, vy: f32, vh: f32) -> Stand {
+        let y = if vh >= SCENE.1 { scene_y.clamp(vy, vy + vh - SCENE.1) } else { vy };
+        Stand { y, h: SCENE.1, above: scene_y - y }
+    }
+
+    /// The room this window gives the paper (`set_room`).
+    pub fn room(self, vy: f32, vh: f32) -> Room {
+        let edge = EDGE as f32;
+        Room {
+            above: self.above,
+            below: self.h - SCENE.1 - self.above,
+            top: (vy + edge - self.y).max(0.0),
+            bottom: (vy + vh - edge - self.y).min(self.h),
+        }
+    }
+
+    /// The window a paper `paper_h` tall needs, or `None` when it fits in this one. It grows
+    /// towards the paper's open side. Where the screen ends there, the paper slides over the box
+    /// (`place`) rather than lose a row, and the window grows on the other side to hold it.
+    pub fn grown_for(self, paper_h: f32, vy: f32, vh: f32) -> Option<Stand> {
+        // Two lines ahead, so the window is there before the paper reaches its edge.
+        let ask = |short: f32, room: f32| if short > 0.0 { (short + 44.0).min(room.max(0.0)) } else { 0.0 };
+        let up_room = self.y - vy;
+        let down_room = vy + vh - self.y - self.h;
+        let (up, down) = if BELOW.get() {
+            let short = self.above + BELOW_TOP + paper_h + MARGIN.2 - self.h;
+            let down = ask(short, down_room);
+            let slides = short > down;
+            (if slides { ask(BELOW_TOP + paper_h + EDGE as f32 - self.h - down, up_room) } else { 0.0 }, down)
+        } else {
+            let short = paper_h + 10.0 + MARGIN.1 - self.above - BOX.1;
+            let up = ask(short, up_room);
+            let slides = short > up;
+            (up, if slides { ask(EDGE as f32 + paper_h + MARGIN.2 - self.h - up, down_room) } else { 0.0 })
+        };
+        (up + down >= 1.0).then(|| Stand { y: self.y - up, h: self.h + up + down, above: self.above + up })
     }
 }
 
@@ -463,7 +497,7 @@ pub fn scene(t: f64, script: &Script, shown: &Panel, look: &panel::Look, paper_h
 
 #[cfg(test)]
 mod tests {
-    use super::{BOX, screen_place, set_below};
+    use super::{BOX, SCENE, Stand, place, screen_place, set_below, set_room};
 
     const SCREEN: [f64; 4] = [0.0, 25.0, 1728.0, 1092.0];
 
@@ -477,6 +511,50 @@ mod tests {
         let (_, below) = screen_place(field, true, false, (0.0, 0.0), SCREEN, 200.0);
         assert!(below);
         set_below(false);
+    }
+
+    /// Wherever the box is and however long the answer, the whole paper is in its window and on
+    /// the screen: Replace at its foot and the tones at its top. Opened at its size or grown to
+    /// it as the answer streams in, the window is asked for once, and a panel with room on its
+    /// side still stands clear of the box.
+    #[test]
+    fn the_whole_paper_shows_wherever_the_box_is() {
+        for screen in [SCREEN, [1728.0, 1117.0, 1920.0, 1080.0], [0.0, 0.0, 1280.0, 752.0], [0.0, 0.0, 1024.0, 560.0]] {
+            let [_, vy, _, vh] = screen;
+            let tallest = super::panel::CHROME + super::panel::max_body(vh as f32);
+            for (tall, step, prefer_below, near_pointer) in (0..5).flat_map(|t| (0..120).flat_map(move |s| [(t, s, false, false), (t, s, true, false), (t, s, false, true)])) {
+                let ah = [22.0, 40.0, 80.0, 160.0, 300.0][tall];
+                let ay = vy + (vh - ah).max(0.0) * step as f64 / 119.0;
+                for (guess, paper) in [(180.0, 180.0), (tallest, tallest), (180.0, tallest)] {
+                    let ((_, y), below) = screen_place(Some([screen[0] + 400.0, ay, 500.0, ah]), prefer_below, near_pointer, (screen[0] + 600.0, ay), screen, guess as f64);
+                    let (vy, vh) = (vy as f32, vh as f32);
+                    let mut stand = Stand::on_screen(y as f32, vy, vh);
+                    stand = stand.grown_for(guess, vy, vh).unwrap_or(stand);
+                    stand = stand.grown_for(paper, vy, vh).unwrap_or(stand);
+                    let at = format!("a box {ah} tall at {ay} on {screen:?}, paper {guess} then {paper}, below {below}: {stand:?}");
+                    assert_eq!(stand.grown_for(paper, vy, vh), None, "asks for more room again: {at}");
+                    assert!(stand.y >= vy - 0.01 && stand.y + stand.h <= vy + vh + 0.01, "the window leaves the screen: {at}");
+                    let room = stand.room(vy, vh);
+                    assert!((room.height() - stand.h).abs() < 0.01, "drawn for another height: {at}");
+                    set_room(room);
+                    let top = place(paper).1;
+                    assert!(top >= 0.0 && top + paper <= stand.h + 0.01, "the paper is cut at {top}: {at}");
+                    let on_screen = stand.y + top;
+                    assert!(on_screen >= vy + 7.99 && on_screen + paper <= vy + vh - 7.99, "the paper leaves the screen at {on_screen}: {at}");
+                    let field = ay as f32;
+                    if !near_pointer && ah as f64 <= vh as f64 * 0.4 {
+                        if below && field + ah as f32 + 10.0 + paper <= vy + vh - 8.0 {
+                            assert!((on_screen - field - ah as f32 - 10.0).abs() < 0.01, "not just under the box: {at}");
+                        } else if !below && field - 10.0 - paper >= vy + 8.0 {
+                            assert!((on_screen + paper + 10.0 - field).abs() < 0.01, "not just over the box: {at}");
+                        }
+                    }
+                }
+            }
+        }
+        set_room(super::Room::SCENE);
+        set_below(false);
+        assert_eq!(Stand::on_screen(300.0, 0.0, 1080.0), Stand { y: 300.0, h: SCENE.1, above: 0.0 });
     }
 
     #[test]

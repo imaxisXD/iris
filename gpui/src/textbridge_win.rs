@@ -14,6 +14,7 @@
 //! and its description ("Notepad") is its name.
 
 use super::*;
+use crate::terminals::{Copied, Terminal};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use windows::core::{BSTR, PCWSTR};
@@ -30,15 +31,16 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTextPattern,
     IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern, TextUnit_Line, TreeScope_Descendants,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId,
+    UIA_NamePropertyId,
     UIA_ProcessIdPropertyId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LWIN,
-    VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_INSERT, VK_LWIN,
+    VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic, SendMessageTimeoutW,
@@ -135,6 +137,8 @@ fn build_focus_cache_request(ua: &IUIAutomation) -> Option<IUIAutomationCacheReq
         let _ = cr.AddProperty(UIA_ControlTypePropertyId);
         let _ = cr.AddProperty(UIA_ProcessIdPropertyId);
         let _ = cr.AddProperty(UIA_IsPasswordPropertyId);
+        let _ = cr.AddProperty(UIA_ClassNamePropertyId);
+        let _ = cr.AddProperty(UIA_NamePropertyId);
         let _ = cr.AddProperty(UIA_BoundingRectanglePropertyId);
         let _ = cr.AddProperty(UIA_ValueValuePropertyId);
         let _ = cr.AddProperty(UIA_ValueIsReadOnlyPropertyId);
@@ -262,8 +266,19 @@ pub fn exe_path(pid: i32) -> Option<String> {
     }
 }
 
-/// The program's FileDescription ("Notepad", "Microsoft Edge"), from its version resource.
+/// Who made the program `pid` runs, for a Java window: nothing else asks.
+fn maker_of(pid: i32, window: &str) -> String {
+    let path = window.starts_with("SunAwt").then(|| exe_path(pid)).flatten();
+    path.and_then(|p| version_text(&p, "CompanyName")).unwrap_or_default()
+}
+
+/// The program's FileDescription ("Notepad", "Microsoft Edge").
 fn description(path: &str) -> Option<String> {
+    version_text(path, "FileDescription")
+}
+
+/// What a program says of itself in its version resource, under `name`.
+fn version_text(path: &str, name: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
     unsafe {
@@ -281,7 +296,7 @@ fn description(path: &str) -> Option<String> {
         }
         let lang = *(ptr as *const u16);
         let page = *(ptr as *const u16).add(1);
-        let key = format!("\\StringFileInfo\\{lang:04x}{page:04x}\\FileDescription");
+        let key = format!("\\StringFileInfo\\{lang:04x}{page:04x}\\{name}");
         let k: Vec<u16> = key.encode_utf16().chain([0]).collect();
         if !VerQueryValueW(data.as_ptr() as _, PCWSTR(k.as_ptr()), &mut ptr, &mut len).as_bool() || len == 0 {
             return None;
@@ -305,9 +320,25 @@ fn class_of(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// A console (Windows Terminal, conhost): Ctrl+C there stops the program instead of copying.
+/// A terminal's own window (Windows Terminal, a console, Git Bash): Ctrl+C there stops the program
+/// instead of copying.
 fn is_console(hwnd: HWND) -> bool {
-    matches!(class_of(hwnd).as_str(), "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "PseudoConsoleWindow")
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    terminals::terminal(bundle_id_of(pid as i32).as_deref(), &class_of(hwnd), "").is_some()
+}
+
+/// Whether the window in front is an old console with `pid` running in it.
+fn old_console_in_front(pid: i32) -> bool {
+    let front = unsafe { GetForegroundWindow() };
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(front, Some(&mut owner)) };
+    owner as i32 == pid && terminals::keeps_the_keyboard(&class_of(front))
+}
+
+/// Whether Iris's panel couldn't take the keyboard over the window `c` was read in.
+pub fn keeps_the_keyboard(c: &Captured) -> bool {
+    terminals::keeps_the_keyboard(&class_of(HWND(c.window as _)))
 }
 
 /// Reads the text box you're in, in the app `pid`. UI Automation calls go into the other app
@@ -340,7 +371,8 @@ pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) ->
     } else {
         false
     };
-    let settled = |r: &Read| r.secure || (r.text.is_some() && (!chromium || r.is_input || r.scope == Scope::Selection));
+    // A terminal in the page (VS Code's) has no text to wait for.
+    let settled = |r: &Read| r.secure || terminals::in_page(&r.classes) || (r.text.is_some() && (!chromium || r.is_input || r.scope == Scope::Selection));
     // One read per job, the waits between them here: the UIA thread is never held across sleeps,
     // so a check that `still_holds` or `current_text` asks for meanwhile isn't stuck behind it.
     let ask = || on_uia(move |ua, cr| read_focused(ua, cr, pid)).flatten();
@@ -393,6 +425,9 @@ pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) ->
     if chromium && read.as_ref().is_some_and(|r| settled(r) || r.tree_ready) {
         CHROMIUM_READY.lock().unwrap().insert(pid);
     }
+    if chromium && terminals::may_be_in_one(bundle_id.as_deref(), read.as_ref().is_some_and(|r| r.tree_ready)) {
+        return Err(CaptureError::NothingToCheck);
+    }
     let read = read.filter(|r| !chromium || settled(r));
     if let Some(r) = &read {
         // A password box, or text that is only a password box's dots (a second net, whatever
@@ -406,23 +441,47 @@ pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) ->
         }
     }
     let frame = read.as_ref().and_then(|r| r.frame).map(|f| to_points(f, window));
+    // In a terminal only what's selected, and never to be pasted back (`terminals`).
+    let classes = read.as_ref().map_or("", |r| r.classes.as_str());
+    let class = class_of(window);
+    let terminal = terminals::terminal(terminals::app_to_judge(bundle_id.as_deref()), &class, classes)
+        .or_else(|| terminals::hides_its_terminal(bundle_id.as_deref(), &class, &maker_of(pid, &class)).then_some(Terminal::Hidden));
+    let has_text = read.as_ref().filter(|r| r.text.as_deref().is_some_and(|t| !t.trim().is_empty()));
+    let take = terminal.map(|t| terminals::take(t, has_text.map(|r| r.scope)));
     let base = |text: String, scope: Scope, element: Option<Element>, editable: bool| Captured {
-        pid, app_name: app_name.clone(), bundle_id: bundle_id.clone(), element, window: window.0 as isize, text, scope,
-        field_frame: frame, can_replace: editable, own: false,
+        pid, app_name: app_name.clone(), bundle_id: bundle_id.clone(), element, window: window.0 as isize, scope,
+        // A hidden terminal's is most likely a file's: without its line break, pasting the answer over a
+        // whole line would pull the next one up.
+        text: if matches!(terminal, None | Some(Terminal::Hidden)) { text } else { terminals::selected(text) },
+        field_frame: frame, can_replace: editable && terminal.is_none(), own: false,
     };
-    if let Some(r) = read.clone() {
+    if take == Some(Take::Nothing) {
+        return Err(CaptureError::NothingToCheck);
+    }
+    if let Some(r) = read.clone().filter(|_| take != Some(Take::Copy)) {
         if let Some(text) = r.text.filter(|t| !t.trim().is_empty()) {
             return Ok(base(text, r.scope, r.element, r.editable));
         }
     }
     // Nothing exposed: copy the selection, never in a console and never under test.
-    if under_test() || is_console(window) {
+    let keys_do_more = terminal == Some(Terminal::InPage) && !terminals::copies_with_shift(bundle_id.as_deref());
+    if under_test() || terminal == Some(Terminal::App) || keys_do_more {
         return Err(CaptureError::NothingToCheck);
     }
-    if let Some(copied) = copy_selection(pid).filter(|c| !c.trim().is_empty()) {
-        return Ok(base(copied, Scope::Selection, None, read.map_or(true, |r| r.editable)));
+    let copied = if terminals::copies_with_insert(bundle_id.as_deref(), terminal) {
+        copy_with_insert(pid)
+    } else if terminal.is_some() {
+        copy_from_terminal(pid)
+    } else {
+        copy_selection(pid)
+    };
+    let Some((copied, notes)) = copied.filter(|c| !c.0.trim().is_empty()) else { return Err(CaptureError::NothingToCheck) };
+    let editable = read.as_ref().is_none_or(|r| r.editable);
+    match terminals::copied(bundle_id.as_deref(), &notes) {
+        Copied::Line => Err(CaptureError::NothingToCheck),
+        Copied::InTerminal => Ok(base(terminals::selected(copied), Scope::Selection, None, false)),
+        Copied::Selection => Ok(base(copied, Scope::Selection, None, editable)),
     }
-    Err(CaptureError::NothingToCheck)
 }
 
 /// How long a menu is given to hand the keyboard back, in steps (250 ms in all).
@@ -538,6 +597,8 @@ struct Read {
     frame: Option<RECT>,
     editable: bool,
     secure: bool,
+    /// The box's classes, when it's in a page.
+    classes: String,
 }
 
 fn read_focused(ua: &IUIAutomation, cache_req: Option<&IUIAutomationCacheRequest>, pid: i32) -> Option<Read> {
@@ -570,7 +631,8 @@ fn read_focused(ua: &IUIAutomation, cache_req: Option<&IUIAutomationCacheRequest
             }
         }
         let el_pid = el.CachedProcessId().or_else(|_| el.CurrentProcessId()).ok()?;
-        if el_pid != pid {
+        // An old console window says it belongs to what runs in it, its text to Windows' own program.
+        if el_pid != pid && !old_console_in_front(pid) {
             return None;
         }
         let secure = el
@@ -597,6 +659,7 @@ fn read_focused(ua: &IUIAutomation, cache_req: Option<&IUIAutomationCacheRequest
             frame,
             editable: true,
             secure,
+            classes: bstr(el.CachedClassName().or_else(|_| el.CurrentClassName())).unwrap_or_default(),
         };
         if secure || read.menu.is_some() {
             return Some(read);
@@ -634,9 +697,16 @@ fn read_focused(ua: &IUIAutomation, cache_req: Option<&IUIAutomationCacheRequest
                 .or_else(|_| vp.CurrentIsReadOnly())
                 .map(|b| b.as_bool())
                 .unwrap_or(false);
+            let value = || bstr(vp.CachedValue().or_else(|_| vp.CurrentValue()));
+            let label = || bstr(el.CachedName().or_else(|_| el.CurrentName())).unwrap_or_default();
             if read.text.as_deref().is_none_or(str::is_empty) {
-                read.text = bstr(vp.CachedValue().or_else(|_| vp.CurrentValue()));
+                read.text = value();
                 read.scope = Scope::WholeField;
+            } else if read.scope == Scope::WholeField
+                && read.text.as_deref().is_some_and(|t| super::only_its_label(t, &label(), &value().unwrap_or_else(|| t.into())))
+            {
+                // Nothing it says can be read: what's selected can still be copied.
+                read.text = Some(String::new());
             }
         }
         read.text = read.text.map(|t| t.replace("\r\n", "\n").replace('\r', "\n"));
@@ -899,6 +969,51 @@ fn transient_formats() -> (u32, u32, u32) {
 /// Puts `text` on the clipboard (kept out of Windows' clipboard history and cloud clipboard
 /// when `transient`); returns `Some(sequence_number)` on success or `None` if clipboard write failed.
 pub fn put_on_clipboard(text: &str, transient: bool) -> Option<isize> {
+    put_rich_on_clipboard(text, None, transient)
+}
+
+/// One of the clipboard's forms, as it is.
+fn clipboard_data(kind: u32) -> Option<Vec<u8>> {
+    if !open_clipboard() {
+        return None;
+    }
+    unsafe {
+        let data = GetClipboardData(kind).ok().and_then(|h| {
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u8;
+            if p.is_null() {
+                return None;
+            }
+            let data = std::slice::from_raw_parts(p, GlobalSize(g)).to_vec();
+            let _ = GlobalUnlock(g);
+            Some(data)
+        });
+        let _ = CloseClipboard();
+        data
+    }
+}
+
+/// What an editor wrote beside its words for itself (`terminals::copied`): Zed's own note, and the
+/// one VS Code and its kin leave through Chromium.
+pub fn copy_notes() -> String {
+    static KINDS: OnceLock<(u32, u32)> = OnceLock::new();
+    let (zed, page) = *KINDS.get_or_init(|| (format("GPUI internal metadata"), format("Chromium Web Custom MIME Data Format")));
+    clipboard_data(zed).or_else(|| clipboard_data(page)).map(|d| super::wide(&d)).unwrap_or_default()
+}
+
+/// The form of the app's copy a Replace can work in: "HTML Format", which browsers, Office and
+/// most apps with formatting write.
+pub fn read_rich() -> crate::rich::Rich {
+    crate::rich::Rich { html: clipboard_data(html_format()).and_then(|d| crate::rich::from_cf_html(&d)) }
+}
+
+fn html_format() -> u32 {
+    static FMT: OnceLock<u32> = OnceLock::new();
+    *FMT.get_or_init(|| format("HTML Format"))
+}
+
+/// `put_on_clipboard`, with the answer's formatted form beside its plain text.
+pub fn put_rich_on_clipboard(text: &str, rich: Option<&crate::rich::Rich>, transient: bool) -> Option<isize> {
     if !open_clipboard() {
         return None;
     }
@@ -908,6 +1023,9 @@ pub fn put_on_clipboard(text: &str, transient: bool) -> Option<isize> {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
         let wide: Vec<u16> = normalized.encode_utf16().chain([0]).collect();
         let ok = put(13, std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)); // CF_UNICODETEXT
+        if let Some(html) = rich.and_then(|r| r.html.as_deref()).filter(|_| ok) {
+            let _ = put(html_format(), &crate::rich::to_cf_html(html));
+        }
         if ok && transient {
             let (f_excl, f_hist, f_cloud) = transient_formats();
             let _ = put(f_excl, &[0]);
@@ -982,6 +1100,11 @@ fn wait_for_keys_up() -> bool {
     false
 }
 
+/// Whether Esc or Enter is held down: the keys that put the panel away.
+pub fn closing_key_down() -> bool {
+    [VK_ESCAPE, VK_RETURN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0)
+}
+
 fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -1008,6 +1131,19 @@ pub fn select_all_and_paste(pid: i32, whole: bool) -> bool {
     }
     ctrl(b'V' as u16);
     true
+}
+
+/// A console has the keyboard: Ctrl+C there stops what's running.
+pub fn console_in_front() -> bool {
+    is_console(unsafe { GetForegroundWindow() })
+}
+
+/// Ctrl+A alone, to the window in front.
+pub fn select_all(pid: i32) -> bool {
+    wait_for_keys_up();
+    ctrl(b'A' as u16);
+    std::thread::sleep(std::time::Duration::from_millis(35));
+    has_keyboard(pid)
 }
 
 /// Fast-path `WM_COPY` for classic Win32 Edit/RichEdit controls: copies immediately with zero
@@ -1052,6 +1188,28 @@ pub fn copy_shortcut() {
 /// Copies the selection with Ctrl+C, restoring the clipboard asynchronously. Waits adaptively
 /// up to 400 ms, and keeps watching a second more in case the app answers late (as the Mac does).
 /// Nothing when another window took the keyboard, before or during the copy.
-fn copy_selection(expected_pid: i32) -> Option<String> {
-    super::copy_selection_with(expected_pid, 400, |s| s)
+fn copy_selection(expected_pid: i32) -> Option<(String, String)> {
+    super::copy_selection_with(expected_pid, 400, copy_shortcut, |s| s)
+}
+
+/// Copies the selection with Ctrl+Insert (`terminals::copies_with_insert`).
+fn copy_with_insert(expected_pid: i32) -> Option<(String, String)> {
+    let keys = || {
+        wait_for_keys_up();
+        let inputs = [key(VK_CONTROL, false), key(VK_INSERT, false), key(VK_INSERT, true), key(VK_CONTROL, true)];
+        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    };
+    super::copy_selection_with(expected_pid, 400, keys, |s| s)
+}
+
+/// Copies what's selected in a terminal in a page with Ctrl+Shift+C: Ctrl+C there stops the
+/// program when nothing is selected.
+fn copy_from_terminal(expected_pid: i32) -> Option<(String, String)> {
+    let keys = || {
+        wait_for_keys_up();
+        let c = VIRTUAL_KEY(b'C' as u16);
+        let inputs = [key(VK_CONTROL, false), key(VK_SHIFT, false), key(c, false), key(c, true), key(VK_SHIFT, true), key(VK_CONTROL, true)];
+        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    };
+    super::copy_selection_with(expected_pid, 400, keys, |s| s)
 }

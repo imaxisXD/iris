@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#elseif os(Windows)
+import WinSDK
+#endif
 
 /// SHA-256 (FIPS 180-4) in plain Swift.
 ///
@@ -103,6 +108,130 @@ public struct IrisSHA256: Sendable {
         }
         return String(decoding: out, as: UTF8.self)
     }
+
+    /// Streams a regular file (following symlinks) in 8 MB chunks and returns its lowercase
+    /// SHA-256 hex digest. Uses CryptoKit on Apple platforms, bcrypt.dll on Windows (falling
+    /// back to plain Swift), and plain Swift on Linux. Throws on missing/unreadable paths,
+    /// directories, or task cancellation.
+    public static func hashFile(at url: URL) throws -> String {
+        let resolved = url.resolvingSymlinksInPath()
+        let attrs = try FileManager.default.attributesOfItem(atPath: resolved.path)
+        guard (attrs[.type] as? FileAttributeType) == .typeRegular else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let handle = try FileHandle(forReadingFrom: resolved)
+        defer { try? handle.close() }
+
+        #if canImport(CryptoKit)
+        var hasher = SHA256()
+        while true {
+            try Task.checkCancellation()
+            let more = try autoreleasepool { () -> Bool in
+                guard let chunk = try handle.read(upToCount: 8 << 20), !chunk.isEmpty else { return false }
+                hasher.update(data: chunk)
+                return true
+            }
+            if !more { break }
+        }
+        return hex(Array(hasher.finalize()))
+        #elseif os(Windows)
+        if let digest = try? hashFileWindowsBCrypt(handle: handle) {
+            return hex(digest)
+        }
+        try handle.seek(toOffset: 0)
+        return try hashFilePureSwift(handle: handle)
+        #else
+        return try hashFilePureSwift(handle: handle)
+        #endif
+    }
+
+    private static func hashFilePureSwift(handle: FileHandle) throws -> String {
+        var hasher = IrisSHA256()
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try handle.read(upToCount: 8 << 20), !chunk.isEmpty else { break }
+            hasher.update(chunk)
+        }
+        return hex(hasher.finalize())
+    }
+
+    #if os(Windows)
+    /// Uses Windows CNG (`bcrypt.dll`) for hardware-accelerated SHA-256 without spawning a
+    /// subprocess (unlike `certutil`, which also fails on 0-byte files).
+    private static func hashFileWindowsBCrypt(handle: FileHandle) throws -> [UInt8]? {
+        guard let mod = LoadLibraryA("bcrypt.dll") else { return nil }
+        defer { FreeLibrary(mod) }
+        typealias OpenAlgFn = @convention(c) (
+            UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
+            UnsafePointer<UInt16>?,
+            UnsafePointer<UInt16>?,
+            UInt32
+        ) -> Int32
+        typealias CloseAlgFn = @convention(c) (UnsafeMutableRawPointer?, UInt32) -> Int32
+        typealias CreateHashFn = @convention(c) (
+            UnsafeMutableRawPointer?,
+            UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
+            UnsafeMutablePointer<UInt8>?,
+            UInt32,
+            UnsafeMutablePointer<UInt8>?,
+            UInt32,
+            UInt32
+        ) -> Int32
+        typealias HashDataFn = @convention(c) (
+            UnsafeMutableRawPointer?,
+            UnsafePointer<UInt8>?,
+            UInt32,
+            UInt32
+        ) -> Int32
+        typealias FinishHashFn = @convention(c) (
+            UnsafeMutableRawPointer?,
+            UnsafeMutablePointer<UInt8>?,
+            UInt32,
+            UInt32
+        ) -> Int32
+        typealias DestroyHashFn = @convention(c) (UnsafeMutableRawPointer?) -> Int32
+
+        guard let sOpen = GetProcAddress(mod, "BCryptOpenAlgorithmProvider"),
+              let sClose = GetProcAddress(mod, "BCryptCloseAlgorithmProvider"),
+              let sCreate = GetProcAddress(mod, "BCryptCreateHash"),
+              let sHash = GetProcAddress(mod, "BCryptHashData"),
+              let sFinish = GetProcAddress(mod, "BCryptFinishHash"),
+              let sDestroy = GetProcAddress(mod, "BCryptDestroyHash")
+        else { return nil }
+
+        let openAlg = unsafeBitCast(sOpen, to: OpenAlgFn.self)
+        let closeAlg = unsafeBitCast(sClose, to: CloseAlgFn.self)
+        let createHash = unsafeBitCast(sCreate, to: CreateHashFn.self)
+        let hashData = unsafeBitCast(sHash, to: HashDataFn.self)
+        let finishHash = unsafeBitCast(sFinish, to: FinishHashFn.self)
+        let destroyHash = unsafeBitCast(sDestroy, to: DestroyHashFn.self)
+
+        var alg: UnsafeMutableRawPointer?
+        let algName: [UInt16] = Array("SHA256".utf16) + [0]
+        guard openAlg(&alg, algName, nil, 0) >= 0, let algHandle = alg else { return nil }
+        defer { _ = closeAlg(algHandle, 0) }
+
+        var hash: UnsafeMutableRawPointer?
+        guard createHash(algHandle, &hash, nil, 0, nil, 0, 0) >= 0, let hashHandle = hash else { return nil }
+        defer { _ = destroyHash(hashHandle) }
+
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try handle.read(upToCount: 8 << 20), !chunk.isEmpty else { break }
+            let status: Int32 = chunk.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return hashData(hashHandle, base, UInt32(raw.count), 0)
+            }
+            guard status >= 0 else { return nil }
+        }
+        var out = [UInt8](repeating: 0, count: digestLength)
+        let status = out.withUnsafeMutableBufferPointer { buf in
+            finishHash(hashHandle, buf.baseAddress, UInt32(digestLength), 0)
+        }
+        guard status >= 0 else { return nil }
+        return out
+    }
+    #endif
 
     private static let roundConstants: [UInt32] = [
         0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,

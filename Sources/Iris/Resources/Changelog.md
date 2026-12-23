@@ -12,6 +12,66 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.12.1 · At home in your editor
+date: 2026-12-23
+
+## Fix what you write in VS Code on Windows
+Select text in VS Code's editor and press Iris's keys: the fix goes in right where you're writing.
+
+- On Windows, what you copied before pressing Iris's keys is still on your clipboard afterwards, even in apps that are slow to copy.
+- On Windows, PyCharm and other JetBrains apps don't say whether you're in a file or in their terminal, so Iris gives you the fix to copy in both. In a file, press Ctrl+V and it goes in over the text you selected.
+
+# 0.12.0 · Your call
+date: 2026-12-22
+
+## Keep your own words, one fix at a time
+Not every fix is right for you. Click a marked word in the panel to undo just that one, and click it again to bring it back. Replace pastes exactly what you see.
+
+## Do it from the keyboard
+Press ↓ to go from fix to fix, and Space to undo the one you're on.
+
+## See why it was fixed
+Rest the pointer on a marked word, or reach it with ↓, and a small note tells you why it changed: “names need a capital letter”. When Iris isn't sure of the reason, it doesn't guess.
+
+## Safe to use in a terminal
+In Terminal, iTerm, Warp, Windows Terminal, or the terminal in VS Code, Zed, PyCharm and other JetBrains apps, select some text and press Iris's keys: the fix is ready to copy, and you paste it where you want it. In older Windows Command Prompt and PowerShell windows, it's copied for you right away. Iris reads only what you select there and never types at the prompt.
+
+- Fix now keeps people's names the way you typed them, so Niel doesn't turn into Neil. Days, places and well-known products still get fixed.
+- Undo a fix to an unusual spelling, and Iris offers to leave that word alone from now on.
+- Two mistakes side by side are now marked one by one, so you can keep one word and still fix the typo next to it.
+- Blank lines Fix takes out get a mark too, a small bent arrow. Click it to put them back.
+- In Arabic and Hebrew, the words Fix replaces are now crossed out, as they are in English.
+- In Chinese and Japanese, only the letters that changed are marked, not the whole sentence.
+- With a long text, the whole panel now shows wherever you're typing, from the tones at the top to Replace at the bottom.
+- On newer Macs, double-tap and hold shortcuts now work right after you type while your Mac is hiding your key presses, as some terminals and password boxes make it do. Pressing ⌃C twice there no longer sets them off.
+
+# 0.11.0 · Room to move
+date: 2026-12-22
+
+## Keep the model on any drive
+Short on space? Choose an external SSD or another drive during setup or in Settings › Model & memory. Iris moves the model without downloading it again. If you stop the move, your files stay where they were.
+
+## Unplug the drive whenever you like
+If the drive with your model isn't connected, Iris tells you which one to plug back in and carries on when it's there. It never downloads a second copy to your main drive on its own.
+
+## Install Iris on any drive on Windows
+Pick a drive and folder, or press Install to keep the usual one. If you uninstall Iris and install it again, the installer remembers your choice. From this version on, updates also finish on a PC that is slow to get going.
+
+## Straight back to typing
+On Mac, what you type right after Replace goes straight into your text, ⌘Z included, even while one of Iris's notes is still on screen. Replace also works while Iris is asking whether to keep a word. If you close Iris with Esc instead, you can carry on typing at once too, on Mac and Windows.
+
+## Let Iris into every app, or only the ones you pick
+Newer Macs (macOS 27.3 and later) ask which apps Iris may help in. Setup now shows both choices, and a note comes along to System Settings to say what to press. Replace and Quick Fix work in the apps you pick. If you use Iris somewhere it isn't allowed yet, it tells you and shows how to add that app. If your Mac keeps asking about the same app, Iris shows how to stop that.
+
+- In Safari on Mac, Iris reads a page you've just opened the first time you press its keys, instead of saying there's nothing to read.
+- Setup now shows permission, drive, download, and shortcut problems in one clear bar at the top of the page, with the next step right beside it.
+- Double-tap and hold shortcuts now work again by themselves after setup, after sleep, and if Windows stops passing keys to Iris. If your Mac needs Input Monitoring turned on for them, setup and Settings say so. Iris still never reads what you type.
+- Iris now spots most code you paste into a message and leaves it alone, even without backticks around it. It used to turn a small i in the middle of it into a big one.
+- Fix keeps your numbers. If it gets a version, a time or a price wrong, yours goes back in and the rest of the fix stays.
+- Replace can now keep your bold text, links and lists instead of putting everything back as plain text. How much stays depends on the app.
+- If macOS, Windows or another app already uses one of your Iris shortcuts, Iris tells you which one in its menu and in Settings, so you can pick keys that work.
+- On Mac, Iris follows your own keyboard. Replace and Quick Fix now work on French, Belgian, Turkish F and Dvorak ones, and shortcuts show the letters printed on your keys. If you see a different letter than before, the keys that call Iris haven't moved.
+
 # 0.10.1 · Latest at a glance
 date: 2026-12-18
 

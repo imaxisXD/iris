@@ -33,6 +33,7 @@ use gpui::{
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::garden::Stage;
+use crate::hotkey::ListenerStatus;
 use crate::letters;
 use crate::parts::*;
 use crate::pen::{self, Pen};
@@ -41,6 +42,9 @@ use crate::rig::{self, RigClock, curve};
 use crate::riso::{self, Img, Plate, Rgb8, col, hue, ink, over, str_seed};
 use crate::setup_sky;
 use crate::setup_storyboard as sb;
+
+#[path = "setup_allow_apps.rs"]
+pub mod allow_apps;
 
 /// Default setup desk content size (plus `settings::TITLE_BAR` = 28pt on top → `960 × 628`).
 pub const WIDTH: f32 = 960.0;
@@ -64,10 +68,23 @@ pub enum Failure {
     NotDownloaded,
     /// `iris-brain` tripped its crash-loop limit (`can_retry == false`): user must reopen Iris.
     Stopped,
+    /// The same as `NoRoom`, on the drive the person chose for the model.
+    NoRoomOn { drive: String, needed: String, free: String },
+    /// The chosen drive isn't connected.
+    Away { drive: String },
+    /// Its format can't hold a file as big as the model.
+    CantHold { drive: String },
+    /// Iris can't write to it.
+    NotAllowed { drive: String },
     Other,
 }
 
 impl Failure {
+    /// It's about the drive the person chose: the way past it is another place.
+    pub fn about_the_drive(&self) -> bool {
+        matches!(self, Failure::NoRoomOn { .. } | Failure::Away { .. } | Failure::CantHold { .. } | Failure::NotAllowed { .. })
+    }
+
     /// What to do, after a lead that already says what happened.
     pub fn next_step(&self) -> String {
         match self {
@@ -81,6 +98,25 @@ impl Failure {
                 crate::words::w("Open the menu bar flower and finish setup to download it.").into()
             }
             Failure::Stopped => "Iris keeps stopping. Quit and reopen Iris.".into(),
+            Failure::NoRoomOn { drive, needed, free } if needed.is_empty() || free.is_empty() => {
+                format!(
+                    "There isn't enough room on {} for the model. Free up some space there, or choose another place.",
+                    crate::place::display_name(drive)
+                )
+            }
+            Failure::NoRoomOn { drive, needed, free } => {
+                format!(
+                    "The model needs {needed} free, and {} has {free}. Free up some space there, or choose another place.",
+                    crate::place::display_name(drive)
+                )
+            }
+            Failure::Away { drive } => crate::place::away_sentence(drive),
+            Failure::CantHold { drive } => {
+                format!("{} Choose another place, or a smaller model.", crate::place::Refusal::CantHold { drive: drive.clone() }.sentence())
+            }
+            Failure::NotAllowed { drive } => {
+                format!("Iris isn't allowed to save to {} Choose another place.", crate::place::with_period(&crate::place::display_name(drive)))
+            }
             Failure::Other => {
                 "Something got in the way. Try again in a moment; it picks up where it stopped.".into()
             }
@@ -94,6 +130,10 @@ impl Failure {
             Failure::NoRoom { .. } => "no room for my model",
             Failure::Offline => "no internet",
             Failure::Stopped => "iris stopped",
+            Failure::NoRoomOn { .. } => "no room for my model",
+            Failure::Away { .. } => crate::place::AWAY_LEAD,
+            Failure::CantHold { .. } => "that drive can't hold my model",
+            Failure::NotAllowed { .. } => "not allowed on that drive",
             Failure::Other => "couldn't get the model",
         }
     }
@@ -118,6 +158,8 @@ pub struct Facts {
     pub tried: bool,
     pub finished_before: bool,
     pub back_from_settings_untrusted: bool,
+    /// This Mac asks app by app (`app_access`): the Allow step is the page for that.
+    pub app_by_app: bool,
 }
 
 impl Facts {
@@ -129,6 +171,7 @@ impl Facts {
             tried: false,
             finished_before: false,
             back_from_settings_untrusted: false,
+            app_by_app: false,
         }
     }
 }
@@ -270,8 +313,13 @@ pub struct SetupState {
     pub id: &'static str,
     pub facts: Facts,
     pub shortcut_taken: bool,
+    /// Whether macOS lets a tap twice or a hold through to Iris.
+    pub listener: ListenerStatus,
     /// The practice box's text, when Iris has replaced it.
     pub practice: Option<String>,
+    /// On the Allow page for Macs that ask app by app: `Only some apps` is chosen. It decides what
+    /// Iris explains, never what the Mac was told: that's only known from the Mac.
+    pub only_some: bool,
     /// The live window's own news (`None` in static snapshots / previews).
     pub live: Option<Live>,
 }
@@ -293,6 +341,8 @@ pub struct Live {
     pub allow_just_granted: bool,
     /// Elapsed seconds since permission was granted (drives the live `bloomed` rig choreography!).
     pub grant_elapsed: Option<f64>,
+    /// Seconds since `Every app` or `Only some apps` was chosen.
+    pub reach_elapsed: f64,
     /// Pointer gaze vector `(gx, gy)` in `-1..1` toward the cursor, critically damped.
     pub gaze: (f64, f64),
     /// Seconds since the user clicked the Welcome hero flower (petal burst + butterfly startle).
@@ -325,6 +375,8 @@ pub struct Live {
     pub session_max_open: f32,
     /// Light mode flag (15fps, dust & petals off, beams frozen at mean).
     pub light_mode: bool,
+    /// The error band as it opens, stands or closes (`None`: nothing wrong and nothing closing).
+    pub band: Option<sb::BandNow<BandSays>>,
 }
 
 /// What a button or interactive tile in the live setup window asks for.
@@ -335,11 +387,15 @@ pub enum Act {
     PokeFlower,
     PickDemoTone(usize),
     OpenSystemSettings,
+    /// `Every app` (false) or `Only some apps` (true).
+    PickReach(bool),
     Relaunch,
     Download,
     StopDownload,
     TryAgain,
     OpenStorage,
+    /// Change where the model is kept (the folder picker).
+    ChangePlace,
     Use(usize),
     HoverModel(Option<usize>),
     ReplayAct,
@@ -347,6 +403,8 @@ pub enum Act {
     ToggleYoursTour,
     PickYoursTone(usize),
     ChangeShortcut,
+    /// System Settings, at the switch that lets a tap twice or a hold through.
+    OpenInputMonitoring,
     Done,
     Later,
     LaunchAtLogin,
@@ -396,41 +454,227 @@ pub const PRACTICE_SAMPLE: &str = PRACTICE;
 
 pub fn states() -> Vec<SetupState> {
     let f = Facts::new;
-    let s = |id, facts| SetupState { id, facts, shortcut_taken: false, practice: None, live: None };
+    let s = |id, facts| SetupState { id, facts, shortcut_taken: false, listener: ListenerStatus::Ready, practice: None, only_some: false, live: None };
     vec![
         s("0-hello", f(false, false)),
         s("1-allow", f(false, false)),
         s("1-allow-stuck", Facts { back_from_settings_untrusted: true, ..f(false, false) }),
         s("1-allow-returning", Facts { finished_before: true, ..f(false, true) }),
+        // Macs that ask app by app.
+        s("1-allow-apps", Facts { app_by_app: true, ..f(false, false) }),
+        SetupState { only_some: true, ..s("1-allow-apps-some", Facts { app_by_app: true, ..f(false, false) }) },
+        s("1-allow-apps-stuck", Facts { app_by_app: true, back_from_settings_untrusted: true, ..f(false, false) }),
+        SetupState { only_some: true, ..s("1-allow-apps-some-stuck", Facts { app_by_app: true, back_from_settings_untrusted: true, ..f(false, false) }) },
+        s("1-allow-apps-returning", Facts { app_by_app: true, finished_before: true, ..f(false, true) }),
         s("2-model", f(true, false)),
         s("2-downloading", Facts { activity: Activity::Downloading(0.37), ..f(true, false) }),
         s("2-loading", Facts { activity: Activity::Loading, ..f(true, false) }),
         s("2-no-room", Facts { activity: Activity::Failed(Failure::NoRoom { needed: Cow::Borrowed("6.2 GB"), free: Cow::Borrowed("3.1 GB") }), ..f(true, false) }),
         s("2-offline", Facts { activity: Activity::Failed(Failure::Offline), ..f(true, false) }),
+        // The model kept on another drive: the line under the headline names it, and what's wrong
+        // with that drive is said with the way past it (another place).
+        s("2-model-drive", f(true, false)),
+        s("2-away", Facts { activity: Activity::Failed(Failure::Away { drive: "Samsung T7".into() }), ..f(true, false) }),
+        s("2-no-room-drive", Facts { activity: Activity::Failed(Failure::NoRoomOn { drive: "Samsung T7".into(), needed: "5.3 GB".into(), free: "3.1 GB".into() }), ..f(true, false) }),
+        s("2-cant-hold", Facts { activity: Activity::Failed(Failure::CantHold { drive: "Samsung T7".into() }), ..f(true, false) }),
+        s("2-not-allowed", Facts { activity: Activity::Failed(Failure::NotAllowed { drive: "Samsung T7".into() }), ..f(true, false) }),
         s("2-returning", Facts { finished_before: true, ..f(true, false) }),
         s("3-try", Facts { activity: Activity::Ready, ..f(true, true) }),
         SetupState {
             id: "3-try-shortcut-taken",
             facts: Facts { activity: Activity::Ready, ..f(true, true) },
             shortcut_taken: true,
+            listener: ListenerStatus::Ready,
             practice: None,
+            only_some: false,
             live: None,
+        },
+        // The keys that open Iris work; Quick Fix, tapped twice, waits for Input Monitoring.
+        SetupState {
+            listener: ListenerStatus::NeedsInputMonitoring,
+            ..s("3-try-input-monitoring", Facts { activity: Activity::Ready, ..f(true, true) })
         },
         SetupState {
             id: "done",
             facts: Facts { activity: Activity::Ready, tried: true, ..f(true, true) },
             shortcut_taken: false,
+            listener: ListenerStatus::Ready,
             practice: Some(FIXED.into()),
+            only_some: false,
             live: None,
         },
     ]
 }
 
+/// Extra tooling-only snapshot states (e.g., download stopped, long accented drive name, and
+/// `/break-ui` worst-case fixtures) that aren't in the canonical 24-state `states()` vector.
+#[cfg(feature = "tooling")]
+fn extra_scene_state(id: &str) -> Option<SetupState> {
+    let f = Facts::new;
+    let s = |id, facts| SetupState { id, facts, shortcut_taken: false, listener: ListenerStatus::Ready, practice: None, only_some: false, live: None };
+    match id {
+        "2-stopped" => Some(s("2-stopped", Facts { activity: Activity::Failed(Failure::Stopped), ..f(true, false) })),
+        "2-long-drive" => Some(s(
+            "2-long-drive",
+            Facts {
+                activity: Activity::Failed(Failure::NoRoomOn {
+                    drive: "Mélanie’s Extreme SSD (2 TB)".into(),
+                    needed: "5.3 GB".into(),
+                    free: "3.1 GB".into(),
+                }),
+                ..f(true, false)
+            },
+        )),
+        "break-long-drive" => Some(s(
+            "break-long-drive",
+            Facts {
+                activity: Activity::Failed(Failure::NoRoomOn {
+                    drive: "Aleksandra Wiśniewska-Kowalczyk’s External NVMe SSD".into(),
+                    needed: "12,840.5 GB".into(),
+                    free: "1,024.8 GB".into(),
+                }),
+                ..f(true, false)
+            },
+        )),
+        "break-unbreakable-path" => Some(s(
+            "break-unbreakable-path",
+            Facts {
+                activity: Activity::Failed(Failure::NotAllowed {
+                    drive: "~/Documents/Projects/northwind-industries-holdings/Q3_Board_Deck_FINAL_v12/Iris Models".into(),
+                }),
+                ..f(true, false)
+            },
+        )),
+        "break-cjk-viet-emoji" => Some(s(
+            "break-cjk-viet-emoji",
+            Facts {
+                activity: Activity::Failed(Failure::NoRoomOn {
+                    drive: "👩🏽‍💻 Đặng Thị Ngọc Hân — 王秀英のバックアップドライブ (2 TB)".into(),
+                    needed: "5.3 GB".into(),
+                    free: "3.1 GB".into(),
+                }),
+                ..f(true, false)
+            },
+        )),
+        "break-tiny-one-char" => Some(s(
+            "break-tiny-one-char",
+            Facts { activity: Activity::Failed(Failure::CantHold { drive: "D".into() }), ..f(true, false) },
+        )),
+        "break-special-chars" => Some(s(
+            "break-special-chars",
+            Facts { activity: Activity::Failed(Failure::Away { drive: "<Backup> & **Models**".into() }), ..f(true, false) },
+        )),
+        "break-empty-figures" => Some(s(
+            "break-empty-figures",
+            Facts {
+                activity: Activity::Failed(Failure::NoRoomOn { drive: "Samsung T7".into(), needed: "".into(), free: "".into() }),
+                ..f(true, false)
+            },
+        )),
+        "break-max-shortcut" => Some(SetupState {
+            id: "break-max-shortcut",
+            facts: Facts { activity: Activity::Ready, ..f(true, true) },
+            shortcut_taken: true,
+            listener: ListenerStatus::Ready,
+            practice: None,
+            only_some: false,
+            live: None,
+        }),
+        // Both shortcuts are tapped or held, so the page's own keys don't work either.
+        "3-try-input-monitoring-both" => Some(SetupState {
+            listener: ListenerStatus::NeedsInputMonitoring,
+            ..s("3-try-input-monitoring-both", Facts { activity: Activity::Ready, ..f(true, true) })
+        }),
+        "3-try-reopen" => Some(SetupState {
+            listener: ListenerStatus::NeedsRelaunch,
+            ..s("3-try-reopen", Facts { activity: Activity::Ready, ..f(true, true) })
+        }),
+        _ => None,
+    }
+}
+
 /// The headless scene for the state named `id` (`setup-<id>`).
 #[cfg(feature = "tooling")]
 pub fn scene(id: &str, scale: f32) -> Option<Div> {
-    let state = states().into_iter().find(|s| s.id == id)?;
-    Some(window(&state, crate::settings::asked_height(), scale))
+    let state = states().into_iter().find(|s| s.id == id).or_else(|| extra_scene_state(id))?;
+    Some(window_sized(&state, crate::settings::asked_size(), scale))
+}
+
+thread_local! {
+    /// Where the model is kept, as the live window last read it (`live_place::shown`).
+    static PLACE: std::cell::RefCell<Option<crate::live_place::Shown>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The live window says where the model is kept, before it draws.
+pub fn set_place(place: crate::live_place::Shown) {
+    PLACE.with(|p| *p.borrow_mut() = Some(place));
+}
+
+/// Where the model is kept, for `state`: the live window's, or a snapshot's by its name.
+fn place_for(state: &SetupState) -> crate::live_place::Shown {
+    use crate::live_place::Shown;
+    match state.id {
+        "live" => PLACE.with(|p| p.borrow().clone()).unwrap_or_else(Shown::usual),
+        "2-model-drive" | "2-away" | "2-no-room-drive" | "2-cant-hold" | "2-not-allowed" => Shown::scene("drive").unwrap_or_else(Shown::usual),
+        "2-long-drive" => Shown {
+            label: "Mélanie’s Extreme SSD (2 TB)".into(),
+            usual: false,
+            free: Some("3.1 GB free".into()),
+            state: crate::live_place::State::Normal,
+        },
+        #[cfg(feature = "tooling")]
+        "break-long-drive" => Shown {
+            label: "Aleksandra Wiśniewska-Kowalczyk’s External NVMe SSD".into(),
+            usual: false,
+            free: Some("1,024.8 GB free".into()),
+            state: crate::live_place::State::Normal,
+        },
+        #[cfg(feature = "tooling")]
+        "break-unbreakable-path" => Shown {
+            label: "~/Documents/Projects/northwind-industries-holdings/Q3_Board_Deck_FINAL_v12/Iris Models".into(),
+            usual: false,
+            free: Some("48 GB free".into()),
+            state: crate::live_place::State::Normal,
+        },
+        #[cfg(feature = "tooling")]
+        "break-cjk-viet-emoji" => Shown {
+            label: "👩🏽‍💻 Đặng Thị Ngọc Hân — 王秀英のバックアップドライブ (2 TB)".into(),
+            usual: false,
+            free: Some("3.1 GB free".into()),
+            state: crate::live_place::State::Normal,
+        },
+        #[cfg(feature = "tooling")]
+        "break-tiny-one-char" => Shown {
+            label: "D".into(),
+            usual: false,
+            free: Some("0 MB free".into()),
+            state: crate::live_place::State::Normal,
+        },
+        #[cfg(feature = "tooling")]
+        "break-special-chars" => Shown {
+            label: "<Backup> & **Models**".into(),
+            usual: false,
+            free: None,
+            state: crate::live_place::State::Normal,
+        },
+        _ => std::env::var("IRIS_PLACE_STATE")
+            .ok()
+            .and_then(|n| Shown::scene(&n))
+            .unwrap_or_else(Shown::usual),
+    }
+}
+
+/// The model step's one line: it downloads once, and where it's kept.
+pub fn intro_line(returning: bool, place: &crate::live_place::Shown) -> String {
+    if place.is_moving() {
+        return place.line();
+    }
+    let label = crate::place::display_name(&place.label);
+    if returning {
+        format!("Model missing on {} Pick one to download.", crate::place::with_period(&label))
+    } else {
+        format!("Downloads once. Kept on {}", crate::place::with_period(&label))
+    }
 }
 
 // MARK: - Models & Triggers
@@ -459,6 +703,18 @@ fn model_bytes_for(state: &SetupState, i: usize) -> (u64, u64) {
 }
 
 fn open_trigger(state: &SetupState) -> crate::store::Trigger {
+    #[cfg(feature = "tooling")]
+    if state.id == "break-max-shortcut" {
+        use crate::store::{KeyCombo, Trigger, carbon};
+        return Trigger::Keys(KeyCombo {
+            key_code: 0x31, // Space
+            modifiers: carbon::CONTROL | carbon::OPTION | carbon::SHIFT | carbon::CMD,
+        });
+    }
+    #[cfg(feature = "tooling")]
+    if state.id == "3-try-input-monitoring-both" {
+        return crate::store::Trigger::TapTwice(crate::store::SingleKey::RightOption);
+    }
     match &state.live {
         Some(l) => l.open_trigger,
         None => crate::slip::told_triggers()
@@ -479,6 +735,350 @@ fn quick_trigger(state: &SetupState) -> Option<crate::store::Trigger> {
 
 fn chosen(state: &SetupState) -> usize {
     state.live.as_ref().map_or_else(default_model, |l| l.chosen)
+}
+
+// MARK: - What's wrong now (the error band's words and buttons, `setup_error.rs`)
+
+/// Which problem the band is about, which says what the page under it changes to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trouble {
+    /// Step 1: the switch is on and Iris still can't read text.
+    Stuck,
+    /// Step 2: the folder just picked can't be used; the page's own Download still can.
+    Refused,
+    /// Step 2: the download or the chosen drive failed.
+    Failed,
+    /// Step 3: another app has the shortcut.
+    Keys,
+    /// Step 3: macOS isn't letting a tap twice or a hold through.
+    Listener,
+}
+
+/// A button in the band: its words, its id, a pen glyph before them, what it does.
+#[derive(Clone, PartialEq, Debug)]
+pub struct BandButton {
+    pub title: Cow<'static, str>,
+    pub id: Cow<'static, str>,
+    pub icon: Option<&'static str>,
+    pub act: Act,
+}
+
+/// Everything the band says, kept as plain words so it can go on being drawn while it closes.
+#[derive(Clone, PartialEq, Debug)]
+pub struct BandSays {
+    pub trouble: Trouble,
+    pub lead: String,
+    pub sentence: String,
+    pub primary: BandButton,
+    pub links: Vec<BandButton>,
+}
+
+type BandNow = sb::BandNow<BandSays>;
+
+impl sb::SameProblem for BandSays {
+    fn same_problem(&self, other: &Self) -> bool {
+        self.trouble == other.trouble && self.lead == other.lead
+    }
+}
+
+/// The problem to show on this step, if there is one.
+pub fn band_says(state: &SetupState) -> Option<BandSays> {
+    let primary = |title: Cow<'static, str>, icon: Option<&'static str>, act: Act| BandButton { id: format!("setup-{title}").into(), title, icon, act };
+    let link = |title: &'static str, id: &'static str, act: Act| BandButton { title: title.into(), id: id.into(), icon: None, act };
+    match station_of(state) {
+        Station::Allow if state.facts.back_from_settings_untrusted && state.facts.app_by_app => Some(BandSays {
+            trouble: Trouble::Stuck,
+            lead: "i'm not allowed in yet".into(),
+            sentence: "Your Mac still says no. There are three things to press in System Settings, and all three count.".into(),
+            primary: primary("Open System Settings".into(), None, Act::OpenSystemSettings),
+            links: vec![link("Set up later", "setup-later", Act::Later)],
+        }),
+        Station::Allow if state.facts.back_from_settings_untrusted => Some(BandSays {
+            trouble: Trouble::Stuck,
+            lead: "the switch is on, but I can't see it".into(),
+            sentence: "macOS kept an old permission, so turning the switch on isn't enough. The three steps below fix it.".into(),
+            primary: primary("Open System Settings".into(), None, Act::OpenSystemSettings),
+            links: vec![link("Set up later", "setup-later", Act::Later)],
+        }),
+        Station::Model => {
+            let place = place_for(state);
+            if let Activity::Failed(reported) = &state.facts.activity {
+                let failure = if *reported == Failure::NotDownloaded { &Failure::Other } else { reported };
+                let (lead, sentence) = match &place.state {
+                    crate::live_place::State::Bad { lead, sentence, refused_pick: true } => (
+                        lead.clone(),
+                        format!(
+                            "{sentence} Nothing changed. It still goes on {}",
+                            crate::place::with_period(&crate::place::display_name(&place.label))
+                        ),
+                    ),
+                    _ => {
+                        let s = if let Failure::NoRoom { .. } = failure {
+                            format!("{} Iris tries again by itself once there's room.", failure.next_step())
+                        } else {
+                            failure.next_step()
+                        };
+                        (failure.lead().into(), s)
+                    }
+                };
+                let (main, other) = match failure {
+                    Failure::NoRoom { .. } => (
+                        primary("Open Storage Settings".into(), None, Act::OpenStorage),
+                        Some(link("Choose another place", "setup-place", Act::ChangePlace)),
+                    ),
+                    Failure::Stopped => (primary("Quit and reopen Iris".into(), None, Act::Relaunch), None),
+                    f if f.about_the_drive() => (
+                        primary("Choose another place".into(), None, Act::ChangePlace),
+                        Some(link("Try again", "setup-drive-again", Act::TryAgain)),
+                    ),
+                    _ => (primary("Try again".into(), None, Act::TryAgain), None),
+                };
+                return Some(BandSays {
+                    trouble: Trouble::Failed,
+                    lead,
+                    sentence,
+                    primary: main,
+                    links: other.into_iter().chain([link("Set up later", "setup-later", Act::Later)]).collect(),
+                });
+            }
+            let crate::live_place::State::Bad { lead, sentence, refused_pick } = &place.state else { return None };
+            Some(BandSays {
+                trouble: Trouble::Refused,
+                lead: lead.clone(),
+                sentence: if *refused_pick {
+                    format!(
+                        "{sentence} Nothing changed. It still goes on {}",
+                        crate::place::with_period(&crate::place::display_name(&place.label))
+                    )
+                } else {
+                    sentence.clone()
+                },
+                primary: primary(download_title(chosen(state)).into(), Some("arrow.down"), Act::Download),
+                links: vec![link("Choose another place", "setup-place", Act::ChangePlace)],
+            })
+        }
+        Station::TryIt if state.shortcut_taken => Some(BandSays {
+            trouble: Trouble::Keys,
+            lead: if macos_has_keys() { "macOS uses these keys" } else { "another app took these keys" }.into(),
+            sentence: format!(
+                "{} is in use by {}. Pick other keys, then come back.",
+                spoken_trigger(open_trigger(state)),
+                if macos_has_keys() { "macOS, so it may not open Iris" } else { "another app, so it can't open Iris" }
+            ),
+            primary: primary("Change shortcut".into(), None, Act::ChangeShortcut),
+            links: vec![link("Set up later", "setup-later", Act::Later)],
+        }),
+        // Keys something else has come first: nothing here can be tried until they're changed.
+        Station::TryIt => {
+            let out = not_reaching(open_trigger(state), quick_trigger(state))?;
+            let (sentence, main) = match state.listener {
+                ListenerStatus::NeedsInputMonitoring => (
+                    format!(
+                        "{} Iris turned on under Input Monitoring. Not listed? Press + and choose Iris. It notices when keys are pressed, never what you type.",
+                        out.needs()
+                    ),
+                    primary("Open System Settings".into(), None, Act::OpenInputMonitoring),
+                ),
+                ListenerStatus::NeedsRelaunch => (
+                    format!("{} Iris to reopen before your Mac lets it through. Setup carries on from here.", out.needs()),
+                    primary("Quit and reopen Iris".into(), None, Act::Relaunch),
+                ),
+                // Without the permission from step 1 this step isn't showing, and Windows brings
+                // its own listener back.
+                ListenerStatus::Ready | ListenerStatus::NeedsAccessibility | ListenerStatus::Unavailable => return None,
+            };
+            let mut links = vec![link("Change shortcut", "setup-change-shortcut", Act::ChangeShortcut)];
+            // With only Quick Fix out, the step can still be done: no way out is offered.
+            if out.open.is_some() {
+                links.push(link("Set up later", "setup-later", Act::Later));
+            }
+            Some(BandSays { trouble: Trouble::Listener, lead: out.lead().into(), sentence, primary: main, links })
+        }
+        _ => None,
+    }
+}
+
+/// The shortcuts that need macOS to let a tap twice or a hold through.
+struct NotReaching {
+    open: Option<crate::store::Trigger>,
+    quick: Option<crate::store::Trigger>,
+}
+
+fn not_reaching(open: crate::store::Trigger, quick: Option<crate::store::Trigger>) -> Option<NotReaching> {
+    let out = NotReaching { open: Some(open).filter(|t| t.needs_tap_listener()), quick: quick.filter(|t| t.needs_tap_listener()) };
+    (out.open.is_some() || out.quick.is_some()).then_some(out)
+}
+
+impl NotReaching {
+    fn lead(&self) -> &'static str {
+        match (self.open, self.quick) {
+            (Some(_), Some(_)) => "your shortcuts don't reach me yet",
+            (Some(_), None) => "your shortcut doesn't reach me yet",
+            _ => "quick fix doesn't reach me yet",
+        }
+    }
+
+    /// Who needs what comes next: "Quick Fix (left control twice) needs".
+    fn needs(&self) -> String {
+        let spoken = |t| {
+            let s = spoken_trigger(t);
+            s.strip_prefix("Hold ").map_or(s.clone(), |k| format!("hold {k}"))
+        };
+        match (self.open, self.quick) {
+            (Some(_), Some(_)) => "Both your shortcuts need".into(),
+            (Some(o), None) => format!("Opening Iris ({}) needs", spoken(o)),
+            (None, Some(q)) => format!("Quick Fix ({}) needs", spoken(q)),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// Whether it's macOS itself, not an app, that answers to the Open shortcut.
+fn macos_has_keys() -> bool {
+    crate::hotkey::conflicts()[0].is_some_and(|c| c.by == crate::hotkey::Holder::System)
+}
+
+fn download_title(model: usize) -> String {
+    format!("Download {}", models()[model].name.to_lowercase())
+}
+
+/// The band as it stands: where the live window has it, else open and still.
+fn band_now(state: &SetupState) -> Option<BandNow> {
+    match state.live.as_ref().and_then(|l| l.band.clone()) {
+        Some(b) => Some(b),
+        None => band_says(state).map(BandNow::shown),
+    }
+}
+
+/// Whether `st`'s own page makes room for this problem (a band still closing over a step that has
+/// already changed is drawn by `render_page` instead).
+fn hosts(st: Station, trouble: Trouble) -> bool {
+    matches!(
+        (st, trouble),
+        (Station::Allow, Trouble::Stuck) | (Station::Model, Trouble::Refused | Trouble::Failed) | (Station::TryIt, Trouble::Keys | Trouble::Listener)
+    )
+}
+
+/// The band this step's page makes room for, and how far open it is (0 when there's none).
+fn hosted_band(state: &SetupState, st: Station) -> (Option<BandNow>, f32) {
+    let b = band_now(state).filter(|b| hosts(st, b.says.trouble));
+    let open = b.as_ref().map_or(0.0, |b| b.frame.open);
+    (b, open)
+}
+
+/// A button as it's drawn, with nothing behind it: on a band that's closing, or on the version of
+/// the page that's on its way out. It keeps its look and can't be pressed or read out twice.
+fn still_button(b: &crate::controls::Button, scale: f32) -> (AnyElement, f32) {
+    let w = b.width();
+    (crate::controls::button_face(b, crate::interact::Interaction::default(), false, scale).into_any_element(), w)
+}
+
+fn button_or_still(b: &crate::controls::Button, alive: bool, a: Act, scale: f32) -> (AnyElement, f32) {
+    if alive { crate::controls::button(b, scale, on(a)) } else { still_button(b, scale) }
+}
+
+impl BandButton {
+    fn primary(&self, alive: bool, scale: f32) -> (AnyElement, f32) {
+        let mut b = crate::controls::Button::primary(self.title.as_ref()).id(self.id.as_ref());
+        if let Some(i) = self.icon {
+            b = b.icon(i);
+        }
+        button_or_still(&b, alive, self.act.clone(), scale)
+    }
+    fn link(&self, alive: bool, scale: f32) -> (AnyElement, f32) {
+        let b = crate::controls::Button::ghost(self.title.as_ref()).compact().id(self.id.as_ref());
+        let (el, w) = button_or_still(&b, alive, self.act.clone(), scale);
+        (el, w.max(crate::setup_error::ghost_link_w(&self.title)))
+    }
+}
+
+/// How tall the band is once it's open, gliding from the problem said before it.
+fn band_full_h(b: &BandNow, col_x: f32, col_w: f32, compact: bool) -> f32 {
+    let h = |s: &BandSays| {
+        let prim = crate::controls::Button::primary(s.primary.title.as_ref());
+        let prim = s.primary.icon.map_or(prim.clone(), |i| prim.icon(i)).width();
+        let links: Vec<f32> = s
+            .links
+            .iter()
+            .map(|l| crate::controls::Button::ghost(l.title.as_ref()).compact().width().max(crate::setup_error::ghost_link_w(&l.title)))
+            .collect();
+        crate::setup_error::band_h(&s.lead, &s.sentence, prim, &links, col_x, col_w, compact)
+    };
+    sb::mix(b.before.as_ref().map_or(0.0, |s| h(s)), h(&b.says), if b.before.is_some() { b.frame.swap } else { 1.0 })
+}
+
+/// The band drawn at this moment. `keeps_primary`: the page draws the main button itself.
+#[allow(clippy::too_many_arguments)]
+fn draw_band(b: &BandNow, keeps_primary: bool, win_w: f32, col_x: f32, col_w: f32, compact: bool, scale: f32) -> crate::setup_error::BandLaid {
+    let s = &b.says;
+    let (prim, prim_w) = s.primary.primary(b.alive, scale);
+    let before_h = b.before.as_ref().map(|s| band_full_h(&BandNow::shown(s.clone()), col_x, col_w, compact));
+    crate::setup_error::error_band(
+        crate::setup_error::BandSpec {
+            lead: &s.lead,
+            sentence: &s.sentence,
+            primary: ((!keeps_primary).then_some(prim), prim_w),
+            links: s.links.iter().map(|l| l.link(b.alive, scale)).collect(),
+            frame: b.frame,
+            before_h,
+            alive: b.alive,
+        },
+        win_w,
+        col_x,
+        col_w,
+        compact,
+        scale,
+    )
+}
+
+/// A headline between two sizes: the bigger one's own print scaled down, so its star and pink
+/// echo are never printed again for every size on the way.
+fn headline_between(a: f32, b: f32, k: f32, draw: impl Fn(f32) -> (AnyElement, f32)) -> AnyElement {
+    let sz = sb::mix(a, b, k);
+    if k <= 0.0 || k >= 1.0 || a == b {
+        return draw(sz).0;
+    }
+    let big = a.max(b);
+    with_zoom(zoom() * sz / big, || draw(big)).0
+}
+
+/// Height of `riso_stacked_headline` at `sz`.
+fn stacked_h(sz: f32) -> f32 {
+    sz * 1.14 + line_box(sz, MONO_LINE)
+}
+
+/// Two versions of one part of the page (`before` without the band, `after` with it), the first
+/// gone before the second comes; only the one that shows is there at either end.
+fn traded(f: Option<&sb::BandFrame>, before: impl FnOnce() -> AnyElement, after: impl FnOnce() -> AnyElement) -> Vec<AnyElement> {
+    let Some(f) = f.filter(|f| f.open > 0.0) else { return vec![before()] };
+    if f.open >= 1.0 {
+        return vec![after()];
+    }
+    let mut out = vec![];
+    if f.page_before() > 0.0 {
+        out.push(faded(before(), f.page_before()).into_any_element());
+    }
+    if f.page_after() > 0.0 {
+        out.push(faded(after(), f.page_after()).into_any_element());
+    }
+    out
+}
+
+/// How red the step's own name is with this band on its page. A refused folder isn't the step's
+/// trouble: its name stays as it was.
+fn red_step(band: &Option<BandNow>) -> Option<f32> {
+    band.as_ref().filter(|b| b.says.trouble != Trouble::Refused).map(|b| b.frame.open)
+}
+
+/// One ink on its way to another.
+fn turning(a: riso::Rgb8, b: riso::Rgb8, k: f32) -> riso::Rgb8 {
+    let m = |a: u8, b: u8| sb::mix(a as f32, b as f32, k).round() as u8;
+    (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+}
+
+/// Whole pixels while something moves, so the page under the band moves as one piece.
+fn on_pixel(y: f32, k: f32, scale: f32) -> f32 {
+    if k <= 0.0 || k >= 1.0 { y } else { (y * scale).round() / scale }
 }
 
 // MARK: - Active Station & Living Plate Geometry
@@ -545,7 +1145,7 @@ pub(crate) fn sky_station_of(state: &SetupState) -> sb::SkyStation {
 #[cfg(feature = "tooling")]
 pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
     let at = at.max(0.0);
-    let is_grant = id == "1-allow-grant";
+    let is_grant = id.ends_with("-grant");
     let is_hover = id == "0-hello-hover";
     Live {
         chosen: 0,
@@ -562,6 +1162,7 @@ pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
         intro_done: !matches!(id, "0-hello" | "0-hello-hover"),
         allow_just_granted: is_grant,
         grant_elapsed: is_grant.then_some(at),
+        reach_elapsed: if is_grant { 10.0 } else { at },
         gaze: if id.starts_with("0-hello") { (0.45, -0.15) } else { (0.30, 0.12) },
         burst_elapsed: if id == "0-hello" && at >= 1.5 { Some(at - 1.5) } else { None },
         plate_h: None,
@@ -576,7 +1177,7 @@ pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
         yours_tone: None,
         rest_pose: false,
         prev_sky_station: match id {
-            "1-allow" => Some(sb::SkyStation::Hello),
+            "1-allow" | "1-allow-apps" | "1-allow-apps-some" => Some(sb::SkyStation::Hello),
             "2-model" => Some(sb::SkyStation::Allow),
             "2-downloading" => Some(sb::SkyStation::Model),
             "2-loading" => Some(sb::SkyStation::Downloading),
@@ -588,7 +1189,36 @@ pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
         hover_cta_elapsed: if is_hover { at.max(0.4) } else { 10.0 },
         session_max_open: 0.0,
         light_mode: false,
+        band: None,
     }
+}
+
+/// An error state with its band `at` seconds into opening or closing, played at 60 frames a second
+/// through the same `Band` the live window uses.
+#[cfg(feature = "tooling")]
+pub fn tear_scrub(id: &str, opening: bool, at: f64) -> Option<SetupState> {
+    let find = |id: &str| states().into_iter().find(|s| s.id == id);
+    let wrong = find(id)?;
+    let says = band_says(&wrong)?;
+    let mut band = sb::Band::default();
+    band.say((!opening).then(|| says.clone()), 0.0, false);
+    let frames = (at.max(0.0) * 60.0).ceil() as usize;
+    for i in 0..=frames {
+        // The first frame only prints the pictures; the movement starts with the second.
+        band.say(opening.then(|| says.clone()), 1.0 + i as f64 / 60.0, false);
+    }
+    let mut state = if opening {
+        wrong
+    } else {
+        find(match says.trouble {
+            Trouble::Stuck if wrong.facts.app_by_app => if wrong.only_some { "1-allow-apps-some" } else { "1-allow-apps" },
+            Trouble::Stuck => "1-allow",
+            Trouble::Refused | Trouble::Failed => "2-model",
+            Trouble::Keys | Trouble::Listener => "3-try",
+        })?
+    };
+    state.live = Some(Live { band: band.now(1.0 + frames as f64 / 60.0), gaze: (0.0, 0.0), prev_sky_station: None, ..storyboard_scrub_live(state.id, 10.0) });
+    Some(state)
 }
 
 /// Target Living Plate height for each act, clamped so paper-share stays ≥ 40% across all sizes.
@@ -608,23 +1238,29 @@ pub(crate) fn target_plate_h(st: Station, desk_h: f32) -> f32 {
 /// Static snapshot / `--setup-preview` window: includes the 28pt paper title band at the top so
 /// traffic lights on macOS sit cleanly on warm paper and live previews match offscreen snapshots.
 pub fn window(state: &SetupState, height: Option<f32>, scale: f32) -> Div {
+    window_sized(state, height.map(|h| (WIDTH, h)), scale)
+}
+
+/// Static snapshot window at an explicit `(width, height)` viewport (used by `--snap --size WxH`
+/// so compact layouts can be snapshotted alongside the default 960pt width).
+pub fn window_sized(state: &SetupState, size: Option<(f32, f32)>, scale: f32) -> Div {
     let bar = crate::settings::TITLE_BAR;
-    let total_h = height.unwrap_or(bar + HEIGHT);
+    let (win_w, total_h) = size.unwrap_or((WIDTH, bar + HEIGHT));
     let desk_h = (total_h - bar).max(200.0);
-    let page = render_page(state, WIDTH, desk_h, GARDEN_T, scale, None);
-    let title_band = sized(WIDTH, bar)
+    let page = render_page(state, win_w, desk_h, GARDEN_T, scale, None);
+    let title_band = sized(win_w, bar)
         .bg(col(ink::PAPER))
         .child(at(
             t("Set up Iris", caption(), hue::I10),
-            (WIDTH - mono_w("Set up Iris", 11.0, 0.0)) / 2.0,
+            (win_w - mono_w("Set up Iris", 11.0, 0.0)) / 2.0,
             (bar - 11.0 * MONO_LINE) / 2.0,
         ));
-    sized(WIDTH, total_h)
+    sized(win_w, total_h)
         .bg(col(ink::PAPER))
         .overflow_hidden()
         .child(at(title_band, 0.0, 0.0))
         .child(at(page, 0.0, bar))
-        .child(at(printed(WIDTH, total_h, &riso::grain(WIDTH, total_h, scale, 0.14)), 0.0, 0.0))
+        .child(at(printed(win_w, total_h, &riso::grain(win_w, total_h, scale, 0.14)), 0.0, 0.0))
 }
 
 /// Live resizable setup window fitted cleanly to any viewport (`580×440` → `1440×860+`).
@@ -672,10 +1308,7 @@ fn render_page(
     let rest = is_rest_pose(state, time);
     let col_w = if compact { (win_w - 40.0).max(280.0) } else { (win_w - 88.0).clamp(640.0, 872.0) };
     let col_x = ((win_w - col_w) / 2.0).max(16.0);
-    let mut target_h = target_plate_h(st, desk_h);
-    if st == Station::Model && matches!(state.facts.activity, Activity::Failed(_)) && !compact {
-        target_h = (target_h - 36.0).max(128.0);
-    }
+    let target_h = target_plate_h(st, desk_h);
     let plate_h = if rest {
         target_h
     } else {
@@ -749,7 +1382,23 @@ fn render_page(
     }
     combined_plate_over = combined_plate_over.child(at(meadow.subject_flies, 0.0, 0.0));
 
+    // A band still closing over a step that has already changed: it finishes at the top of the new
+    // page, which slides up after it.
+    let mut body_el = body_el;
+    let mut body_h = body_h;
+    let mut content_bottom_in_body = act.content_bottom_in_body;
+    if let Some(b) = band_now(state).filter(|b| !hosts(st, b.says.trouble)) {
+        let band = draw_band(&b, false, win_w, col_x, col_w, compact, scale);
+        let y = on_pixel(46.0 * b.frame.open, b.frame.open, scale);
+        let leaving_h = y + band.shown_h;
+        body_h += leaving_h;
+        content_bottom_in_body += leaving_h;
+        body_el = sized(win_w, body_h).child(at(body_el, 0.0, leaving_h)).child(at(band.el, 0.0, y)).children(band.strip.map(|s| at(s, 0.0, y)));
+    }
+
     let total_h = desk_h.max(plate_h + body_h);
+    let open = act.open;
+    let moving = act.content_ends.filter(|_| open > 0.0 && open < 1.0);
     let spray_el = crate::setup_proof::plate_spray_layer(win_w, col_x, col_w, scale);
     let make_proof = |sheet_bottom, content_bottom, y_origin| {
         crate::setup_proof::paper_layer(
@@ -764,6 +1413,7 @@ fn render_page(
                 allow_left_rise: st != Station::TryIt,
                 left_keep_out_pad: if st == Station::TryIt { 64.0 } else { 48.0 },
             },
+            moving.map(|(a, b)| (content_bottom + a - content_bottom_in_body, content_bottom + b - content_bottom_in_body, open)),
             y_origin,
             scale,
         )
@@ -784,17 +1434,34 @@ fn render_page(
         base
     };
 
+    // S2 (refined): Gently settle the editorial block on tall wide sheets, capped at 32pt so no dead
+    // gap opens between the Meadow Plate and the step tabs while taller plates balance the window.
+    let push_for = |content_bottom: f32| {
+        let free_slack = desk_h - plate_h - content_bottom;
+        if !compact && st != Station::Done && free_slack > 160.0 {
+            (free_slack * 0.22).min(32.0).round()
+        } else {
+            0.0
+        }
+    };
+    // While the error band opens, from one page's settling to the other's: never across the rule's
+    // edge in one frame.
+    let body_push = match moving {
+        Some((a, b)) => on_pixel(sb::mix(push_for(a), push_for(b), open), open, scale),
+        None => push_for(act.content_bottom_in_body),
+    };
+
     if total_h > desk_h + 2.0
         && let Some(sh) = scroll
     {
         // DESIGN.md: "the plate stays put while the page scrolls under it" — so the ink
         // scrollbar lives strictly inside the warm paper area below `plate_h`!
         let view_h = (desk_h - plate_h).max(120.0);
-        let scroll_h = body_h.max(act.content_bottom_in_body + 32.0);
-        let proof_el = make_proof(plate_h + scroll_h, plate_h + act.content_bottom_in_body, plate_h);
+        let scroll_h = body_h.max(act.content_bottom_in_body + 32.0) + body_push;
+        let proof_el = make_proof(plate_h + scroll_h, plate_h + body_push + act.content_bottom_in_body, plate_h);
         let scroll_sheet = sized(win_w, scroll_h)
             .child(at(proof_el, 0.0, 0.0))
-            .child(at(body_el, 0.0, 0.0));
+            .child(at(body_el, 0.0, body_push));
         let scroller = div()
             .id("setup-page")
             .absolute()
@@ -817,22 +1484,21 @@ fn render_page(
         let shown = (-f32::from(sh.offset().y) / zoom()).clamp(0.0, travel);
         let thumb_ratio = if room + travel > 0.0 { room / (room + travel) } else { 1.0 };
         if travel > 0.5
-            && (thumb_ratio <= 0.75 || shown > 1.5)
-            && let Some(sb_el) = crate::parts::ink_scrollbar("setup-scrollbar", "Scroll setup", sh, room, travel, scale)
+            && (thumb_ratio <= 0.88 || travel > 16.0 || shown > 1.5)
+            && let Some(sb_el) = (room > 32.0)
+                .then(|| crate::parts::ink_scrollbar_at("setup-scrollbar", "Scroll setup", sh, room, travel, shown, moving.is_some() || (open <= 0.0 && band_now(state).is_some()), scale))
+                .flatten()
         {
-            wrap = wrap.child(at(sb_el, win_w - 12.0, plate_h + 8.0));
+            // It comes with the band, when it's the band that makes the page long enough to scroll.
+            let shows = match moving {
+                Some((a, _)) if plate_h + a + 24.0 <= desk_h => open,
+                _ => 1.0,
+            };
+            wrap = wrap.child(at(if shows < 1.0 { faded(sb_el, shows).into_any_element() } else { sb_el }, win_w - 12.0, plate_h + 8.0));
         }
         return wrap;
     }
 
-    // S2 (refined): Gently settle the editorial block on tall wide sheets, capped at 32pt so no dead
-    // gap opens between the Meadow Plate and the step tabs while taller plates balance the window.
-    let free_slack = desk_h - plate_h - act.content_bottom_in_body;
-    let body_push = if !compact && st != Station::Done && free_slack > 160.0 {
-        (free_slack * 0.22).min(32.0).round()
-    } else {
-        0.0
-    };
     let proof_el = make_proof(total_h, plate_h + body_push + act.content_bottom_in_body, 0.0);
     let content = attach_overlays(
         sized(win_w, total_h)
@@ -939,7 +1605,9 @@ fn marker_swipe_reveal(full_w: f32, h: f32, seed: i64, reveal: f32, scale: f32) 
 
 /// Zine running head across the top of the paper: `01 Allow · 02 Get the model · 03 Try it`.
 /// M2: `AFTER n` tags are strictly all-or-none per width (compact drops every `AFTER n`).
-fn running_head(p: &Progress, col_w: f32, compact: bool, scale: f32) -> (Div, f32) {
+/// `red`: how far the step in hand has turned from its pink swipe to the red pen, with its band
+/// (none: as its status says).
+fn running_head(p: &Progress, red: Option<f32>, col_w: f32, compact: bool, scale: f32) -> (Div, f32) {
     let items = steps();
     let n = items.len() as f32;
     let gap = 18.0;
@@ -953,7 +1621,11 @@ fn running_head(p: &Progress, col_w: f32, compact: bool, scale: f32) -> (Div, f3
     let mut row = sized(col_w, h);
     for (idx, &step) in items.iter().enumerate() {
         let x = idx as f32 * (item_w + gap);
-        let st = p.status(step);
+        let st = match (p.status(step), red) {
+            (Status::Now | Status::Stuck, Some(k)) if k >= 1.0 => Status::Stuck,
+            (Status::Now | Status::Stuck, Some(_)) => Status::Now,
+            (other, _) => other,
+        };
         let num = format!("{:02}", step.number());
         let mut cell = sized(item_w, h)
             .child(at(pen_rule(210 + idx as i64, item_w, over(hue::I12, 0.22, ink::PAPER), 1.0), 0.0, h - 1.0));
@@ -962,11 +1634,24 @@ fn running_head(p: &Progress, col_w: f32, compact: bool, scale: f32) -> (Div, f3
                 let title = step.title();
                 let bw = brush_w(title, 18.0);
                 let (swipe, spad) = marker_swipe(bw + 6.0, 6.0, 220 + idx as i64, 0.0, scale);
-                cell = cell
-                    .child(at(t(num, martian(10.5, 560), ink::PINK_TEXT), 0.0, 7.0))
-                    .child(at(swipe, 22.0, 18.0 - spad))
-                    .child(at(t(title, brush_px(18.0, scale), hue::I12), 24.0, 1.0))
-                    .child(at(t("now", martian(9.5, 560), ink::PINK_TEXT), 24.0 + bw + 10.0, 8.0));
+                let now = t("now", martian(9.5, 560), ink::PINK_TEXT);
+                match red.filter(|&k| k > 0.0) {
+                    None => {
+                        cell = cell
+                            .child(at(t(num, martian(10.5, 560), ink::PINK_TEXT), 0.0, 7.0))
+                            .child(at(swipe, 22.0, 18.0 - spad))
+                            .child(at(t(title, brush_px(18.0, scale), hue::I12), 24.0, 1.0))
+                            .child(at(now, 24.0 + bw + 10.0, 8.0));
+                    }
+                    // Same words in the same place: only their ink turns, and the pink lifts off.
+                    Some(k) => {
+                        cell = cell
+                            .child(at(t(num, martian(10.5, 560), turning(ink::PINK_TEXT, hue::RED_TEXT, k)), 0.0, 7.0))
+                            .child(at(faded(swipe, 1.0 - k), 22.0, 18.0 - spad))
+                            .child(at(t(title, brush_px(18.0, scale), turning(hue::I12, hue::RED_TEXT, k)), 24.0, 1.0))
+                            .child(at(faded(now, 1.0 - k), 24.0 + bw + 10.0, 8.0));
+                    }
+                }
             }
             Status::Stuck => {
                 let title = step.title();
@@ -1024,6 +1709,10 @@ struct ActOutput {
     body_h: f32,
     /// True bottom of all UI elements in body-local coordinates (`y = 0` at `plate_h`).
     content_bottom_in_body: f32,
+    /// The same without the error band and with it open, while it's somewhere in between.
+    content_ends: Option<(f32, f32)>,
+    /// How far the error band this page makes room for is open.
+    open: f32,
     /// Flower / bud / garden bounds in page coordinates (`y = 0` at top of Living Plate).
     keep_outs: Vec<crate::setup_proof::KeepOut>,
     /// Plate-local headline + subtitle reserve (`+16pt` padding enforced for sky clouds, ghost word,
@@ -1245,6 +1934,8 @@ fn act_welcome(
             body,
             body_h: (content_bottom + 8.0).max(body_min_h),
             content_bottom_in_body: content_bottom,
+            content_ends: None,
+            open: 0.0,
             keep_outs,
             headline_reserve,
             plate_overlay: Some(plate_over),
@@ -1267,6 +1958,8 @@ fn act_welcome(
         body,
         body_h: (content_bottom + 22.0).max(body_min_h),
         content_bottom_in_body: content_bottom,
+        content_ends: None,
+        open: 0.0,
         keep_outs,
         headline_reserve,
         plate_overlay: Some(plate_over),
@@ -1504,13 +2197,16 @@ fn act_allow(
     compact: bool,
     rest: bool,
 ) -> ActOutput {
-    let stuck = p.0.back_from_settings_untrusted;
+    let (band, open) = hosted_band(state, Station::Allow);
+    let frame = band.as_ref().map(|b| b.frame);
+    // Which version of the page answers to a press while one gives way to the other.
+    let alive = band.as_ref().is_some_and(|b| b.alive);
     let returning = p.is_returning();
     let live = state.live.as_ref();
     let act_elapsed = live.map_or(10.0, |l| l.act_elapsed);
     let granted = live.is_some_and(|l| l.allow_just_granted);
     let grant_t = live.and_then(|l| l.grant_elapsed);
-    let story = sb::allow(act_elapsed, (time - GARDEN_T).max(0.0), granted, stuck, grant_t, rest);
+    let story = sb::allow(act_elapsed, (time - GARDEN_T).max(0.0), granted, open, grant_t, rest);
 
     // Plate overlay: ONE flower — curious bud perched above the Accessibility spotlight (`bloom_open = 0.0`
     // first-time, `0.70` returning, blooming smoothly `0 -> 0.70` on Grant!).
@@ -1547,29 +2243,58 @@ fn act_allow(
     let use_mini_spotlight = compact && (plate_h + 10.0 + 34.0 + 10.0 + 210.0 + 20.0 + 126.0 > desk_h - 12.0);
     let tight_compact = compact && desk_h < 480.0;
     let body_min_h = (desk_h - plate_h).max(240.0);
-    let (rhead, rhead_h) = running_head(p, col_w, compact, scale);
-    let y0 = if tight_compact {
-        6.0 + rhead_h + 6.0
-    } else if compact {
-        10.0 + rhead_h + 10.0
-    } else {
-        16.0 + rhead_h + 26.0
-    };
+    let (rhead, rhead_h) = running_head(p, red_step(&band), col_w, compact, scale);
+    let between = |a: f32, b: f32| on_pixel(sb::mix(a, b, open), open, scale);
+    let rhead_y = between(if tight_compact { 6.0 } else if compact { 10.0 } else { 16.0 }, 6.0);
+
+    let mut body = sized(win_w, body_min_h).child(at(rhead, col_x, rhead_y));
+    let y_band = rhead_y + rhead_h + 6.0;
+    // From the step bar to the words: without the band, and from its foot.
+    let mut y0 = y_band + between(if tight_compact { 0.0 } else if compact { 4.0 } else { 20.0 }, if compact { 10.0 } else { 12.0 });
+    let mut band_full = 0.0;
+    let mut strip = None;
+    if let Some(b) = &band {
+        let laid = draw_band(b, false, win_w, col_x, col_w, compact, scale);
+        body = body.child(at(laid.el, 0.0, y_band));
+        strip = laid.strip.map(|s| (s, y_band));
+        y0 += laid.shown_h;
+        band_full = band_full_h(b, col_x, col_w, compact);
+    }
+
+    if state.facts.app_by_app {
+        let f = sb::allow_apps(state.only_some, live.map_or(10.0, |l| l.reach_elapsed), grant_t, rest);
+        let (body, bottom) = allow_apps::paper(
+            allow_apps::Page { body, frame: frame.as_ref(), open, alive, returning, some: state.only_some, f, col_x, col_w, y0, compact, tight: tight_compact, clock: time - GARDEN_T, rest },
+            &story,
+            scale,
+        );
+        if let Some(flies) = allow_apps::flock(&f, state.only_some, col_x, col_w, plate_h, time - GARDEN_T, rest, scale) {
+            plate_over = plate_over.child(at(flies, 0.0, 0.0));
+        }
+        return ActOutput {
+            // The strip coming off goes over everything it crosses.
+            body: body.children(strip.map(|(s, y)| at(s, 0.0, y))),
+            body_h: (bottom + 24.0).max(body_min_h),
+            content_bottom_in_body: bottom,
+            content_ends: None,
+            open,
+            keep_outs,
+            headline_reserve: None,
+            plate_overlay: Some(plate_over),
+            front_overlay: None,
+        };
+    }
 
     let left_w = if compact { col_w } else { (col_w * 0.49).min(420.0) };
-    let mut left = Stack::new(left_w, if tight_compact { 8.0 } else if compact { 12.0 } else { 16.0 });
+    let gap_without = if tight_compact { 8.0 } else if compact { 11.0 } else { 16.0 };
+    let gap_with = if tight_compact { 8.0 } else { 11.0 };
     let (hl1, hl2) = if returning { ("ALLOW", "IRIS AGAIN") } else { ("LET IRIS", "IN") };
-    left.push(riso_stacked_headline(hl1, hl2, if tight_compact { 26.0 } else if compact { 28.0 } else { 40.0 }, story.headline, scale));
+    let hl_without = if tight_compact { 26.0 } else if compact { 28.0 } else { 40.0 };
+    let hl_with = if compact { hl_without } else { 32.0 };
 
-    let (copy_el, copy_h) = if stuck {
-        let mut copy_stack = Stack::new(left_w, if compact { 9.0 } else { 11.0 });
-        copy_stack.push(problem_line("the switch is on, but I can't see it", scale));
-        copy_stack.push(body_para(
-            "macOS kept an old permission. Re-add Iris in Accessibility:",
-            hue::I11,
-            left_w,
-            true,
-        ));
+    let steps_copy = || {
+        let mut copy_stack = Stack::new(left_w, if compact { 8.0 } else { 10.0 });
+        copy_stack.push(caption_para("Re-add Iris in Accessibility:", hue::I11, left_w, true));
         copy_stack.push(numbered_steps(
             &[
                 "Select Iris and press −.",
@@ -1578,32 +2303,12 @@ fn act_allow(
             ],
             left_w,
         ));
-        let (open, ow) = primary("Open System Settings", None, Act::OpenSystemSettings, scale);
-        let (quit, qw) = secondary_button("Quit and reopen Iris", 32.0, Act::Relaunch, "relaunch", scale);
-        let (later, _) = crate::controls::button(
-            &crate::controls::Button::ghost("Set up later").compact().id("setup-later"),
-            scale,
-            on(Act::Later),
-        );
-        if ow + 10.0 + qw <= left_w + 0.5 {
-            copy_stack.push((
-                sized(left_w, 66.0)
-                    .child(at(open, 0.0, 0.0))
-                    .child(at(quit, ow + 10.0, 0.0))
-                    .child(at(later, -4.0, 38.0)),
-                66.0,
-            ));
-        } else {
-            copy_stack.push((
-                sized(left_w, 72.0)
-                    .child(at(open, 0.0, 0.0))
-                    .child(at(quit, 0.0, 40.0))
-                    .child(at(later, qw + 10.0, 40.0)),
-                72.0,
-            ));
-        }
+        let quit = crate::controls::Button::secondary("Quit and reopen Iris").id("setup-relaunch");
+        let (quit, _) = button_or_still(&quit, alive, Act::Relaunch, scale);
+        copy_stack.push((quit, 32.0));
         copy_stack.done()
-    } else {
+    };
+    let first_copy = || {
         // Group 1 (message + trust): tight 10pt internal rhythm; Group 2 (action + path): separated by 26pt (≥2×).
         let words = if returning {
             "macOS reset permission. Turn Iris back on."
@@ -1612,7 +2317,8 @@ fn act_allow(
         };
         let (para_el, para_h) = body_para(words, hue::I11, left_w, true);
         let (priv_lbl, _) = ink_label(crate::words::w("Nothing leaves this Mac."), 10.5, scale);
-        let (open, _) = primary("Open System Settings", None, Act::OpenSystemSettings, scale);
+        let open = crate::controls::Button::primary("Open System Settings").id("setup-Open System Settings");
+        let (open, _) = button_or_still(&open, !alive, Act::OpenSystemSettings, scale);
         let (path_el, path_h) = caption_para(
             "Privacy & Security › Accessibility › Iris",
             hue::I10,
@@ -1630,28 +2336,44 @@ fn act_allow(
             .child(at(path_el, 0.0, y_path));
         (block, total_h)
     };
-    left.push((enter_wrap(copy_el, story.copy), copy_h));
-    let (left_el, left_h) = left.done();
+    // Heights of the whole left column, without the band and with it (only what's needed is made).
+    let left_without = stacked_h(hl_without) + gap_without + if open < 1.0 { first_copy().1 } else { 0.0 };
+    let left_with = stacked_h(hl_with) + gap_with + if open > 0.0 { steps_copy().1 } else { 0.0 };
+    let left_h = sb::mix(left_without, left_with, open);
+    let y_copy = between(stacked_h(hl_without) + gap_without, stacked_h(hl_with) + gap_with);
+    let headline = headline_between(hl_without, hl_with, open, |sz| riso_stacked_headline(hl1, hl2, sz, story.headline, scale));
+    let mut left_el = sized(left_w, left_h).child(at(headline, 0.0, 0.0));
+    for copy in traded(frame.as_ref(), || first_copy().0.into_any_element(), || steps_copy().0.into_any_element()) {
+        left_el = left_el.child(at(enter_wrap(copy, story.copy), 0.0, y_copy));
+    }
 
-    let mut body = sized(win_w, body_min_h)
-        .child(at(rhead, col_x, if compact { 10.0 } else { 16.0 }))
-        .child(at(left_el, col_x, y0));
+    body = body.child(at(left_el, col_x, y0));
+    // Where the words start at either end, for what depends on the whole page's height.
+    let y0_ends = (
+        (if tight_compact { 6.0 } else if compact { 10.0 } else { 16.0 }) + rhead_h + if tight_compact { 6.0 } else if compact { 10.0 } else { 26.0 },
+        6.0 + rhead_h + 6.0 + band_full + if compact { 10.0 } else { 12.0 },
+    );
+    let ends = |f: &dyn Fn(f32, f32) -> f32| Some((f(y0_ends.0, left_without), f(y0_ends.1, left_with)));
 
     if !compact {
         let div_x = col_x + left_w + 30.0;
         let spot_x = div_x + 28.0;
         let spot_w = (col_x + col_w - spot_x).clamp(304.0, 384.0);
-        let (spot, spot_content_h) = allow_spotlight(spot_w, granted, stuck, &story, scale, rest);
-        let spot_y = (y0 - 4.0).max(8.0);
+        let (spot, spot_content_h) = allow_spotlight(spot_w, granted, open >= 1.0, &story, scale, rest);
+        let spot_y = (y0 - between(4.0, 8.0)).max(8.0);
         let rule_h = left_h.max(spot_content_h - 4.0);
         body = body
             .child(at(vertical_pen_rule(451, rule_h, over(hue::I12, 0.16, ink::PAPER)), div_x, y0 + 4.0))
             .child(at(enter_wrap(spot, story.spotlight), spot_x, spot_y));
         let content_bottom = (y0 + left_h).max(spot_y + spot_content_h);
+        // The strip coming off goes over everything it crosses.
+        let body = body.children(strip.map(|(s, y)| at(s, 0.0, y)));
         return ActOutput {
             body,
             body_h: (content_bottom + 24.0).max(body_min_h),
             content_bottom_in_body: content_bottom,
+            content_ends: ends(&|y0, left_h| (y0 + left_h).max((y0 - 8.0).max(8.0) + spot_content_h)),
+            open,
             keep_outs,
             headline_reserve: None,
             plate_overlay: Some(plate_over),
@@ -1659,33 +2381,47 @@ fn act_allow(
         };
     }
 
-    let full_iris_row_bottom = plate_h + y0 + left_h + 20.0 + 168.0;
-    if !use_mini_spotlight && full_iris_row_bottom <= desk_h - 12.0 {
-        let (spot, spot_content_h) = allow_spotlight(col_w.min(368.0), granted, stuck, &story, scale, rest);
-        let spot_y = y0 + left_h + 18.0;
-        body = body.child(at(enter_wrap(spot, story.spotlight), col_x, spot_y));
-        let content_bottom = spot_y + spot_content_h;
-        return ActOutput {
-            body,
-            body_h: (content_bottom + 20.0).max(body_min_h),
-            content_bottom_in_body: content_bottom,
-            keep_outs,
-            headline_reserve: None,
-            plate_overlay: Some(plate_over),
-            front_overlay: None,
-        };
+    // The whole mockup where there's room under the words, else its one row (M2/M3: `580×440`,
+    // `600×520`), so the Iris switch is always above the fold. Where the band takes that room, one
+    // gives way to the other as it opens.
+    let fits = |(y0, left_h): (f32, f32)| !use_mini_spotlight && plate_h + y0 + left_h + 20.0 + 168.0 <= desk_h - 12.0;
+    let (fits_without, fits_with) = (fits((y0_ends.0, left_without)), fits((y0_ends.1, left_with)));
+    let spotlight = |whole: bool| -> (AnyElement, f32, f32) {
+        if whole {
+            let (spot, h) = allow_spotlight(col_w.min(368.0), granted, open >= 1.0, &story, scale, rest);
+            (spot.into_any_element(), h, 18.0)
+        } else {
+            let (row, h) = compact_allow_spotlight(col_w.min(368.0), granted, open >= 1.0, &story, scale, rest);
+            (row.into_any_element(), h, if tight_compact { 5.0 } else { 10.0 })
+        }
+    };
+    let y_under = y0 + left_h;
+    let bottoms: Vec<f32> = [fits_without, fits_with].iter().map(|&w| { let (_, h, gap) = spotlight(w); gap + h }).collect();
+    let spots = if fits_without == fits_with {
+        let (el, _, gap) = spotlight(fits_with);
+        vec![(el, gap)]
+    } else {
+        // Each at its own distance from the words.
+        let gap = |w: bool| if w { 18.0 } else if tight_compact { 5.0 } else { 10.0 };
+        let f = frame.unwrap_or(sb::BandFrame::HIDDEN);
+        let mut v = vec![];
+        if f.page_before() > 0.0 { v.push((faded(spotlight(fits_without).0, f.page_before()).into_any_element(), gap(fits_without))); }
+        if f.page_after() > 0.0 { v.push((faded(spotlight(fits_with).0, f.page_after()).into_any_element(), gap(fits_with))); }
+        v
+    };
+    for (el, gap) in spots {
+        body = body.child(at(enter_wrap(el, story.spotlight), col_x, y_under + gap));
     }
-    // M2/M3: Compact layouts (`580×440`, `600×520`) keep a sleek single-row macOS Accessibility cue
-    // on a mini torn green poster strip right under the breadcrumb cleanly above the fold!
-    let row_w = col_w.min(368.0);
-    let (mini_row, mini_h) = compact_allow_spotlight(row_w, granted, stuck, &story, scale, rest);
-    let spot_y = y0 + left_h + if tight_compact { 5.0 } else { 10.0 };
-    body = body.child(at(enter_wrap(mini_row, story.spotlight), col_x, spot_y));
-    let content_bottom = spot_y + mini_h;
+    let content_bottom = y_under + sb::mix(bottoms[0], bottoms[1], open);
+    let foot = |whole: bool| if whole { 20.0 } else { 8.0 };
+    // The strip coming off goes over everything it crosses.
+    let body = body.children(strip.map(|(s, y)| at(s, 0.0, y)));
     ActOutput {
         body,
-        body_h: (content_bottom + 8.0).max(body_min_h),
+        body_h: (content_bottom + sb::mix(foot(fits_without), foot(fits_with), open)).max(body_min_h),
         content_bottom_in_body: content_bottom,
+        content_ends: Some((y0_ends.0 + left_without + bottoms[0], y0_ends.1 + left_with + bottoms[1])),
+        open,
         keep_outs,
         headline_reserve: None,
         plate_overlay: Some(plate_over),
@@ -1718,6 +2454,7 @@ fn compact_allow_spotlight(w: f32, granted: bool, stuck: bool, story: &sb::Allow
     if !granted && !stuck {
         let (note, nw, nh) = hand_note_curl_styled("this one", 15.0, 7, pen::ArrowCurl::Right, (22.0, 13.0), true, scale);
         let note_x = (sw_x - nw - 7.0).max(74.0);
+        let note = if story.cue < 1.0 { faded(note, story.cue).into_any_element() } else { note.into_any_element() };
         inner = inner.child(at(note, note_x, (card_h - nh) * 0.5));
     }
     let wrap = sized(w, h)
@@ -1778,6 +2515,7 @@ fn allow_spotlight(w: f32, granted: bool, stuck: bool, story: &sb::AllowFrame, s
     if !granted && !stuck {
         let (note, nw, nh) = hand_note_curl_styled("this one", 16.0, 7, pen::ArrowCurl::Right, (24.0, 14.0), true, scale);
         let note_x = (sw_x - 9.0 - nw - 7.0).max(74.0);
+        let note = if story.cue < 1.0 { faded(note, story.cue).into_any_element() } else { note.into_any_element() };
         iris_row = iris_row.child(at(note, note_x, (46.0 - nh) * 0.5));
     }
     pane = pane.child(at(iris_row, 9.0, 74.0));
@@ -1791,7 +2529,7 @@ fn allow_spotlight(w: f32, granted: bool, stuck: bool, story: &sb::AllowFrame, s
     // Printed pink brush ring tap ripple expanding right as the pen cursor clicks Iris's switch!
     if !granted && !stuck && !rest && story.tap_ripple > 0.01 && story.tap_ripple < 0.99 {
         let side = (26.0 + story.tap_ripple * 32.0).round();
-        let alpha = (1.0 - story.tap_ripple).powf(1.25) * 0.85;
+        let alpha = (1.0 - story.tap_ripple).powf(1.25) * 0.85 * story.cue;
         let ring = crate::pages::model::ring_scaled(460, 58.0, 58.0, side / 58.0, side * 0.5, side * 0.5, scale);
         let cx = sw_x + 25.0;
         let cy = 97.0;
@@ -1802,7 +2540,7 @@ fn allow_spotlight(w: f32, granted: bool, stuck: bool, story: &sb::AllowFrame, s
     if !granted && !stuck && !rest && story.cursor_progress > 0.01 {
         let px = 86.0 + (sw_x + 18.0 - 86.0) * story.cursor_progress;
         let py = 154.0 + (102.0 - 154.0) * story.cursor_progress + story.cursor_press * 2.0;
-        let alpha = (story.cursor_progress * 2.5).clamp(0.0, 1.0);
+        let alpha = (story.cursor_progress * 2.5).clamp(0.0, 1.0) * story.cue;
         pane = pane.child(at(div().opacity(alpha).child(pen_cursor(scale)), px, py));
     }
 
@@ -1889,8 +2627,14 @@ fn act_model(
     let act_elapsed = state.live.as_ref().map_or(10.0, |l| l.act_elapsed);
     let pick_elapsed = state.live.as_ref().map_or(10.0, |l| l.model_pick_elapsed);
     let story = sb::model(act_elapsed, pick_elapsed, rest);
-    let m_sel = &models()[sel];
-    let has_failure = matches!(p.0.activity, Activity::Failed(_));
+    let (band, open) = hosted_band(state, Station::Model);
+    // The folder was refused, so the page's own Download is still what to press: it's one button
+    // that stays under the hand while the paper opens behind it. A failure has its own way on.
+    let refused = band.as_ref().is_some_and(|b| b.says.trouble == Trouble::Refused);
+    // Only where nothing stands between: in a narrow window the headline is in the way, so there it
+    // goes from the page and comes with the band, as a failure's does.
+    let stays = refused && !compact;
+    let frame = band.as_ref().map(|b| b.frame);
     let gaze = if rest { (0.0, 0.0) } else { state.live.as_ref().map_or((0.0, 0.0), |l| l.gaze) };
 
     // Plate overlay: opening Iris bloom (`bloom_open = 0.70`) standing in the meadow crest!
@@ -1914,70 +2658,94 @@ fn act_model(
     let keep_outs = vec![crate::setup_proof::KeepOut::new(flower_x, flower_y, rw, rh)];
     plate_over = plate_over.child(at(printed(rw, rh, &flower_img), flower_x, flower_y));
 
+    let place = place_for(state);
+    let between = |a: f32, b: f32| on_pixel(sb::mix(a, b, open), open, scale);
+
     let body_min_h = (desk_h - plate_h).max(340.0);
-    let (rhead, rhead_h) = running_head(p, col_w, compact, scale);
-    let y_head = if has_failure { 10.0 + rhead_h + 8.0 } else { 14.0 + rhead_h + 12.0 };
+    let (rhead, rhead_h) = running_head(p, red_step(&band), col_w, compact, scale);
+    let rhead_y = between(14.0, 6.0);
+    let mut body = sized(win_w, body_min_h).child(at(rhead, col_x, rhead_y));
 
-    // Header row: `GET ✻ THE MODEL` left, primary Download CTA (or error recovery) right!
-    let (headline_el, headline_h) = riso_inline_headline("GET", "THE MODEL", if compact { 24.0 } else { 30.0 }, story.headline, scale);
-    let mut body = sized(win_w, body_min_h)
-        .child(at(rhead, col_x, if has_failure { 10.0 } else { 14.0 }))
-        .child(at(headline_el, col_x, y_head));
-
-    let y_cols;
-    match &p.0.activity {
-        Activity::Failed(reported) => {
-            let failure = if *reported == Failure::NotDownloaded { &Failure::Other } else { reported };
-            let (prob, prob_h) = problem_line(failure.lead(), scale);
-            let next = if let Failure::NoRoom { .. } = failure {
-                format!("{} Iris tries again by itself once there's room.", failure.next_step())
-            } else {
-                failure.next_step()
-            };
-            let (msg, msg_h) = body_para(&next, hue::I11, col_w, true);
-            let (btn, bw) = match failure {
-                Failure::NoRoom { .. } => primary("Open Storage Settings", None, Act::OpenStorage, scale),
-                Failure::Stopped => primary("Quit and reopen Iris", None, Act::Relaunch, scale),
-                _ => primary("Try again", None, Act::TryAgain, scale),
-            };
-            let (later, _) = crate::controls::button(
-                &crate::controls::Button::ghost("Set up later").compact().id("setup-later"),
-                scale,
-                on(Act::Later),
-            );
-            let y_p = y_head + headline_h + 4.0;
-            body = body
-                .child(at(prob, col_x, y_p))
-                .child(at(msg, col_x, y_p + prob_h + 3.0))
-                .child(at(btn, col_x, y_p + prob_h + msg_h + 8.0))
-                .child(at(later, col_x + bw + 12.0, y_p + prob_h + msg_h + 10.0));
-            y_cols = y_p + prob_h + msg_h + 46.0;
-        }
-        _ => {
-            let intro = if p.is_returning() {
-                crate::words::w("Model missing on this Mac. Pick one to download.")
-            } else {
-                crate::words::w("Downloads once. Stays on this Mac.")
-            };
-            let title = format!("Download {}", m_sel.name.to_lowercase());
-            let (btn, bw) = primary(&title, Some("arrow.down"), Act::Download, scale);
-            if !compact {
-                body = body
-                    .child(at(t(intro, caption(), hue::I10), col_x, y_head + headline_h + 4.0))
-                    .child(at(btn, col_x + col_w - bw, y_head + 4.0));
-                y_cols = y_head + headline_h + 18.0;
-            } else {
-                let (intro_el, ih) = caption_para(intro, hue::I10, col_w, true);
-                body = body
-                    .child(at(intro_el, col_x, y_head + headline_h + 4.0))
-                    .child(at(btn, col_x, y_head + headline_h + ih + 10.0));
-                y_cols = y_head + headline_h + ih + 48.0;
-            }
-        }
+    let y_band = rhead_y + rhead_h + 6.0;
+    let mut y_head = y_band + between(6.0, if compact { 10.0 } else { 12.0 });
+    let mut band_full = 0.0;
+    let mut strip = None;
+    let mut primary_in_band = None;
+    if let Some(b) = &band {
+        let laid = draw_band(b, stays, win_w, col_x, col_w, compact, scale);
+        body = body.child(at(laid.el, 0.0, y_band));
+        strip = laid.strip.map(|s| (s, y_band));
+        y_head += laid.shown_h;
+        band_full = band_full_h(b, col_x, col_w, compact);
+        primary_in_band = Some((laid.primary_at.0, y_band + laid.primary_at.1));
     }
 
+    // Header row: `GET ✻ THE MODEL` left; when healthy, Download CTA sits on the right.
+    let (hl_without, hl_with) = (if compact { 24.0 } else { 30.0 }, 24.0);
+    let headline_el = headline_between(hl_without, hl_with, open, |sz| riso_inline_headline("GET", "THE MODEL", sz, story.headline, scale));
+    let headline_h = sb::mix(line_box(hl_without, MONO_LINE), line_box(hl_with, MONO_LINE), open);
+    body = body.child(at(headline_el, col_x, y_head));
+
+    let intro_owned = intro_line(p.is_returning(), &place);
+    let intro = intro_owned.as_str();
+    let change = |alive: bool| {
+        let b = crate::controls::Button::ghost("Change").compact().id("setup-change-place").label("Change where the model is kept").enabled(!place.is_moving());
+        button_or_still(&b, alive, Act::ChangePlace, scale)
+    };
+    // `Change` goes with a failure (its band has its own `Choose another place`).
+    let failed = band.is_some() && !refused;
+    let failing = failed && band.as_ref().is_some_and(|b| b.alive);
+    let download = BandButton { title: download_title(sel).into(), id: format!("setup-{}", download_title(sel)).into(), icon: Some("arrow.down"), act: Act::Download };
+    let (btn, btn_w) = download.primary(stays || !band.as_ref().is_some_and(|b| b.alive), scale);
+    let y_line = y_head + headline_h;
+    let (under_without, under_with);
+    if compact {
+        let change_w = change(false).1;
+        let narrow_w = col_w - change_w - 8.0;
+        let words = |w: f32| caption_para(intro, hue::I10, w, true);
+        let h_without = words(narrow_w).1;
+        let h_with = if failed { words(col_w).1 } else { words(narrow_w.max(120.0)).1 };
+        under_without = h_without + 48.0;
+        under_with = if failed { h_with + 6.0 } else { h_with.max(22.0) + 6.0 };
+        let y_words = y_line + between(4.0, if failed { 2.0 } else { 3.0 });
+        // Only when they break into lines differently is there anything to trade.
+        if failed && mono_w(intro, caption().size, 0.0) > narrow_w {
+            for el in traded(frame.as_ref(), || words(narrow_w).0.into_any_element(), || words(col_w).0.into_any_element()) {
+                body = body.child(at(el, col_x, y_words));
+            }
+        } else {
+            body = body.child(at(words(if open >= 1.0 { narrow_w.max(120.0) } else { narrow_w }).0, col_x, y_words));
+        }
+        if !failed {
+            body = body.child(at(change(true).0, col_x + col_w - change_w, y_line + between(0.0, -1.0)));
+        } else if open < 1.0 {
+            let shows = frame.map_or(1.0, |f| f.page_before());
+            body = body.child(at(faded(change(!failing).0, shows), col_x + col_w - change_w, y_line));
+        }
+        let at_page = y_line + h_without + 10.0;
+        body = place_download(body, btn, (col_x, at_page), primary_in_band, stays, open, frame, scale);
+    } else {
+        under_without = 22.0;
+        under_with = 18.0;
+        if failed && open >= 1.0 {
+            body = body.child(at(t(intro.to_string(), caption(), hue::I10), col_x, y_line + 2.0));
+        } else {
+            let mut line = row().gap(z(6.0)).items_center().h(z(18.0)).child(t(intro.to_string(), caption(), hue::I10));
+            let shows = if failed { frame.map_or(1.0, |f| f.page_before()) } else { 1.0 };
+            let change = div().flex_none().child(change(!failing).0);
+            line = line.child(if shows < 1.0 { change.opacity(shows) } else { change });
+            // Its words sit in the middle of an 18 pt row; on their own they'd stand 2 pt under the headline.
+            let y_with = if failed { 2.0 - (18.0 - caption().line) * 0.5 } else { 1.0 };
+            body = body.child(at(line, col_x, y_line + between(2.0, y_with)));
+        }
+        // A failure's page carries its Download down with it; a refusal's leaves from where it stood.
+        let at_page = 4.0 + if stays { 14.0 + rhead_h + 12.0 } else { y_head };
+        body = place_download(body, btn, (col_x + col_w - btn_w, at_page), primary_in_band, stays, open, frame, scale);
+    }
+    let y_cols = y_line + between(under_without, under_with);
+
     // Pen-divided editorial brewer columns across `col_w` (shrinking wave + live hover lift!)
-    let tile_h = if has_failure { 184.0 } else { 188.0 };
+    let tile_h = between(188.0, 166.0);
     let n_models = models().len().max(1) as f32;
     let cw = col_w / n_models;
     body = body.child(at(pen_rule(510, col_w, over(hue::I12, 0.16, ink::PAPER), 1.0), col_x, y_cols));
@@ -2016,14 +2784,19 @@ fn act_model(
                 4.0,
             ));
         }
+        let dy_lbl = between(68.0, 62.0);
+        let dy_fig = between(88.0, 81.0);
+        let dy_fit = between(109.0, 101.0);
+        let dy_pip = between(130.0, 121.0);
+        let dy_rec = between(142.0, 131.0);
         cell = cell
-            .child(at(fig, (cw - 76.0) / 2.0, 2.0 + lift_y))
-            .child(at(lbl, (cw - lbl_w) / 2.0, 68.0 + lift_y))
-            .child(at(fig_el, (cw - 72.0).max(0.0) / 2.0, 88.0 + lift_y))
+            .child(at(fig, (cw - 76.0) / 2.0, between(2.0, 0.0) + lift_y))
+            .child(at(lbl, (cw - lbl_w) / 2.0, dy_lbl + lift_y))
+            .child(at(fig_el, (cw - 72.0).max(0.0) / 2.0, dy_fig + lift_y))
             .child(at(
                 div().w(z(cw - 12.0)).flex().justify_center().child(fit_el),
                 6.0,
-                109.0 + lift_y,
+                dy_fit + lift_y,
             ));
 
         // Real English & Hindi pips + answer speed (same metrics as Settings › Model & memory).
@@ -2045,7 +2818,7 @@ fn act_model(
                 .child(t("Hi", martian(9.0, 450), hue::I10))
                 .child(with_zoom(zoom() * 0.84, || crate::model_compare::pip_row(crate::model_compare::dots_share(st.hindi), 505 + i as i64 * 10, scale)))
                 .child(t(format!("· {spd}"), martian(9.0, 500), hue::I11));
-            cell = cell.child(at(pip_row, 4.0, 130.0 + lift_y));
+            cell = cell.child(at(pip_row, 4.0, dy_pip + lift_y));
         }
         if is_rec {
             cell = cell.child(at(
@@ -2055,7 +2828,7 @@ fn act_model(
                     .justify_center()
                     .child(with_zoom(zoom() * 0.64, || crate::pages::model::recommended_mark(scale))),
                 0.0,
-                if has_failure { 139.0 } else { 142.0 } + lift_y,
+                dy_rec + lift_y,
             ));
         }
         let col_enter = story.cols[i];
@@ -2086,14 +2859,47 @@ fn act_model(
 
     let content_bottom = y_strip + 6.0 + strip_h;
     let total_h = (content_bottom + 12.0).max(body_min_h);
+    // The strip coming off goes over everything it crosses.
+    let body = body.children(strip.map(|(s, y)| at(s, 0.0, y)));
     ActOutput {
         body,
         body_h: total_h,
         content_bottom_in_body: content_bottom,
+        content_ends: Some({
+            let under = |tile: f32| tile + 4.0 + 6.0 + strip_h;
+            (
+                14.0 + rhead_h + 12.0 + line_box(hl_without, MONO_LINE) + under_without + under(188.0),
+                6.0 + rhead_h + 6.0 + band_full + if compact { 10.0 } else { 12.0 } + line_box(hl_with, MONO_LINE) + under_with + under(166.0),
+            )
+        }),
+        open,
         keep_outs,
         headline_reserve: None,
         plate_overlay: Some(plate_over),
         front_overlay: None,
+    }
+}
+
+/// Step 2's Download button. A refused folder leaves it the page's one button, and in a wide window
+/// it only glides to its place in the band (`stays`). A failure has a button of its own there, so this one goes first.
+#[allow(clippy::too_many_arguments)]
+fn place_download(
+    body: Div,
+    btn: AnyElement,
+    page: (f32, f32),
+    band: Option<(f32, f32)>,
+    stays: bool,
+    open: f32,
+    frame: Option<sb::BandFrame>,
+    scale: f32,
+) -> Div {
+    match (band, frame) {
+        (Some(b), Some(_)) if stays => {
+            body.child(at(btn, sb::mix(page.0, b.0, open), on_pixel(sb::mix(page.1, b.1, open), open, scale)))
+        }
+        (Some(_), Some(f)) if f.page_before() > 0.0 => body.child(at(if open > 0.0 { faded(btn, f.page_before()).into_any_element() } else { btn }, page.0, page.1)),
+        (Some(_), Some(_)) => body,
+        _ => body.child(at(btn, page.0, page.1)),
     }
 }
 
@@ -2316,6 +3122,8 @@ fn act_downloading(
             body,
             body_h: (content_bottom + 8.0).max(body_min_h),
             content_bottom_in_body: content_bottom,
+            content_ends: None,
+            open: 0.0,
             keep_outs,
             headline_reserve,
             plate_overlay: Some(plate_over),
@@ -2461,6 +3269,8 @@ fn act_downloading(
         body,
         body_h: (content_bottom + 12.0).max(body_min_h),
         content_bottom_in_body: content_bottom,
+        content_ends: None,
+        open: 0.0,
         keep_outs,
         headline_reserve,
         plate_overlay: Some(plate_over),
@@ -2831,48 +3641,52 @@ fn act_try(
     let act_elapsed = state.live.as_ref().map_or(10.0, |l| l.act_elapsed);
     let story = sb::try_act(act_elapsed, (time - GARDEN_T).max(0.0), rest);
     let body_min_h = (desk_h - plate_h).max(290.0);
-    let (rhead, rhead_h) = running_head(p, col_w, compact, scale);
-    let y_head = if compact { 8.0 + rhead_h + 8.0 } else { 16.0 + rhead_h + 16.0 };
+    let (band, open) = hosted_band(state, Station::TryIt);
+    let (rhead, rhead_h) = running_head(p, red_step(&band), col_w, compact, scale);
+    let between = |a: f32, b: f32| on_pixel(sb::mix(a, b, open), open, scale);
+    let rhead_y = between(if compact { 8.0 } else { 16.0 }, if compact { 8.0 } else { 10.0 });
 
     let open_t = open_trigger(state);
-    let (headline_el, headline_h) = riso_inline_headline("TRY", "IT ONCE", if compact { 24.0 } else { 36.0 }, story.headline, scale);
+    let mut body = sized(win_w, body_min_h).child(at(rhead, col_x, rhead_y));
 
-    let mut body = sized(win_w, body_min_h)
-        .child(at(rhead, col_x, if compact { 8.0 } else { 16.0 }))
-        .child(at(headline_el, col_x, y_head));
+    let (above, below) = if compact { (8.0, 12.0) } else { (10.0, 16.0) };
+    let y_band = rhead_y + rhead_h + above;
+    let mut y_head = y_band + between(if compact { 0.0 } else { 6.0 }, below);
+    let mut band_full = 0.0;
+    let mut strip = None;
+    if let Some(b) = &band {
+        let laid = draw_band(b, false, win_w, col_x, col_w, compact, scale);
+        body = body.child(at(laid.el, 0.0, y_band));
+        strip = laid.strip.map(|s| (s, y_band));
+        y_head += laid.shown_h;
+        band_full = band_full_h(b, col_x, col_w, compact);
+    }
+
+    let (hl_without, hl_with) = if compact { (24.0, 24.0) } else { (36.0, 28.0) };
+    let headline_el = headline_between(hl_without, hl_with, open, |sz| riso_inline_headline("TRY", "IT ONCE", sz, story.headline, scale));
+    let headline_h = between(line_box(hl_without, MONO_LINE), line_box(hl_with, MONO_LINE));
+    body = body.child(at(headline_el, col_x, y_head));
 
     let bud_gutter = if compact { 0.0 } else { 62.0 };
     let box_x = col_x + bud_gutter;
     let box_w = (col_w - bud_gutter).max(260.0);
     let (pbox, pbox_h) = practice_box(box_w, state.live.as_ref().and_then(|l| l.practice.as_ref()), story.note_bob_y, scale);
 
-    let y_box;
-    if state.shortcut_taken {
-        let (prob, prob_h) = problem_line("another app took these keys", scale);
-        let shown = spoken_trigger(open_t);
-        let (msg, msg_h) = body_para(
-            &format!("{shown} is in use by another app, so it can't open Iris. Pick other keys, then come back."),
-            hue::I11,
-            col_w,
-            true,
-        );
-        let (btn, _) = primary("Change shortcut", None, Act::ChangeShortcut, scale);
-        let y_p = y_head + headline_h + 10.0;
-        body = body
-            .child(at(prob, col_x, y_p))
-            .child(at(msg, col_x, y_p + prob_h + 6.0))
-            .child(at(btn, col_x, y_p + prob_h + msg_h + 12.0));
-        y_box = y_p + prob_h + msg_h + 54.0;
-    } else {
-        let open_before = match open_t {
-            crate::store::Trigger::Keys(_) => "Click in the box and press",
-            crate::store::Trigger::TapTwice(_) => "Click in the box and tap",
-            crate::store::Trigger::Hold(_) => "Click in the box and hold",
-        };
-        let (k1, k1_h) = trigger_line(open_before, open_t, false, col_w, 0, scale);
-        body = body.child(at(k1, col_x, y_head + headline_h + if compact { 6.0 } else { 10.0 }));
-        y_box = y_head + headline_h + if compact { 6.0 + k1_h + 6.0 } else { 10.0 + k1_h + 14.0 };
-    }
+    let open_before = match open_t {
+        crate::store::Trigger::Keys(_) => "Click in the box and press",
+        crate::store::Trigger::TapTwice(_) => "Click in the box and tap",
+        crate::store::Trigger::Hold(_) => "Click in the box and hold",
+    };
+    // The brush pulls across the taken keys once the band has said why; it fades with the band.
+    // Reserve horizontal room on the right for the practice box's `"fix me"` brush callout so
+    // maximum 5-key chords wrap cleanly onto line 2 instead of colliding at 580×440.
+    // Keys nobody has taken are never crossed out.
+    let strike = band.as_ref().filter(|b| b.says.trouble == Trouble::Keys).map(|b| (b.frame.strike, b.frame.ink));
+    let trig_w = (col_w - 76.0).max(200.0);
+    let (k1, k1_h) = trigger_line_struck(open_before, open_t, false, state.shortcut_taken, strike, trig_w, 0, scale);
+    let y_trig = y_head + headline_h + if compact { 6.0 } else { 10.0 };
+    body = body.child(at(k1, col_x, y_trig));
+    let y_box = y_trig + k1_h + if compact { 6.0 } else { 12.0 };
 
     body = body.child(at(enter_wrap(pbox, story.practice_box), box_x, y_box));
 
@@ -2937,8 +3751,8 @@ fn act_try(
         }
     }
 
-    let mut y_after = y_box + pbox_h + if compact { 8.0 } else { 16.0 };
-    if !state.shortcut_taken {
+    let mut y_after = y_box + pbox_h + if compact { 8.0 } else { 14.0 };
+    {
         let mut hints = Stack::new(box_w, if compact { 6.0 } else { 10.0 });
         hints.push(tab_return_hint_line(box_w, scale));
         if let Some(quick_t) = quick_trigger(state) {
@@ -2949,10 +3763,20 @@ fn act_try(
         y_after += hints_h;
     }
 
+    // The strip coming off goes over everything it crosses.
+    let body = body.children(strip.map(|(s, y)| at(s, 0.0, y)));
     ActOutput {
         body,
         body_h: (y_after + 20.0).max(body_min_h),
         content_bottom_in_body: y_after,
+        content_ends: Some({
+            let under = y_after - y_head - headline_h;
+            (
+                (if compact { 8.0 } else { 16.0 }) + rhead_h + above + (if compact { 0.0 } else { 6.0 }) + line_box(hl_without, MONO_LINE) + under,
+                (if compact { 8.0 } else { 10.0 }) + rhead_h + above + band_full + below + line_box(hl_with, MONO_LINE) + under,
+            )
+        }),
+        open,
         keep_outs,
         headline_reserve: None,
         plate_overlay: None,
@@ -3200,6 +4024,8 @@ fn act_done(
             body,
             body_h: total_body_h,
             content_bottom_in_body: content_bottom,
+            content_ends: None,
+            open: 0.0,
             keep_outs,
             headline_reserve,
             plate_overlay: Some(plate_over),
@@ -3230,6 +4056,8 @@ fn act_done(
         body,
         body_h: (content_bottom + 26.0).max(body_min_h),
         content_bottom_in_body: content_bottom,
+        content_ends: None,
+        open: 0.0,
         keep_outs,
         headline_reserve,
         plate_overlay: Some(plate_over),
@@ -3623,20 +4451,6 @@ fn hand_note(word: &str, size: f32, seed: i64, down: bool, reach: (f32, f32), fl
     hand_note_curl(word, size, seed, curl, reach, scale)
 }
 
-fn problem_line(words: &str, scale: f32) -> (AnyElement, f32) {
-    let lh = brush_line_h(22.0, scale);
-    let qh = brush_line_h(19.0, scale);
-    let qw = brush_w("?", 19.0);
-    let mark = sized(22.0, 22.0)
-        .child(at(t("?", brush_px(19.0, scale), hue::RED_TEXT), (22.0 - qw) / 2.0, (22.0 - qh) / 2.0))
-        .child(at(crate::toast::brush_ring(ink::RED, 9, 22.0, 22.0, 1.0, scale), 0.0, 0.0));
-    let h = lh.max(22.0);
-    let e = sized(0.0, h)
-        .child(at(mark, 0.0, (h - 22.0) / 2.0))
-        .child(at(t(words, brush_px(22.0, scale), hue::RED_TEXT), 30.0, (h - lh) / 2.0));
-    (labelled(e, format!("setup-problem-{words}"), Role::Label, words.to_string()), h)
-}
-
 fn numbered_steps(items: &[&str], w: f32) -> (Div, f32) {
     let mut s = Stack::new(w, 3.0);
     let num_w = mono_w("01", 11.0, 0.0);
@@ -3661,18 +4475,40 @@ fn trigger_line(
     seed: i64,
     scale: f32,
 ) -> (Div, f32) {
+    trigger_line_struck(before, trigger, meta, false, None, w, seed, scale)
+}
+
+/// `struck`: another app has these keys, which is said with them. `strike`: how much of the red
+/// brush is across them and how strongly it shows, coming or going.
+#[allow(clippy::too_many_arguments)]
+fn trigger_line_struck(
+    before: &str,
+    trigger: crate::store::Trigger,
+    meta: bool,
+    struck: bool,
+    strike: Option<(f32, f32)>,
+    w: f32,
+    seed: i64,
+    scale: f32,
+) -> (Div, f32) {
     let (style, size, ink_c) = if meta { (caption(), 11.0, hue::I10) } else { (body(), 12.5, hue::I11) };
     let lh = size * MONO_LINE;
     let bw = mono_w(before, size, 0.0);
     let raw_kw = crate::keycap::trigger_row_width(trigger);
     let spoken = crate::keys::spoken_trigger(trigger);
     let wrap_keys = |el: Div, kw: f32| {
-        labelled(
-            sized(kw, 32.0).child(at(el, 0.0, 0.0)),
-            format!("setup-keys-{seed}-{spoken}"),
-            Role::Group,
-            spoken.clone(),
-        )
+        let mut keys = sized(kw, 32.0).child(at(el, 0.0, 0.0));
+        if let Some((pulled, shows)) = strike.filter(|s| s.0 > 0.0 && s.1 > 0.0) {
+            let strike_w = (kw + 10.0).max(28.0);
+            let brush = crate::setup_error::red_brush_strike(strike_w, 16.0, 733, pulled, scale);
+            keys = keys.child(at(
+                if shows < 1.0 { faded(brush, shows).into_any_element() } else { brush },
+                -5.0,
+                (32.0 - 16.0) * 0.5,
+            ));
+        }
+        let a11y = if struck { format!("{spoken}, in use by another app") } else { spoken.clone() };
+        labelled(keys, format!("setup-keys-{seed}-{spoken}"), Role::Group, a11y)
     };
     if bw + 8.0 + raw_kw <= w + 0.01 {
         let (keys_el, kw) = crate::keycap::trigger_row_fit(trigger, seed, (w - bw - 8.0).max(40.0), crate::keycap::Face::Rest, &[], scale);
@@ -3740,9 +4576,50 @@ mod tests {
     use crate::store::{KeyCombo, Trigger};
 
     #[test]
+    fn a_drive_that_cant_take_the_model_is_said_with_its_name_and_the_way_past_it() {
+        let drive = || "Samsung T7".to_string();
+        let all = [
+            Failure::Away { drive: drive() },
+            Failure::NoRoomOn { drive: drive(), needed: "5.3 GB".into(), free: "3.1 GB".into() },
+            Failure::NoRoomOn { drive: drive(), needed: String::new(), free: String::new() },
+            Failure::CantHold { drive: drive() },
+            Failure::NotAllowed { drive: drive() },
+        ];
+        for f in &all {
+            let words = f.next_step();
+            assert!(f.about_the_drive());
+            assert!(words.contains("Samsung T7"), "{words}");
+            // Setup has Choose another place right there: never "in Settings", never a made-up figure.
+            for banned in ["Settings", "0.0 GB", "this Mac", "!", "\u{2014}"] {
+                assert!(!words.contains(banned), "{words:?} has {banned:?}");
+            }
+            assert_eq!(f.lead(), f.lead().to_lowercase());
+        }
+        assert_eq!(all[0].next_step(), "Iris keeps its model on Samsung T7, which isn't connected. Connect it and Iris carries on.");
+        assert_eq!(all[1].next_step(), "The model needs 5.3 GB free, and Samsung T7 has 3.1 GB. Free up some space there, or choose another place.");
+        assert_eq!(all[3].next_step(), "Samsung T7 can't hold a file as big as this model. Choose another place, or a smaller model.");
+        assert!(!Failure::NoRoom { needed: "6.2 GB".into(), free: "3.1 GB".into() }.about_the_drive());
+        // Each has a picture.
+        for id in ["2-model-drive", "2-away", "2-no-room-drive", "2-cant-hold", "2-not-allowed"] {
+            let st = states().into_iter().find(|s| s.id == id).expect(id);
+            assert_eq!(station_of(&st), Station::Model, "{id}");
+            assert_eq!(place_for(&st).label, "Samsung T7", "{id}");
+        }
+    }
+
+    #[test]
+    fn the_model_step_says_where_the_model_is_kept() {
+        use crate::live_place::Shown;
+        assert_eq!(intro_line(false, &Shown::usual()), crate::words::ws("Downloads once. Kept on this Mac.".into()));
+        assert_eq!(intro_line(false, &Shown::scene("drive").unwrap()), "Downloads once. Kept on Samsung T7.");
+        assert_eq!(intro_line(true, &Shown::scene("drive").unwrap()), "Model missing on Samsung T7. Pick one to download.");
+        assert_eq!(intro_line(false, &Shown::scene("moving").unwrap()), "Moving to Samsung T7.");
+    }
+
+    #[test]
     fn canonical_states_cover_all_stations() {
         let all = states();
-        assert_eq!(all.len(), 13);
+        assert_eq!(all.len(), 24);
         let station_for = |id: &str| {
             let st = all.iter().find(|s| s.id == id).expect(id);
             station_of(st)
@@ -3751,6 +4628,9 @@ mod tests {
         assert_eq!(station_for("1-allow"), Station::Allow);
         assert_eq!(station_for("1-allow-stuck"), Station::Allow);
         assert_eq!(station_for("1-allow-returning"), Station::Allow);
+        for id in ["1-allow-apps", "1-allow-apps-some", "1-allow-apps-stuck", "1-allow-apps-some-stuck", "1-allow-apps-returning"] {
+            assert_eq!(station_for(id), Station::Allow, "{id}");
+        }
         assert_eq!(station_for("2-model"), Station::Model);
         assert_eq!(station_for("2-downloading"), Station::Downloading);
         assert_eq!(station_for("2-loading"), Station::Downloading);
@@ -3759,7 +4639,53 @@ mod tests {
         assert_eq!(station_for("2-returning"), Station::Model);
         assert_eq!(station_for("3-try"), Station::TryIt);
         assert_eq!(station_for("3-try-shortcut-taken"), Station::TryIt);
+        assert_eq!(station_for("3-try-input-monitoring"), Station::TryIt);
         assert_eq!(station_for("done"), Station::Done);
+    }
+
+    #[test]
+    fn a_tap_twice_macos_keeps_back_is_said_on_the_try_it_page_and_only_there() {
+        use crate::store::SingleKey;
+        let keys = Trigger::Keys(KeyCombo::OPEN);
+        let tap = Trigger::TapTwice(SingleKey::LeftControl);
+        let hold = Trigger::Hold(SingleKey::RightOption);
+        let at = |open, quick, listener| {
+            let mut st = states().into_iter().find(|s| s.id == "3-try").unwrap();
+            st.live = Some(Live { open_trigger: open, quick_trigger: quick, ..storyboard_scrub_live("3-try", 10.0) });
+            st.listener = listener;
+            st
+        };
+        let off = ListenerStatus::NeedsInputMonitoring;
+
+        // Keys pressed together never need the switch, and nothing is said once it's on.
+        assert!(band_says(&at(keys, None, off)).is_none());
+        assert!(band_says(&at(keys, Some(Trigger::Keys(KeyCombo::QUICK_FIX)), off)).is_none());
+        assert!(band_says(&at(tap, Some(hold), ListenerStatus::Ready)).is_none());
+
+        // The shortcuts a new person has: only Quick Fix is out, so the step can still be done.
+        let says = band_says(&at(keys, Some(tap), off)).unwrap();
+        assert_eq!((says.trouble, says.lead.as_str()), (Trouble::Listener, "quick fix doesn't reach me yet"));
+        assert!(says.sentence.starts_with("Quick Fix (left control twice) needs Iris turned on under Input Monitoring. Not listed? Press + and choose Iris."), "{}", says.sentence);
+        assert_eq!(says.primary.act, Act::OpenInputMonitoring);
+        assert_eq!(says.links.iter().map(|l| l.act.clone()).collect::<Vec<_>>(), [Act::ChangeShortcut]);
+
+        // The keys this page asks for are out too: there's a way to leave.
+        let says = band_says(&at(hold, None, off)).unwrap();
+        assert!(says.sentence.starts_with("Opening Iris (hold right option) needs"), "{}", says.sentence);
+        assert!(says.links.iter().any(|l| l.act == Act::Later));
+        assert!(band_says(&at(tap, Some(hold), off)).unwrap().sentence.starts_with("Both your shortcuts need"));
+
+        // Switched on, and macOS still wants Iris reopened: the same trouble, another button.
+        let reopen = band_says(&at(keys, Some(tap), ListenerStatus::NeedsRelaunch)).unwrap();
+        assert_eq!((reopen.trouble, reopen.primary.act), (Trouble::Listener, Act::Relaunch));
+
+        // Keys another app has are said first; before this step nothing is.
+        let mut taken = at(keys, Some(tap), off);
+        taken.shortcut_taken = true;
+        assert_eq!(band_says(&taken).unwrap().trouble, Trouble::Keys);
+        let mut model = at(keys, Some(tap), off);
+        model.facts = Facts::new(true, false);
+        assert!(band_says(&model).is_none());
     }
 
     #[test]
@@ -3776,6 +4702,7 @@ mod tests {
             intro_done: false,
             allow_just_granted: false,
             grant_elapsed: None,
+            reach_elapsed: 10.0,
             gaze: (0.0, 0.0),
             burst_elapsed: None,
             plate_h: None,
@@ -3794,12 +4721,15 @@ mod tests {
             hover_cta_elapsed: 10.0,
             session_max_open: 0.0,
             light_mode: false,
+            band: None,
         };
         let fresh = SetupState {
             id: "live",
             facts: if crate::keys::is_mac() { Facts::new(false, false) } else { Facts::new(true, false) },
             shortcut_taken: false,
+            listener: ListenerStatus::Ready,
             practice: None,
+            only_some: false,
             live: Some(base_live.clone()),
         };
         assert_eq!(station_of(&fresh), Station::Hello);
@@ -3812,7 +4742,9 @@ mod tests {
                 Facts { finished_before: true, ..Facts::new(true, false) }
             },
             shortcut_taken: false,
+            listener: ListenerStatus::Ready,
             practice: None,
+            only_some: false,
             live: Some(base_live.clone()),
         };
         assert_eq!(station_of(&returning), if crate::keys::is_mac() { Station::Allow } else { Station::Model });
@@ -3821,9 +4753,28 @@ mod tests {
             id: "live",
             facts: Facts::new(true, false),
             shortcut_taken: false,
+            listener: ListenerStatus::Ready,
             practice: None,
+            only_some: false,
             live: Some(Live { intro_done: true, allow_just_granted: true, ..base_live }),
         };
         assert_eq!(station_of(&granted_beat), if crate::keys::is_mac() { Station::Allow } else { Station::Model });
+    }
+
+    /// Coming back without being let in: today's words are about a switch, which only the older
+    /// Macs have.
+    #[test]
+    fn each_kind_of_mac_is_told_its_own_way_in() {
+        let band = |id: &str| band_says(&states().into_iter().find(|s| s.id == id).unwrap());
+        if !crate::keys::is_mac() {
+            return;
+        }
+        assert!(band("1-allow-stuck").unwrap().lead.contains("switch"));
+        for id in ["1-allow-apps-stuck", "1-allow-apps-some-stuck"] {
+            let b = band(id).unwrap();
+            assert!(!b.lead.contains("switch") && !b.sentence.contains("switch"));
+            assert_eq!(b.primary.act, Act::OpenSystemSettings);
+        }
+        assert!(band("1-allow-apps").is_none() && band("1-allow-apps-some").is_none());
     }
 }

@@ -1102,8 +1102,22 @@ pub fn iris_settings_window_img(w: f32, h: f32, show_lights: bool, scale: f32) -
 /// four-corner two-drum crop marks, and bottom-center registration target + drum swatches) in
 /// page coordinates, clipped cleanly to `(0..win_w, 0..sheet_bottom)` and offset vertically by
 /// `-y_origin` (pass `0.0` for full-page wrapper or `plate_h` when placed inside the scroller).
-pub fn paper_layer(spec: &ProofSpec, y_origin: f32, scale: f32) -> Div {
-    let layout = solve(spec);
+///
+/// `ends`: while setup's error band opens or closes, the page's content bottom without it, with
+/// it, and how far it is between the two, so a mark only one of the two pages has room for comes
+/// or goes with the band instead of in one frame.
+pub fn paper_layer(spec: &ProofSpec, ends: Option<(f32, f32, f32)>, y_origin: f32, scale: f32) -> Div {
+    let mut layout = solve(spec);
+    let (mut crop_shows, mut reg_shows) = (1.0, 1.0);
+    if let Some((without, with, k)) = ends {
+        let at = |content_bottom: f32| solve(&ProofSpec { content_bottom, ..spec.clone() });
+        let (a, b) = (at(without), at(with));
+        let shows = |a: bool, b: bool| lerp(a as u8 as f32, b as u8 as f32, k);
+        crop_shows = shows(a.crop_marks.is_some(), b.crop_marks.is_some());
+        reg_shows = shows(a.reg_target.is_some(), b.reg_target.is_some());
+        layout.crop_marks = layout.crop_marks.or(if k < 0.5 { a.crop_marks.or(b.crop_marks) } else { b.crop_marks.or(a.crop_marks) });
+        layout.reg_target = layout.reg_target.or(a.reg_target).or(b.reg_target);
+    }
     let h = (spec.sheet_bottom - y_origin).max(1.0);
     let mut layer = sized(spec.win_w, h).overflow_hidden();
 
@@ -1148,11 +1162,15 @@ pub fn paper_layer(spec: &ProofSpec, y_origin: f32, scale: f32) -> Div {
         ));
     }
     if let Some((x0, y0, x1, y1)) = layout.crop_marks {
-        layer = layer
-            .child(crop_mark(x0, y0 - y_origin, -1.0, -1.0, 741))
-            .child(crop_mark(x1, y0 - y_origin, 1.0, -1.0, 745))
-            .child(crop_mark(x0, y1 - y_origin, -1.0, 1.0, 749))
-            .child(crop_mark(x1, y1 - y_origin, 1.0, 1.0, 753));
+        layer = layer.children(
+            [
+                crop_mark(x0, y0 - y_origin, -1.0, -1.0, 741),
+                crop_mark(x1, y0 - y_origin, 1.0, -1.0, 745),
+                crop_mark(x0, y1 - y_origin, -1.0, 1.0, 749),
+                crop_mark(x1, y1 - y_origin, 1.0, 1.0, 753),
+            ]
+            .map(|m| if crop_shows < 1.0 { m.opacity(crop_shows) } else { m }),
+        );
     }
     if let Some((cx, cy)) = layout.reg_target {
         let sw = registration_swatches_img(scale);
@@ -1161,10 +1179,11 @@ pub fn paper_layer(spec: &ProofSpec, y_origin: f32, scale: f32) -> Div {
         let v_cross = drawn(4.0, 12.0, short_hand_stroke(762, false, 12.0), Some(1.0), esp);
         let tx = cx - 8.0;
         let ty = cy - 8.0 - y_origin;
+        let shown = |e: AnyElement| if reg_shows < 1.0 { div().opacity(reg_shows).child(e).into_any_element() } else { e };
         layer = layer
-            .child(at(printed(86.0, 16.0, &sw), tx, ty))
-            .child(at(h_cross, cx - 6.0, cy - 2.0 - y_origin))
-            .child(at(v_cross, cx - 2.0, cy - 6.0 - y_origin));
+            .child(at(shown(printed(86.0, 16.0, &sw)), tx, ty))
+            .child(at(shown(h_cross.into_any_element()), cx - 6.0, cy - 2.0 - y_origin))
+            .child(at(shown(v_cross.into_any_element()), cx - 2.0, cy - 6.0 - y_origin));
     }
     layer
 }

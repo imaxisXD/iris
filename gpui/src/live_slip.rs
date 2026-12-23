@@ -114,11 +114,15 @@ pub fn current_slip_width(cx: &App) -> f32 {
     let chosen = crate::live_setup::chosen_id(cx);
     let chosen_on_disk = crate::live_setup::chosen_on_disk(cx);
     let engine = crate::brain::get(cx).map_or(Engine::Idle, |b| {
-        project_brain_engine(&b.read(cx).engine, chosen.as_deref(), chosen_on_disk).0
+        with_away(project_brain_engine(&b.read(cx).engine, chosen.as_deref(), chosen_on_disk), crate::live_place::away(cx)).0
     });
     let posture = crate::update_watch::posture(cx);
-    let groups = slip::rows_for_engine(
-        crate::app::shortcut_taken(),
+    let listener_blocked = setup_complete
+        && !crate::hotkey::tap_listener_ready()
+        && crate::app::with_settings(|s| slip::listener_blocked_line(s.open_shortcut, s.quick_fix_shortcut).is_some());
+    let groups = slip::rows_for_engine_with_listener(
+        crate::hotkey::any_conflict(),
+        listener_blocked,
         setup_complete,
         engine,
         posture.slip_command.as_deref(),
@@ -302,8 +306,24 @@ fn project_brain_engine(engine: &crate::brain::Engine, chosen: Option<&str>, cho
     }
 }
 
+/// The chosen drive isn't connected (`away`: its name): Something's off, with the one sentence
+/// that says which drive and what to do. Never "Not downloaded", and no Download row. A model
+/// already in memory keeps its own state (it still answers until it's let go of).
+fn with_away(projected: (Engine, Option<String>), away: Option<String>) -> (Engine, Option<String>) {
+    match (away, projected.0) {
+        (Some(_), Engine::Ready | Engine::Loading) => projected,
+        (Some(drive), _) => (Engine::Idle, Some(crate::place::away_sentence(&drive))),
+        (None, _) => projected,
+    }
+}
+
 impl SlipView {
     pub fn new(cx: &mut Context<Self>) -> SlipView {
+        if !crate::hotkey::tap_listener_ready() && !crate::pages::shortcuts::is_recording() {
+            crate::hotkey::refresh();
+        } else {
+            crate::hotkey::recheck(false, cx);
+        }
         let mut v = SlipView {
             start: Instant::now(),
             opened: Instant::now(),
@@ -453,8 +473,9 @@ impl SlipView {
         self.setup_garden = (!self.setup_complete).then(|| crate::setup::garden_stage(p.garden()));
         let chosen = crate::live_setup::chosen_id(cx);
         let chosen_on_disk = crate::live_setup::chosen_on_disk(cx);
+        let away = crate::live_place::away(cx);
         let b = brain.read(cx);
-        let (engine, problem) = project_brain_engine(&b.engine, chosen.as_deref(), chosen_on_disk);
+        let (engine, problem) = with_away(project_brain_engine(&b.engine, chosen.as_deref(), chosen_on_disk), away);
         self.engine = engine;
         self.problem = problem;
         // Loading dims its row; Downloading exposes "Stop download" as a live command (parity with Settings › Model).
@@ -490,15 +511,21 @@ impl SlipView {
             crate::update_install::InstallPhase::Failed { message, .. } => Some(message.clone()),
             _ => None,
         };
+        let listener_line = (self.setup_complete && !crate::hotkey::tap_listener_ready())
+            .then(|| crate::app::with_settings(|s| slip::listener_blocked_line(s.open_shortcut, s.quick_fix_shortcut)))
+            .flatten();
+        let listener_blocked = listener_line.is_some();
         let problem_line = self
             .problem
             .clone()
             .or(install_error)
-            .or_else(|| (self.setup_complete && crate::app::shortcut_taken()).then(slip::shortcut_taken_line));
+            .or_else(|| self.setup_complete.then(|| slip::conflict_line(crate::hotkey::conflicts())).flatten())
+            .or(listener_line);
         Slip {
             engine: self.engine,
-            groups: slip::rows_for_engine(
-                crate::app::shortcut_taken(),
+            groups: slip::rows_for_engine_with_listener(
+                crate::hotkey::any_conflict(),
+                listener_blocked,
                 self.setup_complete,
                 self.engine,
                 self.update_posture.slip_command.as_deref(),
@@ -576,6 +603,14 @@ impl SlipView {
             }
             // With the brain: Free / Stop download unloads; Download model downloads; Load model now loads.
             // The slip stays open and follows the model's state.
+            // The drive is away: look for it again, and load if it's back; the header says what's off meanwhile.
+            "model" if crate::live_place::away(cx).is_some() => {
+                crate::live_place::look_now(cx);
+                // Connected since: the press does what it says.
+                if crate::live_place::away(cx).is_none() && !crate::mock::on() {
+                    crate::brain::load(false);
+                }
+            }
             "model" if crate::brain::get(cx).is_some() => match self.engine {
                 Engine::Ready | Engine::Downloading(_) => crate::brain::unload(),
                 Engine::NotDownloaded => crate::brain::load(true),
@@ -694,8 +729,12 @@ impl SlipView {
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let cmd = if crate::keys::is_mac() { k.modifiers.platform } else { k.modifiers.control };
-        let ids: Vec<&'static str> = slip::rows_for_engine(
-            crate::app::shortcut_taken(),
+        let listener_blocked = self.setup_complete
+            && !crate::hotkey::tap_listener_ready()
+            && crate::app::with_settings(|s| slip::listener_blocked_line(s.open_shortcut, s.quick_fix_shortcut).is_some());
+        let ids: Vec<&'static str> = slip::rows_for_engine_with_listener(
+            crate::hotkey::any_conflict(),
+            listener_blocked,
             self.setup_complete,
             self.engine,
             self.update_posture.slip_command.as_deref(),
@@ -1374,6 +1413,19 @@ mod tests {
     use super::{place_under_menubar, slip, step_highlight};
 
     #[test]
+    fn a_drive_that_is_away_is_something_off_never_not_downloaded() {
+        use super::{Engine, with_away};
+        let away = || Some("Samsung T7".to_string());
+        let not_downloaded = (Engine::NotDownloaded, Some("Fast isn't here yet.".to_string()));
+        let (engine, line) = with_away(not_downloaded.clone(), away());
+        assert_eq!(engine, Engine::Idle, "no Download row");
+        assert_eq!(line.as_deref(), Some("Iris keeps its model on Samsung T7, which isn't connected. Connect it and Iris carries on."));
+        // A model still in memory answers, and says so.
+        assert_eq!(with_away((Engine::Ready, None), away()), (Engine::Ready, None));
+        assert_eq!(with_away(not_downloaded.clone(), None), not_downloaded);
+    }
+
+    #[test]
     fn place_under_menubar_center_stays_centered_with_zero_tail_offset() {
         let anchor = [708.0, 0.0, 24.0, 24.0]; // centre x = 720
         let visible = [0.0, 25.0, 1440.0, 875.0];
@@ -1475,6 +1527,7 @@ mod tests {
                 can_retry: true,
                 needed: String::new(),
                 free: String::new(),
+                drive: String::new(),
             },
         };
         // A failure on Fast must not bleed into the menu bar slip once Best is chosen.

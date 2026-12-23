@@ -174,6 +174,8 @@ pub fn pulse_tick_duration() -> std::time::Duration {
 #[derive(Default)]
 pub struct Anim {
     hovered: HashSet<String>,
+    /// Pointed at by a test (`poke`), wherever the real pointer is.
+    poked: HashSet<String>,
     pressed: HashSet<String>,
     tracks: HashMap<String, Track>,
     springs: HashMap<String, SpringTrack>,
@@ -220,6 +222,7 @@ impl Anim {
         self.tracks.clear();
         self.springs.clear();
         self.hovered.clear();
+        self.poked.clear();
         self.pressed.clear();
         self.bounds.clear();
         self.flights.clear();
@@ -580,6 +583,9 @@ impl Live {
             return f.hover > 0.5;
         }
         let mut a = self.anim.borrow_mut();
+        if a.poked.contains(id) {
+            return true;
+        }
         if !a.hovered.contains(id) {
             return false;
         }
@@ -893,7 +899,7 @@ pub fn poke(what: &str, id: &str, on: bool, cx: &mut App) -> bool {
         {
             let mut a = anim.borrow_mut();
             found |= a.tracks.keys().any(|k| k.ends_with(&format!(":{id}")) || k == id);
-            let set = if what == "press" { &mut a.pressed } else { &mut a.hovered };
+            let set = if what == "press" { &mut a.pressed } else { &mut a.poked };
             if on { set.insert(id.to_string()); } else { set.remove(id); }
         }
         if let Some(e) = view.upgrade() {

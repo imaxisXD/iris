@@ -29,6 +29,32 @@ pub enum Kind {
     Warning,
 }
 
+/// A message's button: the way past its problem, in System Settings (`live_guide`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fix {
+    AddApp,
+    StopAsking,
+    /// The app is on the list already, on Ask First, and the Mac won't ask again now.
+    SetAlways,
+}
+
+impl Fix {
+    fn title(self) -> &'static str {
+        match self {
+            Fix::AddApp | Fix::SetAlways => "Open System Settings",
+            Fix::StopAsking => "Stop it asking",
+        }
+    }
+    /// What the note beside System Settings then says, about `app`.
+    pub fn help(self, app: Option<&str>) -> crate::app_access::Help {
+        let app = app.unwrap_or("the app").to_string();
+        match self {
+            Fix::AddApp => crate::app_access::Help::Add(app),
+            Fix::StopAsking | Fix::SetAlways => crate::app_access::Help::StopAsking(app),
+        }
+    }
+}
+
 /// `Message`: everything a message by your text says. The words are the Swift app's.
 #[derive(Clone)]
 pub struct Message {
@@ -43,17 +69,19 @@ pub struct Message {
     pub crossed: Option<Pixels>,
     /// A second, quieter line under the rest.
     pub extra: Option<String>,
+    /// A button at its end, for a problem with one way past it.
+    pub button: Option<Fix>,
     pub kind: Kind,
     /// Seconds it stays up (a problem stays until the next click or key, up to a minute).
     pub hold: f32,
 }
 
 /// `DS.Motion.toastHold`.
-const HOLD: f32 = 2.4;
+pub const HOLD: f32 = 2.4;
 
 impl Message {
     fn new(lead: &str, detail: Option<&str>, kind: Kind) -> Message {
-        Message { lead: lead.into(), detail: detail.map(Into::into), keys: vec![], label: None, crossed: None, extra: None, kind, hold: HOLD }
+        Message { lead: lead.into(), detail: detail.map(Into::into), keys: vec![], label: None, crossed: None, extra: None, button: None, kind, hold: HOLD }
     }
 
     /// News from Iris itself (Windows says the menu bar note's news this way, by the clock):
@@ -145,6 +173,38 @@ impl Message {
         Self::new("password field", Some("Iris never reads those."), Kind::Neutral)
     }
 
+    /// The shortcut in an app the Mac hasn't let Iris into (`app_access`).
+    pub fn not_allowed_here(name: Option<&str>) -> Message {
+        Message {
+            label: name.map(Into::into),
+            extra: Some("Add it in System Settings, then press the keys again.".into()),
+            button: Some(Fix::AddApp),
+            ..Self::new("not allowed in here", Some(if name.is_some() { "Your Mac hasn't let Iris into" } else { "Your Mac hasn't let Iris into this app." }), Kind::Warning)
+        }
+    }
+
+    /// The Mac put its own question up about the app: it asks daily until it's set to Always.
+    pub fn mac_asking(name: Option<&str>) -> Message {
+        Message {
+            label: name.map(Into::into),
+            extra: Some("Say yes, then press the keys again. It asks every day.".into()),
+            button: Some(Fix::StopAsking),
+            // Long enough to answer the Mac first, then come back to it.
+            hold: 25.0,
+            ..Self::new("your Mac is asking", Some(if name.is_some() { "It wants your OK for Iris in" } else { "It wants your OK for Iris in this app." }), Kind::Neutral)
+        }
+    }
+
+    /// The Mac asked before and Iris still isn't in. It won't ask again now, so only the list helps.
+    pub fn asked_before(name: Option<&str>) -> Message {
+        Message {
+            label: name.map(Into::into),
+            extra: Some("Set it to Always in System Settings, then press the keys again.".into()),
+            button: Some(Fix::SetAlways),
+            ..Self::new("not allowed in here", Some(if name.is_some() { "Your Mac is still keeping Iris out of" } else { "Your Mac is still keeping Iris out of this app." }), Kind::Warning)
+        }
+    }
+
     /// A failed check or download, in the panel's words (`ProblemNote`): its lead and detail.
     pub fn problem(lead: &str, detail: &str) -> Message {
         Self::new(lead, Some(detail), Kind::Warning)
@@ -175,6 +235,10 @@ pub fn states() -> Vec<(&'static str, Message)> {
         ("no-disk", Message::problem("no room for my model", crate::words::w("The model needs 6.2 GB free, and this Mac has 3.1 GB. Free up some space."))),
         ("offline", Message::problem("no internet", "The model downloads once and needs the internet for that. It picks up where it stopped.")),
         ("unknown", Message::problem("couldn't fix", "Something got in the way and Iris left your text alone. Try again in a moment.")),
+        ("not-allowed-here", Message::not_allowed_here(Some("Notes"))),
+        ("not-allowed-here-unknown", Message::not_allowed_here(None)),
+        ("mac-asking", Message::mac_asking(Some("TextEdit"))),
+        ("asked-before", Message::asked_before(Some("TextEdit"))),
     ]
 }
 
@@ -330,13 +394,29 @@ pub fn size(m: &Message) -> (f32, f32) {
         w += 12.0 + dw;
         h = h.max(dh);
     }
+    if let Some(b) = button_of(m) {
+        w += BUTTON_GAP + b.width();
+        h = h.max(b.height());
+    }
     (w + 2.0 * PAD.0, h + 2.0 * PAD.1)
+}
+
+/// Between the words and the button.
+const BUTTON_GAP: f32 = 18.0;
+
+fn button_of(m: &Message) -> Option<crate::controls::Button> {
+    m.button.map(|fix| crate::controls::Button::primary(fix.title()).id("message-button"))
 }
 
 // MARK: - The message
 
 /// `ToastView`: the message on its paper, `size(m)` big; its shadow reaches out of the box.
 pub fn toast(m: &Message, scale: f32) -> Div {
+    toast_with(m, scale, std::rc::Rc::new(|_, _| {}))
+}
+
+/// `toast`, its button (if it has one) doing `press`.
+pub fn toast_with(m: &Message, scale: f32, press: crate::interact::Act) -> Div {
     let (w, h) = size(m);
     let lw = lead_w(&m.lead);
     let lh = lead_h();
@@ -370,6 +450,9 @@ pub fn toast(m: &Message, scale: f32) -> Div {
             words = words.child(t(x.clone(), caption(), hue::I10));
         }
         r = r.child(words);
+    }
+    if let Some(b) = button_of(m) {
+        r = r.child(div().ml(z(BUTTON_GAP - 12.0)).child(crate::controls::button(&b, scale, press).0));
     }
     let e = note_paper(w, h, scale)
         .child(at(r.h(z(h - 2.0 * PAD.1)), PAD.0, PAD.1))
@@ -543,6 +626,75 @@ fn dry_stroke(seed: i64, a: [f32; 2], b: [f32; 2], width: f32) -> Pen {
     Pen::poly(&pts)
 }
 
+/// `DryBrushStroke` as straight RGBA on `plate`: a single flat dry-brush stroke from `a` to `b`
+/// (points) with frayed bristle ends, bristle streaks and pits, printed through the riso screen.
+pub fn dry_brush_stroke_rgba(
+    rgb: Rgb8,
+    seed: i64,
+    a: [f32; 2],
+    b: [f32; 2],
+    thickness_pt: f32,
+    dryness: f32,
+    plate: &Plate,
+) -> Vec<u8> {
+    let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1.0);
+    let width_ratio = (thickness_pt / len).clamp(0.015, 0.4);
+    let tf = plate.transform();
+    let mut shape = plate.mask();
+    let p = dry_stroke(seed, a, b, width_ratio);
+    if let Some(sk) = p.skia() {
+        shape.fill_path(&sk, FillRule::Winding, true, tf);
+    }
+    let mask = if dryness > 0.0 {
+        let mut pm = riso::opaque(plate, 4.0);
+        let mut rng = Rng::new(seed * 31 + 5);
+        let cut = |pm: &mut Pixmap, path: &tiny_skia::Path, alpha: f32, width: Option<f32>| {
+            let mut paint = Paint::default();
+            paint.set_color(tiny_skia::Color::from_rgba(0.0, 0.0, 0.0, alpha.clamp(0.0, 1.0)).unwrap());
+            paint.blend_mode = tiny_skia::BlendMode::DestinationOut;
+            paint.anti_alias = true;
+            match width {
+                Some(width) => {
+                    let st = Stroke { width, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
+                    pm.stroke_path(path, &paint, &st, tf, None);
+                }
+                None => pm.fill_path(path, &paint, FillRule::Winding, tf, None),
+            }
+        };
+        let d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+        let n = [-d[1], d[0]];
+        let sw = thickness_pt;
+        for _ in 0..(6.0 + dryness * 10.0) as i32 {
+            let across = (rng.f() - 0.5) * sw * 0.85;
+            let start = if rng.f() < 0.7 { 0.40 + rng.f() * 0.45 } else { rng.f() * 0.65 };
+            let end = (start + 0.08 + rng.f() * (0.14 + dryness * 0.24)).min(1.03);
+            let mut pen = Pen::new();
+            pen.m(a[0] + d[0] * len * start + n[0] * across, a[1] + d[1] * len * start + n[1] * across);
+            pen.l(a[0] + d[0] * len * end + n[0] * across, a[1] + d[1] * len * end + n[1] * across);
+            let open = rng.f() < 0.3;
+            let alpha = if open { 0.88 } else { 0.25 + rng.f() * 0.30 };
+            let lw = (sw * if open { 0.08 } else { 0.05 + rng.f() * 0.04 }).max(0.45);
+            if let Some(path) = pen.skia() {
+                cut(&mut pm, &path, alpha, Some(lw));
+            }
+        }
+        for _ in 0..(10.0 + dryness * 36.0) as i32 {
+            let along = rng.f();
+            let across = (rng.f() - 0.5) * sw * 0.8;
+            let c = [a[0] + d[0] * len * along + n[0] * across, a[1] + d[1] * len * along + n[1] * across];
+            let r = (sw * (0.04 + rng.f() * 0.05)).max(0.35);
+            let alpha = 0.45 + rng.f() * 0.5;
+            if let Some(path) = PathBuilder::from_circle(c[0], c[1], r) {
+                cut(&mut pm, &path, alpha, None);
+            }
+        }
+        riso::intersect(&shape, &riso::alpha_mask(&pm))
+    } else {
+        shape
+    };
+    riso::print_with(plate, rgb, seed + 40, 1.0, 1.0, &mask, 1.0, |c| c)
+}
+
 /// `DryBrushX` as straight RGBA on `plate`, drawn through `t`. When `dryness > 0`, cuts bristle
 /// streaks and pits out of the stroke; when `0`, prints solid through the riso screen.
 pub fn dry_brush_x_rgba(rgb: Rgb8, seed: i64, width: f32, dryness: f32, plate: &Plate, t: Transform) -> Vec<u8> {
@@ -627,6 +779,42 @@ pub fn dry_brush_x(rgb: Rgb8, seed: i64, width: f32, dryness: f32, w: f32, h: f3
 /// `BrushCross`: the brush X in ink, to say "not here".
 pub fn brush_cross(seed: i64, w: f32, h: f32, scale: f32) -> Div {
     dry_brush_x(ink::INK, seed, 0.12, 0.4, w, h, scale)
+}
+
+/// `brush_cross` with only the first `u` (0…1) of it pulled: one stroke, then the other.
+pub fn brush_cross_drawn(seed: i64, w: f32, h: f32, u: f32, scale: f32) -> Div {
+    const STEPS: f32 = 10.0;
+    let step = (u.clamp(0.0, 1.0) * STEPS).round();
+    if step >= STEPS {
+        return brush_cross(seed, w, h, scale);
+    }
+    if step <= 0.0 {
+        return sized(w, h);
+    }
+    let plate = Plate { w, h, scale };
+    let px = riso::cached(format!("brush-x-{seed}-{w}-{h}-part{step}"), &plate, || {
+        let mut out = dry_brush_x_rgba(ink::INK, seed, 0.12, 0.4, &plate, Transform::identity());
+        // The strokes' own lines (`dry_brush_x_rgba`): a point stays when the brush has passed it.
+        let lines = [([0.03 * w, 0.08 * h], [0.97 * w, 0.95 * h]), ([0.96 * w, 0.03 * h], [0.05 * w, 0.93 * h])];
+        let (pw, _) = plate.px();
+        for (i, c) in out.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i as u32 % pw) as f32 / scale, (i as u32 / pw) as f32 / scale);
+            let kept = lines.iter().enumerate().any(|(k, (a, b))| {
+                let gone = (step / STEPS * 2.0 - k as f32).clamp(0.0, 1.0);
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let len = dx.hypot(dy);
+                let along = ((x - a[0]) * dx + (y - a[1]) * dy) / (len * len);
+                let across = ((x - a[0]) * dy - (y - a[1]) * dx) / len;
+                // The bristles don't stop level.
+                gone > 0.0 && across.abs() < len * 0.1 && along <= gone * 1.06 + (across * 1.7).sin() * 0.03
+            });
+            if !kept {
+                c[3] = 0;
+            }
+        }
+        out
+    });
+    sized(w, h).child(printed(w, h, &px))
 }
 
 // MARK: - Translucent pen lines

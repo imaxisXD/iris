@@ -65,13 +65,27 @@ struct NoteView {
     born: std::time::Instant,
     /// Going: when it started fading out.
     leaving: Option<std::time::Instant>,
+    /// Its button's pointer and press.
+    anim: std::rc::Rc<std::cell::RefCell<crate::interact::Anim>>,
 }
 
 impl Render for NoteView {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::riso::let_go_of_last_frame(window);
         let alpha = fade_alpha(self.born, self.leaving, window);
-        div().size_full().opacity(alpha).child(div().p(px(PAD)).child(toast::toast(&self.message, window.scale_factor())))
+        let scale = window.scale_factor();
+        let paper = if let Some(fix) = self.message.button.filter(|_| self.leaving.is_none()) {
+            let (anim, app) = (self.anim.clone(), self.message.label.clone());
+            let press = crate::interact::act(move |_, cx| {
+                news("note: button");
+                dismiss(cx);
+                crate::live_guide::open(fix.help(app.as_deref()), cx);
+            });
+            crate::interact::build(&anim, crate::live_slip::reduce_motion(), window, cx, || toast::toast_with(&self.message, scale, press))
+        } else {
+            toast::toast(&self.message, scale)
+        };
+        div().size_full().opacity(alpha).child(div().p(px(PAD)).child(paper))
     }
 }
 
@@ -108,10 +122,29 @@ pub fn clamp_note_origin(origin: (f64, f64), ww: f32, wh: f32, pad: f32, visible
     (x, y)
 }
 
+/// How long a message under the Mac's own question stays once the question is answered: time to
+/// press its button, no more.
+const AFTER_ANSWER: Duration = Duration::from_secs(6);
+
+/// Shows `message` under the Mac's own question (`question`: where its box is), clear of its
+/// buttons, and puts it away soon after the question is answered.
+pub fn show_under(message: Message, [x, y, w, h]: [f64; 4], cx: &mut App) {
+    const GAP: f64 = 14.0;
+    let (mw, mh) = toast::size(&message);
+    let (mw, mh) = (mw as f64, mh as f64);
+    // `show` stands a message on its box's top right corner.
+    show_while(message, None, Some([x + (w - mw) / 2.0, y + h + GAP + mh + PAD as f64 - 4.0, mw, 1.0]), true, cx);
+}
+
 /// Shows `message` by the text box at `near` (screen points, top-left origin), or by the
 /// pointer. `note` names the switch that can turn it off ("undo", "undoKeys", "checking",
 /// "clean", "excluded").
 pub fn show(message: Message, note: Option<&str>, near: Option<[f64; 4]>, cx: &mut App) {
+    show_while(message, note, near, false, cx);
+}
+
+/// `show`; `question`: the message is about the Mac's own question, and goes when that has gone.
+fn show_while(message: Message, note: Option<&str>, near: Option<[f64; 4]>, question: bool, cx: &mut App) {
     dismiss(cx);
     news(&format!("note {}", toast::spoken(&message)));
     if let Some(n) = note
@@ -159,8 +192,9 @@ pub fn show(message: Message, note: Option<&str>, near: Option<[f64; 4]>, cx: &m
     let options = popup_options(point(px(origin.0 as f32), px(origin.1 as f32)), size(px(ww), px(wh)));
     let build = move |window: &mut Window, cx: &mut App| {
         crate::no_system_shadow(window);
+        crate::never_takes_keys(window);
         crate::host_level::raise(window, None, near);
-        cx.new(|_| NoteView { message, born: Instant::now(), leaving: None })
+        cx.new(|_| NoteView { message, born: Instant::now(), leaving: None, anim: Default::default() })
     };
     crate::winopen::open(cx, Some(&OPENING), options, build, move |handle, cx| {
         let id = NEXT.with(|n| {
@@ -180,14 +214,36 @@ pub fn show(message: Message, note: Option<&str>, near: Option<[f64; 4]>, cx: &m
                 })));
             });
         }
+        let still_up = move || SHOWN.with(|s| s.borrow().as_ref().map(|x| x.1)) == Some(id);
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_secs_f32(stays)).await;
             cx.update(|cx| {
-                if SHOWN.with(|s| s.borrow().as_ref().map(|x| x.1)) == Some(id) {
+                if still_up() {
                     dismiss(cx);
                 }
             });
         })
         .detach();
+        #[cfg(target_os = "macos")]
+        if question {
+            cx.spawn(async move |cx| {
+                while still_up() {
+                    if cx.background_executor().spawn(async { crate::textbridge::mac_is_asking(400) }).await.is_none() {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(400)).await;
+                }
+                cx.background_executor().timer(AFTER_ANSWER).await;
+                cx.update(|cx| {
+                    if still_up() {
+                        news("note: the Mac's question was answered");
+                        dismiss(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = question;
     });
 }

@@ -10,6 +10,7 @@
 //!
 //!     open-panel <pid>   the open shortcut, reading the text box of the app with this pid
 //!     quick-fix <pid>    the Quick Fix shortcut, the same way
+//!     select-box <pid>   everything in that app's text box selected
 //!     key <name>         a key in the open panel (tab, shift-tab, escape, return, cmd-r, 1…5)
 //!     slip               the menu bar flower clicked: the slip hangs from a stand-in flower
 //!     settings <page>    Settings asked for at a page
@@ -611,7 +612,8 @@ const PRACTICE: &str = "hey, i have checked the PR and its look fine but one thi
 
 /// `--practice-box --on-display <screen>`: the run's text box, standing in for the app you type
 /// in. A plain AppKit window with a text view, in an app of its own that never comes forward,
-/// in a spot of its own (`IRIS_VERIFY_SLOT`, 0…3) so journeys run side by side.
+/// in a spot of its own (`IRIS_VERIFY_SLOT`, 0…3) so journeys run side by side, or with its words
+/// `IRIS_PRACTICE_TOP` points down the screen's room (less than nothing: up from its foot).
 pub fn practice_box() {
     prepare();
     #[cfg(target_os = "macos")]
@@ -630,9 +632,16 @@ pub fn practice_box() {
             .unwrap_or_else(|| quit_now(3, "its screen went away"));
         let v = screen.visibleFrame();
         let slot: f64 = std::env::var("IRIS_VERIFY_SLOT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        let (up, h) = match std::env::var("IRIS_PRACTICE_TOP").ok().and_then(|t| t.parse::<f64>().ok()) {
+            Some(top) => {
+                let room = if top < 0.0 { -top } else { v.size.height - top };
+                (room - room.min(120.0), room.min(120.0))
+            }
+            None => (60.0 + ((slot / 2.0).floor() % 2.0) * 540.0, 120.0),
+        };
         let frame = NSRect::new(
-            NSPoint::new(v.origin.x + 40.0 + (slot % 2.0) * 960.0, v.origin.y + 60.0 + ((slot / 2.0).floor() % 2.0) * 540.0),
-            NSSize::new(600.0, 120.0),
+            NSPoint::new(v.origin.x + 40.0 + (slot % 2.0) * 960.0, v.origin.y + up),
+            NSSize::new(600.0, h),
         );
         let window: *mut AnyObject = msg_send![class(c"NSWindow"), alloc];
         let window: *mut AnyObject = msg_send![window, initWithContentRect: frame, styleMask: 1usize, backing: 2usize, defer: false];

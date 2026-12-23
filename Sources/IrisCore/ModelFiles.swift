@@ -15,9 +15,22 @@ import Foundation
 ///   every matching model/config/template file (`*.safetensors`, `*.json`, `*.jinja`) linked
 ///   and matching its recorded size.
 public enum ModelFiles {
+    /// One file belonging to a model inside the models folder, for `hello.models[].files`.
+    public struct KnownFile: Equatable, Sendable {
+        public let path: String
+        public let bytes: Int64
+        public let sha256: String?
+
+        public init(path: String, bytes: Int64, sha256: String?) {
+            self.path = path
+            self.bytes = bytes
+            self.sha256 = sha256
+        }
+    }
+
     private struct SnapshotMetadata: Decodable {
         struct Entry: Decodable {
-            struct LFS: Decodable { let size: Int64? }
+            struct LFS: Decodable { let oid: String?; let size: Int64? }
             let path: String
             let type: String?
             let size: Int64?
@@ -55,6 +68,63 @@ public enum ModelFiles {
     private static let cacheLock = NSLock()
     private static let cacheLimit = 32
     private nonisolated(unsafe) static var completeCache: [CacheKey: CacheEntry] = [:]
+
+    /// Clears the in-memory completion cache (called on `refresh` and `setPlace`).
+    public static func invalidateCache() {
+        cacheLock.lock()
+        completeCache.removeAll(keepingCapacity: true)
+        cacheLock.unlock()
+    }
+
+    /// Files known for a pinned Hugging Face snapshot (relative to `hubDirectory`, native
+    /// separators), read from `.metadata/<repo>/<revision>.json` when present (carrying LFS
+    /// SHA-256 digests for weights) or from the snapshot directory on disk otherwise.
+    public static func knownFiles(in hubDirectory: URL, repoFolderName: String, revision: String) -> [KnownFile] {
+        let fm = FileManager.default
+        let snapshot = hubDirectory
+            .appendingPathComponent(repoFolderName)
+            .appendingPathComponent("snapshots")
+            .appendingPathComponent(revision)
+        let manifestURL = hubDirectory
+            .appendingPathComponent(".metadata")
+            .appendingPathComponent(repoFolderName)
+            .appendingPathComponent("\(revision).json")
+        if let data = try? Data(contentsOf: manifestURL),
+           let metadata = try? JSONDecoder().decode(SnapshotMetadata.self, from: data)
+        {
+            var out: [KnownFile] = []
+            for entry in metadata.entries {
+                guard (entry.type ?? "file") == "file",
+                      !entry.path.hasPrefix("/"),
+                      !entry.path.split(separator: "/").contains(".."),
+                      matchesModelDownloadPattern(entry.path)
+                else { continue }
+                let fileURL = snapshot.appendingPathComponent(entry.path)
+                let bytes = entry.lfs?.size ?? entry.size ?? resolvedFileSize(fileURL, fm: fm) ?? 0
+                let oid = entry.lfs?.oid?.lowercased()
+                let sha256: String? = (oid?.count == 64 && oid!.allSatisfy(\.isHexDigit)) ? oid : nil
+                let rel = "\(repoFolderName)/snapshots/\(revision)/\(entry.path)"
+                out.append(KnownFile(path: ModelPlace.nativeRelativePath(rel), bytes: bytes, sha256: sha256))
+            }
+            if !out.isEmpty { return out }
+        }
+        guard fm.fileExists(atPath: snapshot.path),
+              let enumerator = fm.enumerator(at: snapshot, includingPropertiesForKeys: nil)
+        else { return [] }
+        let basePath = snapshot.standardizedFileURL.path
+        var out: [KnownFile] = []
+        for case let url as URL in enumerator {
+            let full = url.standardizedFileURL.path
+            guard full.hasPrefix(basePath + "/") else { continue }
+            let sub = String(full.dropFirst(basePath.count + 1))
+            guard matchesModelDownloadPattern(sub),
+                  let bytes = resolvedFileSize(url, fm: fm)
+            else { continue }
+            let rel = "\(repoFolderName)/snapshots/\(revision)/\(sub)"
+            out.append(KnownFile(path: ModelPlace.nativeRelativePath(rel), bytes: bytes, sha256: nil))
+        }
+        return out.sorted { $0.path < $1.path }
+    }
 
     private static func fingerprint(for url: URL, followSymlinks: Bool, fm: FileManager) -> FileFingerprint {
         let target = followSymlinks ? url.resolvingSymlinksInPath() : url

@@ -2,7 +2,9 @@
 //! little while. If the writer puts back a word Iris changed (a name, or a spelling they meant),
 //! Iris asks once, beside the box, whether to leave that word alone from now on. Keep it adds
 //! it to Words (the glossary) and says so; No, or twelve seconds, lets the question go.
+//! The same question comes when the fix to such a word was turned off in the panel (`offer`).
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use gpui::*;
@@ -24,7 +26,7 @@ thread_local! {
     static OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
 }
 
-/// `WordWatch.contains`: `word` stands on its own in `text` (no letter or digit either side), and
+/// `word` stands on its own in `text` (no letter or digit either side), and
 /// in whole characters, as Swift compares them: "teh" isn't in "teh\u{301}" (an accented h).
 pub fn contains(text: &str, word: &str) -> bool {
     if word.is_empty() {
@@ -44,9 +46,15 @@ pub fn contains(text: &str, word: &str) -> bool {
     false
 }
 
-/// Starts looking, once Iris's version has been pasted. `keep`: the words the brain says the
-/// writer might put back (from, to).
+/// Without the words Iris already leaves alone (Words to never change): nothing to ask about them.
+fn not_known(words: Vec<(String, String)>) -> Vec<(String, String)> {
+    crate::app::with_settings(|s| words.into_iter().filter(|(from, _)| !s.glossary.contains(from)).collect())
+}
+
+/// Starts looking, once Iris's version has been pasted. `keep`: the words the writer might put
+/// back (from, to).
 pub fn watch(captured: Captured, keep: Vec<(String, String)>, cx: &mut App) {
+    let keep = not_known(keep);
     if keep.is_empty() || !captured.element_known() {
         return;
     }
@@ -72,7 +80,7 @@ pub fn watch(captured: Captured, keep: Vec<(String, String)>, cx: &mut App) {
             }
             if let Some((from, _)) = keep.iter().find(|(from, to)| contains(&text, from) && !contains(&text, to)) {
                 let (word, frame) = (from.clone(), captured.field_frame);
-                let _ = cx.update(|cx| ask(&word, frame, cx));
+                let _ = cx.update(|cx| ask(&word, frame, Why::ChangedBack, cx));
                 return;
             }
         }
@@ -80,8 +88,87 @@ pub fn watch(captured: Captured, keep: Vec<(String, String)>, cx: &mut App) {
     .detach();
 }
 
+/// Why Iris asks about a word, told under the question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The writer put it back in their text box after Replace.
+    ChangedBack,
+    /// The writer turned its fix off in the panel.
+    Undone,
+}
+
+impl Why {
+    fn caption(self) -> &'static str {
+        match self {
+            Why::ChangedBack => "You changed it back. Iris won't touch it again.",
+            Why::Undone => "You undid this fix. Iris won't touch it again.",
+        }
+    }
+}
+
+/// Whether a word whose fix was undone is worth asking about: a name, or a spelling that isn't
+/// everyone's ("Colour"). A word both English dictionaries have ("is", undone from "are") was one
+/// sentence's business: left alone for good, Iris could never fix it again. Asked in small
+/// letters: no dictionary has "london", and the Mac's American one lets "Colour" by as a name.
+fn unusual(word: &str) -> bool {
+    !in_every_dictionary(&word.to_lowercase())
+}
+
+/// American and British English both know the word. Takes a moment: ask off the main thread.
+#[cfg(target_os = "macos")]
+fn in_every_dictionary(word: &str) -> bool {
+    !in_dictionaries(word).contains(&false)
+}
+
+/// Whether American, and British, English has the word, as it's written.
+#[cfg(target_os = "macos")]
+pub fn in_dictionaries(word: &str) -> [bool; 2] {
+    use objc2_foundation::{NSNotFound, NSString};
+    objc2::rc::autoreleasepool(|_| {
+        let checker = objc2_app_kit::NSSpellChecker::sharedSpellChecker();
+        let word = NSString::from_str(word);
+        ["en", "en_GB"].map(|english| {
+            let wrong = unsafe {
+                checker.checkSpellingOfString_startingAt_language_wrap_inSpellDocumentWithTag_wordCount(
+                    &word, 0, Some(&NSString::from_str(english)), false, 0, std::ptr::null_mut(),
+                )
+            };
+            wrong.location == NSNotFound as usize
+        })
+    })
+}
+
+#[cfg(windows)]
+fn in_every_dictionary(word: &str) -> bool {
+    crate::spelling_win::Dictionaries::open().all_know(word)
+}
+
+/// Asks about the first of `kept` that's `unusual`, the words whose fix was turned off, once the
+/// panel has gone: after the "replaced" or "copied" message by the text (`told`), which has ⌘Z on
+/// it. One question a message, and none if another check or Replace has started by then.
+pub fn offer(kept: Vec<(String, String)>, near: Option<[f64; 4]>, told: bool, cx: &mut App) {
+    let kept = not_known(kept);
+    if kept.is_empty() {
+        return;
+    }
+    let id = WATCHING.with(Cell::get);
+    let wait = if told { crate::toast::HOLD + 0.3 } else { 0.6 };
+    let word = cx.background_executor().spawn(async move { kept.into_iter().map(|(word, _)| word).find(|w| unusual(w)) });
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_secs_f32(wait * slow())).await;
+        let Some(word) = word.await else { return };
+        let _ = cx.update(|cx| {
+            if WATCHING.with(Cell::get) == id && crate::live::open_panel().is_none() {
+                ask(&word, near, Why::Undone, cx);
+            }
+        });
+    })
+    .detach();
+}
+
 /// The question: "keep “word”?", with Keep it and No.
 struct KeepView {
+    why: Why,
     word: String,
     near: Option<[f64; 4]>,
     born: Instant,
@@ -92,15 +179,18 @@ struct KeepView {
 /// Its paper's padding (`notePaper`: 16 across, 10 down) and the window's room for the shadow.
 const PAD: (f32, f32) = (16.0, 10.0);
 const ROOM: f32 = 14.0;
-const CAPTION: &str = "You changed it back. Iris won't touch it again.";
+
+/// The widest a word is written in the question. A long name of three parts fits whole; one longer
+/// still loses its middle, and is read aloud whole.
+const WORD_W: f32 = 320.0;
 
 fn lead(word: &str) -> String {
-    format!("keep \u{201C}{word}\u{201D}?")
+    format!("keep \u{201C}{}\u{201D}?", brush_middle(word, 22.0, WORD_W))
 }
 
 /// The note's size: the mark, the words, the two buttons.
-fn size(word: &str) -> (f32, f32) {
-    let words_w = brush_w(&lead(word), 22.0).max(mono_w(CAPTION, 11.0, 0.0));
+fn size(word: &str, why: Why) -> (f32, f32) {
+    let words_w = brush_w(&lead(word), 22.0).max(mono_w(why.caption(), 11.0, 0.0));
     let w = 24.0 + 12.0 + words_w + 12.0 + Button::secondary("Keep it").compact().width() + 12.0 + Button::ghost("No").compact().width();
     let h = line_box(22.0, BRUSH_LINE) + 1.0 + 11.0 * MONO_LINE;
     (w + 2.0 * PAD.0, h.max(26.0) + 2.0 * PAD.1)
@@ -111,8 +201,8 @@ impl Render for KeepView {
         crate::riso::let_go_of_last_frame(window);
         let alpha = crate::notes_live::fade_alpha(self.born, self.leaving, window);
         let scale = window.scale_factor();
-        let (w, h) = size(&self.word);
-        let (word, near) = (self.word.clone(), self.near);
+        let (w, h) = size(&self.word, self.why);
+        let (word, near, told) = (self.word.clone(), self.near, self.why.caption());
         let anim = self.anim.clone();
         let body = live::build(&anim, crate::live_slip::reduce_motion(), window, cx, || {
             let qh = line_box(20.0, BRUSH_LINE);
@@ -121,7 +211,7 @@ impl Render for KeepView {
                 .child(at(crate::toast::brush_ring(ink::PINK_TEXT, 4, 24.0, 24.0, 1.0, scale), 0.0, 0.0));
             let words = div().flex().flex_col().gap(z(1.0))
                 .child(t(lead(&word), brush(22.0), hue::I12))
-                .child(t(CAPTION, caption(), hue::I10));
+                .child(t(told, caption(), hue::I10));
             let w1 = word.clone();
             let leaving = self.leaving.is_some();
             let keep = controls::button(&Button::secondary("Keep it").compact().enabled(!leaving).id("keep-it"), scale, live::act(move |_, cx| {
@@ -144,7 +234,7 @@ impl Render for KeepView {
                 .child(at(printed(w, h, &crate::riso::grain(w, h, scale, 0.22)), 0.0, 0.0))
                 .child(at(row, PAD.0, PAD.1))
         });
-        let spoken = format!("Keep {} as you wrote it? {CAPTION}", self.word);
+        let spoken = format!("Keep {} as you wrote it? {told}", self.word);
         div().size_full().opacity(alpha)
             .child(div().p(px(ROOM)).child(div().id("keep-word").role(Role::Group).aria_label(spoken).child(body)))
     }
@@ -158,11 +248,11 @@ pub fn close(cx: &mut App) {
 }
 
 /// Asks whether to keep `word`, in the message's place by the box at `near`.
-pub fn ask(word: &str, near: Option<[f64; 4]>, cx: &mut App) {
+pub fn ask(word: &str, near: Option<[f64; 4]>, why: Why, cx: &mut App) {
     close(cx);
     crate::notes_live::dismiss(cx);
     news(&format!("keep {word}?"));
-    let (w, h) = size(word);
+    let (w, h) = size(word, why);
     let (ww, wh) = (w + 2.0 * ROOM, h + 2.0 * ROOM);
     // `FloatingNote.origin`: its right edge 14 past the box's, its bottom 4 into the box's top.
     let pointer = if near.is_none() {
@@ -199,8 +289,9 @@ pub fn ask(word: &str, near: Option<[f64; 4]>, cx: &mut App) {
     let word = word.to_string();
     let build = move |window: &mut Window, cx: &mut App| {
         crate::no_system_shadow(window);
+        crate::never_takes_keys(window);
         crate::host_level::raise(window, None, near);
-        cx.new(|_| KeepView { word, near, born: Instant::now(), leaving: None, anim: Default::default() })
+        cx.new(|_| KeepView { why, word, near, born: Instant::now(), leaving: None, anim: Default::default() })
     };
     crate::winopen::open(cx, Some(&OPENING), options, build, |handle, cx| {
         SHOWN.with(|s| *s.borrow_mut() = Some(handle));
@@ -220,6 +311,32 @@ pub fn ask(word: &str, near: Option<[f64; 4]>, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::contains;
+
+    /// Words from real answers: `Answer::keep` leaves out most grammar ("is" → "are"), and this
+    /// catches what it lets by.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn only_names_and_unusual_spellings_are_worth_asking_about() {
+        for word in ["is", "Is", "was", "have", "you're", "you’re", "then", "there", "its", "look"] {
+            assert!(!super::unusual(word), "asked to keep “{word}”");
+        }
+        for word in ["Abhijyan", "Shreyansh", "Colour", "color", "recieved", "London"] {
+            assert!(super::unusual(word), "never asked about “{word}”");
+        }
+    }
+
+    /// An 80-letter word doesn't make the question wider than the panel it follows.
+    #[test]
+    fn a_long_word_loses_its_middle_not_its_ends() {
+        let long = "Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunterbeamtengeselschaft";
+        let why = super::Why::Undone;
+        let lead = super::lead(long);
+        assert!(lead.starts_with("keep “Donau") && lead.ends_with("schaft”?") && lead.contains('…'), "{lead}");
+        assert!(super::size(long, why).0 < crate::panel::WIDTH, "{:?}", super::size(long, why));
+        for name in ["Jo", "Abhijyan", "Wiśniewska-Kowalczyk", "Wiśniewska-Kowalczyk-Oberhauser"] {
+            assert_eq!(super::lead(name), format!("keep “{name}”?"));
+        }
+    }
 
     #[test]
     fn whole_words_only() {

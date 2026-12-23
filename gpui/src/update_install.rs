@@ -798,6 +798,43 @@ fn proceed_to_launch(target: String, artifact: PathBuf, manual_url: String, cx: 
     launch_now(target, artifact, manual_url, cx);
 }
 
+/// How the Windows launcher's start went (`update_win::launch`).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HelperStart {
+    Started,
+    /// It ended without starting: Group Policy or an antivirus stopped it.
+    Blocked,
+    /// It's still running but has shown no sign of life for `HELPER_PATIENCE`.
+    TooSlow,
+}
+
+/// How long a launcher that's still running gets to start. On a starved PC Windows took 27 s to
+/// start one; a blocked one ends by itself, so only one that hangs waits this long.
+#[cfg(any(windows, test))]
+pub(crate) const HELPER_PATIENCE: Duration = Duration::from_secs(120);
+
+/// Whether the wait for the Windows launcher is over, and how it ended.
+#[cfg(any(windows, test))]
+pub(crate) fn helper_start(started: bool, running: bool, waited: Duration) -> Option<HelperStart> {
+    if started {
+        Some(HelperStart::Started)
+    } else if !running {
+        Some(HelperStart::Blocked)
+    } else if waited >= HELPER_PATIENCE {
+        Some(HelperStart::TooSlow)
+    } else {
+        None
+    }
+}
+
+/// Forgets the update that was about to install, when Iris isn't quitting for it after all.
+fn forget_pending_update() {
+    let mut local = LocalUpdateState::load();
+    local.pending_update = None;
+    let _ = local.save();
+}
+
 fn launch_now(target: String, artifact: PathBuf, manual_url: String, cx: &mut App) {
     let st = state(cx);
     st.update(cx, |s, cx| {
@@ -817,15 +854,22 @@ fn launch_now(target: String, artifact: PathBuf, manual_url: String, cx: &mut Ap
             .await;
 
         let _ = cx.update(|cx| match launched {
-            Ok(()) => {
+            Ok(_launcher) => {
+                // Windows can take a while to start the launcher, and the person may have opened a
+                // check meanwhile: never close on top of it. Wait for it, then start again.
+                #[cfg(windows)]
+                if safe_to_quit(cx).is_err() {
+                    crate::update_win::call_off(_launcher);
+                    forget_pending_update();
+                    proceed_to_launch(target, artifact, manual_url, cx);
+                    return;
+                }
                 crate::live::news(&format!("updates: quitting to install Iris {target}"));
                 cx.quit();
             }
             Err(msg) => {
                 // Clear pending marker if launcher never started.
-                let mut local = LocalUpdateState::load();
-                local.pending_update = None;
-                let _ = local.save();
+                forget_pending_update();
                 st.update(cx, |s, cx| {
                     s.phase = InstallPhase::Failed { target, message: msg, manual_url };
                     cx.notify();
@@ -1050,7 +1094,7 @@ fn fetch_and_verify_platform(
 }
 
 #[cfg(windows)]
-fn launch_platform(target: &str, from_version: &str, setup: &Path) -> Result<(), String> {
+fn launch_platform(target: &str, from_version: &str, setup: &Path) -> Result<std::process::Child, String> {
     crate::update_win::reverify_staged(setup, target, from_version)?;
     let mut local = LocalUpdateState::load();
     local.pending_update = Some(PendingUpdate {
@@ -1371,6 +1415,25 @@ mod tests {
         assert!(waiting.is_cancellable());
         let launching = InstallPhase::Launching { target: "0.9.0".into() };
         assert!(!launching.is_cancellable());
+    }
+
+    #[test]
+    fn windows_launcher_gets_time_while_its_still_starting() {
+        use super::{HELPER_PATIENCE, HelperStart, helper_start};
+        use std::time::Duration;
+        let s = Duration::from_secs;
+        // Still starting: 27 s is what a starved PC took, well past the 6 s Iris used to give it.
+        for waited in [s(0), s(7), s(27), s(60)] {
+            assert_eq!(helper_start(false, true, waited), None, "{waited:?}");
+        }
+        // Started, however late, even if it has already ended or the wait is up.
+        assert_eq!(helper_start(true, true, s(27)), Some(HelperStart::Started));
+        assert_eq!(helper_start(true, false, s(1)), Some(HelperStart::Started));
+        assert_eq!(helper_start(true, true, HELPER_PATIENCE), Some(HelperStart::Started));
+        // Ended without starting: say so at once.
+        assert_eq!(helper_start(false, false, s(0)), Some(HelperStart::Blocked));
+        // Hangs: Iris gives up in the end.
+        assert_eq!(helper_start(false, true, HELPER_PATIENCE), Some(HelperStart::TooSlow));
     }
 
     #[cfg(not(windows))]

@@ -112,8 +112,10 @@ pub struct Values {
     pub hide_menu_bar_icon: bool,
     /// True when a Hard update temporarily overrides `hide_menu_bar_icon` to keep the flower visible.
     pub flower_forced_visible: bool,
-    /// True when another app holds Iris's Open shortcut (`app::shortcut_taken()`).
-    pub shortcut_taken: bool,
+    /// The shortcuts another app or macOS answers to (`hotkey::conflicts()`).
+    pub conflicts: crate::hotkey::Conflicts,
+    /// Whether Tap twice / Hold listening is active or blocked on macOS permissions.
+    pub listener_status: crate::hotkey::ListenerStatus,
     /// The note demo live: the clip on the stage and how far into it (none: held as the
     /// snapshot holds it).
     pub demo: Option<(crate::pages::notes::Note, f64)>,
@@ -210,7 +212,7 @@ impl Default for Values {
         let qf = crate::keys::quick_fix_default_trigger();
         Values {
             placement: 0, modes: vec![("fix".into(), "Fix".into())], starts_in: 0, show_changes: true, panel_when_clean: true, answer_cache: 2,
-            notes: [true; 5], open_at_login: false, login_problem: None, hide_menu_bar_icon: false, flower_forced_visible: false, shortcut_taken: false, demo: None,
+            notes: [true; 5], open_at_login: false, login_problem: None, hide_menu_bar_icon: false, flower_forced_visible: false, conflicts: [None; 2], listener_status: crate::hotkey::ListenerStatus::Ready, demo: None,
             demo_keys: crate::keys::labelled_trigger_caps(qf),
             demo_gesture: crate::pages::notes::DemoGesture::TapTwice,
             // The snapshots draw the installed Iris's shortcuts.
@@ -296,7 +298,7 @@ pub fn window(page: Page, v: &Values, height: f32, cx: &Ctx) -> Div {
         let page_col = column().w(z(content_w)).h(z(height)).items_center()
             .child(body).child(grow()).child(page_foot(page, content_w, layout.page_w, cx.scale));
         let body = row().w(z(WIDTH)).h(z(height)).items_start()
-            .child(rail(page, height, v.has_pending_update, None, None, cx))
+            .child(rail(page, height, v, None, None, cx))
             .child(divider(height, cx))
             .child(page_col);
         sized(WIDTH, height).bg(col(ink::PAPER))
@@ -341,7 +343,7 @@ pub fn window_live(
         page_area = page_area.child(at(sb, content_w - 15.0, 8.0));
     }
     let body = row().w(z(win_w)).h(z(height)).items_start()
-        .child(rail(page, height, v.has_pending_update, Some(turn), rail_scroll, cx))
+        .child(rail(page, height, v, Some(turn), rail_scroll, cx))
         .child(divider(height, cx))
         .child(page_area);
     let drag = div().id("settings-title-band").w(z(win_w)).h(z(TITLE_BAR)).window_control_area(WindowControlArea::Drag);
@@ -357,7 +359,7 @@ pub fn window_live(
 
 // MARK: - The rail
 
-fn rail(current: Page, height: f32, has_pending_update: bool, turn: Option<&Turn>, rail_scroll: Option<&gpui::ScrollHandle>, cx: &Ctx) -> gpui::AnyElement {
+fn rail(current: Page, height: f32, v: &Values, turn: Option<&Turn>, rail_scroll: Option<&gpui::ScrollHandle>, cx: &Ctx) -> gpui::AnyElement {
     let (logo, _, _) = letters::iris_logo(26.0, cx.scale);
     let compact = turn.is_some() && height < 474.0;
     let (logo_top, logo_bot, foot_bot) = if compact { (18.0, 12.0, 14.0) } else { (40.0, 18.0, 26.0) };
@@ -366,7 +368,9 @@ fn rail(current: Page, height: f32, has_pending_update: bool, turn: Option<&Turn
     let l = crate::interact::get();
     for p in PAGES {
         let here = p == current;
-        let show_dot = p == Page::Updates && has_pending_update;
+        // The page to go to: a new Iris is waiting, or a shortcut isn't reaching Iris.
+        let shortcut_trouble = p == Page::Shortcuts && crate::pages::shortcuts::needs_a_look(v);
+        let show_dot = shortcut_trouble || (p == Page::Updates && v.has_pending_update);
         let w = RAIL - 20.0;
         // `RailRow`: the current page two steps of wash, the one under the pointer one, fading
         // in place (`penWash`); its words darken; squeezed to 0.99 while held.
@@ -390,7 +394,8 @@ fn rail(current: Page, height: f32, has_pending_update: bool, turn: Option<&Turn
             (_, Some(tn)) => div().flex_none().id(gpui::SharedString::from(format!("settings-rail-{}", p.slug()))).child(face(0.0)).on_click((tn.press)(p)),
             _ => div().flex_none().id(gpui::SharedString::from(format!("settings-rail-{}", p.slug()))).child(face(0.0)),
         };
-        r = r.child(item.role(Role::Tab).aria_label(p.title()).aria_selected(here));
+        let spoken = if shortcut_trouble { format!("{}, needs a look", p.title()) } else { p.title().to_string() };
+        r = r.child(item.role(Role::Tab).aria_label(spoken).aria_selected(here));
     }
     let col_el = r.child(grow().min_h(z(12.0))).child(div().flex_none().pb(z(foot_bot)).child(report_bug(cx.scale)));
     if turn.is_some() {
@@ -405,7 +410,8 @@ fn rail(current: Page, height: f32, has_pending_update: bool, turn: Option<&Turn
     }
 }
 
-/// Small printed riso ink dab shown on the Updates navigation row when a new Iris is waiting.
+/// Small printed riso ink dab on a navigation row with something waiting: a new Iris under Updates,
+/// a shortcut that isn't reaching Iris under Shortcuts.
 fn update_nav_dot(scale: f32) -> riso::Img {
     let plate = Plate { w: 8.0, h: 8.0, scale };
     riso::cached("settings-update-nav-dot".into(), &plate, || {

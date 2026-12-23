@@ -14,6 +14,8 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+use crate::terminals::{self, Copied, Take};
+
 /// Where the text came from: the selection, or the whole box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -22,11 +24,19 @@ pub enum Scope {
 }
 
 /// Why nothing could be read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CaptureError {
     NotTrusted,
     SecureField,
     NothingToCheck,
+    /// The Mac hasn't let Iris into this app (`app_access`: Macs that ask app by app).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    NotAllowedHere {
+        pid: i32,
+        app_name: Option<String>,
+        /// The Mac is asking the person about it right now: where its box is.
+        asking: Option<[f64; 4]>,
+    },
     Excluded {
         pid: i32,
         app_name: Option<String>,
@@ -52,6 +62,24 @@ static REPLACE_BORROW: (std::sync::Mutex<usize>, std::sync::Condvar) =
 #[cfg(any(target_os = "macos", windows))]
 static COPY_RESTORE: (std::sync::Mutex<usize>, std::sync::Condvar) =
     (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// Whether the Mac keeps Iris out of this app now, though it read there a moment ago: a yes that
+/// lasted until tomorrow has run out (`app_access`). Keys sent there go nowhere, and nothing says so.
+pub fn shut_out(pid: i32) -> bool {
+    #[cfg(target_os = "macos")]
+    return mac::kept_out(pid);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Only Windows' old console window does (`terminals`).
+#[cfg(not(windows))]
+pub fn keeps_the_keyboard(_: &Captured) -> bool {
+    false
+}
 
 /// Guards the clipboard while Replace owns it; dropping releases waiting `copy_selection`s.
 pub struct ReplaceBorrow;
@@ -116,7 +144,6 @@ fn wait_for_replace_borrow() {
 /// Adaptive polling schedule for `copy_selection_with`: fast initial checks (4, 6, 10, 15 ms)
 /// catch typical 3–8 ms copy completions without burning a flat 20 ms minimum, then 20 ms up to
 /// `max_ms`.
-#[cfg(any(target_os = "macos", windows))]
 fn copy_poll_schedule(max_ms: u64) -> Vec<u64> {
     const FAST: [u64; 4] = [4, 6, 10, 15];
     let mut out = Vec::with_capacity(24);
@@ -152,12 +179,12 @@ impl Drop for CopyRestoreGuard {
     }
 }
 
-/// Shared copy-selection fallback (⌘C on macOS, Ctrl+C on Windows): saves the clipboard,
+/// Shared copy-selection fallback (`copy`: ⌘C on macOS, Ctrl+C on Windows): saves the clipboard,
 /// polls adaptively up to `max_ms` for a change, returns `copied` immediately while restoring
 /// the user's clipboard asynchronously off the critical path, and keeps watching for 1 s if the
-/// app answers late.
+/// app answers late. With the words comes what the app wrote for itself (`copy_notes`).
 #[cfg(any(target_os = "macos", windows))]
-fn copy_selection_with(expected_pid: i32, max_ms: u64, clean: fn(String) -> String) -> Option<String> {
+fn copy_selection_with(expected_pid: i32, max_ms: u64, copy: fn(), clean: fn(String) -> String) -> Option<(String, String)> {
     wait_for_replace_borrow();
     let generation = LATE_COPY_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     if !has_keyboard(expected_pid) {
@@ -165,7 +192,7 @@ fn copy_selection_with(expected_pid: i32, max_ms: u64, clean: fn(String) -> Stri
     }
     let saved = Clipboard::take();
     let before = clipboard_count();
-    copy_shortcut();
+    copy();
     // Check immediately once (0 ms) before sleeping so synchronous native `WM_COPY` completes
     // without even the first 4 ms poll delay, then poll adaptively up to `max_ms`.
     for delay_ms in std::iter::once(0u64).chain(copy_poll_schedule(max_ms)) {
@@ -174,7 +201,22 @@ fn copy_selection_with(expected_pid: i32, max_ms: u64, clean: fn(String) -> Stri
         }
         let now_count = clipboard_count();
         if now_count != before {
-            let copied = clipboard_string().map(clean);
+            // Windows counts every form an app writes, so this may be the middle of it: the words not
+            // there yet, and a count that won't be the last, by which the person's clipboard would
+            // never be put back. Read again until it holds still. Zed's note comes last on a Mac, and
+            // decides something (`terminals::copied`): it's waited for too.
+            let read = || clipboard_string().map(|text| (clean(text), copy_notes()));
+            let (mut now_count, mut copied) = (now_count, read());
+            let zed = terminals::is_zed(bundle_id_of(expected_pid).as_deref());
+            for ms in [4, 8, 12, 16] {
+                let whole = copied.as_ref().is_some_and(|(_, note)| !zed || !note.is_empty());
+                if whole && clipboard_count() == now_count {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                now_count = clipboard_count();
+                copied = read().or(copied);
+            }
             let still_focused = has_keyboard(expected_pid);
             // Restore the user's clipboard off the capture -> brain::check critical path;
             // `COPY_RESTORE` synchronizes with any immediate follow-up Replace or copy.
@@ -207,6 +249,57 @@ fn copy_selection_with(expected_pid: i32, max_ms: u64, clean: fn(String) -> Stri
         }
     });
     None
+}
+
+/// The box's own copy of what's selected in it, formatting and all, for a Replace to change
+/// only its words. The clipboard is already Iris's to use (`begin_replace_borrow`, and the
+/// person's kept), and what the app writes there is replaced a moment later. `None` when the app
+/// hasn't answered in 400 ms: it may still, so the paste after it has to be watched
+/// (`clipboard_changed_within`).
+pub fn rich_copy(pid: i32) -> Option<crate::rich::Rich> {
+    // Ctrl+C stops the program running in a Windows console, and there's no formatting there.
+    #[cfg(windows)]
+    if console_in_front() {
+        return Some(Default::default());
+    }
+    let before = clipboard_count();
+    copy_shortcut();
+    if !clipboard_changed_within(before, 400) {
+        return None;
+    }
+    // Some apps write their forms one after another: read once two looks find the same.
+    let mut rich = read_rich();
+    for _ in 0..6 {
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        let now = read_rich();
+        if now == rich {
+            break;
+        }
+        rich = now;
+    }
+    Some(if has_keyboard(pid) { rich } else { Default::default() })
+}
+
+/// Chromium's note: its header and lengths come out as odd characters, the words in it whole.
+#[cfg(any(target_os = "macos", windows, test))]
+fn wide(bytes: &[u8]) -> String {
+    String::from_utf16_lossy(&bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>())
+}
+
+/// Whether what a box reads as is only its label: Chromium gives a box with nothing in it its label
+/// to read, though its value is empty. VS Code's editor is such a box on Windows, whatever is in it,
+/// until a screen reader turns its own mode on: its label says it's "not accessible at this time".
+#[cfg(any(windows, test))]
+fn only_its_label(text: &str, label: &str, value: &str) -> bool {
+    value.is_empty() && !label.is_empty() && text.trim() == label.trim()
+}
+
+/// Whether anything is written to the clipboard after `count` within `max_ms`.
+pub fn clipboard_changed_within(count: isize, max_ms: u64) -> bool {
+    std::iter::once(0u64).chain(copy_poll_schedule(max_ms)).any(|delay_ms| {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        clipboard_count() != count
+    })
 }
 
 /// Windows: which kind of menu has the keyboard instead of a box.
@@ -288,8 +381,13 @@ mod other {
     pub fn activate(_pid: i32) {}
     pub fn has_keyboard(_pid: i32) -> bool { false }
     pub fn select_all_and_paste(_pid: i32, _whole: bool) -> bool { false }
+    pub fn select_all(_pid: i32) -> bool { false }
+    pub fn read_rich() -> crate::rich::Rich { Default::default() }
+    pub fn put_rich_on_clipboard(_text: &str, _rich: Option<&crate::rich::Rich>, _transient: bool) -> Option<isize> { None }
     pub fn copy_shortcut() {}
+    pub fn closing_key_down() -> bool { false }
     pub fn clipboard_string() -> Option<String> { None }
+    pub fn copy_notes() -> String { String::new() }
 }
 
 #[cfg(target_os = "macos")]
@@ -376,6 +474,16 @@ mod mac {
                 })
                 .collect()
         }
+        /// The Mac refuses to show Iris this app at all.
+        fn refused(&self) -> bool {
+            let mut value: CFTypeRef = std::ptr::null();
+            let key = CFString::new("AXRole");
+            let err = unsafe { AXUIElementCopyAttributeValue(self.0, key.as_concrete_TypeRef(), &mut value) };
+            if !value.is_null() {
+                unsafe { CFRelease(value) };
+            }
+            err == kAXErrorAPIDisabled
+        }
         fn element(&self, name: &str) -> Option<Element> {
             let v = self.attr(name)?;
             (v.type_of() == unsafe { AXUIElementGetTypeID() }).then(|| unsafe { Element::retain(v.as_CFTypeRef() as AXUIElementRef) })
@@ -449,6 +557,49 @@ mod mac {
 
     pub fn is_trusted() -> bool {
         unsafe { AXIsProcessTrusted() }
+    }
+
+    /// Whether Iris is allowed in every app, on a Mac that asks app by app. The question and its
+    /// answer are looked up by name, since older Macs don't have them; `None` when they're missing.
+    pub fn trusted_everywhere() -> Option<bool> {
+        unsafe extern "C" {
+            fn dlsym(handle: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void;
+        }
+        const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+        // A framework's exported CFString: the symbol is the address of the pointer to it.
+        let named = |name: &std::ffi::CStr| unsafe {
+            let at = dlsym(RTLD_DEFAULT, name.as_ptr()) as *const CFTypeRef;
+            (!at.is_null() && !(*at).is_null()).then(|| CFType::wrap_under_get_rule(*at))
+        };
+        let key = named(c"kAXTrustedCheckOptionTargetBundleIdentifier")?;
+        let every = named(c"kAXTrustedCheckTargetAllApplications")?;
+        let options = CFDictionary::from_CFType_pairs(&[(key, every)]);
+        Some(unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef() as _) })
+    }
+
+    /// The Mac keeps Iris out of this app, though it lets Iris into others. An app can refuse for
+    /// reasons of its own, so never when Iris is allowed in every app.
+    pub(super) fn kept_out(pid: i32) -> bool {
+        crate::app_access::asks()
+            && (crate::app_access::pretend_closed() || (Element::app(pid).refused() && crate::app_access::only_some()))
+    }
+
+    /// The Mac's own question about an app is on the screen. It comes up a moment after Iris is
+    /// refused, so this looks for a little while. Call it off the main thread.
+    pub fn mac_is_asking(wait_ms: u64) -> Option<[f64; 4]> {
+        if under_test() {
+            let (x, y) = crate::app_access::pretend_asking().then(crate::test_display).flatten()?;
+            return Some([x + 830.0, y + 200.0, 260.0, 314.0]);
+        }
+        for _ in 0..wait_ms / 50 {
+            let up = crate::host_level::on_screen().into_iter()
+                .find(|w| w.bounds[3] > 100.0 && bundle_id_of(w.owner).as_deref() == Some(crate::app_access::mac::ASKER_BUNDLE));
+            if let Some(w) = up {
+                return Some(w.bounds);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        None
     }
 
     impl Captured {
@@ -549,6 +700,10 @@ mod mac {
         editable: bool,
         secure: bool,
         owner: Option<i32>,
+        /// The box's classes, when it's in a page.
+        classes: String,
+        /// What the app calls the box.
+        name: String,
     }
 
     /// Reads the text box you're in, in the app `pid`. Accessibility calls are synchronous
@@ -581,6 +736,11 @@ mod mac {
                     return Err(CaptureError::Excluded { pid, app_name, bundle_id });
                 }
             }
+        }
+        // Before anything is read or copied: from an app the Mac keeps Iris out of, both come back
+        // empty, which would look like there was nothing to read.
+        if kept_out(pid) {
+            return Err(CaptureError::NotAllowedHere { pid, app_name: app_info(pid).0, asking: mac_is_asking(600) });
         }
         let first = {
             let mut seen = ELECTRON.lock().unwrap();
@@ -622,19 +782,33 @@ mod mac {
                     .or_else(|| web_areas_under(el).iter().find_map(selection_bounds))
             })
         };
-        if let Some(text) = read.text {
+        // In a terminal only what's selected, and never to be pasted back (`terminals`).
+        let judged = terminals::app_to_judge(bundle_id.as_deref());
+        let terminal = terminals::terminal(judged, "", &read.classes).or_else(|| terminals::in_jetbrains(judged, &read.role, &read.name));
+        let take = terminal.map(|t| terminals::take(t, read.scope));
+        let can_replace = read.editable && terminal.is_none();
+        if take == Some(Take::Nothing) {
+            return Err(CaptureError::NothingToCheck);
+        }
+        let tidy = |text: String| if terminal.is_some() { terminals::selected(text) } else { text };
+        if let Some(text) = read.text.clone().filter(|_| take != Some(Take::Copy)).map(tidy) {
             let frame = resolve_frame();
-            return Ok(Captured { pid, app_name, bundle_id, element: read.element, text, scope: read.scope.unwrap_or(Scope::WholeField), field_frame: frame, can_replace: read.editable, own: false });
+            return Ok(Captured { pid, app_name, bundle_id, element: read.element, text, scope: read.scope.unwrap_or(Scope::WholeField), field_frame: frame, can_replace, own: false });
         }
         // Copying borrows the clipboard and presses ⌘C: never under test.
         if under_test() {
             return Err(CaptureError::NothingToCheck);
         }
-        if let Some(copied) = copy_selection(pid).filter(|c| !c.trim().is_empty()) {
-            let frame = resolve_frame();
-            return Ok(Captured { pid, app_name, bundle_id, element: None, text: copied, scope: Scope::Selection, field_frame: frame, can_replace: read.editable, own: false });
-        }
-        Err(CaptureError::NothingToCheck)
+        let Some((copied, notes)) = copy_selection(pid).filter(|c| !c.0.trim().is_empty()) else {
+            return Err(CaptureError::NothingToCheck);
+        };
+        let (text, can_replace) = match terminals::copied(bundle_id.as_deref(), &notes) {
+            Copied::Line => return Err(CaptureError::NothingToCheck),
+            Copied::InTerminal => (terminals::selected(copied), false),
+            Copied::Selection => (tidy(copied), can_replace),
+        };
+        let frame = resolve_frame();
+        Ok(Captured { pid, app_name, bundle_id, element: None, text, scope: Scope::Selection, field_frame: frame, can_replace, own: false })
     }
 
     fn is_known_chromium_bundle(id: &str) -> bool {
@@ -656,14 +830,37 @@ mod mac {
         !role.is_empty() && !matches!(role, "AXApplication" | "AXWindow" | "AXUnknown")
     }
 
+    /// A page that was asleep hasn't got to its text box yet: nothing has focus, or the page itself
+    /// does, with nothing selected in it.
+    pub(super) fn still_waking(has_focus: bool, role: &str, has_text: bool) -> bool {
+        !has_focus || (role == "AXWebArea" && !has_text)
+    }
+
     fn read_focused(pid: i32, first_time: bool) -> (Read, bool) {
         let app = Element::app(pid);
         // Always try reading immediately first: native macOS apps (and Electron/Chromium apps
         // whose tree is already built) answer in ~1–5 ms via 1 batched AX IPC.
         let mut read = read_in(&app);
+        // A web page in Safari has no focus to tell until something looks, and this was the look. It
+        // answers 0.15 to 0.3 s later (seconds on a busy Mac): first with the page itself, then with
+        // the box in it. Chromium and Electron are asked their own way, below.
+        if read.element.is_none() && !draws_pages_like_chrome(pid) {
+            let safari = bundle_id_of(pid).is_some_and(|b| b.starts_with("com.apple.Safari"));
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(if safari { 2000 } else { 400 });
+            while still_waking(read.element.is_some(), &read.role, read.text.is_some()) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                read = read_in(&app);
+            }
+        }
         let saw = read.text.is_some() || read.secure;
         if !first_time || saw {
             return (read, saw);
+        }
+        // A terminal in a page has no text to wait for. The app isn't marked as seen for it: its
+        // editor beside it (VS Code) still has to be asked for its text, below.
+        let in_terminal = |r: &Read| terminals::in_page(&r.classes);
+        if in_terminal(&read) {
+            return (read, false);
         }
         let mut enabled = false;
         let known_chrome = bundle_id_of(pid).as_deref().is_some_and(is_known_chromium_bundle);
@@ -676,9 +873,9 @@ mod mac {
             for delay_ms in ELECTRON_POLL_MS {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 let probe = probe_in(&app);
-                if probe.text.is_some() || probe.secure {
-                    let full = finalize_probe(probe);
-                    return (full, true);
+                if probe.text.is_some() || probe.secure || in_terminal(&probe) {
+                    let seen = !in_terminal(&probe);
+                    return (finalize_probe(probe), seen);
                 }
                 read = probe;
             }
@@ -701,7 +898,7 @@ mod mac {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 elapsed_ms += delay_ms;
                 let probe = probe_in(&app);
-                if probe.text.is_some() || probe.secure {
+                if probe.text.is_some() || probe.secure || in_terminal(&probe) {
                     read = finalize_probe(probe);
                     break;
                 }
@@ -795,6 +992,16 @@ mod mac {
         v.as_ref()?.downcast::<CFString>().map(|s| s.to_string())
     }
 
+    /// The classes a page gives the box, with spaces between.
+    fn classes_in(v: &Option<CFType>) -> String {
+        let Some(list) = v.as_ref().and_then(|v| v.downcast::<core_foundation::array::CFArray>()) else { return String::new() };
+        let names = list.iter().filter_map(|c| {
+            let c = unsafe { CFType::wrap_under_get_rule(*c as CFTypeRef) };
+            c.downcast::<CFString>().map(|s| s.to_string())
+        });
+        names.collect::<Vec<_>>().join(" ")
+    }
+
     fn frame_from_attrs(pos: &Option<CFType>, size: &Option<CFType>) -> Option<[f64; 4]> {
         let p: Pt = value_of(pos.as_ref()?, kAXValueTypeCGPoint)?;
         let s: Pt = value_of(size.as_ref()?, kAXValueTypeCGSize)?;
@@ -814,10 +1021,14 @@ mod mac {
             "AXSelectedText",
             "AXValue",
             "AXPlaceholderValue",
+            "AXDOMClassList",
+            "AXDescription",
         ]);
         let role = cf_str(&attrs[0]).unwrap_or_default();
         let subrole = cf_str(&attrs[1]);
         read.role = role.clone();
+        read.classes = classes_in(&attrs[5]);
+        read.name = cf_str(&attrs[6]).unwrap_or_default();
         if role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField") {
             read.secure = true;
             read.element = Some(element);
@@ -864,10 +1075,14 @@ mod mac {
             "AXValue",
             "AXPlaceholderValue",
             "AXEditableAncestor",
+            "AXDOMClassList",
+            "AXDescription",
         ]);
         let role = cf_str(&attrs[0]).unwrap_or_default();
         let subrole = cf_str(&attrs[1]);
         read.role = role.clone();
+        read.classes = classes_in(&attrs[8]);
+        read.name = cf_str(&attrs[9]).unwrap_or_default();
         if role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField") {
             read.secure = true;
             read.element = Some(element);
@@ -1016,6 +1231,15 @@ mod mac {
         element.set(attr, &CFString::new(text).as_CFType())
     }
 
+    /// Under test: selects everything in the box of app `pid`, as a person drags over it.
+    pub fn select_box_for_test(pid: i32) -> bool {
+        let Some(element) = focused_element(&Element::app(pid)).filter(|_| under_test()) else { return false };
+        let length = element.attr("AXValue").and_then(|v| v.downcast::<CFString>()).map_or(0, |s| s.char_len());
+        let range = core_foundation::base::CFRange { location: 0, length };
+        let value = unsafe { AXValueCreate(kAXValueTypeCFRange, &range as *const _ as *const c_void) };
+        !value.is_null() && element.set("AXSelectedTextRange", &unsafe { CFType::wrap_under_create_rule(value as _) })
+    }
+
     // MARK: - The clipboard and the keyboard
 
     /// Every item and type on the clipboard, to put back exactly. Stored as plain Rust bytes so
@@ -1057,11 +1281,40 @@ mod mac {
     /// Puts `text` on the clipboard (marked transient, so clipboard managers skip it, when
     /// `transient`); returns `Some(change_count)` on success.
     pub fn put_on_clipboard(text: &str, transient: bool) -> Option<isize> {
+        put_rich_on_clipboard(text, None, transient)
+    }
+
+    /// The forms of the app's copy a Replace can work in.
+    pub fn read_rich() -> crate::rich::Rich {
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let data = |kind: &str| pb.dataForType(&NSString::from_str(kind)).map(|d| d.to_vec());
+            crate::rich::Rich {
+                html: data("public.html").and_then(|d| String::from_utf8(d).ok()),
+                rtf: data("public.rtf"),
+                rtfd: data("com.apple.flat-rtfd"),
+            }
+        })
+    }
+
+    /// `put_on_clipboard`, with the answer's formatted forms beside its plain text.
+    pub fn put_rich_on_clipboard(text: &str, rich: Option<&crate::rich::Rich>, transient: bool) -> Option<isize> {
         autoreleasepool(|_| {
             let pb = NSPasteboard::generalPasteboard();
             pb.clearContents();
             let item = NSPasteboardItem::new();
             item.setString_forType(&NSString::from_str(text), &NSString::from_str("public.utf8-plain-text"));
+            if let Some(rich) = rich {
+                for (kind, data) in [
+                    ("com.apple.flat-rtfd", rich.rtfd.as_deref()),
+                    ("public.rtf", rich.rtf.as_deref()),
+                    ("public.html", rich.html.as_deref().map(str::as_bytes)),
+                ] {
+                    if let Some(data) = data {
+                        item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(kind));
+                    }
+                }
+            }
             if transient {
                 for t in ["org.nspasteboard.TransientType", "org.nspasteboard.AutoGeneratedType"] {
                     item.setData_forType(&NSData::new(), &NSString::from_str(t));
@@ -1081,6 +1334,17 @@ mod mac {
         autoreleasepool(|_| NSPasteboard::generalPasteboard().stringForType(&NSString::from_str("public.utf8-plain-text")).map(|s| s.to_string()))
     }
 
+    /// What an editor wrote beside its words for itself (`terminals::copied`): Zed's own note, and
+    /// the one VS Code and its kin leave through Chromium.
+    pub fn copy_notes() -> String {
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let zed = pb.stringForType(&NSString::from_str("zed-metadata")).map(|s| s.to_string());
+            let page = pb.dataForType(&NSString::from_str("org.chromium.web-custom-data")).map(|d| wide(&d.to_vec()));
+            zed.or(page).unwrap_or_default()
+        })
+    }
+
     pub fn activate(pid: i32) {
         autoreleasepool(|_| {
             if let Some(app) = running(pid) {
@@ -1097,20 +1361,39 @@ mod mac {
             if app.isTerminated() {
                 return false;
             }
+            // An Iris window can hold it over an app that's still the active one.
+            let me = std::process::id() as i32;
+            if pid != me && focused_application_pid() == Some(me) {
+                return false;
+            }
             app.isActive()
                 || NSWorkspace::sharedWorkspace().menuBarOwningApplication().map(|a| a.processIdentifier()) == Some(pid)
                 || focused_application_pid() == Some(pid)
         })
     }
 
+    /// Whether Esc, Return or Enter is held down: the keys that put the panel away.
+    pub fn closing_key_down() -> bool {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+        }
+        const SESSION: i32 = 0;
+        [53, 36, 76].into_iter().any(|key| unsafe { CGEventSourceKeyState(SESSION, key) })
+    }
+
+    /// ⌘ and a key, by its place on the keyboard (`keys::edit_keys`), to the app in front.
+    /// A Mac that lets Iris into only some apps drops keys sent as the keyboard's own (`HID`)
+    /// without a word, and takes them one step later, for the apps on its list.
     fn post_shortcut(key: u16) {
         use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
         use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
         let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else { return };
+        let to = if crate::app_access::only_some() { CGEventTapLocation::Session } else { CGEventTapLocation::HID };
         for down in [true, false] {
             if let Ok(e) = CGEvent::new_keyboard_event(source.clone(), key, down) {
                 e.set_flags(CGEventFlags::CGEventFlagCommand);
-                e.post(CGEventTapLocation::HID);
+                e.post(to);
             }
         }
     }
@@ -1119,25 +1402,32 @@ mod mac {
     /// before ⌘V so a focus switch during the 35 ms gap never pastes into another app.
     pub fn select_all_and_paste(pid: i32, whole: bool) -> bool {
         if whole {
-            post_shortcut(0x00); // A
+            post_shortcut(crate::keys::edit_keys().select_all);
             std::thread::sleep(std::time::Duration::from_millis(35));
         }
         if !has_keyboard(pid) {
             return false;
         }
-        post_shortcut(0x09); // V
+        post_shortcut(crate::keys::edit_keys().paste);
         true
+    }
+
+    /// ⌘A alone, to the app in front.
+    pub fn select_all(pid: i32) -> bool {
+        post_shortcut(crate::keys::edit_keys().select_all);
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        has_keyboard(pid)
     }
 
     /// ⌘C to the app in front.
     pub fn copy_shortcut() {
-        post_shortcut(0x08); // C
+        post_shortcut(crate::keys::edit_keys().copy);
     }
 
     /// Copies the selection with ⌘C, restoring the clipboard asynchronously. Waits up to 300 ms
     /// adaptively, and keeps watching for a further second if the app answers late.
-    fn copy_selection(expected_pid: i32) -> Option<String> {
-        copy_selection_with(expected_pid, 300, clean)
+    fn copy_selection(expected_pid: i32) -> Option<(String, String)> {
+        copy_selection_with(expected_pid, 300, copy_shortcut, clean)
     }
 }
 
@@ -1168,7 +1458,15 @@ mod menu_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::copy_poll_schedule;
-    use super::mac::clean;
+    use super::mac::{clean, still_waking};
+
+    #[test]
+    fn a_waking_page_is_waited_for_until_its_box_answers() {
+        assert!(still_waking(false, "", false), "nothing has focus yet");
+        assert!(still_waking(true, "AXWebArea", false), "the page answers before its box does");
+        assert!(!still_waking(true, "AXWebArea", true), "text selected on the page is what to read");
+        assert!(!still_waking(true, "AXTextArea", false), "an empty box is an answer");
+    }
 
     #[test]
     fn clean_removes_editor_markers_and_keeps_real_characters() {
@@ -1179,6 +1477,17 @@ mod tests {
         assert_eq!(clean("see \u{FFFC} above".into()), "see  above");
         let real = "Ship it \u{F8FF} 🚀 — नमस्ते, “done” • item";
         assert_eq!(clean(real.into()), real);
+    }
+
+    #[test]
+    fn a_box_that_reads_as_its_label_has_nothing_to_read() {
+        let label = "The editor is not accessible at this time. To enable screen reader optimized mode, use Shift+Alt+F1";
+        assert!(super::only_its_label(label, label, ""), "VS Code's editor on Windows");
+        assert!(super::only_its_label("Message #general\n", "Message #general", ""), "an empty box");
+        // Someone typed the label, or the app gives no label.
+        assert!(!super::only_its_label("Subject", "Subject", "Subject"));
+        assert!(!super::only_its_label("i has a cat", "", ""));
+        assert!(!super::only_its_label("i has a cat", "Message", ""));
     }
 
     #[test]

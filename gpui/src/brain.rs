@@ -120,6 +120,8 @@ pub struct ModelFailure {
     /// No room: how much the model needs and how much is free ("6.2 GB").
     pub needed: String,
     pub free: String,
+    /// The chosen drive it's about ("Samsung T7"); empty for this Mac's own.
+    pub drive: String,
 }
 
 /// What a check that failed says (`ProblemNote`).
@@ -161,6 +163,16 @@ pub struct ModelInfo {
     /// Primary download bytes (what progress `fraction` 0..1 scales against).
     pub model_bytes: u64,
     pub downloaded: bool,
+    /// Something of this model's is being written now (a download, its drafter's included).
+    pub busy: bool,
+    /// What moving it to another folder takes along, and what the old folder is cleared of
+    /// after, as paths inside the models folder (`model_move.rs`).
+    pub moved_paths: Vec<String>,
+    pub own_paths: Vec<String>,
+    /// The biggest single file it puts on a drive.
+    pub largest_file_bytes: u64,
+    /// Its files where the helper knows them: (path inside the folder, bytes, SHA-256).
+    pub files: Vec<(String, u64, Option<String>)>,
 }
 
 /// What a check sends back.
@@ -275,6 +287,8 @@ pub struct Brain {
     pub backend: String,
     /// Full self-reported backend capabilities from `hello` (with OS defaults pre-`hello`).
     pub capabilities: Capabilities,
+    /// Where the helper keeps the models, as its last `hello` said.
+    pub place: FolderNews,
 }
 
 /// The `Brain` entity, for anything that wants to watch it.
@@ -305,7 +319,19 @@ thread_local! {
     /// keys already prewarmed for it so per-hotkey `prewarm` skips redundant IPCs when warm.
     static READY_MODEL: RefCell<Option<String>> = const { RefCell::new(None) };
     static WARMED_KEYS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    /// Which `configure` names the folder in use: bumped each time the folder is handed over
+    /// anew, so the `hello` that answers it can be told from an earlier one.
+    static FOLDER_TOKEN: std::cell::Cell<i64> = const { std::cell::Cell::new(1) };
+    /// Waiting for the helper to say it holds (or has let go), for a `hello` with a token, and
+    /// for a file's SHA-256.
+    static HOLDS: RefCell<Vec<(bool, OnHeld)>> = const { RefCell::new(Vec::new()) };
+    static HELLOS: RefCell<Vec<(i64, OnHello)>> = const { RefCell::new(Vec::new()) };
+    static HASHES: RefCell<HashMap<i64, OnHash>> = RefCell::new(HashMap::new());
 }
+
+type OnHeld = Box<dyn FnOnce(bool, &mut App)>;
+type OnHello = Box<dyn FnOnce(Option<Vec<String>>, &mut App)>;
+type OnHash = Box<dyn FnOnce(Option<String>, &mut App)>;
 
 // MARK: - Starting again after the brain stops
 
@@ -399,6 +425,20 @@ impl RespawnPolicy {
         true
     }
 
+    /// The brain stopped because the chosen drive was pulled from under it: started again after
+    /// the first wait, and not counted towards "keeps stopping".
+    pub(crate) fn stopped_for_drive(&mut self) -> RespawnDecision {
+        if self.stopping {
+            return RespawnDecision::Stopping;
+        }
+        if self.tripped {
+            return RespawnDecision::Tripped;
+        }
+        self.epoch += 1;
+        self.waiting = Some(self.epoch);
+        RespawnDecision::RetryAfter(RESPAWN_BACKOFF[0])
+    }
+
     /// Iris is stopping the brain itself: nothing starts it again.
     pub(crate) fn shut_down(&mut self) {
         self.stopping = true;
@@ -433,6 +473,18 @@ fn gone_problem(keeps_stopping: bool) -> Problem {
     }
 }
 
+/// What a check hears when the chosen drive isn't connected (`ProblemNote(.away)`'s words).
+pub fn away_problem(drive: &str) -> Problem {
+    Problem {
+        note: "i can't find my model's drive. plug it in?".into(),
+        lead: crate::place::AWAY_LEAD.into(),
+        detail: crate::place::away_sentence(drive),
+        can_retry: false,
+        circled: false,
+        check_failed: true,
+    }
+}
+
 fn brain_gone_problem() -> Problem {
     gone_problem(RESPAWN.with(|p| p.borrow().is_tripped()))
 }
@@ -445,6 +497,7 @@ fn keeps_stopping_failure() -> ModelFailure {
         can_retry: false,
         needed: String::new(),
         free: String::new(),
+        drive: String::new(),
     }
 }
 
@@ -491,6 +544,8 @@ struct WireModelFailure {
     needed: Option<String>,
     #[serde(default)]
     free: Option<String>,
+    #[serde(default)]
+    drive: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -505,14 +560,39 @@ struct WireModelInfo {
     model_bytes: Option<u64>,
     #[serde(default)]
     downloaded: Option<bool>,
+    #[serde(default)]
+    busy: Option<bool>,
+    #[serde(default, rename = "movedPaths")]
+    moved_paths: Vec<String>,
+    #[serde(default, rename = "ownPaths")]
+    own_paths: Vec<String>,
+    #[serde(default, rename = "largestFileBytes")]
+    largest_file_bytes: Option<u64>,
+    #[serde(default)]
+    files: Vec<WireFile>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct WireKeep {
+struct WireFile {
     #[serde(default)]
-    from: Option<String>,
+    path: Option<String>,
     #[serde(default)]
-    to: Option<String>,
+    bytes: Option<u64>,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+/// Where the helper keeps the models, as its `hello` says.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FolderNews {
+    /// The `folderToken` of the `configure` this `hello` answers; none from an older helper.
+    pub token: Option<i64>,
+    /// The folder it uses is there (false: the chosen drive isn't connected).
+    pub there: bool,
+    pub folder: String,
+    pub usual: String,
+    /// It has let go of every file and refuses work (`hold`).
+    pub held: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -527,8 +607,6 @@ struct WireResult {
     verdict: Option<String>,
     #[serde(default)]
     translated: Option<bool>,
-    #[serde(default)]
-    keep: Vec<WireKeep>,
     #[serde(default, rename = "changedWords")]
     changed_words: Option<u64>,
 }
@@ -678,6 +756,27 @@ enum WireEvent {
         backend: Option<String>,
         #[serde(default)]
         capabilities: Option<WireCapabilities>,
+        #[serde(default, rename = "folderToken")]
+        folder_token: Option<i64>,
+        #[serde(default, rename = "folderThere")]
+        folder_there: Option<bool>,
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default, rename = "usualFolder")]
+        usual_folder: Option<String>,
+        #[serde(default)]
+        held: Option<bool>,
+    },
+    #[serde(rename = "held")]
+    Held {
+        #[serde(default)]
+        on: Option<bool>,
+    },
+    #[serde(rename = "hashed")]
+    Hashed {
+        id: i64,
+        #[serde(default)]
+        sha256: Option<String>,
     },
     #[serde(rename = "partial")]
     Partial {
@@ -725,6 +824,12 @@ enum NewsEvent {
         fast_prefetch: bool,
         backend: String,
         capabilities: Option<WireCapabilities>,
+        place: FolderNews,
+    },
+    Held(bool),
+    Hashed {
+        id: i64,
+        sha256: Option<String>,
     },
     Partial {
         id: i64,
@@ -806,6 +911,7 @@ fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &
                             can_retry: f.can_retry.unwrap_or(true),
                             needed: f.needed.unwrap_or_default(),
                             free: f.free.unwrap_or_default(),
+                            drive: f.drive.unwrap_or_default(),
                         },
                     }
                 }
@@ -813,7 +919,7 @@ fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &
             };
             push_news_coalesced(queue, NewsEvent::State(engine));
         }
-        WireEvent::Hello { models, recommended, chosen, fast_prefetch, backend, capabilities } => {
+        WireEvent::Hello { models, recommended, chosen, fast_prefetch, backend, capabilities, folder_token, folder_there, folder, usual_folder, held } => {
             let models = models
                 .into_iter()
                 .map(|m| ModelInfo {
@@ -822,8 +928,20 @@ fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &
                     download_bytes: m.download_bytes.unwrap_or(0),
                     model_bytes: m.model_bytes.unwrap_or(0),
                     downloaded: m.downloaded.unwrap_or(false),
+                    busy: m.busy.unwrap_or(false),
+                    moved_paths: m.moved_paths,
+                    own_paths: m.own_paths,
+                    largest_file_bytes: m.largest_file_bytes.unwrap_or(0),
+                    files: m.files.into_iter().filter_map(|f| Some((f.path?, f.bytes.unwrap_or(0), f.sha256))).collect(),
                 })
                 .collect();
+            let place = FolderNews {
+                token: folder_token,
+                there: folder_there.unwrap_or(true),
+                folder: folder.unwrap_or_default(),
+                usual: usual_folder.unwrap_or_default(),
+                held: held.unwrap_or(false),
+            };
             let resolved_fast = capabilities
                 .as_ref()
                 .and_then(|c| c.supports_fast_prefetch)
@@ -843,6 +961,7 @@ fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &
                     fast_prefetch: resolved_fast,
                     backend: resolved_backend,
                     capabilities,
+                    place,
                 },
             );
         }
@@ -895,6 +1014,8 @@ fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &
             };
             push_news_coalesced(queue, NewsEvent::Failed { id, problem: p });
         }
+        WireEvent::Held { on } => queue.push(NewsEvent::Held(on.unwrap_or(true))),
+        WireEvent::Hashed { id, sha256 } => queue.push(NewsEvent::Hashed { id, sha256 }),
         WireEvent::Unknown => {}
     }
 }
@@ -902,6 +1023,8 @@ fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &
 /// Starts the brain and listens to it. The `Brain` entity goes in a global.
 pub fn start(cx: &mut App) {
     APP.with(|a| *a.borrow_mut() = Some(cx.to_async()));
+    // Where the models are kept, found before the helper is told (`configure`).
+    crate::live_place::start(cx);
     let light_mode = crate::app::with_settings(|s| s.light_mode_active());
     let brain = cx.new(|_| Brain {
         engine: Engine::Idle,
@@ -912,6 +1035,7 @@ pub fn start(cx: &mut App) {
         fast_prefetch: false,
         backend: String::new(),
         capabilities: Capabilities::os_defaults(light_mode),
+        place: FolderNews { there: true, ..Default::default() },
     });
     cx.set_global(BrainHandle(brain.clone()));
     // `--mock-answers`: no brain, canned answers (`mock.rs`).
@@ -987,6 +1111,7 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
     let signal_reader = signal.clone();
     std::thread::spawn(move || {
         let mut accum: HashMap<i64, String> = HashMap::new();
+        let dictionary = crate::names::Dictionary::default();
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         loop {
@@ -999,7 +1124,11 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
                         continue;
                     }
                     match serde_json::from_str::<WireEvent>(trimmed) {
-                        Ok(wire) => {
+                        Ok(mut wire) => {
+                            // Before the queue is locked: a dictionary takes a moment to open.
+                            if let WireEvent::Finished { result, .. } = &mut wire {
+                                keep_names(result, &|word| dictionary.knows(word));
+                            }
                             let mut q = queue_reader.lock().unwrap_or_else(|e| e.into_inner());
                             decode_wire_event(wire, &mut accum, &mut q);
                             drop(q);
@@ -1083,7 +1212,13 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
     CAPABILITIES.with(|c| *c.borrow_mut() = None);
     // Decided before the checks hear: the stop that trips the limit says to reopen Iris, not to
     // try again.
-    let decision = RESPAWN.with(|p| p.borrow_mut().crashed(Instant::now()));
+    // The chosen drive was pulled with the model in use: that takes the helper with it, and
+    // isn't Iris "stopping". Asked of the drive itself, now, not of the last time it was looked at.
+    let drive_gone = crate::live_place::drive_gone_now(cx);
+    let decision = RESPAWN.with(|p| {
+        let mut p = p.borrow_mut();
+        if drive_gone.is_some() { p.stopped_for_drive() } else { p.crashed(Instant::now()) }
+    });
     brain.update(cx, |b, cx| {
         b.alive = false;
         let downloading_model = match &b.engine {
@@ -1095,6 +1230,7 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
         // download was interrupted by a crash, tell the user instead of silently resetting.
         b.engine = match decision {
             RespawnDecision::Tripped => Engine::Failed { model: String::new(), failure: keeps_stopping_failure() },
+            _ if drive_gone.is_some() => Engine::Idle,
             _ if downloading_model.is_some() => Engine::Failed {
                 model: downloading_model.unwrap_or_default(),
                 failure: ModelFailure {
@@ -1102,6 +1238,7 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
                     sentence: "Iris stopped while downloading. Try again; it picks up where it stopped.".into(),
                     needed: String::new(),
                     free: String::new(),
+                    drive: String::new(),
                     can_retry: true,
                 },
             },
@@ -1111,7 +1248,11 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
     });
     // Fail any in-flight checks so panels don't spin forever and Quick Fix doesn't wedge.
     let pending: Vec<OnEvent> = CHECKS.with(|c| c.borrow_mut().drain().map(|(_, cb)| cb).collect());
-    let problem = brain_gone_problem();
+    let problem = match &drive_gone {
+        Some(drive) => away_problem(drive),
+        None => brain_gone_problem(),
+    };
+    fail_waiters(cx);
     for mut cb in pending {
         cb(Event::Failed(problem.clone()), cx);
     }
@@ -1238,7 +1379,7 @@ fn handle_news(ev: NewsEvent, brain: &Entity<Brain>, cx: &mut App) -> bool {
                 }
             }
         }
-        NewsEvent::Hello { models, recommended, chosen, fast_prefetch, backend, capabilities } => {
+        NewsEvent::Hello { models, recommended, chosen, fast_prefetch, backend, capabilities, place } => {
             let light = crate::app::with_settings(|s| s.light_mode_active());
             let caps = resolve_hello_capabilities(
                 capabilities,
@@ -1254,8 +1395,17 @@ fn handle_news(ev: NewsEvent, brain: &Entity<Brain>, cx: &mut App) -> bool {
                 b.fast_prefetch = caps.supports_fast_prefetch;
                 b.backend = caps.backend_id.clone();
                 b.capabilities = caps;
+                b.place = place.clone();
                 cx.notify();
             });
+            heard_hello(&place, brain, cx);
+            crate::live_place::heard_hello(cx);
+        }
+        NewsEvent::Held(on) => heard_held(on, brain, cx),
+        NewsEvent::Hashed { id, sha256 } => {
+            if let Some(done) = HASHES.with(|h| h.borrow_mut().remove(&id)) {
+                done(sha256, cx);
+            }
         }
         NewsEvent::Partial { id, text, is_patch } => {
             let event = if is_patch { Event::PartialPatch(text) } else { Event::Partial(text) };
@@ -1298,51 +1448,103 @@ pub fn deliver(id: i64, event: Event, cx: &mut App) {
     }
 }
 
-fn answer_from_wire(r: WireResult) -> Answer {
-    let segments = r
-        .segments
+/// Puts back people's names a Fix changed (`names.rs`), as if the model had left them alone.
+fn keep_names(r: &mut WireResult, knows: &dyn Fn(&str) -> bool) {
+    if r.mode.as_deref() != Some("fix") || r.translated == Some(true) {
+        return;
+    }
+    let Some((segments, _)) = crate::names::keep(&segments_from_wire(&r.segments), knows) else { return };
+    r.text = Some(crate::model::answer_text(&segments));
+    r.changed_words = Some(crate::mock::changed_words(&segments) as u64);
+    if segments.iter().all(|s| matches!(s, Seg::Same(_))) {
+        r.verdict = Some("unchanged".into());
+    }
+    r.segments = segments
         .into_iter()
-        .filter_map(|mut pair| {
-            if pair.len() < 2 {
-                return None;
-            }
-            let text = pair.swap_remove(1);
-            let kind = pair.swap_remove(0);
-            Some(match kind.as_str() {
-                "added" => Seg::Added(text),
-                "removed" => Seg::Removed(text),
-                _ => Seg::Same(text),
-            })
+        .map(|seg| {
+            let kind = match seg {
+                Seg::Same(_) => "same",
+                Seg::Removed(_) => "removed",
+                Seg::Added(_) => "added",
+            };
+            vec![kind.to_string(), seg.text().to_string()]
         })
         .collect();
+}
+
+fn segments_from_wire(wire: &[Vec<String>]) -> Vec<Seg> {
+    wire.iter()
+        .filter_map(|pair| {
+            let [kind, text, ..] = pair.as_slice() else { return None };
+            Some(match kind.as_str() {
+                "added" => Seg::Added(text.clone()),
+                "removed" => Seg::Removed(text.clone()),
+                _ => Seg::Same(text.clone()),
+            })
+        })
+        .collect()
+}
+
+fn answer_from_wire(r: WireResult) -> Answer {
+    let segments = segments_from_wire(&r.segments);
+    // Neighbouring fixes a mark each, so each can be turned off on its own.
+    let segments = crate::model::one_mark_each(segments);
     let verdict = match r.verdict.as_deref() {
         Some("unchanged") => Some(Verdict::Unchanged),
         Some("minor") => Some(Verdict::Minor),
         Some("heavy") => Some(Verdict::Heavy),
         _ => None,
     };
-    let keep = r
-        .keep
-        .into_iter()
-        .filter_map(|c| Some((c.from?, c.to?)))
-        .collect();
-    Answer {
-        fix: r.mode.as_deref() == Some("fix"),
-        text: r.text.unwrap_or_default(),
-        segments,
-        verdict,
-        translated: r.translated.unwrap_or(false),
-        keep,
-    }
+    let (fix, translated) = (r.mode.as_deref() == Some("fix"), r.translated.unwrap_or(false));
+    // Only an English Fix leaves a word the writer might put back.
+    let keep = if fix && !translated { crate::model::could_be_meant(&segments) } else { vec![] };
+    Answer { fix, text: r.text.unwrap_or_default(), segments, verdict, translated, keep }
 }
 
 // MARK: - Asking
 
 /// Hands the settings the brain needs to it: the model, when to free memory, and light mode.
-pub fn configure(_cx: &mut App) {
+pub fn configure(cx: &mut App) {
+    // A `configure` ends a hold, and a move's files are only safe to rename while the helper holds
+    // off: a setting changed mid-move (a learned word, another model) is told once the move ends.
+    let _ = cx;
+    if waits_for_move(crate::live_place::running()) {
+        return;
+    }
+    send_configure();
+}
+
+thread_local! {
+    /// A `configure` asked for while the models were moving, still to send.
+    static CONFIGURE_WAITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a `configure` asked for now must wait (`moving`: a move is under way), remembering
+/// that it did.
+fn waits_for_move(moving: bool) -> bool {
+    if moving {
+        CONFIGURE_WAITS.with(|w| w.set(true));
+    }
+    moving
+}
+
+/// The move ended: whatever changed meanwhile is told now.
+pub fn move_ended(cx: &mut App) {
+    if CONFIGURE_WAITS.with(|w| w.replace(false)) {
+        configure(cx);
+    }
+}
+
+fn send_configure() {
+    CONFIGURE_WAITS.with(|w| w.set(false));
     WARMED_KEYS.with(|w| w.borrow_mut().clear());
     let s = crate::app::settings();
-    let request = json!({"op": "configure", "model": s.model, "idleMinutes": s.idle_minutes, "onboarded": s.onboarded, "lightMode": s.light_mode_active()});
+    let request = json!({
+        "op": "configure", "model": s.model, "idleMinutes": s.idle_minutes, "onboarded": s.onboarded, "lightMode": s.light_mode_active(),
+        // The folder the models are in (null: the usual place), and which `configure` this is,
+        // so a `hello` can be told from one that answered an earlier folder.
+        "modelFolder": crate::live_place::wire(), "folderToken": FOLDER_TOKEN.with(|t| t.get()),
+    });
     // Kept whether or not it's heard now: a brain started again (`launch`) is handed the last
     // one, so a change made while it was down still reaches it.
     LAST_CONFIGURE.with(|c| *c.borrow_mut() = Some(request.clone()));
@@ -1367,6 +1569,7 @@ fn report_send_failed(detail: &'static str) {
                                 sentence: detail.into(),
                                 needed: String::new(),
                                 free: String::new(),
+                                drive: String::new(),
                                 can_retry: true,
                             }
                         };
@@ -1385,6 +1588,11 @@ fn report_send_failed(detail: &'static str) {
 
 /// Loads the model (downloading it only when `allow_download`).
 pub fn load(allow_download: bool) {
+    // Nothing downloads into a folder that's being left (the screens hide the buttons; this is
+    // for a press that was already on its way).
+    if allow_download && crate::live_place::running() {
+        return;
+    }
     if !send(json!({"op": "load", "allowDownload": allow_download})) {
         report_send_failed("Iris stopped. Try again in a moment, or reopen Iris.");
     }
@@ -1393,6 +1601,10 @@ pub fn load(allow_download: bool) {
 /// Deletes the model `id` from disk (`ModelDialogs.delete`); the brain lets go of it first if
 /// it's the chosen one, then says which models are on disk.
 pub fn delete(id: &str) {
+    // Nothing is deleted from under a move.
+    if crate::live_place::running() {
+        return;
+    }
     if !send(json!({"op": "delete", "model": id})) {
         report_send_failed("Iris stopped before it could delete the model. Reopen Iris and try again.");
     }
@@ -1400,6 +1612,125 @@ pub fn delete(id: &str) {
 
 pub fn unload() {
     send(json!({"op": "unload"}));
+}
+
+// MARK: - The folder the models are in
+
+/// Hands the helper the folder as it stands now (`live_place::wire`) under a new token, and
+/// calls `done` with the models whole in it once the `hello` for that token arrives (none: the
+/// helper stopped first). A `configure` also ends a hold.
+pub fn configure_folder(done: impl FnOnce(Option<Vec<String>>, &mut App) + 'static, cx: &mut App) {
+    let token = FOLDER_TOKEN.with(|t| {
+        t.set(t.get() + 1);
+        t.get()
+    });
+    HELLOS.with(|h| h.borrow_mut().push((token, Box::new(done))));
+    // The move's own: sent at once, carrying every setting as it is now.
+    send_configure();
+    if crate::mock::on() {
+        crate::mock::configured(token, cx);
+    } else if TRANSPORT.with(|t| t.borrow().is_none()) {
+        fail_waiters(cx);
+    }
+}
+
+/// Asks the helper to let go of every file and refuse work (`on`), or to carry on. `done` hears
+/// whether it did.
+pub fn hold(on: bool, done: impl FnOnce(bool, &mut App) + 'static, cx: &mut App) {
+    if crate::mock::on() {
+        return crate::mock::hold(on, Box::new(done), cx);
+    }
+    HOLDS.with(|h| h.borrow_mut().push((on, Box::new(done))));
+    if !send(json!({"op": "hold", "on": on})) {
+        fail_waiters(cx);
+    }
+}
+
+/// Asks the helper to look at its folder again (a drive came or went) and say `hello`.
+pub fn refresh(cx: &mut App) {
+    if crate::mock::on() {
+        return crate::mock::configured(FOLDER_TOKEN.with(|t| t.get()), cx);
+    }
+    send(json!({"op": "refresh"}));
+}
+
+/// A file's SHA-256, from the helper (none: it couldn't read it, or stopped).
+pub fn hash(path: &std::path::Path, done: impl FnOnce(Option<String>, &mut App) + 'static, cx: &mut App) {
+    if crate::mock::on() {
+        let sum = crate::model_move::sha256_of(path);
+        return done(sum, cx);
+    }
+    let id = NEXT.with(|n| {
+        let mut n = n.borrow_mut();
+        *n += 1;
+        *n
+    });
+    HASHES.with(|h| h.borrow_mut().insert(id, Box::new(done)));
+    if !send(json!({"op": "hash", "id": id, "path": path.to_string_lossy()})) {
+        fail_waiters(cx);
+    }
+}
+
+/// The stand-in helper's `hello` (`mock.rs`): the same news, heard the same way.
+pub fn stand_in_hello(models: Vec<ModelInfo>, place: FolderNews, cx: &mut App) {
+    let Some(brain) = get(cx) else { return };
+    brain.update(cx, |b, cx| {
+        b.models = models;
+        b.place = place.clone();
+        cx.notify();
+    });
+    heard_hello(&place, &brain, cx);
+    crate::live_place::heard_hello(cx);
+}
+
+/// A `hello`: whoever waited for this folder's (or an earlier one's, now moot) hears.
+fn heard_hello(place: &FolderNews, brain: &Entity<Brain>, cx: &mut App) {
+    let Some(token) = place.token else { return };
+    let ready: Vec<OnHello> = HELLOS.with(|h| {
+        let mut h = h.borrow_mut();
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut *h).into_iter().partition(|(t, _)| *t <= token);
+        *h = later;
+        now.into_iter().map(|(_, cb)| cb).collect()
+    });
+    if ready.is_empty() {
+        return;
+    }
+    let whole: Vec<String> = brain.read(cx).models.iter().filter(|m| m.downloaded).map(|m| m.id.clone()).collect();
+    for cb in ready {
+        cb(Some(whole.clone()), cx);
+    }
+}
+
+fn heard_held(on: bool, brain: &Entity<Brain>, cx: &mut App) {
+    brain.update(cx, |b, cx| {
+        b.place.held = on;
+        cx.notify();
+    });
+    let ready: Vec<OnHeld> = HOLDS.with(|h| {
+        let mut h = h.borrow_mut();
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut *h).into_iter().partition(|(want, _)| *want == on);
+        *h = later;
+        now.into_iter().map(|(_, cb)| cb).collect()
+    });
+    for cb in ready {
+        cb(true, cx);
+    }
+}
+
+/// The helper stopped (or can't be reached): nobody waits on it for a hold or a hash. A `hello`
+/// is still waited for: the helper started again is handed the same folder and answers.
+fn fail_waiters(cx: &mut App) {
+    for (_, cb) in HOLDS.with(|h| std::mem::take(&mut *h.borrow_mut())) {
+        cb(false, cx);
+    }
+    for (_, cb) in HASHES.with(|h| std::mem::take(&mut *h.borrow_mut())) {
+        cb(None, cx);
+    }
+    if TRANSPORT.with(|t| t.borrow().is_none()) && RESPAWN.with(|p| p.borrow().is_tripped()) {
+        for (_, cb) in HELLOS.with(|h| std::mem::take(&mut *h.borrow_mut())) {
+            cb(None, cx);
+        }
+    }
 }
 
 struct EarlyState {
@@ -1706,6 +2037,68 @@ mod tests {
     use RespawnDecision::{RetryAfter, Stopping, Tripped};
 
     #[test]
+    fn hello_says_where_the_models_are_and_older_helpers_say_nothing() {
+        use super::FolderNews;
+        let mut accum = HashMap::new();
+        let mut q = Vec::new();
+        let line = r#"{"event":"hello","models":[{"id":"best","downloaded":true,"busy":true,"movedPaths":["models--x/snapshots/r"],"ownPaths":["models--x"],"largestFileBytes":4537059014,"files":[{"path":"models--x/snapshots/r/model.safetensors","bytes":4537059014,"sha256":"ab"},{"path":"models--x/snapshots/r/config.json","bytes":2,"sha256":null}]}],"folderToken":7,"folderThere":false,"folder":"/Volumes/T7/Iris Models","usualFolder":"/Users/a/.cache/huggingface/hub","held":true}"#;
+        decode_wire_event(serde_json::from_str(line).unwrap(), &mut accum, &mut q);
+        let Some(NewsEvent::Hello { models, place, .. }) = q.pop() else { panic!() };
+        assert_eq!(place, FolderNews { token: Some(7), there: false, folder: "/Volumes/T7/Iris Models".into(), usual: "/Users/a/.cache/huggingface/hub".into(), held: true });
+        let m = &models[0];
+        assert!(m.busy && m.downloaded);
+        assert_eq!((m.moved_paths.len(), m.own_paths.len(), m.largest_file_bytes), (1, 1, 4_537_059_014));
+        assert_eq!(m.files[0], ("models--x/snapshots/r/model.safetensors".to_string(), 4_537_059_014, Some("ab".to_string())));
+        assert_eq!(m.files[1].2, None);
+        // A helper from before this: its folder is there, nothing is held, nothing to move.
+        decode_wire_event(serde_json::from_str(r#"{"event":"hello","models":[{"id":"best","downloaded":true}]}"#).unwrap(), &mut accum, &mut q);
+        let Some(NewsEvent::Hello { models, place, .. }) = q.pop() else { panic!() };
+        assert_eq!((place.token, place.there, place.held), (None, true, false));
+        assert!(models[0].moved_paths.is_empty() && !models[0].busy);
+    }
+
+    #[test]
+    fn held_hashed_and_the_drive_failures_are_heard() {
+        let mut accum = HashMap::new();
+        let mut q = Vec::new();
+        for line in [r#"{"event":"held","on":true}"#, r#"{"event":"held","on":false}"#, r#"{"event":"hashed","id":3,"sha256":"ab"}"#, r#"{"event":"hashed","id":4,"sha256":null}"#] {
+            decode_wire_event(serde_json::from_str(line).unwrap(), &mut accum, &mut q);
+        }
+        assert!(matches!(q[0], NewsEvent::Held(true)) && matches!(q[1], NewsEvent::Held(false)));
+        assert!(matches!(&q[2], NewsEvent::Hashed { id: 3, sha256: Some(h) } if h == "ab"));
+        assert!(matches!(&q[3], NewsEvent::Hashed { id: 4, sha256: None }));
+        q.clear();
+        let line = r#"{"event":"state","state":"failed","model":"best","failure":{"kind":"away","sentence":"Iris keeps its model on drive D:, which isn't connected. Connect it and Iris carries on.","canRetry":false,"drive":"drive D:"}}"#;
+        decode_wire_event(serde_json::from_str(line).unwrap(), &mut accum, &mut q);
+        let Some(NewsEvent::State(Engine::Failed { failure, .. })) = q.pop() else { panic!() };
+        assert_eq!((failure.kind.as_str(), failure.drive.as_str(), failure.can_retry), ("away", "drive D:", false));
+    }
+
+    #[test]
+    fn a_setting_changed_mid_move_waits_for_the_move() {
+        use super::{CONFIGURE_WAITS, waits_for_move};
+        assert!(!waits_for_move(false));
+        assert!(!CONFIGURE_WAITS.with(|w| w.get()));
+        assert!(waits_for_move(true), "a configure would end the hold the move relies on");
+        assert!(CONFIGURE_WAITS.with(|w| w.replace(false)), "and it's remembered for when the move ends");
+    }
+
+    #[test]
+    fn a_pulled_drive_never_counts_towards_keeps_stopping() {
+        let mut p = RespawnPolicy::new();
+        for _ in 0..10 {
+            assert_eq!(p.stopped_for_drive(), RetryAfter(RESPAWN_BACKOFF[0]));
+            assert!(p.timer_fired(p.epoch()), "and it's started again each time");
+        }
+        assert!(!p.is_tripped());
+        p.shut_down();
+        assert_eq!(p.stopped_for_drive(), Stopping);
+        let away = super::away_problem("Samsung T7");
+        assert!(!away.can_retry && away.detail.contains("Samsung T7"));
+        assert_eq!(away.lead, "my model's drive is away");
+    }
+
+    #[test]
     fn a_failed_check_without_a_note_still_says_something() {
         assert_eq!(note_or_catch_all(None, true), "couldn't finish that. one more go?");
         assert_eq!(note_or_catch_all(Some("  ".into()), false), "couldn't finish that");
@@ -1913,6 +2306,34 @@ mod tests {
                 assert!(!lower.contains(word), "{text:?} says {word:?}");
             }
         }
+    }
+
+    /// A name the model changed is back before anyone sees the answer, in the panel or Quick Fix.
+    #[test]
+    fn a_fix_comes_in_with_its_names_put_back() {
+        use super::{answer_from_wire, keep_names, WireResult};
+        use crate::model::{Seg, Verdict};
+        let come_in = |mode: &str, segments: serde_json::Value, text: &str| {
+            let mut r: WireResult = serde_json::from_value(serde_json::json!({
+                "mode": mode, "text": text, "segments": segments, "verdict": "minor", "changedWords": 2,
+                "keep": [{"from": "Niel", "to": "Neil"}, {"from": "teh", "to": "the"}],
+            })).unwrap();
+            keep_names(&mut r, &|word| ["Neil", "ask", "the", "The"].contains(&word));
+            let changed = r.changed_words;
+            (answer_from_wire(r), changed)
+        };
+        let both = serde_json::json!([["same", "ask "], ["removed", "Niel teh"], ["added", "Neil the"], ["same", " time"]]);
+        let (a, changed) = come_in("fix", both.clone(), "ask Neil the time");
+        assert_eq!((a.text.as_str(), a.verdict), ("ask Niel the time", Some(Verdict::Minor)));
+        assert_eq!(a.segments, vec![Seg::Same("ask Niel ".into()), Seg::Removed("teh".into()), Seg::Added("the".into()), Seg::Same(" time".into())]);
+        assert_eq!((a.keep, changed), (vec![("teh".to_string(), "the".to_string())], Some(2)));
+
+        // Nothing but the name: there's nothing to fix.
+        let (a, changed) = come_in("fix", serde_json::json!([["same", "ask "], ["removed", "Niel"], ["added", "Neil"]]), "ask Neil");
+        assert_eq!((a.text.as_str(), a.verdict, a.segments, changed), ("ask Niel", Some(Verdict::Unchanged), vec![Seg::Same("ask Niel".into())], Some(0)));
+
+        // A tone writes the sentence over: left as it came.
+        assert_eq!(come_in("friendly", both, "ask Neil the time").0.text, "ask Neil the time");
     }
 
     #[test]

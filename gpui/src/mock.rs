@@ -4,7 +4,8 @@
 //! only the writing is made up.
 //!
 //! What you type decides the answer:
-//! - mistakes from `FIXES` ("i have", "its look", "need to"): Fix corrects them (a small fix);
+//! - mistakes from `FIXES` ("i have", "its look", "need to", "colour"): Fix corrects them (a small fix);
+//! - more than one blank line in a row: Fix leaves one, as the model does;
 //! - "rewrite all of this": Fix comes back as a different sentence (a big rewrite);
 //! - text with none of those: Fix finds nothing to change ("looks good");
 //! - a draft mostly in another language: it comes back marked as translated, with no verdict;
@@ -33,7 +34,12 @@ use crate::model::{Answer, Seg, Verdict};
 /// How long an answer takes, so the panel goes through its working state first.
 pub const DELAY: Duration = Duration::from_millis(350);
 
-pub const FIXES: [(&str, &str); 5] = [("i have", "I have"), ("its look", "it looks"), ("need to", "needs to"), ("teh ", "the "), ("recieve", "receive")];
+pub const FIXES: [(&str, &str); 6] = [("i have", "I have"), ("its look", "it looks"), ("need to", "needs to"), ("teh ", "the "), ("recieve", "receive"), OWN];
+/// A spelling Iris takes for a mistake: the stand-in's one word to offer to keep (`Answer::keep`).
+const OWN: (&str, &str) = ("colour", "color");
+/// A name the stand-in changes, as the model sometimes does. It never reaches the panel or Quick
+/// Fix: `names.rs` puts it back, as it does in the model's own answers.
+const NAME: (&str, &str) = ("Abhijyan", "Abhijeet");
 pub const REWRITE_CUE: &str = "rewrite all of this";
 pub const TIMEOUT_CUE: &str = "take too long";
 const REWRITTEN: &str = "Here is a completely different sentence that says the same thing in other words.";
@@ -108,11 +114,77 @@ pub fn start(brain: &Entity<Brain>, cx: &mut App) {
     APP.with(|a| *a.borrow_mut() = Some(cx.to_async()));
     brain.update(cx, |b, cx| {
         b.alive = true;
-        b.models = vec![ModelInfo { id: MODEL.into(), download_size: "3.4 GB".into(), downloaded: true, ..Default::default() }];
+        b.models = vec![model(true)];
         b.recommended = Some(MODEL.into());
         b.chosen = Some(MODEL.into());
         b.engine = Engine::Idle;
         cx.notify();
+    });
+    // The stand-in model's file, in the stand-in's usual folder, so moving it to another folder
+    // can be driven for real. A chosen folder already in the settings is used as it is.
+    if crate::app::with_settings(|s| s.model_folder.is_none()) {
+        let file = usual_folder().join(MODEL_FILE);
+        if std::fs::metadata(&file).map(|m| m.len()).ok() != Some(MODEL_FILE_BYTES) {
+            let _ = std::fs::create_dir_all(usual_folder());
+            let _ = std::fs::write(&file, vec![b'i'; MODEL_FILE_BYTES as usize]);
+        }
+    }
+    configured(1, cx);
+}
+
+/// The stand-in model's one file, as a Windows model is one file.
+pub const MODEL_FILE: &str = "iris-stand-in.gguf";
+const MODEL_FILE_BYTES: u64 = 1 << 20;
+
+/// Where the stand-in keeps its model unless another folder is chosen.
+pub fn usual_folder() -> std::path::PathBuf {
+    crate::store::home().join("stand-in-models")
+}
+
+fn model(downloaded: bool) -> ModelInfo {
+    ModelInfo {
+        id: MODEL.into(),
+        download_size: "3.4 GB".into(),
+        downloaded,
+        moved_paths: vec![MODEL_FILE.into(), format!("{MODEL_FILE}.part")],
+        own_paths: vec![MODEL_FILE.into(), format!("{MODEL_FILE}.part")],
+        largest_file_bytes: MODEL_FILE_BYTES,
+        files: vec![(MODEL_FILE.into(), MODEL_FILE_BYTES, None)],
+        ..Default::default()
+    }
+}
+
+/// The stand-in's `hello` after a `configure` (or a `refresh`) with `token`: the folder in use,
+/// whether it's there, and whether the model's file is in it.
+pub fn configured(token: i64, cx: &mut App) {
+    let chosen = crate::live_place::wire();
+    let folder = chosen.get("path").and_then(|p| p.as_str()).map(std::path::PathBuf::from).unwrap_or_else(usual_folder);
+    let there = folder.is_dir();
+    let downloaded = there && std::fs::metadata(folder.join(MODEL_FILE)).map(|m| m.len()).ok() == Some(MODEL_FILE_BYTES);
+    let place = brain::FolderNews {
+        token: Some(token),
+        there,
+        folder: folder.to_string_lossy().into_owned(),
+        usual: usual_folder().to_string_lossy().into_owned(),
+        held: false,
+    };
+    // As the helper's does, it arrives a turn later, never inside the call that asked.
+    cx.defer(move |cx| brain::stand_in_hello(vec![model(downloaded)], place, cx));
+}
+
+/// The stand-in lets go of its file at once (it never has it open).
+pub fn hold(on: bool, done: Box<dyn FnOnce(bool, &mut App)>, cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some(b) = brain::get(cx) {
+            b.update(cx, |b, cx| {
+                b.place.held = on;
+                if on {
+                    b.engine = Engine::Idle;
+                }
+                cx.notify();
+            });
+        }
+        done(true, cx);
     });
 }
 
@@ -217,10 +289,21 @@ pub fn answer(text: &str, mode: &Mode, translated: bool) -> (Answer, usize) {
     }
     let is_fix = mode.id == "fix";
     if is_fix && !translated {
-        let segments = crate::model::diff(text, &fixed);
+        fixed = fixed.replace(NAME.0, NAME.1);
+        while fixed.contains("\n\n\n") {
+            fixed = fixed.replace("\n\n\n", "\n\n");
+        }
+        let mut segments = crate::model::diff(text, &fixed);
+        let dictionary = crate::names::Dictionary::default();
+        if let Some((kept, _)) = crate::names::keep(&segments, &|word| dictionary.knows(word)) {
+            segments = kept;
+            fixed = crate::model::answer_text(&segments);
+        }
+        let segments = crate::model::one_mark_each(segments);
         let verdict = verdict(text, &fixed, &segments);
         let changed = changed_words(&segments);
-        return (Answer { fix: true, text: fixed, segments, verdict: Some(verdict), translated: false, keep: vec![] }, changed);
+        let keep = if text.contains(OWN.0) { vec![(OWN.0.into(), OWN.1.into())] } else { vec![] };
+        return (Answer { fix: true, text: fixed, segments, verdict: Some(verdict), translated: false, keep }, changed);
     }
     let toned = if is_fix { fixed } else { format!("{}: {fixed}", mode.label) };
     let segments = crate::model::diff(text, &toned);

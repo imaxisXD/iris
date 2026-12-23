@@ -723,7 +723,7 @@ import MLXNN
         #expect(!resultEnglish)
     }
 
-    // MARK: - P1-8 & P2-10: Shared IrisCore Parity (Protector, FixGuard.wordCount, WordDiff, WordWatch)
+    // MARK: - P1-8 & P2-10: Shared IrisCore Parity (Protector, FixGuard.wordCount, WordDiff)
 
     @Test func protectorStreamRestorerMatchesFullRestoreAcrossArbitrarySplits() throws {
         let protector = Protector(glossary: ["Opentaps CRM", "Opentaps", "Northwind", "OKR"])
@@ -794,16 +794,6 @@ import MLXNN
             #expect(ro == a)
             #expect(rn == b)
         }
-    }
-
-    @Test func wordWatchContainsRespectsUnicodeWordBoundaries() {
-        #expect(WordWatch.contains("check Opentaps today", word: "Opentaps"))
-        #expect(!WordWatch.contains("check OpentapsCRM today", word: "Opentaps"))
-        #expect(!WordWatch.contains("check myOpentaps today", word: "Opentaps"))
-        #expect(WordWatch.contains("visit café, please", word: "café"))
-        #expect(!WordWatch.contains("visit cafés, please", word: "café"))
-        #expect(WordWatch.contains("word at start", word: "word"))
-        #expect(WordWatch.contains("at end word", word: "word"))
     }
 
     // MARK: - Large-Text Performance & Delta Streaming Invariants

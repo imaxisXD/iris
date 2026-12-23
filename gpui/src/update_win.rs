@@ -16,16 +16,18 @@
 //! - The PowerShell launcher writes a `started.flag` handshake BEFORE Iris quits (so Group Policy
 //!   blocking PowerShell leaves Iris running instead of vanishing), retries Inno Setup once on a
 //!   transient file lock, writes `last-update-result.json` with the real exit code, and reopens Iris.
+//!   Iris waits for it as long as it's still starting (`update_install::helper_start`): on a slow
+//!   or busy PC Windows can take half a minute.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-use crate::update_install::{self, DownloadControl};
+use crate::update_install::{self, DownloadControl, HelperStart};
 
 // This copy's own installer on a release (`update_policy::release_asset` names the same file):
 // the native ARM build updates to ARM installers, every other Windows build to x64 ones.
@@ -51,6 +53,39 @@ const BROKEN: &str = "The download wasn't a whole Iris, so nothing changed.";
 const UNSIGNED: &str = "The download isn't signed as Iris, so nothing changed.";
 const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
 const NO_SPACE: &str = "Not enough free space on this PC to download the update.";
+/// Minimum free space required on the install drive before downloading/unpacking an update.
+const INSTALL_DRIVE_MIN_FREE: u64 = 300 * 1024 * 1024;
+
+/// Returns the drive prefix (e.g. `"D:"`) for a Windows path, if it has one.
+fn windows_drive_label(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Checks whether the drive holding Iris's install folder has enough free space to unpack an
+/// update, naming the drive when it isn't the staging drive (`%LOCALAPPDATA%`).
+fn check_install_drive_space(install_dir: &Path, staging_dir: &Path, free_install: Option<u64>, needed: u64) -> Result<(), String> {
+    let Some(free) = free_install else {
+        return Ok(());
+    };
+    if free >= needed {
+        return Ok(());
+    }
+    let install_drive = windows_drive_label(install_dir);
+    let staging_drive = windows_drive_label(staging_dir);
+    if let Some(d) = install_drive
+        && staging_drive.as_deref() != Some(d.as_str())
+    {
+        return Err(format!("Not enough free space on drive {d} to install the update."));
+    }
+    Err(NO_SPACE.into())
+}
 
 /// The public keys built into this copy (hex, comma-separated, env override or committed defaults).
 fn keys() -> Vec<VerifyingKey> {
@@ -235,7 +270,17 @@ pub fn fetch(
     }
 
     let _ = std::fs::remove_file(&verified_marker);
+    let install_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    if let Some(dir) = install_dir.as_deref() {
+        check_install_drive_space(dir, &ver_dir, free_disk_bytes(dir), INSTALL_DRIVE_MIN_FREE)?;
+    }
     update_install::curl_download_tracked(setup_url, &setup, free_disk_bytes(&ver_dir), ctrl, NO_SPACE)?;
+    if let Some(dir) = install_dir.as_deref()
+        && let Ok(meta) = std::fs::metadata(&setup)
+    {
+        let need = meta.len().saturating_mul(3).max(INSTALL_DRIVE_MIN_FREE);
+        check_install_drive_space(dir, &ver_dir, free_disk_bytes(dir), need)?;
+    }
     if let Some(c) = ctrl {
         c.verifying.store(true, Ordering::SeqCst);
     }
@@ -275,9 +320,11 @@ fn ps_quote(p: &Path) -> String {
 /// Starts the PowerShell launcher that installs `setup` once Iris (`pid`) exits, retries Inno Setup
 /// once on a transient lock, writes `last-update-result.json`, and reopens Iris.
 ///
-/// Waits up to 3 seconds for `started.flag` before returning `Ok(())`, so if Group Policy or
-/// Defender blocks PowerShell execution, Iris does NOT quit into nothingness.
-pub fn launch(setup: &Path, pid: u32, result_file: &Path) -> Result<(), String> {
+/// Returns the launcher once it has written `started.flag`, so if Group Policy or Defender blocks
+/// PowerShell, Iris does NOT quit into nothingness. How long it waits is `helper_start`'s rule.
+/// When it gives up, no launcher is left running: a late one would wait for Iris to close and
+/// install then, or run beside the one the next try starts.
+pub fn launch(setup: &Path, pid: u32, result_file: &Path) -> Result<Child, String> {
     let dir = setup.parent().unwrap_or(Path::new("."));
     let app = std::env::current_exe().map_err(|e| e.to_string())?;
     let log = folder().with_file_name("update.log");
@@ -286,6 +333,14 @@ pub fn launch(setup: &Path, pid: u32, result_file: &Path) -> Result<(), String> 
     let setup_log = dir.join("setup.log");
     let _ = std::fs::remove_file(&started_flag);
     let _ = std::fs::remove_file(result_file);
+
+    let install_dir = app.parent().unwrap_or(Path::new("."));
+    let install_dir_raw = install_dir.display().to_string();
+    let install_dir_clean = if install_dir_raw.len() > 3 {
+        install_dir_raw.trim_end_matches('\\')
+    } else {
+        install_dir_raw.as_str()
+    };
 
     // UTF-8 with BOM + pure ASCII script body + single-quoted literal paths so Windows PowerShell 5.1
     // handles non-ASCII folders and `$` / backtick usernames cleanly without variable expansion.
@@ -296,6 +351,7 @@ $setupPath = {setup}
 $logPath = {log}
 $resultPath = {result}
 $folderPrefix = {folder} + '\*'
+$installDirArg = '/DIR="' + {install_dir} + '"'
 $setupLogArg = '/LOG="' + {setup_log} + '"'
 $appPath = {app}
 "started" | Set-Content -LiteralPath $startedPath -Encoding ascii
@@ -308,7 +364,7 @@ if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{
 for ($i = 0; $i -lt 100 -and (Get-Process iris-brain, llama-server -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -like $folderPrefix }}); $i++) {{ Start-Sleep -Milliseconds 100 }}
 $code = -1
 for ($try = 1; $try -le 2; $try++) {{
-    $p = Start-Process -FilePath $setupPath -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART",$setupLogArg -Wait -PassThru
+    $p = Start-Process -FilePath $setupPath -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART",$installDirArg,$setupLogArg -Wait -PassThru
     $code = $p.ExitCode
     "installer try $try exit $code" | Add-Content -LiteralPath $logPath
     if ($code -eq 0) {{ break }}
@@ -326,7 +382,8 @@ Start-Process -FilePath $appPath
         log = ps_quote(&log),
         pid = pid,
         result = ps_quote(result_file),
-        folder = ps_quote(app.parent().unwrap_or(Path::new("."))),
+        folder = ps_quote(install_dir),
+        install_dir = ps_quote(Path::new(install_dir_clean)),
         setup_log = ps_quote(&setup_log),
         app = ps_quote(&app),
     );
@@ -358,18 +415,55 @@ Start-Process -FilePath $appPath
         .map_err(|e| e.to_string())?;
 
     // Handshake: confirm PowerShell actually started the script before Iris quits.
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
-        if started_flag.exists() {
-            return Ok(());
-        }
-        if child.try_wait().ok().flatten().is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    let began = Instant::now();
+    loop {
+        // Whether it's running is read first: one that writes the flag and ends in between counts as started.
+        let running = !matches!(child.try_wait(), Ok(Some(_)));
+        let gave_up = match update_install::helper_start(started_flag.exists(), running, began.elapsed()) {
+            None => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Some(HelperStart::Started) => return Ok(child),
+            Some(HelperStart::Blocked) => {
+                "Windows blocked the update helper from starting. Download the installer instead."
+            }
+            Some(HelperStart::TooSlow) => {
+                "Windows took too long to start the update, so nothing changed. Try again or download it yourself."
+            }
+        };
+        call_off(child);
+        return Err(gave_up.into());
     }
-    if started_flag.exists() {
-        return Ok(());
+}
+
+/// Stops a launcher that Iris won't be quitting for. It has changed nothing yet: until Iris (`pid`)
+/// exits, all it does is wait.
+pub fn call_off(mut launcher: Child) {
+    let _ = launcher.kill();
+    let _ = launcher.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_drive_space_check_names_other_drive() {
+        let err = check_install_drive_space(
+            Path::new(r"D:\Iris"),
+            Path::new(r"C:\Users\me\AppData\Local\Iris\update\v-0.9.0"),
+            Some(50 * 1024 * 1024),
+            INSTALL_DRIVE_MIN_FREE,
+        )
+        .unwrap_err();
+        assert!(err.contains("drive D:"), "{err}");
+        assert!(check_install_drive_space(
+            Path::new(r"D:\Iris"),
+            Path::new(r"C:\Users\me\AppData\Local\Iris\update\v-0.9.0"),
+            Some(500 * 1024 * 1024),
+            INSTALL_DRIVE_MIN_FREE,
+        )
+        .is_ok());
     }
-    Err("Windows blocked the update helper from starting. Download the installer instead.".into())
 }

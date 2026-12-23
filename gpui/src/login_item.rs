@@ -114,13 +114,38 @@ mod win {
         let mut buf = [0u8; 12];
         let mut size = buf.len() as u32;
         let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, APPROVED, PCWSTR(name.as_ptr()), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as _), Some(&mut size)) }.is_ok();
-        ok && buf[0] & 1 == 1
+        ok && size > 0 && buf[0] & 1 == 1
+    }
+
+    /// If `Run\Iris` exists and points to a stale `iris.exe` (e.g. after moving Iris to another
+    /// drive/folder), rewrites it to this exe WITHOUT touching `StartupApproved` (so an item
+    /// disabled in Task Manager stays disabled).
+    pub fn refresh_stale() {
+        let n = name();
+        let Some(existing) = read_string(RUN, &n) else { return };
+        let Some(desired) = command() else { return };
+        if super::is_stale_iris_run_command(&existing, &desired) {
+            let cmd: Vec<u16> = desired.encode_utf16().chain([0]).collect();
+            unsafe {
+                let _ = RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    RUN,
+                    PCWSTR(n.as_ptr()),
+                    REG_SZ.0,
+                    Some(cmd.as_ptr() as _),
+                    (cmd.len() * 2) as u32,
+                );
+            }
+        }
     }
 
     pub fn status() -> Status {
+        refresh_stale();
         let n = name();
         match read_string(RUN, &n) {
-            Some(v) if Some(&v) == command().as_ref() && !turned_off_in_task_manager(&n) => Status::Enabled,
+            Some(v) if command().is_some_and(|c| super::same_run_command(&v, &c)) && !turned_off_in_task_manager(&n) => {
+                Status::Enabled
+            }
             _ => Status::NotRegistered,
         }
     }
@@ -224,4 +249,52 @@ pub fn refused() -> &'static str {
 
 pub fn problem() -> Option<String> {
     PROBLEM.with(|p| p.borrow().clone())
+}
+
+/// Refreshes a stale Windows `Run` login-item path if Iris moved folders, respecting
+/// `StartupApproved` (no-op on macOS).
+#[allow(dead_code)]
+pub fn refresh_stale() {
+    #[cfg(windows)]
+    win::refresh_stale();
+}
+
+#[cfg(any(windows, test))]
+fn normalize_run_command(cmd: &str) -> String {
+    cmd.trim().trim_matches('"').trim().replace('/', r"\").to_lowercase()
+}
+
+#[cfg(any(windows, test))]
+fn same_run_command(a: &str, b: &str) -> bool {
+    normalize_run_command(a) == normalize_run_command(b)
+}
+
+/// True when `existing` points to a different `iris.exe` location than `desired`, so it should
+/// be rewritten in place after Iris moves drives/folders.
+#[cfg(any(windows, test))]
+fn is_stale_iris_run_command(existing: &str, desired: &str) -> bool {
+    let ex = normalize_run_command(existing);
+    let want = normalize_run_command(desired);
+    !ex.is_empty() && ex != want && ex.ends_with(r"\iris.exe")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_stale_windows_run_command() {
+        assert!(is_stale_iris_run_command(
+            r#""C:\Users\me\AppData\Local\Programs\Iris\iris.exe""#,
+            r#""D:\Iris\iris.exe""#,
+        ));
+        assert!(!is_stale_iris_run_command(
+            r#""d:\iris\iris.exe""#,
+            r#""D:\Iris\iris.exe""#,
+        ));
+        assert!(!is_stale_iris_run_command(
+            r#""C:\Other\app.exe""#,
+            r#""D:\Iris\iris.exe""#,
+        ));
+    }
 }
