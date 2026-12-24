@@ -577,6 +577,9 @@ fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Capt
     let stand = stand.grown_for(paper_guess, vy as f32, vh as f32).unwrap_or(stand);
     let (shift, above) = ((x - nx) as f32, stand.above);
     let origin = point(px(nx as f32), px(stand.y));
+    // What stands by the box goes first: it would lie on the panel, over Replace.
+    crate::learn_words::close(cx);
+    notes_live::make_room([nx, stand.y as f64, sw, stand.h as f64], cx);
     news(&format!("panel open: {} chars from {}", captured.text.chars().count(), captured.app_name.clone().unwrap_or_else(|| "an app".into())));
     // Over the window that holds the box, when that stands above Iris's own level.
     let host = (!captured.own).then_some(captured.pid);

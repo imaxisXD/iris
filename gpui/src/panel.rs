@@ -435,8 +435,7 @@ pub fn scroll_answer(p: &Panel, dy: f32) {
 /// Where ↓ or ↑ goes from the fix the keyboard is on: `Some` with the next one in view (none:
 /// ↑ off the first), or `None` when there's none in view that way, so a long answer scrolls.
 pub fn step_fix(p: &Panel, down: bool) -> Option<Option<usize>> {
-    let count = p.changes().len();
-    if count == 0 {
+    if p.changes().is_empty() || !undoable(p) {
         return None;
     }
     let tops: Vec<f32> = {
@@ -772,6 +771,13 @@ impl Ink {
 /// translation, or when Settings › General › Show what changed is off.
 fn shows_marks(a: &crate::model::Answer) -> bool {
     a.verdict != Some(crate::model::Verdict::Unchanged) && !a.translated && crate::app::with_settings(|s| s.show_changes)
+}
+
+/// Whether the changes can be undone one by one (Settings › General › Choose what to fix).
+/// Turned off with one already undone, they still can while one is: what's crossed out isn't pasted,
+/// so there has to be a way to have it back.
+pub fn undoable(p: &Panel) -> bool {
+    !p.skipped.is_empty() || crate::app::with_settings(|s| s.undo_one)
 }
 
 /// `resultText`: the diff inline, Iris's words marked, removed words struck, as borrowed runs. A
@@ -1993,9 +1999,15 @@ fn words_view(p: &Panel, scale: f32, visible: Option<(f32, f32)>, fix: FixAct) -
             let changes = p.changes();
             let live = crate::interact::get().unwrap_or_else(crate::interact::Live::still);
             let why = p.reasons(&changes);
+            let undoable = undoable(p);
             let words = paragraph_with_marks(&runs(p), hue::I12, scale, visible, |piece| {
                 let c = changes.get(piece.index)?;
-                Some(crate::marks::piece(&live, piece, c, a.one(), p.picked == Some(piece.index), why.get(piece.index)?.as_ref().map(|r| r.words()), fix.map(|f| f(piece.index)), scale))
+                let does = match fix {
+                    None => crate::marks::Does::Nothing,
+                    Some(_) if !undoable => crate::marks::Does::SaysWhy,
+                    Some(f) => crate::marks::Does::Undoes(f(piece.index)),
+                };
+                Some(crate::marks::piece(&live, piece, c, a.one(), p.picked == Some(piece.index), why.get(piece.index)?.as_ref().map(|r| r.words()), does, scale))
             });
             let mut c = div().flex().flex_col().gap(z(12.0)).child(words);
             if a.translated {
@@ -2094,6 +2106,7 @@ fn foot(p: &Panel) -> crate::model::Footer {
     let mut f = p.footer();
     if let Note::Keys { fixes, .. } = &mut f.note {
         *fixes &= p.answer().is_some_and(shows_marks);
+        *fixes &= undoable(p);
     }
     f
 }
@@ -2582,6 +2595,27 @@ mod tests {
         assert!(!picks(&p) && super::step_fix(&p, true).is_none());
         assert!(super::note_words(&super::foot(&p).note, None, One::Fix).contains("Tab"), "the other keys keep their hints");
         crate::app::set_for_tests(|s| s.show_changes = true);
+    }
+
+    /// Settings › Choose what to fix, off: the marks stay, and nothing offers to undo one.
+    #[test]
+    fn undoing_one_by_one_can_be_turned_off() {
+        let mut p = crate::opening::panel_state();
+        let offers = |p: &crate::model::Panel| matches!(super::foot(p).note, crate::model::Note::Keys { fixes: true, .. });
+        let marked = |p: &crate::model::Panel| super::runs(p).iter().any(|(_, ink)| matches!(ink, super::Ink::Struck(_)));
+        crate::app::set_for_tests(|s| s.undo_one = false);
+        assert!(marked(&p), "what changed still shows");
+        assert!(!offers(&p));
+        assert_eq!(super::step_fix(&p, true), None, "↓ scrolls a long answer, as it does with nothing marked");
+        assert!(super::note_words(&super::foot(&p).note, None, One::Fix).contains("Tab"), "the other keys keep their hints");
+        // Turned off with one undone: it stays undone, with a way to have it back.
+        crate::app::set_for_tests(|s| s.undo_one = true);
+        p.toggle(0);
+        let shown = p.text().unwrap().into_owned();
+        crate::app::set_for_tests(|s| s.undo_one = false);
+        assert_eq!(p.text().unwrap(), shown);
+        assert!(offers(&p) && super::step_fix(&p, true) == Some(Some(0)));
+        crate::app::set_for_tests(|s| s.undo_one = true);
     }
 
     /// Found by a review: ↓ pressed before a new answer was drawn went by where the last one had

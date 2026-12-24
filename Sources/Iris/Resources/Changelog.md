@@ -12,6 +12,19 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.15.0 · Take it or leave it
+date: 2026-12-24
+
+## Choose what to fix, or take it all
+Iris fixes everything, and a click on any marked word keeps yours. Rather always take the whole answer? Turn off “Choose what to fix” in Settings › General: you still see what changed, and a stray click does nothing.
+
+## Your numbers stay yours in every tone
+A tone now looks after the amounts and times you typed. When one clearly comes out wrong, like a price with a zero too many, Iris puts yours back.
+
+- When Iris is asking about a word and you open the panel, the question steps aside, so Replace is always in plain view.
+
+- The page about a new Iris in the menu bar always keeps its proper shape.
+
 # 0.14.0 · A proper home
 date: 2026-12-24
 

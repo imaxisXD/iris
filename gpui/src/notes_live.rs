@@ -53,6 +53,8 @@ pub(crate) fn fade_out<V: Render + 'static>(handle: WindowHandle<V>, mark_leavin
 
 thread_local! {
     static SHOWN: std::cell::RefCell<Option<(AnyWindowHandle, u64)>> = const { std::cell::RefCell::new(None) };
+    /// Where the message showing (or on its way) stands: x, y, width, height.
+    static STANDS: std::cell::Cell<[f64; 4]> = const { std::cell::Cell::new([0.0; 4]) };
     static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
 }
@@ -108,6 +110,19 @@ pub fn dismiss(cx: &mut App) {
             }
         }
     }
+}
+
+/// Puts away the message showing if it stands on `place`, where a panel is about to open: over the
+/// panel it covered the row with the button. One elsewhere (news under the flower) stays.
+pub fn make_room(place: [f64; 4], cx: &mut App) {
+    if overlaps(STANDS.with(std::cell::Cell::get), place) {
+        dismiss(cx);
+    }
+}
+
+/// Whether two places on the screen (x, y, width, height) share any of it.
+pub fn overlaps([ax, ay, aw, ah]: [f64; 4], [bx, by, bw, bh]: [f64; 4]) -> bool {
+    ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
 }
 
 /// Clamps a floating note window's origin to the anchor display's visible frame `[vx, vy, vw, vh]`.
@@ -189,6 +204,10 @@ fn show_while(message: Message, note: Option<&str>, near: Option<[f64; 4]>, ques
     };
     let stays = message.stays();
     let warning = message.kind == toast::Kind::Warning;
+    let stands = [origin.0, origin.1, ww as f64, wh as f64];
+    STANDS.with(|s| s.set(stands));
+    // By the text, that's where the question about a word is too: one at a time.
+    crate::learn_words::make_room(stands, cx);
     let options = popup_options(point(px(origin.0 as f32), px(origin.1 as f32)), size(px(ww), px(wh)));
     let build = move |window: &mut Window, cx: &mut App| {
         crate::no_system_shadow(window);
@@ -246,4 +265,19 @@ fn show_while(message: Message, note: Option<&str>, near: Option<[f64; 4]>, ques
         #[cfg(not(target_os = "macos"))]
         let _ = question;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    /// A message by the box is in the way of the panel above it; news in the corner isn't, and
+    /// neither is one the panel only touches.
+    #[test]
+    fn only_a_message_where_the_panel_opens_is_in_its_way() {
+        let panel = [2528.0, 1687.0, 900.0, 460.0];
+        assert!(super::overlaps([2950.0, 1990.0, 300.0, 70.0], panel), "\u{201C}replaced\u{201D}, on the box's top right corner");
+        assert!(super::overlaps([3400.0, 2100.0, 300.0, 70.0], panel), "half off its edge");
+        assert!(!super::overlaps([3428.0, 1687.0, 300.0, 70.0], panel), "beside it");
+        assert!(!super::overlaps([3300.0, 1137.0, 340.0, 90.0], panel), "news at the top of the screen");
+        assert!(!super::overlaps([0.0; 4], panel), "none shown yet");
+    }
 }

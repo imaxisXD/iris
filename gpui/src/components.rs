@@ -71,7 +71,8 @@ fn build(scale: f32) -> Div {
         .child(cell(rest(&|| mark("fine but", "fine, but", true, false, 76.0)), "left out"));
 
     let third = div().flex().flex_row().gap(z(14.0)).items_center()
-        .child(cell(crate::marks::note("the “s” goes on “looks”", "Undo this fix").into_any_element(), "A fix · pointed at, why"))
+        .child(cell(crate::marks::note("the “s” goes on “looks”", Some("Undo this fix")).into_any_element(), "A fix · pointed at, why"))
+        .child(cell(crate::marks::note("the “s” goes on “looks”", None).into_any_element(), "The same · undoing turned off"))
         .child(cell(rest(&|| controls::button(&Button::ghost("Remove"), scale, nothing()).0), "Ghost"))
         .child(cell(rest(&|| controls::button(&Button::new("Yes, delete", controls::Kind::DestructiveConfirm), scale, nothing()).0), "Final confirm"))
         .child(cell(rest(&|| div().flex().flex_row().gap(z(2.0))

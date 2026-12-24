@@ -11,6 +11,8 @@
 //!     open-panel <pid>   the open shortcut, reading the text box of the app with this pid
 //!     quick-fix <pid>    the Quick Fix shortcut, the same way
 //!     select-box <pid>   everything in that app's text box selected
+//!     box-app <bundle id> <name>   the practice box counts as this app (it stays out of the Dock, so
+//!                        macOS names it as no app a person uses, and the panel never named one)
 //!     key <name>         a key in the open panel (tab, shift-tab, escape, return, cmd-r, 1…5)
 //!     slip               the menu bar flower clicked: the slip hangs from a stand-in flower
 //!     settings <page>    Settings asked for at a page
@@ -237,6 +239,15 @@ fn pump(rx: Receiver<String>, cx: &mut App) {
     .detach();
 }
 
+/// The app the practice box counts as (`box-app`): its bundle ID and name.
+static BOX_APP: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// That app, only ever in a sealed run.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn box_app() -> Option<(String, String)> {
+    if on() { BOX_APP.lock().ok()?.clone() } else { None }
+}
+
 fn command(line: &str, cx: &mut App) {
     let mut words = line.splitn(2, ' ');
     let verb = words.next().unwrap_or("");
@@ -250,6 +261,12 @@ fn command(line: &str, cx: &mut App) {
             }
             _ => say(&format!("error {verb}: no app with pid {arg}")),
         },
+        "box-app" => {
+            let app = arg.split_once(' ').map(|(id, name)| (id.to_string(), name.trim().to_string()));
+            let named = app.is_some();
+            if let Ok(mut b) = BOX_APP.lock() { *b = app }
+            say(&if named { format!("ok {line}") } else { "ok box-app: no name again".into() });
+        }
         "key" => {
             if crate::live::key(arg, cx) { say(&format!("ok {line}")) } else { say(&format!("error key {arg}: no panel to take it")) }
         }

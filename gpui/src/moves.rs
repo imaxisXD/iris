@@ -703,7 +703,9 @@ fn written(text: &str) -> Vec<(usize, &str)> {
     let mut word: Option<Range<usize>> = None;
     let whole = |word: &mut Option<Range<usize>>| word.take().map(|w| (w.start, &text[w])).filter(|w| w.1.contains(char::is_alphanumeric));
     for (i, g) in text.grapheme_indices(true) {
-        if sums.get(sums.partition_point(|r| r.end <= i)).is_some_and(|r| r.start <= i) {
+        // Most letters are plain ones, always part of a word: asked first, for a long answer's sake.
+        let plain = matches!(g.as_bytes(), [b] if b.is_ascii_alphanumeric());
+        if plain || sums.get(sums.partition_point(|r| r.end <= i)).is_some_and(|r| r.start <= i) {
             word = Some(word.map_or(i, |w| w.start)..i + g.len());
         } else if spaceless(g) || sign(g) {
             out.extend(whole(&mut word));
@@ -1461,6 +1463,22 @@ mod tests {
         assert!(tried > 15_000, "{tried}");
     }
 
+    /// How long this thread has worked, in seconds. By the clock on the wall the same code took twice as
+    /// long on a busy Mac, only from waiting its turn.
+    #[cfg(target_os = "macos")]
+    fn worked() -> f64 {
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: u32) -> u64;
+        }
+        const THREAD_CPU: u32 = 16;
+        unsafe { clock_gettime_nsec_np(THREAD_CPU) as f64 / 1e9 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn worked() -> f64 {
+        static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed().as_secs_f64()
+    }
+
     /// Found by reviews: texts that stopped the panel for a second or more. Each is worked out from
     /// the start, as when an answer comes in.
     #[test]
@@ -1502,15 +1520,15 @@ mod tests {
             let mut p = crate::opening::panel_state();
             p.original = from;
             let mut read = || {
-                let started = std::time::Instant::now();
+                let started = worked();
                 p.phase = crate::model::Phase::Done(Answer::fix(&p.original, &to, None, false));
                 let all = p.changes();
                 p.reasons(&all);
                 all.iter().for_each(|c| { crate::marks::spoken(c, crate::model::One::Fix, None); });
-                (started.elapsed().as_secs_f32(), all.len())
+                (worked() - started, all.len())
             };
             // The other tests run at the same time: once in three is enough.
-            let tried: Vec<(f32, usize)> = (0..3).map(|_| read()).scan(false, |done, t| (!std::mem::replace(done, t.0 < 1.0)).then_some(t)).collect();
+            let tried: Vec<(f64, usize)> = (0..3).map(|_| read()).scan(false, |done, t| (!std::mem::replace(done, t.0 < 1.0)).then_some(t)).collect();
             assert!(tried.iter().any(|t| t.0 < 1.0 && t.1 > 0), "{what}: {tried:?} (seconds, fixes)");
         }
     }

@@ -1941,7 +1941,7 @@ impl OpeningView {
 
     /// Turns fix `i` off, or on again: its mark clicked, or Space on it.
     fn toggle_fix(&mut self, i: usize, cx: &mut Context<Self>) {
-        if self.went.is_some() || !self.open() {
+        if self.went.is_some() || !self.open() || !crate::panel::undoable(&self.panel) {
             return;
         }
         if let Some(off) = self.panel.toggle(i) {
@@ -2025,6 +2025,10 @@ impl Render for OpeningView {
         // Set `show_flower`, paper width, max body, and room BEFORE consulting `RigFeed` so narrow
         // displays (< 740 pt) never rasterize an invisible flower.
         self.room(window, cx);
+        // Turned off in Settings while the keyboard was on a change: Space does nothing there now.
+        if !crate::panel::undoable(&self.panel) {
+            self.panel.picked = None;
+        }
         let t = self.t();
         let script = self.script();
         let scale = window.scale_factor();

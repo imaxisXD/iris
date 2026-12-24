@@ -505,10 +505,11 @@ public struct Rewriter: Checker {
             return RewriteResult(mode: mode, original: text, text: verdict.text, segments: verdict.segments,
                                  verdict: verdict.kind, latencyMs: latency)
         }
-        // A tone, or a translation: no verdict, and none of the model's own dashes or emoji.
+        // A tone, or a translation: no verdict, none of the model's own dashes or emoji, and the
+        // writer's number where the model wrote another.
         let toned = FixGuard.preservingOuterWhitespace(
-            of: text, in: FixGuard.replacingAddedDashes(
-                in: FixGuard.removingAddedEmoji(from: finalText, keeping: text), keeping: text))
+            of: text, in: ToneNumbers.keepingNumbers(of: text, in: FixGuard.replacingAddedDashes(
+                in: FixGuard.removingAddedEmoji(from: finalText, keeping: text), keeping: text)))
         let foreign = mode.isFix ? fixForeign : await (foreignTask?.value ?? false)
         return RewriteResult(mode: mode, original: text, text: toned, segments: WordDiff.diff(text, toned),
                              verdict: nil, translated: foreign, latencyMs: latency)

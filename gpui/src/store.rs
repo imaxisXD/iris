@@ -226,6 +226,9 @@ pub struct Settings {
     pub placement: Placement,
     pub show_panel_when_clean: bool,
     pub show_changes: bool,
+    /// "Choose what to fix": each mark in the panel can be clicked, or reached with ↓, to put
+    /// the writer's words back. Off, the marks only show what changed (`panel::undoable`).
+    pub undo_one: bool,
     pub answer_cache: AnswerCache,
     /// The notes turned off: "undo" (replaced), "undoKeys", "checking", "clean", "excluded".
     pub hidden_notes: Vec<String>,
@@ -292,6 +295,7 @@ impl Default for Settings {
             placement: Placement::AboveField,
             show_panel_when_clean: true,
             show_changes: true,
+            undo_one: true,
             answer_cache: AnswerCache::Recent,
             hidden_notes: vec![],
             // ⌃⌥G on Mac / Ctrl+Alt+G on Windows for Open Iris; tap left Control twice for Quick Fix.
@@ -1029,6 +1033,17 @@ mod tests {
         assert!(custom.migrate_windows_shortcuts(true));
         assert_eq!(custom.open_shortcut, Trigger::Keys(KeyCombo { key_code: 40, modifiers: 4608 }));
         assert_eq!(custom.quick_fix_shortcut, None);
+    }
+
+    #[test]
+    fn undoing_one_change_is_on_until_its_turned_off() {
+        assert!(Settings::default().undo_one);
+        let old = Settings::parse(br#"{"showChanges":true}"#).unwrap();
+        assert!(old.undo_one, "settings saved before there was a switch");
+        let off = Settings { undo_one: false, ..old };
+        let json = serde_json::to_vec(&off).unwrap();
+        assert!(String::from_utf8_lossy(&json).contains(r#""undoOne":false"#));
+        assert_eq!(Settings::parse(&json).unwrap(), off);
     }
 
     #[test]

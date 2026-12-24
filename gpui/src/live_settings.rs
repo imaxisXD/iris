@@ -295,6 +295,7 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
             modes,
             starts_in,
             show_changes: s.show_changes,
+            undo_one: s.undo_one,
             panel_when_clean: s.show_panel_when_clean,
             answer_cache,
             notes,

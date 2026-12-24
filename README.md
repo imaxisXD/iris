@@ -5,7 +5,7 @@
 <a href="https://github.com/imaxisXD/iris/releases/latest/download/Iris.dmg"><img src="docs/images/download.png" width="400" alt="Download Iris for Mac: Apple Silicon, macOS 15 or later."></a>
 <a href="https://github.com/imaxisXD/iris/releases/latest/download/Iris-Setup-x64.exe"><img src="docs/images/download-windows.png" width="400" alt="Download Iris for Windows: free beta, Windows 10 or 11."></a>
 
-<p align="center"><img src="docs/images/demo.gif" width="880" alt="A flower grows beside a chat box and a paper panel unrolls with the fixes marked in pink. Replace is pressed, the message in the box is corrected, and a small note says how to undo it."></p>
+<p align="center"><img src="docs/images/demo.gif" width="880" alt="A flower grows beside a chat box and a paper panel unrolls with four fixes marked in pink. One of them is undone, so “loooove” stays the way it was typed. Replace is pressed, the message in the box is corrected, and a small note says how to undo it."></p>
 
 | | Mac | Windows |
 |---|---|---|

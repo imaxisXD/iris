@@ -101,6 +101,8 @@ pub struct Values {
     /// Which of `modes` the panel starts in.
     pub starts_in: usize,
     pub show_changes: bool,
+    /// Each change can be undone on its own; it needs `show_changes`, since a mark is what's clicked.
+    pub undo_one: bool,
     pub panel_when_clean: bool,
     /// Remember checked answers: 0 = Off, 1 = While open, 2 = Recent.
     pub answer_cache: usize,
@@ -211,7 +213,7 @@ impl Default for Values {
         let s = crate::store::Settings::default();
         let qf = crate::keys::quick_fix_default_trigger();
         Values {
-            placement: 0, modes: vec![("fix".into(), "Fix".into())], starts_in: 0, show_changes: true, panel_when_clean: true, answer_cache: 2,
+            placement: 0, modes: vec![("fix".into(), "Fix".into())], starts_in: 0, show_changes: true, undo_one: true, panel_when_clean: true, answer_cache: 2,
             notes: [true; 5], open_at_login: false, login_problem: None, hide_menu_bar_icon: false, flower_forced_visible: false, conflicts: [None; 2], listener_status: crate::hotkey::ListenerStatus::Ready, demo: None,
             demo_keys: crate::keys::labelled_trigger_caps(qf),
             demo_gesture: crate::pages::notes::DemoGesture::TapTwice,
@@ -623,6 +625,10 @@ fn page_content(page: Page, v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     }
 }
 
+/// The switch for undoing one change at a time, on General and read aloud. It's named for what people
+/// get, not for the click that does it.
+const CHOOSE: &str = "Choose what to fix";
+
 fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     use crate::controls as c;
     use crate::interact::{act, change};
@@ -651,6 +657,10 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         .child(hairline(541, w))
         .child(gutter_row("Show what changed", Some("New words in pink, removed ones crossed out."),
             c::toggle(v.show_changes, "Show what changed", s, change(|s| s.show_changes = !s.show_changes)), ctl_col, w))
+        .child(hairline(543, w))
+        // A mark is what's clicked: with none shown there's nothing to undo one by one.
+        .child(faded(gutter_row(CHOOSE, Some("Click a marked word to keep your own. Turn this off to take every fix."),
+            c::toggle_if(v.undo_one, CHOOSE, s, v.show_changes, change(|s| s.undo_one = !s.undo_one)), ctl_col, w), if v.show_changes { 1.0 } else { 0.45 }))
         .child(hairline(545, w))
         .child(gutter_row("Nothing to fix", Some("Show the panel, or a small message that fades."),
             c::choice(&clean, if v.panel_when_clean { 0 } else { 1 }, "Nothing to fix", s, |i| change(move |s| s.show_panel_when_clean = i == 0)),

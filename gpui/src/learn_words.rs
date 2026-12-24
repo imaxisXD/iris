@@ -3,6 +3,9 @@
 //! Iris asks once, beside the box, whether to leave that word alone from now on. Keep it adds
 //! it to Words (the glossary) and says so; No, or twelve seconds, lets the question go.
 //! The same question comes when the fix to such a word was turned off in the panel (`offer`).
+//!
+//! It stands where the panel opens, so it's never there with one: a panel opening puts it away
+//! (`flow::show_with`), and a word put back while one is open is asked about once it's gone.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -24,6 +27,8 @@ thread_local! {
     static WATCHING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SHOWN: std::cell::RefCell<Option<WindowHandle<KeepView>>> = const { std::cell::RefCell::new(None) };
     static OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
+    /// Where the question showing (or on its way) stands: x, y, width, height.
+    static STANDS: Cell<[f64; 4]> = const { Cell::new([0.0; 4]) };
 }
 
 /// `word` stands on its own in `text` (no letter or digit either side), and
@@ -80,6 +85,10 @@ pub fn watch(captured: Captured, keep: Vec<(String, String)>, cx: &mut App) {
             }
             if let Some((from, _)) = keep.iter().find(|(from, to)| contains(&text, from) && !contains(&text, to)) {
                 let (word, frame) = (from.clone(), captured.field_frame);
+                // Over the panel it would cover the button: asked once that has gone.
+                if crate::live::panel_up() {
+                    continue;
+                }
                 let _ = cx.update(|cx| ask(&word, frame, Why::ChangedBack, cx));
                 return;
             }
@@ -158,7 +167,7 @@ pub fn offer(kept: Vec<(String, String)>, near: Option<[f64; 4]>, told: bool, cx
         cx.background_executor().timer(Duration::from_secs_f32(wait * slow())).await;
         let Some(word) = word.await else { return };
         let _ = cx.update(|cx| {
-            if WATCHING.with(Cell::get) == id && crate::live::open_panel().is_none() {
+            if WATCHING.with(Cell::get) == id && !crate::live::panel_up() {
                 ask(&word, near, Why::Undone, cx);
             }
         });
@@ -247,6 +256,13 @@ pub fn close(cx: &mut App) {
     crate::notes_live::fade_out(h, |v| v.leaving = Some(Instant::now()), cx);
 }
 
+/// Lets the question go if a message is about to stand on `place`, over it.
+pub fn make_room(place: [f64; 4], cx: &mut App) {
+    if crate::notes_live::overlaps(STANDS.with(Cell::get), place) {
+        close(cx);
+    }
+}
+
 /// Asks whether to keep `word`, in the message's place by the box at `near`.
 pub fn ask(word: &str, near: Option<[f64; 4]>, why: Why, cx: &mut App) {
     // One question a Replace: whichever of `watch` and `offer` gets here first is the one.
@@ -287,6 +303,7 @@ pub fn ask(word: &str, near: Option<[f64; 4]>, why: Why, cx: &mut App) {
         Some((dx, dy)) if textbridge::under_test() && !crate::on_test_display(origin.0, origin.1) => (dx + 960.0 - ww as f64 / 2.0, dy + 540.0),
         _ => origin,
     };
+    STANDS.with(|s| s.set([origin.0, origin.1, ww as f64, wh as f64]));
     let options = crate::notes_live::popup_options(point(px(origin.0 as f32), px(origin.1 as f32)), gpui::size(px(ww), px(wh)));
     let word = word.to_string();
     let build = move |window: &mut Window, cx: &mut App| {

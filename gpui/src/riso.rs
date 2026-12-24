@@ -81,6 +81,9 @@ thread_local! {
     static CURRENT_WINDOW: Cell<Option<gpui::WindowId>> = const { Cell::new(None) };
     /// Pictures made for one frame per window (a garden caught at this moment), and the last frame's.
     static FRAME_PICTURES: RefCell<HashMap<Option<gpui::WindowId>, (Vec<Img>, Vec<Img>)>> = RefCell::new(HashMap::new());
+    /// The size each window was at its last frame (`drawn_again_at_its_size`).
+    #[cfg(target_os = "macos")]
+    static DRAWN_AT: RefCell<HashMap<gpui::WindowId, gpui::Size<gpui::Pixels>>> = RefCell::new(HashMap::new());
     /// Evicted `PRINTS` queued per window that previously rendered them, drained only when that
     /// window itself starts its next frame (never dropping textures out from under an idle window).
     static WINDOW_EVICTED: RefCell<HashMap<gpui::WindowId, VecDeque<Img>>> = RefCell::new(HashMap::new());
@@ -130,6 +133,25 @@ pub fn let_go_of_last_frame(window: &mut gpui::Window) {
         let _ = window.drop_image(img);
     }
     crate::parts::maybe_reset_text_cache();
+    drawn_again_at_its_size(window);
+}
+
+/// macOS: the last frame a window drew at its old size goes to the screen when the graphics chip is
+/// done with it, and the first at the new size along with the window's change. On a busy chip the old
+/// one comes last and stays, squeezed or stretched to fit: a window with nothing moving in it draws
+/// no other (the slip's short Updates page, a quarter too flat). One more frame after every change
+/// of size, which always comes after both.
+fn drawn_again_at_its_size(window: &gpui::Window) {
+    #[cfg(target_os = "macos")]
+    {
+        let now = window.viewport_size();
+        let before = DRAWN_AT.with(|d| d.borrow_mut().insert(window.window_handle().window_id(), now));
+        if before.is_some_and(|b| b != now) {
+            window.on_next_frame(|window, _| window.refresh());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
 }
 
 /// Releases any retained per-frame pictures and queued evictions for a window that just closed.
@@ -142,6 +164,10 @@ pub fn forget_window(id: gpui::WindowId) {
     });
     WINDOW_EVICTED.with(|e| {
         e.borrow_mut().remove(&id);
+    });
+    #[cfg(target_os = "macos")]
+    DRAWN_AT.with(|d| {
+        d.borrow_mut().remove(&id);
     });
     PRINTS.with(|m| m.borrow_mut().forget_window(id));
 }

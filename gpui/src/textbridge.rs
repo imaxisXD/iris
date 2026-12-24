@@ -622,6 +622,9 @@ mod mac {
 
     /// An app's name as people know it, and its bundle ID.
     pub fn app_info(pid: i32) -> (Option<String>, Option<String>) {
+        if let Some((bundle, name)) = crate::driven::box_app() {
+            return (Some(name), Some(bundle));
+        }
         autoreleasepool(|_| {
             let Some(app) = running(pid) else { return (None, None) };
             let name = (app.activationPolicy() == NSApplicationActivationPolicy::Regular)

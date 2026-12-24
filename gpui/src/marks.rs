@@ -58,6 +58,16 @@ pub struct Piece {
     pub tight: (bool, bool),
 }
 
+/// What a mark does when it's touched.
+pub enum Does {
+    /// A click turns the fix off, or on again.
+    Undoes(Act),
+    /// Settings › General › Choose what to fix is off: only why the fix was made, when pointed at.
+    SaysWhy,
+    /// Only a picture: a snapshot, or an answer on its way out.
+    Nothing,
+}
+
 /// The name a fix's mark goes by in `Live` (hover, press, where it was drawn).
 fn id(index: usize, part: usize) -> String {
     if part == 0 { format!("fix-{index}") } else { format!("fix-{index}-{part}") }
@@ -146,9 +156,9 @@ fn moved(c: &Change) -> String {
     says
 }
 
-/// An editor's note on a fix: `why` it was made, in brush, over what a click does, on the paper
-/// every tooltip is on.
-pub fn note(why: &str, then: &str) -> Div {
+/// An editor's note on a fix: `why` it was made, in brush, over what a click does (when it does
+/// anything), on the paper every tooltip is on.
+pub fn note(why: &str, then: Option<&str>) -> Div {
     div()
         .max_w(z(340.0))
         .flex()
@@ -161,18 +171,18 @@ pub fn note(why: &str, then: &str) -> Div {
         .border_1()
         .border_color(over(hue::I12, 0.35, ink::PAPER))
         .child(styled(brush(16.0), hue::I12).child(why.to_string()))
-        .child(styled(caption(), hue::I11).child(then.to_string()))
+        .children(then.map(|then| styled(caption(), hue::I11).child(then.to_string())))
 }
 
 /// What pointing at a mark shows after a moment: the note when a rule is sure why, else just what
 /// a click does. Under the line, so it never covers the words it's about.
-fn tip(why: Option<String>, then: String, cx: &mut App) -> AnyView {
+fn tip(why: Option<String>, then: Option<String>, cx: &mut App) -> AnyView {
     let drop = 0.7 * LINE * zoom();
-    let Some(why) = why else { return tooltip_below(then, drop, cx) };
-    struct Note(String, String, f32);
+    let Some(why) = why else { return tooltip_below(then.unwrap_or_default(), drop, cx) };
+    struct Note(String, Option<String>, f32);
     impl Render for Note {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().pt(px(self.2)).child(note(&self.0, &self.1))
+            div().pt(px(self.2)).child(note(&self.0, self.1.as_deref()))
         }
     }
     cx.new(|_| Note(why, then, drop)).into()
@@ -194,11 +204,10 @@ fn said(s: &str) -> String {
 }
 
 /// One mark's part on a line, to lay under the words at the paragraph's origin: the wash, the
-/// blank lines' sign, the keyboard's ring, and what it hears. `act` turns the fix off or on; none in
-/// a snapshot and on an answer that's leaving. `why`: the reason for the fix, shown on a note
-/// beside the pointer (the keyboard's is in the footer, `Note::Picked`).
+/// blank lines' sign, the keyboard's ring, and what it hears. `why`: the reason for the fix, shown
+/// on a note beside the pointer (the keyboard's is in the footer, `Note::Picked`).
 #[allow(clippy::too_many_arguments)]
-pub fn piece(live: &Live, p: Piece, c: &Change, one: One, picked: bool, why: Option<String>, act: Option<Act>, scale: f32) -> AnyElement {
+pub fn piece(live: &Live, p: Piece, c: &Change, one: One, picked: bool, why: Option<String>, does: Does, scale: f32) -> AnyElement {
     // The words' line is `LINE` tall in a `LINE + LINE_GAP` pitch: the whole pitch is the mark's,
     // so there's no dead strip between two lines.
     let pitch = LINE + LINE_GAP;
@@ -234,8 +243,17 @@ pub fn piece(live: &Live, p: Piece, c: &Change, one: One, picked: bool, why: Opt
     let name = id(p.index, p.part);
     let el = div().absolute().left(z(x - inset)).top(z(p.y - 1.0)).w(z(reach)).h(z(pitch)).child(face);
     // An answer on its way out is only a picture: the one fading in over it has the tick boxes.
-    if act.is_none() && live.view.is_some() {
+    if matches!(does, Does::Nothing) && live.view.is_some() {
         return el.into_any_element();
+    }
+    // Nothing to press, so no hand and no wash: a mark that lights up says it can be clicked.
+    if matches!(does, Does::SaysWhy) {
+        let el = el.id(SharedString::from(name));
+        let el = if p.part == 0 { el.role(Role::Label).aria_label(spoken(c, one, why.as_deref())) } else { el };
+        return match why {
+            Some(why) => el.tooltip(move |_: &mut Window, cx: &mut App| tip(Some(why.clone()), None, cx)).into_any_element(),
+            None => el.into_any_element(),
+        };
     }
     let mut el = el
         .child(crate::interact::bounds_marker(live, &name))
@@ -244,11 +262,11 @@ pub fn piece(live: &Live, p: Piece, c: &Change, one: One, picked: bool, why: Opt
     if p.part == 0 {
         el = el.role(Role::CheckBox).aria_label(spoken(c, one, why.as_deref())).aria_toggled(if p.off { Toggled::False } else { Toggled::True });
     }
-    let (Some(act), true) = (act, live.view.is_some()) else { return el.into_any_element() };
+    let (Does::Undoes(act), true) = (does, live.view.is_some()) else { return el.into_any_element() };
     let then = help(c, one, p.off);
     el.cursor_pointer()
         .on_hover(live.hover_handler(&name, None))
-        .tooltip(move |_: &mut Window, cx: &mut App| tip(why.clone(), then.clone(), cx))
+        .tooltip(move |_: &mut Window, cx: &mut App| tip(why.clone(), Some(then.clone()), cx))
         .on_click(move |_, window, cx| act(window, cx))
         .into_any_element()
 }
