@@ -2063,41 +2063,24 @@ fn cut_end(s: &str, ts: Ts, room: f32) -> String {
     best
 }
 
-/// Middle-truncates `s` on grapheme boundaries (`Microsoft…Insiders`) so distinguishing suffixes
-/// stay visible in tight spaces. Falls back to end-truncation if too short for both halves.
-fn cut_middle(s: &str, ts: Ts, room: f32) -> String {
-    let room = room.max(0.0);
-    if measured_w(ts, s) <= room + 0.5 {
-        return s.to_string();
+/// An app's name cut to `room` points at its end, as people say it for short: "T3 Code…",
+/// "Microsoft Out…". What's left of a word that only just began goes with it, and so does a bracket
+/// or a dash with nothing after it: "T3 Code (N…" reads as a mistake.
+fn cut_name(s: &str, ts: Ts, room: f32) -> String {
+    let cut = cut_end(s, ts, room);
+    if cut == s {
+        return cut;
     }
-    let gs: Vec<&str> = s.graphemes(true).collect();
-    if gs.len() <= 4 {
-        return cut_end(s, ts, room);
+    let tidy = |s: &str| s.trim_end_matches(|c: char| c.is_whitespace() || "([{<-–—:;,.&+/|\"“'‘".contains(c)).to_string();
+    let kept = tidy(cut.trim_end_matches('…'));
+    let whole_words = kept.rsplit_once(char::is_whitespace).map(|(words, begun)| (tidy(words), begun.chars().filter(|c| c.is_alphanumeric()).count()));
+    // Cut right after a word, `kept` ends whole: "Visual Studio…".
+    let mid_word = s[kept.len()..].starts_with(char::is_alphanumeric);
+    match whole_words {
+        _ if kept.is_empty() => cut,
+        Some((words, begun)) if mid_word && begun <= 2 && words.graphemes(true).count() >= 5 => format!("{words}…"),
+        _ => format!("{kept}…"),
     }
-    let mut best: Option<String> = None;
-    let mut lo = 2usize;
-    let mut hi = gs.len() - 1;
-    while lo <= hi {
-        let mid = (lo + hi) / 2;
-        let head = (mid + 1) / 2;
-        let tail = mid - head;
-        if tail == 0 || head + tail >= gs.len() {
-            break;
-        }
-        let left: String = gs[..head].concat();
-        let right: String = gs[gs.len() - tail..].concat();
-        let cand = format!("{}…{}", left.trim_end(), right.trim_start());
-        if measured_w(ts, &cand) <= room + 0.5 {
-            best = Some(cand);
-            lo = mid + 1;
-        } else {
-            if mid == 0 {
-                break;
-            }
-            hi = mid - 1;
-        }
-    }
-    best.unwrap_or_else(|| cut_end(s, ts, room))
 }
 
 /// The bottom row's rules (`Panel::footer`), less the hint to pick a fix when none is marked:
@@ -2181,7 +2164,7 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
     // right-hand actions off the paper or crush the app tape into "…".
     let badge_words = match &f.note {
         Note::Translated => Some("Translated, check it reads right"),
-        Note::BigRewrite => Some("Big rewrite, read it before replacing"),
+        Note::BigRewrite => Some("Big rewrite, read it first"),
         _ => None,
     };
     let mut note_tooltip: Option<String> = None;
@@ -2264,13 +2247,29 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
         _ => None,
     };
 
+    // Beside a warning: what to press if it reads wrong. The warning is never cut for it.
+    let beside_badge = badge_words.map_or(vec![], |words| {
+        let tape = app.as_ref().map_or(0.0, |(_, name, icon)| tape_sizes(name, *icon).0);
+        badge_hints(
+            p.tones.iter().filter(|t| !t.trim().is_empty()).count() != 1,
+            tape,
+            matches!(f.note, Note::BigRewrite),
+            tw - right_w - badge_w(words) - BESIDE_BADGE_GAP * 2.0,
+        )
+    });
+
     // Priority footer budget: fixed controls first, then keep warning badges readable while
-    // middle-truncating (or hiding if < 4 chars fit) the app tape. Never produces negative widths.
+    // cutting (or hiding if < 4 chars fit) the app tape. Never produces negative widths.
+    // With keys beside a warning the row is full, so there's no spacer with a gap on either side of
+    // it (the keys take the room that's over) and nothing kept back: on Windows those 26 points are
+    // the app's name.
+    let (gap, spare) = if beside_badge.is_empty() { (12.0f32, 8.0f32) } else { (BESIDE_BADGE_GAP, 0.0) };
     let mut fixed = 0.0f32;
-    let mut fixed_count = 1usize; // spacer
+    let mut fixed_count = usize::from(beside_badge.is_empty()); // spacer
     if let Some((_, w)) = &fixed_note { fixed += w; fixed_count += 1; }
     if let Some((_, w)) = &button { fixed += w; fixed_count += 1; }
     if hint { fixed += hint_w; fixed_count += 1; }
+    if !beside_badge.is_empty() { fixed += hints_w(&beside_badge); fixed_count += 1; }
 
     let tape_ts = martian(10.5, 430);
     let badge_nat = badge_words.map(badge_w);
@@ -2280,7 +2279,7 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
         let (nat, least) = tape_sizes(name, *has_icon);
         // Beside why a fix was made it's whole or not there: ↓ through the fixes would cut the
         // name shorter and longer again.
-        let min_w = if says_why { nat } else { least };
+        let min_w = if says_why { nat } else if beside_badge.is_empty() { least } else { nat.min(LEAST_BESIDE_BADGE) };
         (fixed_part, nat, min_w)
     });
 
@@ -2289,34 +2288,34 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
 
     match (badge_nat, app_metrics) {
         (Some(bn), Some((_, an, amin))) => {
-            let gaps_both = 12.0 * (fixed_count + 1) as f32;
-            let room_both = (tw - fixed - gaps_both - 8.0).max(0.0);
+            let gaps_both = gap * (fixed_count + 1) as f32;
+            let room_both = (tw - fixed - gaps_both - spare).max(0.0);
             if bn + an <= room_both {
                 badge_given = Some(bn);
                 app_given = Some(an);
-            } else if bn + amin <= room_both {
-                // Keep the warning badge 100% untruncated; let the app tape middle-truncate.
+            } else if bn + amin <= room_both + 0.5 {
+                // Keep the warning badge 100% untruncated; let the app tape be cut.
                 badge_given = Some(bn);
                 app_given = Some((room_both - bn).min(an));
             } else {
                 // Not enough room for a readable tape: omit the tape and reclaim its gap for the badge.
-                let gaps_one = 12.0 * fixed_count as f32;
-                let room_one = (tw - fixed - gaps_one - 8.0).max(0.0);
+                let gaps_one = gap * fixed_count as f32;
+                let room_one = (tw - fixed - gaps_one - spare).max(0.0);
                 if room_one >= 40.0 {
                     badge_given = Some(bn.min(room_one));
                 }
             }
         }
         (Some(bn), None) => {
-            let gaps = 12.0 * fixed_count as f32;
-            let room = (tw - fixed - gaps - 8.0).max(0.0);
+            let gaps = gap * fixed_count as f32;
+            let room = (tw - fixed - gaps - spare).max(0.0);
             if room >= 40.0 {
                 badge_given = Some(bn.min(room));
             }
         }
         (None, Some((_, an, amin))) => {
-            let gaps = 12.0 * fixed_count as f32;
-            let room = (tw - fixed - gaps - 8.0).max(0.0);
+            let gaps = gap * fixed_count as f32;
+            let room = (tw - fixed - gaps - spare).max(0.0);
             if room >= amin {
                 app_given = Some(an.min(room));
             }
@@ -2324,7 +2323,7 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
         (None, None) => {}
     }
 
-    let mut r = div().flex().flex_row().items_center().gap(z(12.0)).px(z(16.0)).py(z(10.0)).w(z(pw));
+    let mut r = div().flex().flex_row().items_center().gap(z(gap)).px(z(16.0)).py(z(10.0)).w(z(pw));
     if let Some((e, _)) = fixed_note {
         let mut el = if matches!(f.note, Note::None) {
             div().id("note-exit").child(e)
@@ -2348,10 +2347,17 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
         }
         r = r.child(el);
     }
-    r = r.child(div().flex_grow_1());
+    if beside_badge.is_empty() {
+        r = r.child(div().flex_grow_1());
+    } else {
+        let heard = keys_words(beside_badge.len() > 1, true);
+        let keys = div().id("badge-keys").role(Role::Label).aria_label(heard.join(", "))
+            .child(beside_badge.iter().fold(div().flex().flex_row().flex_none().gap(z(12.0)), |r, (key, label)| r.child(key_hint(key, label, scale))));
+        r = r.child(div().flex().flex_row().flex_grow_1().child(keys));
+    }
     if let (Some((lead, name, has_icon)), Some(w)) = (app, app_given) {
         let fixed_part = tape_w(0.0, has_icon);
-        let shown = cut_middle(name, tape_ts, (w - fixed_part).max(8.0));
+        let shown = cut_name(name, tape_ts, (w - fixed_part).max(8.0));
         let shown_w = measured_w(tape_ts, &shown);
         let icon_key = p.app_bundle.as_deref().unwrap_or(name);
         let bundle = p.app_bundle.as_deref();
@@ -2523,6 +2529,29 @@ fn key_hints(next_tone: bool, try_again: bool, fixes: Option<bool>, app: (f32, f
     }).unwrap_or_default()
 }
 
+/// The keys beside "read it first" and "check it reads right" that fit in `room` points with the
+/// app's tape, `tape` long whole. Another go comes before another tone here: it's what someone wants
+/// when the answer isn't what they meant. For it alone a long name is cut, as it is for ⌘R elsewhere,
+/// to `LEAST_BESIDE_BADGE` at the shortest. `always`: a big rewrite says it even where that leaves
+/// no name (a narrow panel). "Check it reads right" has it only where the name stays whole: its words
+/// are longer, and which app the translation goes to is worth more there.
+fn badge_hints(next_tone: bool, tape: f32, always: bool, room: f32) -> Vec<(String, &'static str)> {
+    let [whole, cut] = [tape, tape.min(LEAST_BESIDE_BADGE)].map(|w| if w > 0.0 { w + BESIDE_BADGE_GAP } else { 0.0 });
+    [("Try again", "Next tone", whole), ("Retry", "Tone", whole), ("Try again", "", whole), ("Retry", "", whole), ("Try again", "", cut), ("Retry", "", cut), ("Try again", "", 0.0), ("Retry", "", 0.0)]
+        .into_iter().filter(|(_, _, left)| always || *left == whole).find_map(|(again, tab, tape)| {
+        let hints: Vec<(String, &'static str)> = [(true, crate::keys::command_chip("R"), again), (next_tone, crate::keys::key("⇥"), tab)]
+            .into_iter().filter(|(on, _, label)| *on && !label.is_empty()).map(|(_, key, label)| (key, label)).collect();
+        (hints_w(&hints) + tape <= room).then_some(hints)
+    }).unwrap_or_default()
+}
+
+/// The shortest an app's name is cut to for the key beside a warning: "T3 Code…", eight letters.
+/// It's all the room Windows has there, where the keys say Ctrl and Enter.
+const LEAST_BESIDE_BADGE: f32 = 91.7;
+
+/// The room between the parts of a row with keys beside a warning.
+const BESIDE_BADGE_GAP: f32 = 10.0;
+
 /// The shortest an app's name is cut to for ⌘R beside it, or for longer words: about ten letters.
 const CUT_TAPE: f32 = 110.0;
 
@@ -2569,15 +2598,22 @@ fn note_words(n: &Note, left: Option<(usize, usize)>, one: One) -> String {
         }
         Note::Keys { next_tone, try_again, fixes } => {
             let mut v: Vec<String> = left.into_iter().collect();
-            if *next_tone { v.push("Tab for the next tone".into()); }
-            if *try_again {
-                v.push(if crate::keys::is_mac() { "Command R to try again" } else { "Control R to try again" }.into());
-            }
+            v.extend(keys_words(*next_tone, *try_again));
             if *fixes { v.push(format!("Down arrow to {} one {}", if all_off { "redo" } else { "undo" }, one.word())); }
             v.join(", ")
         }
         _ => String::new(),
     }
+}
+
+/// The Tab and ⌘R hints as VoiceOver reads them.
+fn keys_words(next_tone: bool, try_again: bool) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    if next_tone { v.push("Tab for the next tone".into()); }
+    if try_again {
+        v.push(if crate::keys::is_mac() { "Command R to try again" } else { "Control R to try again" }.into());
+    }
+    v
 }
 
 #[cfg(test)]
@@ -2595,6 +2631,62 @@ mod tests {
         assert!(!picks(&p) && super::step_fix(&p, true).is_none());
         assert!(super::note_words(&super::foot(&p).note, None, One::Fix).contains("Tab"), "the other keys keep their hints");
         crate::app::set_for_tests(|s| s.show_changes = true);
+    }
+
+    /// "Big rewrite, read it before replacing" filled the row, so nothing on it said how to ask for
+    /// another go. Then the hint took the app's name away on Windows, where Replace says Enter (25
+    /// points more) and the hint Ctrl (18), though there was room for "Slack" and "Notepad".
+    #[test]
+    fn a_big_rewrite_says_how_to_try_again_and_where_it_goes() {
+        use super::{BESIDE_BADGE_GAP, LEAST_BESIDE_BADGE};
+        for (button, ctrl) in [(134.5, 0.0), (134.5 + 25.0, 18.0)] {
+            let row = super::text_w() - button - BESIDE_BADGE_GAP * 2.0;
+            for app in ["", "Slack", "Notepad", "Google Chrome", "T3 Code (Nightly) Preview Edition"] {
+                let tape = if app.is_empty() { 0.0 } else { super::tape_sizes(app, true).0 };
+                // The other platform's wider key, taken off the room, since the keys here are this one's.
+                let ctrl = if crate::keys::is_mac() { ctrl } else { 0.0 };
+                let room = row - super::badge_w("Big rewrite, read it first") - ctrl;
+                let hints = super::badge_hints(true, tape, true, room);
+                assert!(hints.iter().any(|(_, l)| matches!(*l, "Try again" | "Retry")), "“{app}”, {button}: {hints:?}");
+                let left = room - super::hints_w(&hints) - BESIDE_BADGE_GAP;
+                assert!(app.is_empty() || left >= tape.min(LEAST_BESIDE_BADGE), "“{app}”, {button}: only {left} for its name");
+                assert!(!matches!(app, "Slack" | "Notepad") || left >= tape, "“{app}” is whole, {button}: {left}");
+                // A translated answer keeps the app's name whole: its words are longer, and there's a key only in room to spare.
+                let room = row - super::badge_w("Translated, check it reads right") - ctrl;
+                let hints = super::badge_hints(true, tape, false, room);
+                assert!(hints.is_empty() || app.is_empty() || room - super::hints_w(&hints) - BESIDE_BADGE_GAP >= tape, "“{app}” was cut for a key");
+            }
+        }
+        assert!(super::badge_hints(true, 80.0, true, 40.0).is_empty(), "no room: no keys, never a cut warning");
+        assert_eq!(super::badge_hints(false, 0.0, true, 400.0).len(), 1, "one tone: no key to the next");
+    }
+
+    /// "T3 Co…tly)" said neither which app it was nor that its name was cut.
+    #[test]
+    fn a_long_app_name_is_cut_at_its_end() {
+        let ts = crate::parts::martian(10.5, 430);
+        // `n` letters' room.
+        let cut = |s: &str, n: usize| super::cut_name(s, ts, crate::parts::measured_w(ts, &"n".repeat(n)));
+        for (name, n, is) in [
+            ("Slack", 8, "Slack"),
+            ("T3 Code (Nightly)", 8, "T3 Code…"),
+            ("T3 Code (Nightly)", 10, "T3 Code…"),
+            ("T3 Code (Nightly)", 11, "T3 Code…"),
+            ("T3 Code (Nightly)", 13, "T3 Code (Nig…"),
+            ("T3 Code (Nightly)", 6, "T3 Co…"),
+            ("Microsoft Outlook", 8, "Microso…"),
+            ("Microsoft Outlook", 12, "Microsoft…"),
+            ("Microsoft Outlook", 14, "Microsoft Out…"),
+            ("Visual Studio Code - Insiders", 15, "Visual Studio…"),
+            ("Visual Studio Code - Insiders", 21, "Visual Studio Code…"),
+            ("Affinity Go Pro", 12, "Affinity Go…"),
+            ("Adobe XD: Beta", 10, "Adobe XD…"),
+            ("Benachrichtigungen", 8, "Benachr…"),
+        ] {
+            assert_eq!(cut(name, n), is, "{name}, room for {n}");
+        }
+        // Joined letters go whole or stay whole.
+        assert!(cut("👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻 Terminal", 8).trim_end_matches('…').chars().count() % 4 == 0);
     }
 
     /// Settings › Choose what to fix, off: the marks stay, and nothing offers to undo one.
@@ -2763,7 +2855,7 @@ mod tests {
         assert_eq!(says(tape("Slack"), super::WIDTH)[0], if crate::keys::is_mac() { "Next tone" } else { "Tone" }, "in full where there's room");
         if crate::keys::is_mac() {
             assert_eq!(says(tape("Slack"), 420.0), ["Tone", "Undo"]);
-            // Its start and its end are worth more than one more word about the key.
+            // More of its name is worth more than one more word about the key.
             assert_eq!(says(tape("Microsoft Outlook"), 420.0), ["Tone", "Undo"]);
         }
         // Nothing to undo: the others keep their words, as they always had.
@@ -3157,10 +3249,6 @@ mod tests {
         let (fitted, gap) = super::fit_tones(&long_tones, super::text_w());
         let total: f32 = fitted.iter().map(|l| crate::parts::tone_tab_size(l).0).sum::<f32>() + gap * 5.0;
         assert!(total <= super::text_w() + 1.0, "fitted tabs overflowed: {total} > {}", super::text_w());
-
-        // Middle-truncation keeps prefix and suffix on grapheme boundaries.
-        let mid = super::cut_middle("Microsoft Visual Studio Code - Insiders", crate::parts::martian(10.5, 430), 100.0);
-        assert!(mid.contains('…') && mid.starts_with("Micro") && mid.ends_with("ders"), "unexpected middle cut: {mid}");
 
         // Huge captured draft preview is bounded to MAX_DRAFT_GRAPHEMES.
         let huge = "a".repeat(20_000);

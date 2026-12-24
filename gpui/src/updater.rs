@@ -100,6 +100,36 @@ pub fn phase(cx: &App) -> Phase {
     cx.try_global::<Handle>().map_or(Phase::Idle, |h| h.0.read(cx).phase.clone())
 }
 
+/// The new Iris the Updates pages are about: the one the last check found, or a quiet look since.
+pub fn on_offer(cx: &App) -> Option<crate::update_policy::SemVer> {
+    let checked = match phase(cx) {
+        Phase::Answered(Status::NewRelease(tag, ..) | Status::RequiredRelease(tag, ..), _) => crate::update_policy::SemVer::parse(&tag),
+        _ => None,
+    };
+    checked.or_else(|| crate::update_watch::verdict(cx).target().cloned())
+}
+
+/// Whether a check's answer has been overtaken: a quiet look has since found an Iris it doesn't name,
+/// that the one it names is urgent, or that this copy has a known fault.
+fn is_overtaken(answer: &Status, found: &crate::update_policy::Verdict) -> bool {
+    !matches!(answer, Status::Behind(..) | Status::NoCheckout | Status::NoRemote)
+        && !matches!(found, crate::update_policy::Verdict::UpToDate | crate::update_policy::Verdict::Unknown)
+        && Status::from_verdict(found).is_some_and(|now| now != *answer)
+}
+
+/// "Your Iris is the latest", it said for as long as Iris ran after a check, whatever came out since.
+/// With that answer gone, the pages show what's been found.
+pub fn forget_an_older_answer(cx: &mut App) {
+    let found = crate::update_watch::verdict(cx);
+    if matches!(phase(cx), Phase::Answered(answer, _) if is_overtaken(&answer, &found)) {
+        let st = state(cx);
+        st.update(cx, |s, cx| {
+            s.phase = Phase::Idle;
+            cx.notify();
+        });
+    }
+}
+
 // MARK: - This copy
 
 #[cfg(target_os = "macos")]
@@ -445,6 +475,27 @@ pub fn words(status: &Status) -> (String, String, bool) {
 #[cfg(test)]
 mod tests {
     use super::is_newer;
+
+    /// Checked in the morning ("the latest"), and a new Iris came out at noon: Settings and the menu
+    /// bar said "the latest" until Iris was opened again.
+    #[test]
+    fn a_check_gives_way_to_what_came_out_since() {
+        use super::{Status, is_overtaken};
+        use crate::update_policy::{SemVer, Verdict};
+        let v = |s: &str| SemVer::parse(s).unwrap();
+        let soft = |s: &str| Verdict::Available { target: v(s), notes: vec![] };
+        let urgent = |s: &str| Verdict::Required { target: v(s), why: "It can lose words.".into(), notes: vec![] };
+        let said = |verdict: &Verdict| Status::from_verdict(verdict).unwrap();
+        assert!(is_overtaken(&Status::UpToDate, &soft("0.16.0")));
+        assert!(is_overtaken(&said(&soft("0.15.0")), &soft("0.16.0")));
+        assert!(is_overtaken(&said(&soft("0.16.0")), &urgent("0.16.0")), "the same one, now urgent");
+        assert!(is_overtaken(&Status::UpToDate, &Verdict::Recalled { is_unsafe: false, why: "A fix is on the way.".into() }));
+        assert!(is_overtaken(&Status::Failed("Couldn't reach GitHub.".into()), &soft("0.16.0")));
+        assert!(!is_overtaken(&said(&soft("0.16.0")), &soft("0.16.0")), "still what the check said");
+        assert!(!is_overtaken(&Status::UpToDate, &Verdict::UpToDate));
+        assert!(!is_overtaken(&Status::UpToDate, &Verdict::Unknown), "offline: what the check said stays");
+        assert!(!is_overtaken(&Status::NoCheckout, &soft("0.16.0")), "a copy built here has its own way");
+    }
 
     #[test]
     fn versions_compare_number_by_number() {

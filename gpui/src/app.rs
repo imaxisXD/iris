@@ -592,7 +592,7 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
                 cx.refresh_windows();
                 "ok".into()
             } else {
-                "error: install-phase idle|downloading|verifying|waiting|launching|failed".into()
+                "error: install-phase idle|downloading|verifying|waiting|launching|failed|failed-older|blocked".into()
             }
         }
         Some("update-state") => {

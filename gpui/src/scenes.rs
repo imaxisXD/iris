@@ -118,6 +118,35 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             panel::set_max_body(f32::INFINITY);
             col.into_any_element()
         }
+        // `update-failed-break`: Settings › Updates' "Your copy" after an update that didn't install, with
+        // every kind of message that can reach it, at the widths Settings really gives it.
+        #[cfg(feature = "tooling")]
+        "update-failed-break" => {
+            let mut col = div().flex().flex_col().gap(px(26.0)).p(px(24.0)).size_full().bg(crate::riso::col(crate::riso::ink::PAPER));
+            for (label, w, v) in update_failed_break() {
+                let first = crate::pages::updates::content(&v(), w, &crate::settings::Ctx { scale }).into_iter().next()?;
+                col = col.child(div().flex().flex_col().gap(px(6.0))
+                    .child(div().text_size(px(11.0)).text_color(gpui::rgb(0x3355CC)).child(format!("{label} · {w} points")))
+                    // The issue list under it isn't what's tried here.
+                    .child(div().w(px(w)).h(px(if w < 400.0 { 640.0 } else if w < 612.0 || label.starts_with("Urgent") { 520.0 } else { 440.0 })).overflow_hidden().child(first)));
+            }
+            col.into_any_element()
+        }
+        // `rewrite-break-<demo|worst|scripts|empty|one|narrow>`: a big rewrite's bottom row beside the names
+        // apps really have. `IRIS_PLATFORM=windows` for Windows' wider keys.
+        #[cfg(feature = "tooling")]
+        _ if name.starts_with("rewrite-break-") => {
+            let mut col = div().flex().flex_col().gap(px(14.0)).p(px(24.0)).size_full().bg(crate::riso::col(crate::riso::hue::GROUND));
+            for (label, w, p) in rewrite_break(&name["rewrite-break-".len()..])? {
+                panel::set_width(w);
+                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+                col = col.child(div().flex().flex_col().gap(px(4.0))
+                    .child(div().text_size(px(11.0)).text_color(gpui::rgb(0x3355CC)).child(format!("{label} · {w} points")))
+                    .child(div().w(px(w)).bg(crate::riso::col(crate::riso::ink::PAPER)).child(panel::footer(&p, &look))));
+            }
+            panel::set_width(panel::WIDTH);
+            col.into_any_element()
+        }
         // `footers`: the panel's bottom row in every state it has, `FOOTER_PITCH` apart, to hold a
         // ruler to: whatever stands in it, its words stand on one line.
         #[cfg(feature = "tooling")]
@@ -417,6 +446,68 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             v.update_check = Some(crate::pages::updates::Check::Release);
             v.last_install_error = Some("Couldn't replace Iris in Applications. Download the new copy instead.".into());
             crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
+        }
+        // Settings › Updates and the menu bar's Updates page as the app itself draws them when an
+        // update didn't install, on an Iris that can put a new one in its own place.
+        #[cfg(feature = "tooling")]
+        "settings-updates-install-failed" | "settings-updates-required-failed" | "settings-updates-install-failed-narrow" | "settings-updates-install-blocked" | "settings-updates-auto-off" => {
+            let page = crate::settings::Page::Updates;
+            let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
+            let mut v = crate::settings::Values::default();
+            if name.ends_with("auto-off") {
+                v.auto_check_updates = false;
+            } else {
+                let found = if name.contains("required") {
+                    crate::updater::Status::RequiredRelease("v0.15.0".into(), crate::updater::RELEASES.into(), Some("https://example.com/Iris.zip".into()), "This version can paste the wrong text in some chat apps.".into())
+                } else {
+                    found_release()
+                };
+                v.update_check = Some(crate::pages::updates::from_watch_status(found));
+                v.install_phase = Some(install_failed());
+                if name.ends_with("blocked") {
+                    v.install_phase = None;
+                    v.last_install_error = Some(crate::update_install::BLOCKED.into());
+                }
+            }
+            // The narrowest Settings goes.
+            if name.ends_with("narrow") {
+                let press = |_: crate::settings::Page| -> Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)> { Box::new(|_, _, _| {}) };
+                let turn = crate::settings::Turn { press: &press };
+                let window = crate::settings::window_live(page, &v, &turn, (680.0, height), Some(&gpui::ScrollHandle::new()), None, &crate::settings::Ctx { scale });
+                return Some(div().w(px(680.0)).h(px(height)).overflow_hidden().child(window).into_any_element());
+            }
+            crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
+        }
+        // `progress-line`: the line every download and update draws, from its first figures to its last,
+        // at the width of the menu bar's page and of Settings.
+        #[cfg(feature = "tooling")]
+        "progress-line" => {
+            let mut col = div().flex().flex_col().size_full().p(px(20.0)).gap(px(22.0)).bg(crate::riso::col(crate::riso::ink::PAPER));
+            for f in [0.02, 0.09, 0.54, 0.97, 1.0] {
+                col = col.child(div().flex().flex_row().gap(px(40.0))
+                    .child(slip::progress_track(f, 250.0, scale)).child(slip::progress_track(f, 420.0, scale)));
+            }
+            col.into_any_element()
+        }
+        #[cfg(feature = "tooling")]
+        "slip-updates-install-failed" => {
+            crate::update_install::pretend_can_self_update();
+            let page = crate::live_slip::update_page(&crate::updater::Phase::Idle, &crate::update_policy::Verdict::Unknown, &install_failed(), false);
+            let st = Slip {
+                engine: Engine::Ready,
+                groups: slip::rows_for_engine(false, true, Engine::Ready, None),
+                highlighted: None,
+                busy: vec![],
+                setup_line: None,
+                setup_garden: None,
+                update_line: None,
+                problem_line: None,
+                updating: None,
+                page: Some(page),
+            };
+            div().size_full().bg(crate::riso::col(crate::riso::hue::GROUND))
+                .flex().items_center().justify_center().p(px(20.0))
+                .child(slip::slip(&st, 1000.0, scale)).into_any_element()
         }
         "settings-shortcuts-taken" | "settings-shortcuts-taken-by-macos" | "settings-shortcuts-taken-both" => {
             let page = crate::settings::Page::Shortcuts;
@@ -991,6 +1082,22 @@ fn general_worst_case() -> crate::settings::Values {
 #[cfg(feature = "tooling")]
 const FOOTER_PITCH: f32 = 60.0;
 
+/// A new Iris that this copy can install itself.
+#[cfg(feature = "tooling")]
+fn found_release() -> crate::updater::Status {
+    crate::updater::Status::NewRelease("v0.15.0".into(), crate::updater::RELEASES.into(), Some("https://example.com/Iris.zip".into()))
+}
+
+/// An update that couldn't download.
+#[cfg(feature = "tooling")]
+fn install_failed() -> crate::update_install::InstallPhase {
+    crate::update_install::InstallPhase::Failed {
+        target: "0.15.0".into(),
+        message: "Couldn't reach GitHub. Check your connection and try again.".into(),
+        manual_url: crate::updater::RELEASES.into(),
+    }
+}
+
 /// The panels whose bottom rows `footers` shows, and how long the model has been waking: every
 /// state, each thing said while it wakes, a reason of each length, and an app whose name Iris's own
 /// letters can't write.
@@ -1005,6 +1112,79 @@ fn footers() -> Vec<(crate::model::Panel, Option<f32>)> {
     out.extend((0..picked.changes().len()).map(|i| (Panel { picked: Some(i), ..picked.clone() }, None)));
     out.push((Panel { app_name: Some("微信".into()), ..fixed }, None));
     out
+}
+
+/// `update-failed-break`: what each one tries, how wide the page's words are, and the page.
+#[cfg(feature = "tooling")]
+#[allow(clippy::type_complexity)]
+fn update_failed_break() -> Vec<(&'static str, f32, Box<dyn Fn() -> crate::settings::Values>)> {
+    use crate::updater::Status;
+    // Settings at its usual size and wider, at its narrowest, and narrower than it goes.
+    let [usual, least, tiny] = [612.0f32, 423.0, 320.0];
+    const ADMIN: &str = "Iris is running as administrator, so it can't update itself here. Download the installer instead.";
+    // As long as a reason may be (`MAX_WHY_CHARS`, 160).
+    const WHY: &str = "Version 0.15.0 can paste a fix over the wrong message when you switch chats quickly in Slack, Microsoft Teams or WhatsApp. Please update before you use it again.";
+    let page = |tag: &'static str, why: Option<&'static str>, message: &'static str, staged: bool| -> Box<dyn Fn() -> crate::settings::Values> {
+        Box::new(move || {
+            let zip = Some("https://example.com/Iris.zip".to_string());
+            let found = match why {
+                Some(why) => Status::RequiredRelease(tag.into(), crate::updater::RELEASES.into(), zip, why.into()),
+                None => Status::NewRelease(tag.into(), crate::updater::RELEASES.into(), zip),
+            };
+            crate::settings::Values {
+                update_check: Some(crate::pages::updates::from_watch_status(found)),
+                last_install_error: Some(message.into()),
+                update_staged: staged,
+                ..Default::default()
+            }
+        })
+    };
+    let offline = "Couldn't reach GitHub. Check your connection and try again.";
+    vec![
+        ("Typical", usual, page("v0.16.0", None, offline, false)),
+        ("The shortest message", usual, page("v0.16.0", None, "Iris couldn't find its own app folder.", false)),
+        ("A Mac that didn't let Iris replace itself", usual, page("v0.16.0", None, "Iris couldn't replace itself with the new version, so nothing changed. Try again or download it yourself.", false)),
+        ("A Windows PC whose virus checker holds the file", usual, page("v0.16.0", None, crate::update_install::NOT_READY, false)),
+        ("Iris's longest message, sends to the download", usual, page("v0.16.0", None, ADMIN, false)),
+        ("Offers both itself", usual, page("v0.16.0", None, "The installer didn't finish (code -1073741819). Try again, or download the new Iris yourself.", false)),
+        ("No message at all", usual, page("v0.16.0", None, "", false)),
+        ("The widest version number", usual, page("v10.24.128", None, offline, false)),
+        ("Already downloaded", usual, page("v0.16.0", None, offline, true)),
+        ("Urgent, the longest reason there can be", usual, page("v0.16.0", Some(WHY), offline, false)),
+        ("Narrowest Settings: typical", least, page("v0.16.0", None, offline, false)),
+        ("Narrowest Settings: urgent, wide number, longest message", least, page("v10.24.128", Some(WHY), ADMIN, false)),
+        ("Narrower than Settings goes", tiny, page("v10.24.128", Some(WHY), ADMIN, false)),
+    ]
+}
+
+/// The rows of `rewrite-break-<kind>`: what each one tries, how wide the paper is, and the panel.
+#[cfg(feature = "tooling")]
+fn rewrite_break(kind: &str) -> Option<Vec<(String, f32, crate::model::Panel)>> {
+    use crate::model::{Note, Panel};
+    let big = crate::model::states().into_iter().map(|s| s.panel).find(|p| p.footer().note == Note::BigRewrite)?;
+    let beside = |app: &str| Panel { app_name: Some(app.into()), ..big.clone() };
+    let named = |apps: &[&str]| apps.iter().map(|a| (format!("“{a}”"), panel::WIDTH, beside(a))).collect::<Vec<_>>();
+    Some(match kind {
+        "demo" => named(&["Slack", "Notes", "Notepad"]),
+        "worst" => named(&["T3 Code (Nightly)", "Microsoft Outlook", "Visual Studio Code - Insiders", "Google Chrome Canary",
+            "Benachrichtigungseinstellungen", "Q3 Board Deck — FINAL (revised) v12"]),
+        "scripts" => named(&["微信", "واتساب للأعمال", "Đặng Thị Ngọc Hân", "Заметки и напоминания", "🦊 Fox Notes", "👩🏽‍💻 Priya's Terminal"]),
+        "empty" => {
+            let mut rows = vec![("No name".to_string(), panel::WIDTH, Panel { app_name: None, ..big.clone() })];
+            rows.extend(named(&["", "   ", "X"]));
+            rows
+        }
+        "one" => {
+            let one = |app: &str| Panel { tones: vec!["Fix".into()], selected: 0, ..beside(app) };
+            let mut rows = vec![("One tone, “Slack”".to_string(), panel::WIDTH, one("Slack")), ("One tone, “T3 Code (Nightly)”".into(), panel::WIDTH, one("T3 Code (Nightly)"))];
+            rows.push(("Can't paste there: Copy, “Warp”".into(), panel::WIDTH, Panel { can_replace: false, ..beside("Warp") }));
+            rows.push(("Can't paste there: Copy, “Visual Studio Code - Insiders”".into(), panel::WIDTH, Panel { can_replace: false, ..beside("Visual Studio Code - Insiders") }));
+            rows
+        }
+        "narrow" => [560.0, 500.0, 440.0, 380.0, 320.0, panel::MIN_WIDTH].into_iter()
+            .flat_map(|w| ["Slack", "T3 Code (Nightly)"].map(|a| (format!("“{a}”"), w, beside(a)))).collect(),
+        _ => return None,
+    })
 }
 
 /// The panels of `answer-break-<kind>`: how wide the paper is, the answer's room, and the panel.

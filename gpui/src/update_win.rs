@@ -317,6 +317,16 @@ fn ps_quote(p: &Path) -> String {
     format!("'{}'", p.display().to_string().replace('\'', "''"))
 }
 
+/// Windows' own reason for a failure goes in the update's log, beside what the script writes there:
+/// the person using Iris is told it in plain words.
+fn write_down(log: &Path, what: &str) {
+    use std::io::Write;
+    crate::live::news(&format!("updates: {what}"));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+        let _ = writeln!(f, "-- {what}");
+    }
+}
+
 /// Starts the PowerShell launcher that installs `setup` once Iris (`pid`) exits, retries Inno Setup
 /// once on a transient lock, writes `last-update-result.json`, and reopens Iris.
 ///
@@ -326,8 +336,12 @@ fn ps_quote(p: &Path) -> String {
 /// install then, or run beside the one the next try starts.
 pub fn launch(setup: &Path, pid: u32, result_file: &Path) -> Result<Child, String> {
     let dir = setup.parent().unwrap_or(Path::new("."));
-    let app = std::env::current_exe().map_err(|e| e.to_string())?;
     let log = folder().with_file_name("update.log");
+    let not_ready = |e: std::io::Error| {
+        write_down(&log, &format!("couldn't get the helper ready: {e}"));
+        update_install::NOT_READY.to_string()
+    };
+    let app = std::env::current_exe().map_err(not_ready)?;
     let script = dir.join("install.ps1");
     let started_flag = dir.join("started.flag");
     let setup_log = dir.join("setup.log");
@@ -387,7 +401,7 @@ Start-Process -FilePath $appPath
         setup_log = ps_quote(&setup_log),
         app = ps_quote(&app),
     );
-    std::fs::write(&script, format!("\u{feff}{body}")).map_err(|e| e.to_string())?;
+    std::fs::write(&script, format!("\u{feff}{body}")).map_err(not_ready)?;
 
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -412,7 +426,11 @@ Start-Process -FilePath $appPath
     };
     let mut child = start(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
         .or_else(|_| start(CREATE_NO_WINDOW))
-        .map_err(|e| e.to_string())?;
+        // Kept from starting by a company's rules, say: Windows' own words ("os error 1260") help nobody.
+        .map_err(|e| {
+            write_down(&log, &format!("the helper didn't start: {e}"));
+            update_install::BLOCKED.to_string()
+        })?;
 
     // Handshake: confirm PowerShell actually started the script before Iris quits.
     let began = Instant::now();
@@ -425,12 +443,8 @@ Start-Process -FilePath $appPath
                 continue;
             }
             Some(HelperStart::Started) => return Ok(child),
-            Some(HelperStart::Blocked) => {
-                "Windows blocked the update helper from starting. Download the installer instead."
-            }
-            Some(HelperStart::TooSlow) => {
-                "Windows took too long to start the update, so nothing changed. Try again or download it yourself."
-            }
+            Some(HelperStart::Blocked) => update_install::BLOCKED,
+            Some(HelperStart::TooSlow) => update_install::TOO_SLOW,
         };
         call_off(child);
         return Err(gave_up.into());

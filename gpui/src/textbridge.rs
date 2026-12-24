@@ -814,8 +814,8 @@ mod mac {
         Ok(Captured { pid, app_name, bundle_id, element: None, text, scope: Scope::Selection, field_frame: frame, can_replace, own: false })
     }
 
-    fn is_known_chromium_bundle(id: &str) -> bool {
-        const KNOWN: [&str; 7] = [
+    pub(super) fn is_known_chromium_bundle(id: &str) -> bool {
+        const KNOWN: [&str; 8] = [
             "com.google.Chrome",
             "com.brave.Browser",
             "com.microsoft.edgemac",
@@ -823,6 +823,9 @@ mod mac {
             "com.vivaldi.Vivaldi",
             "com.operasoftware.Opera",
             "org.chromium.Chromium",
+            // New Teams draws its pages with an embedded Edge WebView2, so it wants the
+            // screen-reader tree like Edge does, not Electron's `AXManualAccessibility`.
+            "com.microsoft.teams2",
         ];
         KNOWN.iter().any(|k| id == *k || id.starts_with(&format!("{k}.")))
     }
@@ -1461,7 +1464,18 @@ mod menu_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::copy_poll_schedule;
-    use super::mac::{clean, still_waking};
+    use super::mac::{clean, is_known_chromium_bundle, still_waking};
+
+    #[test]
+    fn teams_is_asked_for_its_text_the_way_edge_is() {
+        assert!(is_known_chromium_bundle("com.microsoft.teams2"));
+        assert!(is_known_chromium_bundle("com.microsoft.teams2.helper"), "what draws its pages");
+        assert!(is_known_chromium_bundle("com.microsoft.edgemac"));
+        // A name that only starts the same, and apps that draw their own text.
+        assert!(!is_known_chromium_bundle("com.microsoft.teams2000"));
+        assert!(!is_known_chromium_bundle("com.microsoft.Word"));
+        assert!(!is_known_chromium_bundle("com.apple.TextEdit"));
+    }
 
     #[test]
     fn a_waking_page_is_waited_for_until_its_box_answers() {

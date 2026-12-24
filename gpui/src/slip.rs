@@ -893,7 +893,20 @@ fn progress_layout(f: f64, width: f32) -> (f32, f32, String) {
     (bar_w, label_x, label)
 }
 
-/// `ProgressTrack`: a pink marker swipe across a faint pen line, the share in brush at its tip.
+/// The air between the pen line and the share it stops for.
+const TRACK_AIR: f32 = 6.0;
+
+/// The two stretches of the pen line, `(from, to)`: up to the share, then on from its other side.
+/// Nothing is ever drawn through the figure, or it reads as crossed out.
+fn track_line(width: f32, label_x: f32, label_w: f32) -> [(f32, f32); 2] {
+    let width = width.max(0.0);
+    let stop = (label_x - TRACK_AIR).clamp(0.0, width);
+    let on = (label_x + label_w + TRACK_AIR).clamp(stop, width);
+    [(0.0, stop), (on, width)]
+}
+
+/// `ProgressTrack`: a pink marker swipe across a faint pen line, the share in brush at its tip,
+/// in a gap the line leaves for it.
 pub fn progress_track(f: f64, width: f32, scale: f32) -> Div {
     let width = if width.is_finite() { width.max(24.0) } else { 24.0 };
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
@@ -901,8 +914,14 @@ pub fn progress_track(f: f64, width: f32, scale: f32) -> Div {
     // SwiftUI centres the line and the swipe in the box the brush figure makes (21.5 points,
     // its line rounded to a pixel), though the track keeps 18 of layout.
     let mid = (17.0 * BRUSH_LINE * scale).ceil() / scale / 2.0;
+    let label_w = brush_w(&label, 17.0).max(measured_w(brush(17.0), &label));
+    // One line seen through two windows, so it never wriggles as the figure moves along it.
+    let line = track_line(width, label_x, label_w).into_iter().filter(|(from, to)| to - from > 0.5).map(|(from, to)| {
+        let rule = pen_rule(91, width, over(hue::I12, 0.18, ink::PAPER), 1.0);
+        at(sized(to - from, 5.0).overflow_hidden().child(at(rule, -from, 1.0)), from, mid - 2.5)
+    });
     sized(width, 18.0)
-        .child(at(pen_rule(91, width, over(hue::I12, 0.18, ink::PAPER), 1.0), 0.0, mid - 1.5))
+        .children(line)
         .child(at(div().opacity(0.45).child(hand_printed_frame(92, 0.7, w, 12.0, ink::PINK, 92, scale)), 0.0, mid - 6.0))
         .child(at(t(label, brush(17.0), ink::PINK_TEXT), label_x, mid - line_box(17.0, BRUSH_LINE) / 2.0))
 }
@@ -1448,6 +1467,20 @@ mod tests {
         set_max_width(max_width_for_screen(260.0));
         assert_eq!(width_for(&mac), 244.0);
         set_max_width(MAX_WIDTH);
+    }
+
+    #[test]
+    fn the_pen_line_never_runs_through_the_share() {
+        for width in [24.0f32, 60.0, 180.0, 286.0, 608.0, 1200.0] {
+            for pct in 0..=100 {
+                let (_, x, label) = progress_layout(pct as f64 / 100.0, width);
+                let w = brush_w(&label, 17.0).max(measured_w(brush(17.0), &label));
+                for (from, to) in track_line(width, x, w) {
+                    assert!(from <= to && from >= 0.0 && to <= width, "{width} {pct}: {from}..{to}");
+                    assert!(to <= from || to <= x || from >= x + w, "{width} {pct}: {from}..{to} runs through {x}..{}", x + w);
+                }
+            }
+        }
     }
 
     #[test]

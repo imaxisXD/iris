@@ -82,7 +82,7 @@ impl GateModel {
             can_replace: update_install::can_self_update(),
             app_translocated: update_install::is_app_translocated(),
             staged,
-            install_phase: update_install::phase(cx),
+            install_phase: update_install::phase_on_page(cx),
             last_install_error: crate::update_watch::last_install_error(cx),
             checking: crate::update_watch::state_checking(cx),
             check_note: None,
@@ -636,7 +636,7 @@ impl CardModel {
     pub fn from_live(mode: &CardMode, cx: &App) -> Option<Self> {
         let can_replace = update_install::can_self_update();
         let app_translocated = update_install::is_app_translocated();
-        let install_phase = update_install::phase(cx);
+        let install_phase = update_install::phase_on_page(cx);
 
         if let CardMode::InstallFailed { target, message, .. } = mode {
             let staged = target.as_ref().is_some_and(|t| update_install::is_staged_for(t, cx));

@@ -252,6 +252,12 @@ pub fn can_self_update() -> bool {
     can_self_update_fresh()
 }
 
+/// The scenes draw an Iris that can replace itself, whatever folder this build runs from.
+#[cfg(feature = "tooling")]
+pub fn pretend_can_self_update() {
+    CAN_SELF_UPDATE.store(2, Ordering::Release);
+}
+
 /// Re-probes install-folder writability live (called only when the user actually initiates an
 /// update/install, never inside UI `render()`).
 pub fn can_self_update_fresh() -> bool {
@@ -360,20 +366,17 @@ pub fn reconcile_on_startup() -> StartupReport {
                 state.failed_install_version = Some(target.clone());
                 state.failed_install_attempts = 1;
             }
-            let detail = match result {
-                Some(r) if r.stage == "quit-timeout" => {
-                    "Iris took too long to close, so the update didn't finish. Try again or download it yourself.".into()
-                }
-                Some(r) if r.stage == "inno" => {
-                    let code = r.exit_code.map_or_else(|| "unknown".into(), |c| c.to_string());
-                    format!("The installer didn't finish (code {code}). Try again, or download the new Iris yourself.")
-                }
-                Some(r) if r.error.is_some() => r.error.unwrap(),
-                _ => "The update didn't finish installing, so nothing changed. Try again or download it yourself.".to_string(),
-            };
+            let detail = why_it_failed(result);
             state.last_install_error = Some(detail.clone());
             report.failed_message = Some(detail);
         }
+    }
+
+    // It didn't install, and then this copy was put here by hand: nothing failed any more.
+    if state.failed_install_version.as_deref().is_some_and(|failed| is_here(failed, &current)) {
+        state.failed_install_version = None;
+        state.failed_install_attempts = 0;
+        state.last_install_error = None;
     }
 
     // Track early-boot crash strikes on the current version.
@@ -462,6 +465,68 @@ pub fn cancel(cx: &mut App) {
     });
 }
 
+/// This Iris (`current`) is the version that `failed` to install, or a later one.
+fn is_here(failed: &str, current: &str) -> bool {
+    matches!((SemVer::parse(failed), SemVer::parse(current)), (Some(failed), Some(current)) if current >= failed)
+}
+
+/// Why the update that ran while Iris was closed didn't finish, for the person using Iris. The
+/// script's own words ("Could not move the current Iris aside.") are in the log it keeps.
+fn why_it_failed(result: Option<LastUpdateResult>) -> String {
+    let Some(r) = result else { return UNFINISHED.into() };
+    if let Some(error) = &r.error {
+        crate::live::news(&format!("updates: the last one failed ({}): {error}", r.stage));
+    }
+    match r.stage.as_str() {
+        "quit-timeout" => "Iris took too long to close, so the update didn't finish. Try again or download it yourself.".into(),
+        "inno" => {
+            let code = r.exit_code.map_or_else(|| "unknown".into(), |c| c.to_string());
+            format!("The installer didn't finish (code {code}). Try again, or download the new Iris yourself.")
+        }
+        "swap" => "Iris couldn't replace itself with the new version, so nothing changed. Try again or download it yourself.".into(),
+        _ => UNFINISHED.into(),
+    }
+}
+
+const UNFINISHED: &str = "The update didn't finish installing, so nothing changed. Try again or download it yourself.";
+
+/// Windows wouldn't start the updater at all: trying again can't help, so these words end by sending
+/// people to the download (`sends_to_download`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const BLOCKED: &str = "Windows blocked the update helper from starting. Download the installer instead.";
+/// Windows didn't get the updater going in time: another go may, and so does the download.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const TOO_SLOW: &str = "Windows took too long to start the update, so nothing changed. Try again or download it yourself.";
+/// Iris couldn't write what it needs to install (the file is held by a virus checker, the disk is
+/// full): Windows' own words for it ("os error 32") help nobody.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const NOT_READY: &str = "Iris couldn't get the update ready, so nothing changed. Try again or download it yourself.";
+
+/// Where the update stands, for everything that shows it (Settings, the menu bar's page and what it
+/// says when pointed at, the update window and card): a failure of another version than the one on
+/// offer isn't theirs to tell, whenever it comes.
+pub fn phase_on_page(cx: &App) -> InstallPhase {
+    match phase(cx) {
+        InstallPhase::Failed { target, .. } if is_old_news(Some(&target), crate::updater::on_offer(cx).as_ref()) => InstallPhase::Idle,
+        now => now,
+    }
+}
+
+/// A failure whose words send people to the download ("Download the installer instead."): the button
+/// beside it is Download, in Settings and in the menu bar.
+pub fn sends_to_download(message: &str) -> bool {
+    message.ends_with(" instead.")
+}
+
+/// Whether what's kept about an update that didn't install (`failed`, its version) is about another
+/// one than the new Iris on offer: said beside this one, it would be a failure that never happened.
+pub fn is_old_news(failed: Option<&str>, offered: Option<&SemVer>) -> bool {
+    match (failed.and_then(SemVer::parse), offered) {
+        (Some(failed), Some(offered)) => failed != *offered,
+        _ => false,
+    }
+}
+
 /// Clears a prior `InstallPhase::Failed` error (e.g. when starting a fresh manual update check).
 pub fn clear_failed(cx: &mut App) {
     let st = state(cx);
@@ -492,9 +557,10 @@ pub fn set_test_phase(kind: &str, cx: &mut App) -> bool {
             reason: QuitBlocker::ModelDownloading.reason().into(),
         },
         "launching" => InstallPhase::Launching { target: "0.9.9".into() },
-        "failed" => InstallPhase::Failed {
-            target: "0.9.9".into(),
-            message: "Couldn't reach GitHub. Check your connection and try again.".into(),
+        // One another go may put right, one only the download will, and one about a version before the one on offer.
+        "failed" | "blocked" | "failed-older" => InstallPhase::Failed {
+            target: if kind == "failed-older" { "0.9.8" } else { "0.9.9" }.into(),
+            message: if kind == "blocked" { BLOCKED } else { "Couldn't reach GitHub. Check your connection and try again." }.into(),
             manual_url: crate::updater::RELEASES.into(),
         },
         _ => return false,
@@ -775,7 +841,7 @@ fn proceed_to_launch(target: String, artifact: PathBuf, manual_url: String, cx: 
                         st.update(cx, |s, cx| {
                             s.phase = InstallPhase::Failed {
                                 target: target.clone(),
-                                message: "Finish your current download or check first, then click Update & reopen again.".into(),
+                                message: "Finish your current download or check first, then try again.".into(),
                                 manual_url: manual_url.clone(),
                             };
                             cx.notify();
@@ -1393,6 +1459,39 @@ mod tests {
     use super::InstallPhase;
     #[cfg(not(windows))]
     use super::swap_script_v2;
+
+    /// "Could not move the current Iris aside." was the script talking to itself.
+    #[test]
+    fn a_failed_update_is_told_in_plain_words() {
+        for stage in ["swap", "quit-timeout", "inno", "", "something-new"] {
+            let raw = "Could not move the current Iris aside.";
+            let said = super::why_it_failed(serde_json::from_value(serde_json::json!({ "ok": false, "stage": stage, "error": raw })).ok());
+            assert!(!said.contains(raw) && said.contains("Try again") && said.contains("download"), "{stage}: {said}");
+        }
+        assert_eq!(super::why_it_failed(None), super::UNFINISHED);
+        #[cfg(not(windows))]
+        for stage in ["swap", "quit-timeout"] {
+            assert!(super::swap_script_v2().contains(&format!("\"stage\":\"{stage}\"")), "the Mac's script still says {stage}");
+        }
+    }
+
+    /// 0.15.0 didn't install, then 0.16.0 came out: its page said "Try again" about an update nobody had tried.
+    #[test]
+    fn a_failure_is_never_said_about_the_next_version() {
+        let v = |s: &str| super::SemVer::parse(s).unwrap();
+        assert!(super::is_old_news(Some("0.15.0"), Some(&v("0.16.0"))));
+        assert!(super::is_old_news(Some("v0.15.0"), Some(&v("0.15.1"))));
+        assert!(!super::is_old_news(Some("0.15.0"), Some(&v("0.15.0"))));
+        assert!(!super::is_old_news(Some("0.15.0"), None), "offline: still what happened last");
+        // Downloaded and put in place by hand after that: it's here, whatever failed.
+        assert!(super::is_here("0.15.1", "0.15.1") && super::is_here("v0.15.1", "0.16.0"));
+        assert!(!super::is_here("0.15.1", "0.15.0") && !super::is_here("0.15.1", "dev"));
+        assert!(!super::is_old_news(None, Some(&v("0.15.0"))));
+        assert!(super::sends_to_download(super::BLOCKED));
+        assert!(!super::sends_to_download(super::TOO_SLOW));
+        assert!(!super::sends_to_download(super::NOT_READY));
+        assert!(!super::sends_to_download("Couldn't reach GitHub. Check your connection and try again."));
+    }
 
     #[test]
     fn install_phase_progress_and_visibility() {

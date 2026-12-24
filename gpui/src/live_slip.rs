@@ -355,7 +355,7 @@ impl SlipView {
             update: crate::updater::phase(cx),
             watch_verdict: crate::update_watch::verdict(cx),
             update_posture: crate::update_watch::posture(cx),
-            install_phase: crate::update_install::phase(cx),
+            install_phase: crate::update_install::phase_on_page(cx),
             update_staged: crate::update_watch::verdict(cx)
                 .target()
                 .is_some_and(|t| crate::update_install::is_staged_for(t, cx)),
@@ -404,8 +404,8 @@ impl SlipView {
             },
             _watch_install: {
                 let st = crate::update_install::state(cx);
-                cx.observe(&st, |v, st, cx| {
-                    v.install_phase = st.read(cx).phase.clone();
+                cx.observe(&st, |v, _, cx| {
+                    v.install_phase = crate::update_install::phase_on_page(cx);
                     v.update_staged = v
                         .watch_verdict
                         .target()
@@ -567,10 +567,11 @@ impl SlipView {
             "page-action" => {
                 if self.install_phase.is_cancellable() {
                     crate::update_install::cancel(cx);
-                } else if let crate::update_install::InstallPhase::Failed { target, manual_url, .. } = &self.install_phase {
+                } else if let crate::update_install::InstallPhase::Failed { target, manual_url, message } = &self.install_phase {
                     if let Some(ver) = crate::update_policy::SemVer::parse(target)
                         && crate::update_install::can_self_update()
                         && !crate::update_install::is_app_translocated()
+                        && !crate::update_install::sends_to_download(message)
                         && let Some(url) = crate::update_policy::download_url(
                             &ver,
                             crate::update_policy::current_platform(),
@@ -1354,7 +1355,7 @@ pub(crate) fn update_page(
             lead: message.chars().take(120).collect(),
             outcome: Outcome::Failed,
             changes: vec![],
-            button: Some(if crate::update_install::can_self_update() && !crate::update_install::is_app_translocated() {
+            button: Some(if crate::update_install::can_self_update() && !crate::update_install::is_app_translocated() && !crate::update_install::sends_to_download(message) {
                 "Try again"
             } else {
                 "Download"

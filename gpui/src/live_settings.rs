@@ -328,7 +328,7 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
             update_progress,
             update_staged,
             auto_check_updates: s.auto_check_updates,
-            install_phase: Some(crate::update_install::phase(cx)),
+            install_phase: Some(crate::update_install::phase_on_page(cx)),
             last_install_error: crate::update_watch::last_install_error(cx),
             has_pending_update: crate::update_watch::posture(cx).show_settings_dot,
             garden_t,

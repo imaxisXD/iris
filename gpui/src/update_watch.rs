@@ -30,6 +30,8 @@ pub struct WatchState {
     pub online_reachable: bool,
     pub feed_cached_at_epoch: Option<u64>,
     pub last_install_error: Option<String>,
+    /// The version `last_install_error` is about.
+    failed_version: Option<String>,
     pub checking: bool,
     pub crash_loop: bool,
     pub just_updated: bool,
@@ -66,7 +68,9 @@ pub fn state(cx: &mut App) -> Entity<WatchState> {
             {
                 let parsed = update_policy::SemVer::parse(&target);
                 cx.defer(move |cx| {
-                    if !is_fullscreen_or_presenting() && !is_locked_or_asleep() {
+                    // A newer Iris came out meanwhile: it isn't the one that failed.
+                    let theirs = matches!(update_install::phase_on_page(cx), update_install::InstallPhase::Failed { .. });
+                    if theirs && !is_fullscreen_or_presenting() && !is_locked_or_asleep() {
                         crate::update_gate::open_failure_card(parsed, message, manual_url, cx);
                     }
                 });
@@ -79,6 +83,7 @@ pub fn state(cx: &mut App) -> Entity<WatchState> {
             online_reachable: true,
             feed_cached_at_epoch: None,
             last_install_error: None,
+            failed_version: None,
             checking: false,
             crash_loop: false,
             just_updated: false,
@@ -194,7 +199,9 @@ pub fn init(cx: &mut App) -> StartupReport {
     st.update(cx, |v, cx| {
         v.verdict = initial_verdict;
         v.feed_cached_at_epoch = local.cached_at_epoch;
-        v.last_install_error = report.failed_message.clone().or(local.last_install_error.clone());
+        v.failed_version = local.failed_install_version.clone();
+        v.last_install_error = report.failed_message.clone().or(local.last_install_error.clone())
+            .filter(|_| !update_install::is_old_news(v.failed_version.as_deref(), v.verdict.target()));
         v.crash_loop = report.crash_loop;
         v.just_updated = report.just_updated;
         v.recompute(cx);
@@ -208,8 +215,10 @@ pub fn init(cx: &mut App) -> StartupReport {
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let _ = cx.update(|cx| {
-                if !is_fullscreen_or_presenting() && !is_locked_or_asleep() {
-                    let target = verdict(cx).target().cloned();
+                let target = verdict(cx).target().cloned();
+                // A newer Iris came out meanwhile: it isn't the one that failed.
+                let old_news = update_install::is_old_news(state(cx).read(cx).failed_version.as_deref(), target.as_ref());
+                if !old_news && !is_fullscreen_or_presenting() && !is_locked_or_asleep() {
                     let manual = target
                         .as_ref()
                         .map(update_policy::release_page_url)
@@ -413,16 +422,21 @@ pub fn apply_outcome(outcome: CheckOutcome, allow_ambient_hint: bool, cx: &mut A
             }
             v.online_reachable = outcome.online_reachable;
             v.feed_cached_at_epoch = local.cached_at_epoch;
-            if matches!(v.verdict, Verdict::UpToDate) {
+            if matches!(v.verdict, Verdict::UpToDate) || update_install::is_old_news(v.failed_version.as_deref(), v.verdict.target()) {
                 v.last_install_error = None;
             }
         }
         v.recompute(cx);
         cx.notify();
     });
-    if matches!(verdict(cx), Verdict::UpToDate) {
+    let failed = match update_install::phase(cx) {
+        update_install::InstallPhase::Failed { target, .. } => Some(target),
+        _ => None,
+    };
+    if matches!(verdict(cx), Verdict::UpToDate) || update_install::is_old_news(failed.as_deref(), verdict(cx).target()) {
         update_install::clear_failed(cx);
     }
+    crate::updater::forget_an_older_answer(cx);
 
     sync_flower_visibility(cx);
     maybe_start_staging(cx);

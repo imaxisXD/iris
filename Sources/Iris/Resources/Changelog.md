@@ -12,6 +12,19 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.15.1 · Say it in Teams
+date: 2026-12-24
+
+## Replace works in Microsoft Teams on a Mac
+Iris reads the message you're writing in the new Teams and puts the fix straight back into it, so there's nothing to copy and paste.
+
+- When an update can't finish, Settings tells you why in plain words, right beside a Try again button, with the download just below. The next version starts with a clean page.
+- After a big rewrite, the panel shows the keys for another go, right beside the note to read it first.
+- If a newer Iris comes out before you've updated, Settings and the menu bar offer you the newest one.
+- An app with a long name is easy to recognise in the panel: you see how its name starts, like “T3 Code…”.
+- The percentage of a download or an update stands clear of its line, so every number is easy to read.
+- The words beside “Check for updates automatically” and “Choose what to fix” tell you what you get with each on or off.
+
 # 0.15.0 · Take it or leave it
 date: 2026-12-24
 

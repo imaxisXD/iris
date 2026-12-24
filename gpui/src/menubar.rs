@@ -270,7 +270,7 @@ pub use mac::{install, is_visible, set_tooltip, set_visible};
 
 /// Shared human-readable tooltip text for both the macOS menu bar flower and the Windows tray icon.
 pub fn status_tooltip(cx: &gpui::App) -> String {
-    let install = crate::update_install::phase(cx);
+    let install = crate::update_install::phase_on_page(cx);
     if install.is_user_visible_progress()
         || matches!(crate::updater::phase(cx), crate::updater::Phase::Updating(_))
     {

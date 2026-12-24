@@ -91,6 +91,27 @@ fn check_of_status(st: &crate::updater::Status) -> Check {
     }
 }
 
+/// The buttons after an update that didn't install: the one beside what went wrong, then the line for
+/// the other and its button. A message that sends people to the download ("Download the installer
+/// instead.") stands beside Download, and one that already offers both isn't said twice.
+fn after_a_failure(message: &str) -> (&'static str, &'static str, &'static str) {
+    if crate::update_install::sends_to_download(message) {
+        ("Download", "Or try once more from here. Your settings stay.", "Try again")
+    } else if message.contains("yourself") {
+        ("Try again", "Your settings stay either way.", "Download")
+    } else {
+        ("Try again", "Or download it from GitHub yourself. Your settings stay.", "Download")
+    }
+}
+
+/// Where the new Iris can be downloaded by hand.
+fn release_page() -> String {
+    match facts() {
+        Some(crate::updater::Status::NewRelease(_, page, _)) | Some(crate::updater::Status::RequiredRelease(_, page, _, _)) => page,
+        _ => crate::updater::RELEASES.to_string(),
+    }
+}
+
 fn facts() -> Option<crate::updater::Status> {
     FACTS.with(|f| f.borrow().clone())
 }
@@ -591,6 +612,8 @@ struct PosterSpec {
     foot: String,
     /// Error / urgent warning styling (red stair, red star, red printed inverted strip, red foot).
     warning: bool,
+    /// The foot says what went wrong, in red, though the answer above it isn't a warning.
+    foot_red: bool,
     /// Full accessible announcement for VoiceOver and `/verify`.
     spoken: String,
 }
@@ -629,6 +652,7 @@ impl PosterSpec {
                     spoken: format!("Iris {installed_ver}. {foot}"),
                     foot,
                     warning: false,
+                    foot_red: false,
                 }
             }
             Check::UpToDate => PosterSpec {
@@ -638,6 +662,7 @@ impl PosterSpec {
                 fig_tone: FigTone::Ink,
                 foot: format!("from GitHub · {today_label}"),
                 warning: false,
+                foot_red: false,
                 spoken: format!("Your Iris is the latest. Up to date, version {installed_ver}."),
             },
             Check::New => {
@@ -652,6 +677,7 @@ impl PosterSpec {
                     spoken: format!("A new Iris is out. {count} new {noun_l}. Ready to install."),
                     foot,
                     warning: false,
+                    foot_red: false,
                 }
             }
             Check::Release => {
@@ -668,6 +694,7 @@ impl PosterSpec {
                     spoken: format!("A new Iris is out, version {tag}. {foot}"),
                     foot,
                     warning: false,
+                    foot_red: false,
                 }
             }
             Check::Required => PosterSpec {
@@ -678,6 +705,7 @@ impl PosterSpec {
                 spoken: format!("Update Iris needed, version {tag}. {lead}"),
                 foot: lead,
                 warning: true,
+                foot_red: false,
             },
             Check::Recalled => PosterSpec {
                 lines: ("UPDATE".into(), "IRIS".into(), "NEEDED".into()),
@@ -687,6 +715,7 @@ impl PosterSpec {
                 spoken: format!("Update needed. {lead}"),
                 foot: lead,
                 warning: true,
+                foot_red: false,
             },
             Check::Failed => {
                 let clean_lead = lead
@@ -702,6 +731,7 @@ impl PosterSpec {
                     spoken: format!("Couldn't reach GitHub. {clean_lead}"),
                     foot: clean_lead,
                     warning: true,
+                    foot_red: false,
                 }
             }
             Check::Cant => PosterSpec {
@@ -712,6 +742,7 @@ impl PosterSpec {
                 spoken: format!("Can't update. {lead}"),
                 foot: lead,
                 warning: true,
+                foot_red: false,
             },
         };
 
@@ -1012,7 +1043,30 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
                 | Some(crate::updater::Status::RequiredRelease(_, _, Some(_), _))
         );
         let last_shown = LAST_SHOWN.with(|c| c.get());
-        let spec = PosterSpec::of(*check, last_shown, installed_ver, current_facts.as_ref(), &today_short(), can_self_install);
+        let mut spec = PosterSpec::of(*check, last_shown, installed_ver, current_facts.as_ref(), &today_short(), can_self_install);
+        // An update that didn't install, on a copy that can have another go: what went wrong takes the
+        // foot, beside the button that tries again, and getting it by hand is the line under them.
+        let didnt_install = if matches!(check, Check::Release | Check::Required) && can_self_install {
+            match &v.install_phase {
+                Some(crate::update_install::InstallPhase::Failed { message, manual_url, .. }) => Some((message.clone(), manual_url.clone())),
+                _ => v.last_install_error.clone().map(|e| (e, release_page())),
+            }
+        } else {
+            None
+        };
+        // Why Iris needs an update stays, on a line of its own; "Update & reopen to get it" goes, since
+        // that's what just failed.
+        let mut why = None;
+        if let Some((message, _)) = &didnt_install {
+            let foot = std::mem::replace(&mut spec.foot, message.clone());
+            spec.foot_red = true;
+            if *check == Check::Required {
+                spec.spoken = format!("{} {message}", spec.spoken);
+                why = Some(foot);
+            } else {
+                spec.spoken = spec.spoken.replace(&foot, message);
+            }
+        }
         let layout = poster_layout(&spec, w);
         let dimmed = *check == Check::Looking;
         let elapsed = live.as_ref().and_then(|l| {
@@ -1032,6 +1086,8 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
             crate::updater::start(cx);
             window.refresh();
         });
+        // The line under a failed update: the other way to get the new Iris, and its button.
+        let mut other_way = None;
         let button: Option<(gpui::AnyElement, f32)> = match check {
             Check::Idle => Some(c::button(&Button::primary("Check for updates").id("update-check"), s, ask)),
             Check::Looking => {
@@ -1052,12 +1108,20 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
             Check::Release | Check::Required => match current_facts.clone() {
                 Some(crate::updater::Status::NewRelease(tag, _, Some(zip)))
                 | Some(crate::updater::Status::RequiredRelease(tag, _, Some(zip), _)) => {
+                    let install = crate::interact::act(move |_, cx| crate::updater::install_release(tag.clone(), zip.clone(), cx));
                     let label = if v.update_staged { "Install & reopen" } else { "Update & reopen" };
-                    Some(c::button(
-                        &Button::primary(label).id("update-install"),
-                        s,
-                        crate::interact::act(move |_, cx| crate::updater::install_release(tag.clone(), zip.clone(), cx)),
-                    ))
+                    match &didnt_install {
+                        None => Some(c::button(&Button::primary(label).id("update-install"), s, install)),
+                        Some((message, url)) => {
+                            let url = url.clone();
+                            let download = crate::interact::act(move |_, _| c::open_url(&url));
+                            let (first, words, second) = after_a_failure(message);
+                            let (first_act, second_act) = if first == "Try again" { (install, download) } else { (download, install) };
+                            let id = |label| if label == "Try again" { "update-install" } else { "update-manual-download" };
+                            other_way = Some((words, c::button(&Button::secondary(second).compact().id(id(second)), s, second_act)));
+                            Some(c::button(&Button::primary(first).id(id(first)), s, first_act))
+                        }
+                    }
                 }
                 _ if crate::move_in::loose() => Some(c::button(
                     &Button::primary("Move to Applications").id("update-move"),
@@ -1094,7 +1158,7 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
         };
         let top = top.id("update-answer").role(Role::Label).aria_label(spec.spoken.clone());
 
-        let foot_ink = if spec.warning { hue::RED_TEXT } else { hue::I10 };
+        let foot_ink = if spec.warning || spec.foot_red { hue::RED_TEXT } else { hue::I10 };
         let foot = match button {
             Some((btn_el, btn_w)) => {
                 let avail = w - btn_w - 16.0;
@@ -1122,7 +1186,9 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
         let mut col = column()
             .w(z(w))
             .gap(z(12.0))
-            .child(column().w(z(w)).pt(z(16.0)).pb(z(8.0)).child(top).child(foot));
+            .child(column().w(z(w)).pt(z(16.0)).pb(z(8.0)).child(top)
+                .children(why.map(|why| div().w(z(w)).pt(z(16.0)).child(para_floor(&why, caption(), hue::RED_TEXT, w))))
+                .child(foot));
 
         if *check == Check::New {
             col = col.child(
@@ -1141,7 +1207,17 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
             );
         }
 
-        if !matches!(check, Check::Looking | Check::UpToDate) {
+        if let Some((words, (btn_el, btn_w))) = other_way {
+            col = col.child(
+                row()
+                    .w(z(w))
+                    .gap(z(12.0))
+                    .justify_between()
+                    .items_center()
+                    .child(para_floor(words, caption(), hue::I10, (w - btn_w - 12.0).max(120.0)))
+                    .child(btn_el),
+            );
+        } else if !matches!(check, Check::Looking | Check::UpToDate) {
             if let Some(crate::update_install::InstallPhase::Failed { message, manual_url, .. }) = &v.install_phase {
                 let url = manual_url.clone();
                 let (dl, dl_w) = c::button(
@@ -1164,11 +1240,7 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
                 if primary_is_download {
                     col = col.child(para_floor(err, caption(), hue::RED_TEXT, w));
                 } else {
-                    let url = match facts() {
-                        Some(crate::updater::Status::NewRelease(_, page, _))
-                        | Some(crate::updater::Status::RequiredRelease(_, page, _, _)) => page,
-                        _ => crate::updater::RELEASES.to_string(),
-                    };
+                    let url = release_page();
                     let (dl, dl_w) = c::button(
                         &Button::secondary("Download").compact().id("update-manual-download"),
                         s,
@@ -1205,7 +1277,7 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
         .child(hairline(319, w))
         .child(setting_row(
             "Check for updates automatically",
-            Some("Checks GitHub quietly and lets you know when a new Iris is out. Turn this off to check only when you ask, including urgent fixes."),
+            Some("Iris looks on GitHub quietly and tells you when a new one is out, urgent fixes too. With this off, it looks only when you ask."),
             auto_toggle,
             50.0,
             w,
@@ -1261,6 +1333,21 @@ pub fn ring_drawn(sh: &mut Sheet, at_: Transform, d: f32, drawn: f64, q: f64, sc
 #[cfg(test)]
 mod tests {
     use super::{SHIPPED, parse};
+
+    #[test]
+    fn the_button_beside_a_failed_update_does_what_its_words_say() {
+        for (message, first, second) in [
+            ("Couldn't reach GitHub. Check your connection and try again.", "Try again", "Download"),
+            ("Iris took too long to close, so the update didn't finish. Try again or download it yourself.", "Try again", "Download"),
+            ("The download wasn't a whole Iris, so nothing changed.", "Try again", "Download"),
+            (crate::update_install::TOO_SLOW, "Try again", "Download"),
+            (crate::update_install::BLOCKED, "Download", "Try again"),
+        ] {
+            let (beside, words, other) = super::after_a_failure(message);
+            assert_eq!((beside, other), (first, second), "{message}");
+            assert!(!(message.contains("yourself") && words.contains("yourself")), "said twice: {message} {words}");
+        }
+    }
 
     #[test]
     fn parses_issues_chapters_also_and_deduplicates_versions() {

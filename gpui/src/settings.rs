@@ -84,9 +84,11 @@ impl Page {
                       ["Who made Iris and why", "Free and open source"]][self.index()];
         [n, a.into(), b.into()]
     }
+    /// The corner's two words. Lettering, never a status: they have to be true whatever the page says
+    /// ("Latest" stood over "Update Iris needed").
     fn lettering(self) -> (&'static str, &'static str, Ghost) {
         [("Habits", "Basics", Ghost::Khaki), ("Touch", "Press", Ghost::Sky), ("Sound", "Tones", Ghost::Pink), ("Words", "Keep", Ghost::Tan),
-         ("Places", "Where", Ghost::Sky), ("Own", "Model", Ghost::Khaki), ("Yours", "Private", Ghost::Pink), ("New", "Latest", Ghost::Sky),
+         ("Places", "Where", Ghost::Sky), ("Own", "Model", Ghost::Khaki), ("Yours", "Private", Ghost::Pink), ("New", "Things", Ghost::Sky),
          ("Story", "Thanks", Ghost::Tan)][self.index()]
     }
 }
@@ -659,7 +661,7 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
             c::toggle(v.show_changes, "Show what changed", s, change(|s| s.show_changes = !s.show_changes)), ctl_col, w))
         .child(hairline(543, w))
         // A mark is what's clicked: with none shown there's nothing to undo one by one.
-        .child(faded(gutter_row(CHOOSE, Some("Click a marked word to keep your own. Turn this off to take every fix."),
+        .child(faded(gutter_row(CHOOSE, Some("Click a marked word to keep your own. With this off, you get every fix."),
             c::toggle_if(v.undo_one, CHOOSE, s, v.show_changes, change(|s| s.undo_one = !s.undo_one)), ctl_col, w), if v.show_changes { 1.0 } else { 0.45 }))
         .child(hairline(545, w))
         .child(gutter_row("Nothing to fix", Some("Show the panel, or a small message that fades."),

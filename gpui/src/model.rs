@@ -1374,7 +1374,7 @@ mod tests {
         let f = s[22].panel.footer();
         assert_eq!((f.note, f.action, f.app), (Note::Problem("too short. give me a sentence".into()), Action::None, None));
         assert_eq!(s[5].panel.footer().note, Note::BigRewrite);
-        // "Read it before replacing" goes once there's nothing left to replace.
+        // "Read it first" goes once there's nothing left to replace.
         let mut undone = s.swap_remove(5).panel;
         (0..undone.changes().len()).for_each(|i| { undone.toggle(i); });
         assert!(matches!(undone.footer(), Footer { note: Note::Keys { fixes: true, .. }, action: Action::Done, .. }));
