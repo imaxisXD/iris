@@ -1059,6 +1059,14 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
                         crate::interact::act(move |_, cx| crate::updater::install_release(tag.clone(), zip.clone(), cx)),
                     ))
                 }
+                _ if crate::move_in::loose() => Some(c::button(
+                    &Button::primary("Move to Applications").id("update-move"),
+                    s,
+                    crate::interact::act(|_, cx| {
+                        crate::move_in::ask_again();
+                        crate::live_setup::show(cx);
+                    }),
+                )),
                 other => {
                     let page = match other {
                         Some(crate::updater::Status::NewRelease(_, page, None))

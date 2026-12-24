@@ -12,6 +12,17 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.14.0 · A proper home
+date: 2026-12-24
+
+## Iris moves itself in
+Open Iris straight from the download and it offers to move to Applications for you. One click and it opens from there, so it's always on your Mac and keeps itself up to date.
+
+## Your numbers, just as you typed them
+Undo a change with an amount, a time or a phone number in it, and yours comes back whole, right where you typed it. That holds even when Iris moved it or wrote it another way.
+
+- If Iris still runs from the download when a new version is out, Updates offers the move first.
+
 # 0.13.0 · Say it your way
 date: 2026-12-23
 

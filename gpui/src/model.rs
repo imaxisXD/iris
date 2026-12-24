@@ -68,34 +68,6 @@ pub fn tokenize(text: &str) -> Vec<String> {
     out
 }
 
-/// `text` as the pieces a fix is made of: `tokenize`, with a number in one piece. Cut at its comma, the
-/// comma of "1,000,000" was taken for the one the writer had after "1000000 ,", and putting back
-/// half of that fix pasted 1.
-fn words(text: &str) -> Vec<String> {
-    whole_numbers(tokenize(text))
-}
-
-/// `pieces` with those of a number, a time, a date or a phone number made one: figures either side of
-/// a mark, with no space between them.
-fn whole_numbers(pieces: Vec<String>) -> Vec<String> {
-    let joins = |s: &str| matches!(s, "," | "." | ":" | "/" | "-" | "\u{2010}" | "\u{2011}" | "–" | "·" | "٫" | "٬" | "，" | "．" | "：" | "\u{a0}" | "\u{2009}" | "\u{202f}");
-    let mut out: Vec<String> = Vec::with_capacity(pieces.len());
-    let mut rest = pieces.into_iter().peekable();
-    while let Some(piece) = rest.next() {
-        let inside = joins(&piece)
-            && out.last().is_some_and(|before| before.ends_with(char::is_numeric))
-            && rest.peek().is_some_and(|after| after.starts_with(char::is_numeric));
-        match (inside, out.last_mut()) {
-            (true, Some(number)) => {
-                number.push_str(&piece);
-                number.push_str(&rest.next().unwrap_or_default());
-            }
-            _ => out.push(piece),
-        }
-    }
-    out
-}
-
 fn placeholder_len(c: &[&str]) -> Option<usize> {
     if c.len() < 5 || c[0] != "{" || c[1] != "{" {
         return None;
@@ -179,14 +151,14 @@ fn myers_diff(a: &[String], b: &[String], max_d: usize) -> Option<Vec<Seg>> {
     Some(out)
 }
 
-/// `WordDiff.diff`, but for numbers (`words`): the longest common run of words, a lone space between
+/// `WordDiff.diff`: the longest common run of words, a lone space between
 /// two changes folded into the change, removals before additions, neighbours merged. Strips unchanged prefix/suffix
 /// and caps DP table cells (matching Swift's `WordDiff.maxDPTableCells`) so long drafts stay fast.
 pub fn diff(old: &str, new: &str) -> Vec<Seg> {
     if old == new {
         return if old.is_empty() { vec![] } else { vec![Seg::Same(old.into())] };
     }
-    diff_tokens(&words(old), &words(new))
+    diff_tokens(&tokenize(old), &tokenize(new))
 }
 
 fn diff_tokens(a: &[String], b: &[String]) -> Vec<Seg> {
@@ -307,7 +279,8 @@ pub fn merge(segments: Vec<Seg>) -> Vec<Seg> {
 /// lone spaces between changed words into one run (as Swift's does) because some fixes really are
 /// one ("its look" → "it looks"); those stay whole. Blank lines taken out are a fix of their own,
 /// so an old word and its new one never end up lines apart, and Chinese and Japanese, which have
-/// no spaces to cut at, are cut by the letter. The text either side reads the same.
+/// no spaces to cut at, are cut by the letter. No fix stops inside a number. The text either side
+/// reads the same.
 pub fn one_mark_each(segments: Vec<Seg>) -> Vec<Seg> {
     let mut out: Vec<Seg> = Vec::with_capacity(segments.len());
     let mut rest = segments.into_iter().peekable();
@@ -321,7 +294,137 @@ pub fn one_mark_each(segments: Vec<Seg>) -> Vec<Seg> {
             (seg, _) => out.push(seg),
         }
     }
+    numbers_whole(merge(out))
+}
+
+/// `segments` with no change that stops inside a number, the writer's or Iris's: a price, a time, a
+/// date or a phone number is put back whole, or not at all. The helper and `diff` both cut at every
+/// comma, so the one in "1,000,000" was taken for the one the writer had after "1000000 ,", and
+/// putting back half of that fix pasted 1. Every answer comes through here, whoever cut it.
+fn numbers_whole(segments: Vec<Seg>) -> Vec<Seg> {
+    if !segments.iter().any(is_change) || !segments.iter().any(|s| s.text().contains(char::is_numeric)) {
+        return segments;
+    }
+    let text = |not: fn(&Seg) -> bool| segments.iter().filter(|s| !not(s)).map(Seg::text).collect::<String>();
+    let texts = [text(|s| matches!(s, Seg::Added(_))), text(|s| matches!(s, Seg::Removed(_)))];
+    // What stayed: where it starts in each text, and how long it is.
+    let mut stayed: Vec<([usize; 2], usize)> = Vec::new();
+    let mut at = [0, 0];
+    for s in &segments {
+        let len = s.text().len();
+        match s {
+            Seg::Same(_) => {
+                stayed.push((at, len));
+                at = at.map(|a| a + len);
+            }
+            Seg::Removed(_) => at[0] += len,
+            Seg::Added(_) => at[1] += len,
+        }
+    }
+    let all = [numbers(&texts[0]), numbers(&texts[1])];
+    let (mut whole, mut cut) = (false, false);
+    // What's taken from one text's number can be in the middle of the other's.
+    while !whole {
+        whole = true;
+        for (side, all) in all.iter().enumerate() {
+            for n in all {
+                let first = stayed.partition_point(|(at, len)| at[side] + len <= n.start);
+                let last = first + stayed[first..].iter().take_while(|(at, _)| at[side] < n.end).count();
+                if first == last {
+                    continue;
+                }
+                let ((start, _), (end, len)) = (stayed[first], stayed[last - 1]);
+                if last - first == 1 && start[side] <= n.start && n.end <= end[side] + len {
+                    continue;
+                }
+                let before = (start, n.start.saturating_sub(start[side]));
+                let over = n.end.saturating_sub(end[side]).min(len);
+                let after = (end.map(|e| e + over), len - over);
+                stayed.splice(first..last, [before, after].into_iter().filter(|(_, len)| *len > 0));
+                (whole, cut) = (false, true);
+            }
+        }
+    }
+    if !cut {
+        return segments;
+    }
+    let [old, new] = &texts;
+    let (mut out, mut at) = (Vec::with_capacity(segments.len()), [0, 0]);
+    for (start, len) in stayed.into_iter().chain([([old.len(), new.len()], 0)]) {
+        out.push(Seg::Removed(old[at[0]..start[0]].into()));
+        out.push(Seg::Added(new[at[1]..start[1]].into()));
+        out.push(Seg::Same(new[start[1]..start[1] + len].into()));
+        at = start.map(|s| s + len);
+    }
+    out.retain(|s| !s.text().is_empty());
     merge(out)
+}
+
+/// Where each number in `text` is: figures with a mark between them and no space ("1,000.50",
+/// "10:30", "12/31/2026"), and those of a phone number or a big sum with the spaces and brackets
+/// people put in ("+1 (415) 555-0198", "1 000 000").
+pub fn numbers(text: &str) -> Vec<Range<usize>> {
+    let joins = |c: char| matches!(c, ',' | '.' | ':' | '/' | '-' | '\u{2010}' | '\u{2011}' | '–' | '·' | '٫' | '٬' | '，' | '．' | '：' | '\u{a0}' | '\u{2009}' | '\u{202f}');
+    let mut parts: Vec<Range<usize>> = Vec::new();
+    for (i, c) in text.char_indices().filter(|(_, c)| c.is_numeric()) {
+        let end = i + c.len_utf8();
+        match parts.last_mut() {
+            Some(n) if n.end == i || text[n.end..i].chars().all(joins) && text[n.end..i].chars().count() == 1 => n.end = end,
+            _ => parts.push(i..end),
+        }
+    }
+    // A space, a bracket or a dash: a comma, a colon or a full stop with a space after it parts two.
+    let beside = |a: &Range<usize>, b: &Range<usize>| {
+        let gap = &text[a.end..b.start];
+        gap.len() <= 9 && gap.chars().count() <= 3 && gap.chars().all(|c| matches!(c, ' ' | '(' | ')') || joins(c) && !matches!(c, ',' | '.' | ':' | '，' | '．' | '：' | '٫' | '٬'))
+    };
+    let mut out = Vec::with_capacity(parts.len());
+    let mut i = 0;
+    while i < parts.len() {
+        // No phone number or sum has more pieces than eight.
+        let row = 1 + parts[i..].windows(2).take(7).take_while(|w| beside(&w[0], &w[1])).count();
+        let (n, whole) = (2..=row).rev().find_map(|n| Some((n, one_number(text, &parts[i..i + n])?))).unwrap_or((1, parts[i].clone()));
+        out.push(whole);
+        i += n;
+    }
+    out
+}
+
+/// `row`, figures with only spaces, brackets and the like between them, as one phone number or sum.
+/// None when they're numbers of their own ("in 2024 12 of them").
+fn one_number(text: &str, row: &[Range<usize>]) -> Option<Range<usize>> {
+    let (first, last) = (row.first()?, row.last()?);
+    let figures = |r: &Range<usize>| text[r.clone()].chars().filter(|c| c.is_numeric()).count();
+    let plus = text[..first.start].ends_with('+');
+    let mut start = first.start - usize::from(plus);
+    let inside = &text[start..last.end];
+    if inside.matches(')').count() > inside.matches('(').count() && text[..start].ends_with('(') { start -= 1 }
+    // Of a phone number's own: "1000 (500 for Jo)" is two amounts.
+    let (open, shut) = (text[start..last.end].matches('(').count(), text[start..last.end].matches(')').count());
+    if open != shut { return None }
+    let all: usize = row.iter().map(figures).sum();
+    // Never a time, a date or a sum among them. "555.0198" is a phone number's, "100.50" isn't.
+    let plain = |r: &Range<usize>| {
+        let n = &text[r.clone()];
+        !n.contains([',', ':', '/']) && (!n.contains('.') || n.split('.').all(|p| p.len() > 2))
+    };
+    // What's in brackets is an area's own number ("(415)", "(020)", "+44 (0)"), with no more than a
+    // country's before it: "(1) 100000 USD" is a list, and "1000 (500) 2000" three amounts.
+    let area = open > 0 && row.iter().enumerate().any(|(i, r)| {
+        let own = text[..r.start].ends_with('(') && text[r.end..].starts_with(')');
+        let code = text[r.clone()].starts_with('0') || matches!(figures(r), 2 | 3) && all >= 10;
+        own && code && (i == 0 || figures(first) <= 3)
+    });
+    let short = row.iter().all(|r| figures(r) <= 5 && !text[r.clone()].contains('.'));
+    let phone = all >= 7 && row.iter().all(plain) && (plus || area || open == 0 && row.len() > 2 && short);
+    // "1 000 000", and "1 250,50".
+    let group = |r: &Range<usize>, cents: bool| {
+        let n = &text.as_bytes()[r.clone()];
+        let end = n.get(3..).unwrap_or_default();
+        n.len() >= 3 && n[..3].iter().all(u8::is_ascii_digit) && (end.is_empty() || cents && matches!(end, [b'.' | b',', c @ ..] if matches!(c.len(), 1 | 2) && c.iter().all(u8::is_ascii_digit)))
+    };
+    let sum = figures(first) <= 3 && plain(first) && row.windows(2).enumerate().all(|(i, w)| group(&w[1], i + 2 == row.len()) && w[1].start == w[0].end + 1);
+    (row.len() > 1 && (phone || sum)).then_some(start..last.end)
 }
 
 /// `from` → `to` with the blank lines Iris took out set apart from the words round them. Only
@@ -375,7 +478,7 @@ pub fn breaks(s: &str) -> usize {
 }
 
 /// `s` as its lines, and the spaces with a line break in them between those (one fewer).
-fn lines_and_breaks(s: &str) -> (Vec<&str>, Vec<&str>) {
+pub fn lines_and_breaks(s: &str) -> (Vec<&str>, Vec<&str>) {
     let (mut lines, mut gaps) = (Vec::new(), Vec::new());
     let (mut line, mut at) = (0, 0);
     while let Some(i) = s[at..].find(char::is_whitespace).map(|i| i + at) {
@@ -421,7 +524,7 @@ fn by_letter(from: &str, to: &str) -> Option<Vec<Seg>> {
     if ![from, to].iter().all(|s| s.graphemes(true).any(spaceless)) {
         return None;
     }
-    let letters = |s: &str| words(s).iter().flat_map(|word| letters(word)).map(String::from).collect::<Vec<String>>();
+    let letters = |s: &str| tokenize(s).iter().flat_map(|word| letters(word)).map(String::from).collect::<Vec<String>>();
     let apart = diff_tokens(&letters(from), &letters(to));
     let stayed: usize = apart.iter().map(|s| if let Seg::Same(s) = s { s.graphemes(true).count() } else { 0 }).sum();
     (stayed * 2 >= from.graphemes(true).count().max(to.graphemes(true).count())).then_some(apart)
@@ -1356,7 +1459,133 @@ mod tests {
 
     /// The numbers in `s`, each with the marks inside it: "10:30", "1,000,000", "555-1234".
     fn numbers(s: &str) -> Vec<String> {
-        super::words(s).into_iter().filter(|w| w.contains(char::is_numeric)).collect()
+        s.split(|c: char| !c.is_numeric() && !matches!(c, ',' | '.' | ':' | '/' | '-' | '\u{202f}'))
+            .map(|w| w.trim_matches(|c: char| !c.is_numeric()).to_string())
+            .filter(|w| !w.is_empty())
+            .collect()
+    }
+
+    /// The helper cuts a real answer with its own `WordDiff`, and the stand-in's comes from `diff`. Both
+    /// are held to one file (`WordDiffTests.matchesWhatTheAppIsTestedWith` in Swift), as a rule in
+    /// `diff` alone made numbers whole in every test, and in no real answer.
+    #[test]
+    fn the_helper_and_the_stand_in_cut_an_answer_the_same() {
+        #[derive(serde::Deserialize)]
+        struct Case { from: String, to: String, segments: Vec<(String, String)> }
+        let all: Vec<Case> = serde_json::from_str(include_str!("../../Tests/Fixtures/word-diff.json")).unwrap();
+        assert!(all.len() > 10);
+        for Case { from, to, segments } in all {
+            let theirs: Vec<Seg> = segments.into_iter().map(|(kind, text)| match kind.as_str() {
+                "same" => Seg::Same(text),
+                "removed" => Seg::Removed(text),
+                "added" => Seg::Added(text),
+                other => panic!("{other}"),
+            }).collect();
+            assert_eq!(super::diff(&from, &to), theirs, "{from:?} → {to:?}");
+        }
+    }
+
+    #[test]
+    fn a_number_is_one_piece_with_what_people_put_in_it() {
+        let found = |s: &str| super::numbers(s).into_iter().map(|r| s[r].to_string()).collect::<Vec<_>>();
+        assert_eq!(found("$1,000,000.50 at 10:30 on 12/31/2026"), ["1,000,000.50", "10:30", "12/31/2026"]);
+        assert_eq!(found("call +1 415 555 0198, or (415) 555-0198 (home)"), ["+1 415 555 0198", "(415) 555-0198"]);
+        assert_eq!(found("on (+44) 20 7946 0958"), ["(+44) 20 7946 0958"]);
+        assert_eq!(found("1 000 000 euros, 10\u{a0}000 too"), ["1 000 000", "10\u{a0}000"]);
+        // Numbers of their own, and one at the end of a sentence.
+        assert_eq!(found("in 2024 12 people, 3 of 40. 5 (10)"), ["2024", "12", "3", "40", "5", "10"]);
+        assert_eq!(found("items 1, 2 and 3\n4"), ["1", "2", "3", "4"]);
+        assert_eq!(found("1000 (500 for Jo), 1000 (2500). 2000 (50/50)"), ["1000", "500", "1000", "2500", "2000", "50/50"]);
+        assert_eq!(found("1000. 500. 2000. on +1 415 555 0198 (2025)"), ["1000", "500", "2000", "+1 415 555 0198", "2025"]);
+        assert_eq!(found("+44 (0)20 7946 0958 in 1 000 000 (2 000)"), ["+44 (0)20 7946 0958", "1 000 000", "2 000"]);
+        assert_eq!(found("100, 100 or 5551234 31/12/2026, 31122026"), ["100", "100", "5551234", "31/12/2026", "31122026"]);
+        // A number in a list isn't an area code; a sum in groups can end in cents.
+        assert_eq!(found("(1) 100000 USD, (2) 250000 or (10) 100000"), ["1", "100000", "2", "250000", "10", "100000"]);
+        assert_eq!(found("(415) 1,000.50 or 1000 (500) 2000"), ["415", "1,000.50", "1000", "500", "2000"]);
+        assert_eq!(found("+1 4155550198, (02) 1234 5678, (11) 98765-4321, +1 (415) 555.0198"), ["+1 4155550198", "(02) 1234 5678", "(11) 98765-4321", "+1 (415) 555.0198"]);
+        assert_eq!(found("1 000.50, 1 250,50 EUR or 1 000 000.00; 2 1000.50, 3 250,500"), ["1 000.50", "1 250,50", "1 000 000.00", "2", "1000.50", "3", "250,500"]);
+        assert!(found("no figures, at all.").is_empty());
+    }
+
+    /// As the helper sends it, and as `diff` does: undoing some changes never pastes an amount that's
+    /// in neither text, and never loses one or has it twice when both texts have the same ones.
+    #[test]
+    fn an_amount_is_never_lost_doubled_or_made_up() {
+        // Each amount as a person reads it: "1,250.50" and "1 250.50" are 1250.5, "3:00" is 3, "two" is 2,
+        // a phone number its figures.
+        let figures = |s: &str| {
+            let words = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+            let s: Vec<String> = s.split(' ').map(|w| words.iter().position(|n| *n == w).map_or(w.to_string(), |i| (i + 1).to_string())).collect();
+            let s = s.iter().enumerate().fold(String::new(), |all, (i, w)| {
+                let group = |w: &str| w.len() >= 3 && w.as_bytes()[..3].iter().all(u8::is_ascii_digit) && !w[3..].starts_with(|c: char| c.is_ascii_digit());
+                let first = |w: &str| (1..=3).contains(&w.trim_start_matches('$').len()) && w.trim_start_matches('$').bytes().all(|b| b.is_ascii_digit());
+                all + if i > 0 && first(&s[i - 1]) && group(w) && !s.iter().any(|w| w.starts_with('+')) { "" } else { " " } + w
+            });
+            let mut all: Vec<String> = s.split(|c: char| !c.is_ascii_digit() && !matches!(c, ',' | '.' | ':')).map(|w| w.trim_end_matches([',', '.', ':'])).filter(|w| !w.is_empty()).map(|w| {
+                let plain = w.trim_end_matches(":00").replace([',', ':'], "");
+                plain.parse::<f64>().map_or(plain, |n| n.to_string())
+            }).collect();
+            all.sort_unstable();
+            all
+        };
+        let undone = |from: &str, to: &str, off: &dyn Fn(usize) -> bool| {
+            let a = Answer::tone(from, to, false);
+            let all = a.changes().to_vec();
+            let skipped: Vec<bool> = (0..all.len()).map(off).collect();
+            (final_text(from, to, &a.segments, &all, &skipped).into_owned(), all.len())
+        };
+        for (from, to) in [
+            ("the fee is $1000000 , pay by friday", "The fee is $1,000,000. Pay by Friday."),
+            ("please send to Sam 1000 today", "Please send 1,000 to Sam today."),
+            ("call me on +1 415 555 0198 after 5", "Call me on +1 (415) 555-0198 after 5."),
+            ("it costs 1000 USD now", "It costs USD 1,000 now."),
+            ("it costs 1000$ for us", "It costs $1,000 for us."),
+            ("at 1030 we start , tuesday", "On Tuesday we start at 10:30."),
+            ("the total is 1250.5 euros , ok", "The total is 1250.5 euros, OK."),
+            ("please send to Sam 1250.5 today", "Please send 1,250.50 to Sam today."),
+            ("please send to Sam 1000 (500 for Jo) today", "Please send 1,000 to Sam (500 for Jo) today."),
+            ("please send to Sam 1000. 2500 goes to Jo", "Please send 1,000 to Sam. 2500 goes to Jo."),
+            ("lets meet friday 3 pm at the office", "Let's meet at the office at 3:00 pm on Friday."),
+            ("the fee per month is $1000", "It is $1,000.00 per month, the fee."),
+            ("please send to Sam and Jo 12.5 for lunch. please send to Max and Ben 1,250 for the hotel.", "Please send 12.50 to Sam and Jo for lunch. Please send 1,250.00 to Max and Ben for the hotel."),
+            ("lets meet with Sam and Jo 3 at the cafe. please send to Max and Ben 300 tomorrow", "Let's meet 3:00 with Sam and Jo at the cafe. Please send 300.00 to Max and Ben tomorrow."),
+            ("we only need 2 people for the booth. later we can meet at two pm or so.", "We only need two people for the booth. Later, we can meet at 2 pm or so."),
+            ("i have 1 question about the list. see item one in it", "I have one question about the list. See item 1 in it."),
+            ("(1) 100000 USD for dev, (2) 50000 USD for ads", "(1) USD 100,000 for dev, (2) USD 50,000 for ads"),
+            ("please send to Sam 1 000.50 today", "Please send 1,000.50 to Sam today."),
+            ("it costs 1 000 000 EUR , ok", "It costs EUR 1,000,000.00, OK."),
+            ("please send to Sam USD1000 today", "Please send USD 1,000 to Sam today."),
+            ("please send to Sam 1000 at 10:00 today", "Please send 1,000.00 to Sam at 10:00 today."),
+            ("请把1,000元给王秀英", "请给王秀英1000元"),
+        ] {
+            let n = undone(from, to, &|_| false).1;
+            assert!(n > 0);
+            for bits in 0..1usize << n {
+                let (text, _) = undone(from, to, &|i| bits >> i & 1 == 1);
+                assert_eq!(figures(&text), figures(from), "{from:?} → {to:?}, {bits:b} undone: {text:?}");
+            }
+        }
+        let mut rng = fastrand::Rng::with_seed(0x5a5a);
+        let amounts = [["1000000", "1,000,000"], ["1000", "1,000"], ["1030", "10:30"], ["5551234", "555-1234"], ["31122026", "31/12/2026"], ["1250.5", "1,250.50"], ["3", "3:00"], ["2000", "2,000.00"]];
+        let words = ["to", "Sam", "pay", "by", ",", ".", "the", "we", "$", "on", "and"];
+        for _ in 0..6000 {
+            let mut old: Vec<(usize, bool)> = (0..rng.usize(2..8)).map(|_| if rng.usize(0..3) == 0 { (rng.usize(0..amounts.len()), true) } else { (rng.usize(0..words.len()), false) }).collect();
+            let written = |rng: &mut fastrand::Rng, all: &[(usize, bool)]| all.iter().enumerate().map(|(i, &(k, amount))| {
+                let w = if amount { amounts[k][rng.usize(0..2)] } else { words[k] };
+                if i == 0 || !amount && w.len() == 1 && rng.bool() { w.to_string() } else if amount && all[i - 1].1 { format!(" and {w}") } else { format!(" {w}") }
+            }).collect::<String>();
+            let from = written(&mut rng, &old);
+            for _ in 0..rng.usize(1..3) {
+                let (a, b) = (rng.usize(0..old.len()), rng.usize(0..old.len()));
+                let w = old.remove(a);
+                old.insert(b.min(old.len()), w);
+            }
+            let to = written(&mut rng, &old);
+            let picks = rng.usize(..);
+            let (text, _) = undone(&from, &to, &|i| picks >> (i % 60) & 1 == 1);
+            let all = |s: &str| figures(&s.replace(['/', '-'], ""));
+            assert_eq!(all(&text), all(&from), "{from:?} → {to:?}: {text:?}");
+        }
     }
 
     /// Whatever is undone, every number pasted is the writer's or Iris's, never half of each: undoing

@@ -1120,6 +1120,12 @@ fn answer_break(kind: &str) -> Option<Vec<(f32, f32, crate::model::Panel)>> {
             let figures = tone("the total is $12345678.9 for 1284 user, from 1000000 , pay by 1030 or call 5551234 - thanks", "The total is $12,345,678.90 for 1,284 users, from 1,000,000. Pay by 10:30 or call 555-1234. Thanks", "Microsoft Excel");
             let put_in = tone("well lets go now yes ok wait no the teams plan is good end", "Well, lets go: now; yes! ok? wait… no - the team's plan is \"good\" end.", "Slack");
             let taken_out = tone("We should , maybe go now. or - later ; ok ? \"yes\" he said... and stop.", "We should maybe go now or later ok yes he said and stop", "Slack");
+            let amounts = tone("the fee is $1000000 , send to Sam 1000 today or call +1 415 555 0198", "The fee is $1,000,000. Send 1,000 to Sam today or call +1 (415) 555-0198.", "Slack");
+            let mut parted = tone("Hi Ben, thanks for your help. see you tomorrow.", "Hi Ben,\n\nThank you for your help. See you tomorrow.", "Slack");
+            let whole = parted.clone();
+            parted.toggle(0);
+            parted.picked = Some(0);
+            let joined = tone("Hi Ben\n\nthanks for that\n\nbye", "Hi Ben, thank you. Bye", "Slack");
             let emoji = tone("🎉 great job team 👩🏽‍💻👩🏽‍💻 lets go 🚀🚀🚀 see u 🫶", "Great job, team 👩🏽‍💻. Let's go 🚀! See you soon 🙂", "Slack");
             vec![
                 every(panel::WIDTH, figures),
@@ -1129,6 +1135,12 @@ fn answer_break(kind: &str) -> Option<Vec<(f32, f32, crate::model::Panel)>> {
                 every(panel::WIDTH, put_in),
                 (panel::WIDTH, free, taken_out),
                 every(panel::WIDTH, emoji),
+                (panel::WIDTH, free, amounts.clone()),
+                every(panel::WIDTH, amounts),
+                (panel::WIDTH, free, whole),
+                (panel::WIDTH, free, parted),
+                (panel::WIDTH, free, joined.clone()),
+                every(panel::WIDTH, joined),
             ]
         }
         // Letters that hang low, wide marks that fill a corner of their square, and lines read from the

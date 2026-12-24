@@ -1375,7 +1375,7 @@ fn run_cmd(cmd: &str, args: &[&str]) -> Result<String, String> {
 }
 
 #[cfg(not(windows))]
-fn plist_value(app: &Path, key: &str) -> Option<String> {
+pub(crate) fn plist_value(app: &Path, key: &str) -> Option<String> {
     let plist = app.join("Contents/Info.plist");
     run_cmd("/usr/libexec/PlistBuddy", &["-c", &format!("Print :{key}"), plist.to_str()?])
         .ok()

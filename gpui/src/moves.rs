@@ -199,6 +199,7 @@ fn by_words(segments: &[Seg], marks: Vec<Change>) -> Vec<Change> {
         let (from, to): (Vec<&Word>, Vec<&Word>) = s.iter().map(|&(n, k)| (&out[n], &put[k])).unzip();
         moved[sets.first(from[0].mark)].push(quoted(&marks[from[0].mark].from, &from, &marks[to[0].mark].to, &to));
     }
+    amounts(&marks, &mut sets, &mut moved);
     if (0..marks.len()).all(|i| sets.first(i) == i) {
         return marks;
     }
@@ -214,6 +215,118 @@ fn by_words(segments: &[Seg], marks: Vec<Change>) -> Vec<Change> {
         }
     }
     whole
+}
+
+/// Ties the mark a number went out of to the one it came in at, however each of them writes it: "Sam
+/// 1000" → "1,000 to Sam". Undone at one end only, the amount was gone, or there twice. No other word
+/// is tied on so little, but a wrong amount costs more than a choice does.
+fn amounts(marks: &[Change], sets: &mut Sets, moved: &mut [Vec<String>]) {
+    // The numbers with more of them on one side of a mark than on the other: gone, and come.
+    let mut left: [Vec<(usize, Figure)>; 2] = Default::default();
+    for (i, mark) in marks.iter().enumerate() {
+        let (mut gone, mut came) = (figures(&mark.from), figures(&mark.to));
+        for same in Figure::SAME {
+            gone.retain(|n| came.iter().position(|other| same(n) == same(other)).map(|k| came.remove(k)).is_none());
+        }
+        for (side, some) in [gone, came].into_iter().enumerate() {
+            left[side].extend(some.into_iter().filter(|n| !n.word).map(|n| (i, n)));
+        }
+    }
+    let mut pairs: Vec<(usize, usize, String)> = Vec::new();
+    for same in Figure::SAME {
+        let mut all: HashMap<String, [Vec<(usize, Figure)>; 2]> = HashMap::new();
+        for (side, some) in left.iter_mut().enumerate() {
+            some.drain(..).for_each(|(i, n)| all.entry(same(&n).to_string()).or_default()[side].push((i, n)));
+        }
+        for [gone, came] in all.into_values() {
+            let (mut gone, mut came) = (gone.into_iter(), came.into_iter());
+            let both = gone.len().min(came.len());
+            pairs.extend(gone.by_ref().take(both).zip(came.by_ref().take(both)).map(|((a, n), (b, _))| (a, b, n.written)));
+            left[0].extend(gone);
+            left[1].extend(came);
+        }
+        left.iter_mut().for_each(|some| some.sort_unstable_by_key(|&(i, _)| i));
+    }
+    pairs.sort_unstable();
+    for (a, b, written) in pairs {
+        let (first, other) = (sets.first(a).min(sets.first(b)), sets.first(a).max(sets.first(b)));
+        if first == other {
+            continue;
+        }
+        sets.join(a, b);
+        let more = std::mem::take(&mut moved[other]);
+        moved[first].extend(more);
+        moved[first].push(written);
+    }
+}
+
+/// These stand right against a number, and aren't part of a name: "USD1000" → "USD 1,000".
+const MONEY: &[&str] = &[
+    "usd", "eur", "gbp", "inr", "aud", "cad", "nzd", "sgd", "hkd", "jpy", "cny", "rmb", "krw", "twd", "thb", "chf", "sek", "nok", "dkk", "pln", "aed",
+    "sar", "zar", "brl", "mxn", "php", "idr", "myr", "vnd", "try", "rs", "rm", "rp", "kr",
+];
+/// In one mark, "2" → "two" is the same number.
+const WORDS: &[&str] = &["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
+
+/// A number in a text, and what it's told by.
+struct Figure {
+    written: String,
+    /// How much it is: "1250.5" for "1,250.50" and "1 250,5", "10:30" for "10:30".
+    amount: String,
+    /// Its figures alone: "1000" for "10:00".
+    all: String,
+    /// "3" for "3:00".
+    hour: String,
+    /// Written out: "two".
+    word: bool,
+}
+
+impl Figure {
+    /// What makes two the same number, the surest first: "12.5" is never "125" while there's a "12.50",
+    /// nor "300" three o'clock while there's a "300.00", or a "3".
+    const SAME: [fn(&Figure) -> &str; 3] = [|n| &n.amount, |n| &n.hour, |n| &n.all];
+}
+
+/// How much `written`, a number, is: "1250.5" for "1,250.50". A time, a date or a phone number is as
+/// it's written.
+fn amount(written: &str) -> String {
+    let all: String = written.chars().filter(|c| c.is_numeric()).collect();
+    // One figure or two after the last mark are cents, more are a thousand's.
+    let cents = written.rfind(['.', ',']).map_or(0, |at| written.len() - at - 1);
+    if written.contains([':', '/', '-', '–', '\u{2010}', '\u{2011}']) {
+        written.replace(['–', '\u{2010}', '\u{2011}'], "-")
+    } else if matches!(cents, 1 | 2) {
+        let (whole, cents) = all.split_at(all.len() - cents);
+        format!("{whole}.{cents}").trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        all
+    }
+}
+
+/// The numbers in `text`. Not one that's part of a name ("Q3", "draft2"), nor "1st", which is as
+/// likely to be somebody's "first".
+fn figures(text: &str) -> Vec<Figure> {
+    let named = |before: &str| {
+        // Only where words have spaces round them: "把1,000元" is an amount.
+        let word = &before[before.trim_end_matches(|c: char| c.is_lowercase() || c.is_uppercase()).len()..];
+        !word.is_empty() && !MONEY.contains(&word.to_lowercase().as_str())
+    };
+    let written_out = text.unicode_words().filter_map(|w| WORDS.iter().position(|n| w.eq_ignore_ascii_case(n))).map(|n| {
+        let n = n.to_string();
+        Figure { written: String::new(), amount: n.clone(), all: n.clone(), hour: n, word: true }
+    });
+    crate::model::numbers(text)
+        .into_iter()
+        .filter(|r| !named(&text[..r.start]) && !["st", "nd", "rd", "th"].iter().any(|th| text[r.end..].starts_with(th)))
+        .map(|r| {
+            let written = text[r].to_string();
+            let all: String = written.chars().filter(|c| c.is_numeric()).collect();
+            let amount = amount(&written);
+            let hour = written.strip_suffix(":00").unwrap_or(&amount).to_string();
+            Figure { written, amount, all, hour, word: false }
+        })
+        .chain(written_out)
+        .collect()
 }
 
 /// Iris's text, and where each of `Answer::segments` starts in it.
@@ -262,7 +375,8 @@ fn swapped(segments: &[Seg], text: &Text, marks: &[Change], sets: &mut Sets, mov
             if told[i] || told[j] || !text.goes_on(&way) || segments[all.clone()].iter().map(|s| s.text().len()).sum::<usize>() > 600 {
                 break;
             }
-            let Some(both) = exchanged(&segments[all], &marks[i..=j]) else { continue };
+            let changed: Vec<&Change> = (i..=j).filter(|&m| other[m]).map(|m| &marks[m]).collect();
+            let Some(both) = exchanged(&segments[all], &changed) else { continue };
             (i + 1..=j).filter(|&m| other[m]).for_each(|m| sets.join(i, m));
             told[i..=j].fill(true);
             moved[i] = both.into();
@@ -276,7 +390,7 @@ fn swapped(segments: &[Seg], text: &Text, marks: &[Change], sets: &mut Sets, mov
 /// nothing else changed there: side by side, or over one word ("On Monday is the meeting"), in one
 /// clause. No two mistakes come to that when one is a phrase, with a word of its own in each, and it
 /// isn't the same one ("I must checkout, the check out is slow").
-fn exchanged(segments: &[Seg], marks: &[Change]) -> Option<[String; 2]> {
+fn exchanged(segments: &[Seg], marks: &[&Change]) -> Option<[String; 2]> {
     // Taken out here and put in there: it's plain which of them moved, and `matched` says so.
     if matches!(marks, [a, b] if a.to.is_empty() && b.from.is_empty() || a.from.is_empty() && b.to.is_empty()) {
         return None;
@@ -289,6 +403,19 @@ fn exchanged(segments: &[Seg], marks: &[Change]) -> Option<[String; 2]> {
     if was.len() != is.len() || was.iter().map(|w| &w.plain).eq(is.iter().map(|w| &w.plain)) {
         return None;
     }
+    // "send to Sam" → "Send EUR": a word that stayed, beside those that didn't, is no part of either.
+    let same = |(a, b): &(&Word, &Word)| a.plain == b.plain;
+    let (start, end) = (was.iter().zip(&is).take_while(same).count(), was.iter().rev().zip(is.iter().rev()).take_while(same).count());
+    let (was, is) = (&was[start..was.len() - end], &is[start..is.len() - end]);
+    // They're in the swap's own first mark, or its last. A mark with nothing but such words is a
+    // mistake of its own: "2000 bags, black pepper and salt" → "2,000 bags, salt and black pepper".
+    let long = |run: &mut dyn Iterator<Item = &Seg>, not: fn(&Seg) -> bool| run.take_while(|s| !matches!(s, Seg::Same(_))).filter(|s| !not(s)).map(|s| s.text().len()).sum::<usize>();
+    let (added, removed): (fn(&Seg) -> bool, fn(&Seg) -> bool) = (|s| matches!(s, Seg::Added(_)), |s| matches!(s, Seg::Removed(_)));
+    let first = was[0].at.start < long(&mut segments.iter(), added) || is[0].at.start < long(&mut segments.iter(), removed);
+    let last = was[was.len() - 1].at.end + long(&mut segments.iter().rev(), added) > from.len() || is[is.len() - 1].at.end + long(&mut segments.iter().rev(), removed) > to.len();
+    if start > 0 && !first || end > 0 && !last {
+        return None;
+    }
     let own = |all: &[Word]| all.iter().any(|w| !little(&w.plain));
     // `was[..n]` and `was[m..]`, and what's between them.
     let turned = |&(n, m): &(usize, usize)| {
@@ -297,13 +424,13 @@ fn exchanged(segments: &[Seg], marks: &[Change]) -> Option<[String; 2]> {
         let between = &from[a[n - 1].at.end..b[0].at.start];
         a.len() + b.len() > 2 && b.iter().chain(over).chain(a).map(|w| &w.plain).eq(is.iter().map(|w| &w.plain))
             && own(a) && own(b) && apart(a) != apart(b)
-            && !clause_ends(between) && over.iter().all(|w| !between.contains(',') && !JOINING.contains(&w.plain.as_str()))
+            && !clause_ends(between) && over.iter().all(|w| !JOINING.contains(&w.plain.as_str()) && ![a[n - 1].at.end..w.at.start, w.at.end..b[0].at.start].iter().any(|r| from[r.clone()].contains(',')))
     };
     let (n, m) = (1..was.len()).flat_map(|n| [(n, n), (n, n + 1)]).filter(|&(_, m)| m < was.len()).find(turned)?;
     // Each with its article, and both halves of what stands round it.
     let starts = |after: usize| written(&from).into_iter().find(|w| w.0 >= after && !sign(w.1)).map(|w| w.0);
     let read = |start: usize, end: usize| { let (start, end) = with_brackets(&from, start, end); from[start..end].to_string() };
-    Some([read(starts(0)?, was[n - 1].at.end), read(starts(was[m - 1].at.end)?, was[was.len() - 1].at.end)])
+    Some([read(starts(was[0].at.start)?, was[n - 1].at.end), read(starts(was[m - 1].at.end)?, was[was.len() - 1].at.end)])
 }
 
 /// The words that are on one side only of their mark: gone, or new. And how many of each there are in
@@ -568,14 +695,17 @@ fn parts_words(g: &str) -> bool {
 
 /// The words of `text` as they're written, without the marks round them, and where each starts.
 /// Chinese and Japanese by the letter, and what an amount is in on its own. "Sam,he" is two, "e-mail",
-/// "a.m.", "1,000" and "10:30" are one.
+/// "a.m.", "1,000", "1 000" and "10:30" are one.
 fn written(text: &str) -> Vec<(usize, &str)> {
     let mut out: Vec<(usize, &str)> = Vec::new();
+    let sums: Vec<Range<usize>> = crate::model::numbers(text).into_iter().filter(|r| text[r.clone()].contains(' ')).collect();
     // From its first letter to its last so far.
     let mut word: Option<Range<usize>> = None;
     let whole = |word: &mut Option<Range<usize>>| word.take().map(|w| (w.start, &text[w])).filter(|w| w.1.contains(char::is_alphanumeric));
     for (i, g) in text.grapheme_indices(true) {
-        if spaceless(g) || sign(g) {
+        if sums.get(sums.partition_point(|r| r.end <= i)).is_some_and(|r| r.start <= i) {
+            word = Some(word.map_or(i, |w| w.start)..i + g.len());
+        } else if spaceless(g) || sign(g) {
             out.extend(whole(&mut word));
             out.push((i, g));
         } else if g.contains(char::is_whitespace) || parts_words(g) || matches!(g, "," | ":") && !(text[..i].ends_with(|c: char| c.is_numeric()) && text[i + g.len()..].starts_with(|c: char| c.is_numeric())) {
@@ -589,7 +719,11 @@ fn written(text: &str) -> Vec<(usize, &str)> {
 }
 
 /// `w` (one of `written`) in small letters, without whose it is: "Sam's" is Sam. "it's" is "it is".
+/// A number is how much it is: "1250" and "1,250" are the same word.
 fn plain(w: &str) -> String {
+    if w.starts_with(char::is_numeric) && crate::model::numbers(w).first().is_some_and(|r| r.len() == w.len()) {
+        return amount(w);
+    }
     let w = w.replace('’', "'").to_lowercase();
     match w.strip_suffix("'s") {
         Some(whose) if !reasons::little(whose) && whose != "let" => whose.into(),
@@ -1104,7 +1238,6 @@ mod tests {
             ("Do you know where is the very first big old stone railway bridge in London?", "Do you know where the very first big old stone railway bridge in London is?"),
             ("I wonder where are Sam and Max.", "I wonder where Sam and Max are."),
             // One that could have gone to two places.
-            ("Prices: 100$, $100, 100$.", "Prices: $100, $100, $100."),
             ("I saw Sam at work and at home.", "I saw at work Sam and at home Sam."),
             // Replaced where it stood, and there in another place.
             ("在昨天去了北京他开会", "他昨天去了北京开会"),
@@ -1117,6 +1250,74 @@ mod tests {
         ] {
             let (all, _) = undone(from, to);
             assert!(all.len() > 1 && all.iter().all(|c| c.moved.is_empty()), "{from:?} → {to:?}: {all:?}");
+        }
+    }
+
+    /// A number written another way where it went to is still that number: undone at one end only, the
+    /// amount was gone ("send to Sam today"), or there twice.
+    #[test]
+    fn an_amount_goes_with_where_it_went() {
+        for (from, to, n, moved) in [
+            ("please send to Sam 1000 today", "Please send 1,000 to Sam today.", 3, "1000"),
+            ("it costs 1000 USD now", "It costs USD 1,000 now.", 3, "1000"),
+            ("please send to Sam 1250.5 today", "Please send 1,250.50 to Sam today.", 3, "1250.5"),
+            ("please send to Sam 1000 (2500 for Jo) today", "Please send 1,000 to Sam (2500 for Jo) today.", 3, "1000"),
+            // Its sign went over it twice, once each way.
+            ("Prices: 100$, $100, 100$.", "Prices: $100, $100, $100.", 2, "100"),
+        ] {
+            let (all, _) = undone(from, to);
+            assert_eq!(all.len(), n, "{from:?}: {all:?}");
+            assert!(all.iter().any(|c| c.segs.len() > 1 && c.moved.iter().any(|m| m.contains(moved))), "{from:?}: {all:?}");
+        }
+        // As much as was written, not the same figures; and never two amounts that aren't the same one.
+        for (from, to, alone) in [
+            ("please send to Sam and Jo 12.5 for lunch. please send to Max and Ben 1,250 for the hotel.", "Please send 12.50 to Sam and Jo for lunch. Please send 1,250.00 to Max and Ben for the hotel.",
+                ["12.50 to Sam and Jo for lunch. please send to Max and Ben 1,250 for the hotel.", "please send to Sam and Jo 12.5 for lunch. Please send 1,250.00 to Max and Ben for the hotel."]),
+            ("we only need 2 people for the booth. later we can meet at two pm or so.", "We only need two people for the booth. Later we can meet at 2:00 pm or so.",
+                ["need two people for the booth. later we can meet at two pm", "need 2 people for the booth. Later we can meet at 2:00 pm"]),
+            // A mistake put right before the swap, and one after it.
+            ("we bought 2000 bags, and added black pepper and salt to it", "We bought 2,000 bags, and added salt and black pepper to it",
+                ["bought 2000 bags, and added salt and black pepper", "bought 2,000 bags, and added black pepper and salt"]),
+            ("in kitchen, add black pepper and salt to it", "In the kitchen, add salt and black pepper to it", ["in kitchen, add salt and black pepper", "In the kitchen, add black pepper and salt"]),
+            ("add black pepper and salt to 2000 bags", "Add salt and black pepper to 2,000 bags", ["black pepper and salt to 2,000 bags", "salt and black pepper to 2000 bags"]),
+            ("i have 1 question about the list. see item one in it", "I have one question about the list. See item 1 in it", ["one question about the list. see item one in it", "1 question about the list. See item 1 in it"]),
+        ] {
+            let a = Answer::fix(from, to, None, false);
+            let all = a.changes();
+            for want in alone {
+                assert!((0..1_u32 << all.len()).any(|turn| {
+                    let off: Vec<bool> = (0..all.len()).map(|i| turn >> i & 1 == 1).collect();
+                    final_text(from, to, &a.segments, all, &off).contains(want)
+                }), "{want:?} can't be had: {all:?}");
+            }
+        }
+        // What went over an amount goes back with it, however Iris wrote the amount.
+        for (from, to, wants) in [
+            ("please send to Sam 1250 EUR today", "Please send EUR 1,250 to Sam today.", &["Please send to Sam 1250 EUR today."][..]),
+            ("please send to Sam 1 250,50 EUR today", "Please send EUR 1,250.50 to Sam today.", &["Please send to Sam 1 250,50 EUR today."]),
+            ("send to Sam 2 500 EUR before friday", "Send EUR 2,500 to Sam before Friday.", &["send to Sam 2 500 EUR before Friday."]),
+            ("transfer to Sam 2 500 EUR before friday , not 2 000", "Transfer EUR 2,500 to Sam before Friday, not 2,000.", &["transfer to Sam 2 500 EUR before friday , not 2,000."]),
+            ("send to Sam 2500 EUR before friday, not 2000", "Send EUR 2,500 to Sam before Friday, not 2,000.", &["Send to Sam 2500 EUR before Friday, not 2,000."]),
+            ("we invited 300 guests. lets meet with Sam 3 at the cafe.", "We invited three hundred guests. Let's meet 3:00 with Sam at the cafe.",
+                &["We invited 300 guests. Let's meet 3:00 with Sam at the cafe.", "We invited three hundred guests. Let's meet with Sam 3 at the cafe."]),
+            ("we received 1250 EUR on May 5 but 3400 EUR is still open", "We received EUR 1250 on May 5, but EUR 3400 is still open.",
+                &["We received 1250 EUR on May 5, but EUR 3400 is still open.", "We received EUR 1250 on May 5, but 3400 EUR is still open."]),
+            ("we received 1 250,00 EUR on May 5 but 3 400,75 EUR is still open", "We received EUR 1 250,00 on May 5, but EUR 3 400,75 is still open.",
+                &["We received 1 250,00 EUR on May 5, but EUR 3 400,75 is still open.", "We received EUR 1 250,00 on May 5, but 3 400,75 EUR is still open."]),
+        ] {
+            let a = Answer::fix(from, to, None, false);
+            let all = a.changes();
+            let alone: Vec<String> = (0..all.len()).map(|i| final_text(from, to, &a.segments, all, &(0..all.len()).map(|k| k == i).collect::<Vec<_>>()).into_owned()).collect();
+            for want in wants {
+                assert!(alone.iter().any(|t| t == want), "{want:?} can't be had by undoing one: {alone:#?}");
+            }
+            for t in &alone {
+                assert_eq!((t.matches("EUR").count(), t.matches("Sam").count()), (from.matches("EUR").count(), from.matches("Sam").count()), "{t:?}");
+            }
+        }
+        // Part of a name, or a place in a row.
+        for (from, to) in [("see draft2 , its for Sam", "See it, draft 2, for Sam"), ("I took 1 apple. Later, he won first place.", "I took one apple. Later, he won 1st place.")] {
+            assert!(undone(from, to).0.iter().all(|c| !c.moved.iter().any(|m| m.contains(['1', '2']))), "{from:?}");
         }
     }
 

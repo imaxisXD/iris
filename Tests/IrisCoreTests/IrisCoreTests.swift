@@ -104,6 +104,25 @@ import Testing
         #expect(WordDiff.diff("same text", "same text") == [.same("same text")])
     }
 
+    /// The app's own tests cut these answers with its `diff` and are held to the same file, so what
+    /// they prove is true of a real answer too.
+    @Test func matchesWhatTheAppIsTestedWith() throws {
+        struct Case: Decodable { let from, to: String; let segments: [[String]] }
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../Fixtures/word-diff.json")
+        let all = try JSONDecoder().decode([Case].self, from: Data(contentsOf: file))
+        #expect(all.count > 10)
+        for c in all {
+            let ours = WordDiff.diff(c.from, c.to).map { segment -> [String] in
+                switch segment {
+                case .same(let s): ["same", s]
+                case .removed(let s): ["removed", s]
+                case .added(let s): ["added", s]
+                }
+            }
+            #expect(ours == c.segments, "\(c.from) → \(c.to)")
+        }
+    }
+
     @Test func hugeDivergentDiffFallsBackWithoutAllocatingGiantTable() {
         let old = String(repeating: "a,", count: 2500)
         let new = String(repeating: "b;", count: 2500)

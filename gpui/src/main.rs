@@ -43,6 +43,7 @@ mod names;
 mod model;
 mod model_compare;
 mod model_move;
+mod move_in;
 mod moves;
 mod place;
 mod monitor;
@@ -740,7 +741,13 @@ pub fn take_keyboard(window: &Window) {
 /// Whether Iris's windows take the keyboard: in the app itself yes, never under test (unless
 /// `IRIS_TAKE_KEYS` says so).
 pub fn takes_keys() -> bool {
-    std::env::var("IRIS_TAKE_KEYS").is_ok() || (!textbridge::under_test() && std::env::args().len() == 1)
+    std::env::var("IRIS_TAKE_KEYS").is_ok() || (!textbridge::under_test() && is_the_app(std::env::args().skip(1)))
+}
+
+/// Whether Iris was started as the app, and not for one of its tools (`--snap`, `--live-panel`…):
+/// with nothing after its name, or only the word it gets from the Iris that moved it to Applications.
+fn is_the_app(words: impl Iterator<Item = String>) -> bool {
+    words.into_iter().all(|w| w == move_in::MOVED)
 }
 
 /// Makes `window` let go of the keyboard while staying on screen: taken off screen (which
@@ -1239,7 +1246,16 @@ pub fn windows_chrome(scale: f32, maximized: bool) -> Option<AnyElement> {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_window_bounds;
+    use super::{fit_window_bounds, is_the_app, move_in};
+
+    #[test]
+    fn an_iris_that_just_moved_in_still_takes_the_keyboard() {
+        let app = |words: &[&str]| is_the_app(words.iter().map(|w| w.to_string()));
+        assert!(app(&[]));
+        assert!(app(&[move_in::MOVED]));
+        assert!(!app(&["--live-panel"]));
+        assert!(!app(&[move_in::MOVED, "--snap"]));
+    }
 
     #[test]
     fn fit_window_bounds_keeps_preferred_size_on_large_display() {

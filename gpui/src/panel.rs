@@ -779,7 +779,7 @@ fn shows_marks(a: &crate::model::Answer) -> bool {
 /// moves on the paper when one is turned off. Without the struck words and the spaces set beside
 /// them, and the room for the blank lines' sign, it reads as `Panel::text`, letter for letter: what
 /// isn't crossed out is what's pasted.
-fn runs(p: &Panel) -> Vec<(&str, Ink)> {
+fn runs<'a>(p: &'a Panel) -> Vec<(&'a str, Ink)> {
     let Some(a) = p.answer() else { return vec![] };
     let marked = shows_marks(a);
     let changes = if p.skipped.is_empty() { vec![] } else { p.changes() };
@@ -807,6 +807,13 @@ fn runs(p: &Panel) -> Vec<(&str, Ink)> {
             None => (UNMARKED, (i..a.segments.len()).find(|&j| matches!(a.segments[j], Seg::Same(_))).unwrap_or(a.segments.len())),
         };
         let kept = if n == UNMARKED { all_off } else { off.get(n as usize).copied().unwrap_or(false) };
+        // A line break in what's crossed out isn't there any more, so it doesn't part the lines on the
+        // paper: it's a space like the others.
+        let cross_out = |out: &mut Vec<_>, s: &'a str, ink: Ink| {
+            for (k, line) in crate::model::lines_and_breaks(s).0.into_iter().enumerate() {
+                out.extend([(" ", ink)].into_iter().filter(|_| k > 0).chain([(line, ink)]).filter(|(s, _)| !s.is_empty()));
+            }
+        };
         let blank = |s: &str| s.chars().all(char::is_whitespace);
         let drawn = |s: &str| s.contains(|c| !matches!(c, '\n' | '\r'));
         // Only blank lines went: no word to mark, so their sign ends the line above them.
@@ -826,10 +833,10 @@ fn runs(p: &Panel) -> Vec<(&str, Ink)> {
             let crossed = marked && !lines && n != UNMARKED;
             match seg {
                 Seg::Removed(s) if kept => out.push((s.as_str(), if crossed { Ink::Kept(n) } else { Ink::Plain })),
-                Seg::Removed(s) if marked && !blank(s) => out.push((s.as_str(), Ink::Struck(n))),
+                Seg::Removed(s) if marked && !blank(s) => cross_out(&mut out, s, Ink::Struck(n)),
                 Seg::Added(s) if !kept => out.push((s.as_str(), if marked { Ink::Added(n) } else { Ink::Plain })),
                 // A space Iris only put in too: its place stays, crossed out.
-                Seg::Added(s) if crossed && drawn(s) => out.push((s.as_str(), Ink::Refused(n))),
+                Seg::Added(s) if crossed && drawn(s) => cross_out(&mut out, s, Ink::Refused(n)),
                 _ => continue,
             }
             // One space between the two: the writer's words often bring their own.
@@ -2855,11 +2862,15 @@ mod tests {
             let shown = |p: &crate::model::Panel| -> String {
                 super::runs(p).iter().filter(|(_, ink)| !matches!(ink, Ink::Struck(_) | Ink::Refused(_) | Ink::Between(_) | Ink::Lines { .. })).map(|(s, _)| *s).collect()
             };
+            // A line break in what's crossed out would part the lines, and it isn't pasted.
+            let parted = |p: &crate::model::Panel| super::runs(p).iter().any(|(s, ink)| matches!(ink, Ink::Struck(_) | Ink::Refused(_)) && s.contains(['\n', '\r']));
             assert_eq!(shown(&p), to, "{from:?} → {to:?}");
+            assert!(!parted(&p), "{from:?} → {to:?}");
             for _ in 0..4 {
                 if n == 0 { break; }
                 p.toggle(rng.usize(0..n));
                 assert_eq!(shown(&p), p.text().unwrap(), "{from:?} → {to:?}, off {:?}", p.skipped);
+                assert!(!parted(&p), "{from:?} → {to:?}, off {:?}", p.skipped);
                 tried += 1;
             }
             // All of them off is the draft, whatever order they went in, and every one has a mark.

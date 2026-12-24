@@ -190,7 +190,23 @@ pub fn run() {
             crate::update_watch::on_brain_ready(cx);
             if !crate::live_setup::progress(cx).is_complete() {
                 crate::live_setup::show(cx);
-            } else if with_settings(|s| s.load_at_launch) {
+                return;
+            }
+            // Someone set up already sees no window: say where Iris went, once the flower the note
+            // hangs from has its place (until then macOS says it's at the screen's left edge).
+            if crate::move_in::just_moved() {
+                cx.spawn(async move |cx| {
+                    for _ in 0..25 {
+                        cx.background_executor().timer(Duration::from_millis(200)).await;
+                        if !crate::menubar::is_visible() || crate::menubar::anchor()[0] > 0.0 {
+                            break;
+                        }
+                    }
+                    let _ = cx.update(|cx| crate::live_hint::show(vec![], Some("moved in".into()), Some("Iris is in Applications now. You can delete the download.".into()), cx));
+                })
+                .detach();
+            }
+            if with_settings(|s| s.load_at_launch) {
                 crate::brain::load(false);
             }
         };
@@ -422,11 +438,14 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
                 crate::live_place::pretend(place, cx)
             } else if what == "off" {
                 let _ = crate::app_access::pretend("off");
+                let _ = crate::move_in::pretend("download-off");
                 let _ = crate::terminals::pretend("off");
                 let _ = crate::hotkey::pretend_listener_status("off");
                 let _ = crate::hotkey::pretend_conflict("off");
                 let _ = crate::hotkey::pretend_layout("off");
                 crate::live_setup::pretend("off")
+            } else if what.starts_with("download") && what != "downloading" {
+                crate::move_in::pretend(what)
             } else if what.starts_with("conflict-") {
                 crate::hotkey::pretend_conflict(what)
             } else if let Some(layout) = what.strip_prefix("layout-") {
@@ -441,7 +460,7 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
             } else {
                 crate::live_setup::pretend(what)
             };
-            if ok { cx.refresh_windows(); "ok".into() } else { "error: pretend untrusted|trusted|no-model|downloading|read-only|in-terminal|listener-blocked|listener-accessibility|listener-ok|conflict-<who>|layout-<name>|app-by-app|app-closed|app-asking|app-open|reach-<every|some>|granted|off|place-<state>".into() }
+            if ok { cx.refresh_windows(); "ok".into() } else { "error: pretend untrusted|trusted|no-model|downloading|read-only|in-terminal|listener-blocked|listener-accessibility|listener-ok|conflict-<who>|layout-<name>|app-by-app|app-closed|app-asking|app-open|reach-<every|some>|granted|off|download|download-<state>|place-<state>".into() }
         }
         // `pick-folder <path>`: what the next Change (where the model is kept) picks, in place of
         // the folder picker, which never opens under test.

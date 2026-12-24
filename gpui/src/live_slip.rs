@@ -588,6 +588,12 @@ impl SlipView {
                         | crate::updater::Status::RequiredRelease(tag, _, Some(zip), _) => {
                             crate::updater::install_release(tag, zip, cx);
                         }
+                        // From the download it can't: it moves to Applications first.
+                        crate::updater::Status::NewRelease(_, _, None) | crate::updater::Status::RequiredRelease(_, _, None, _) if crate::move_in::loose() => {
+                            crate::move_in::ask_again();
+                            crate::live_setup::show(cx);
+                            leave_when_there(window, cx, crate::live_setup::on_its_way);
+                        }
                         crate::updater::Status::NewRelease(_, page, None)
                         | crate::updater::Status::RequiredRelease(_, page, None, _) => crate::controls::open_url(&page),
                         crate::updater::Status::Failed(_)
@@ -1370,6 +1376,7 @@ pub(crate) fn update_page(
             Status::NewRelease(_, _, Some(_)) | Status::RequiredRelease(_, _, Some(_), _) => {
                 Some(if staged { "Install & reopen" } else { "Update & reopen" })
             }
+            Status::NewRelease(_, _, None) | Status::RequiredRelease(_, _, None, _) if crate::move_in::loose() => Some("Move to Applications"),
             Status::NewRelease(_, _, None) | Status::RequiredRelease(_, _, None, _) => Some("Download"),
             Status::Failed(_) => Some("Try again"),
             Status::Recalled(_) => Some("Check again"),
@@ -1600,5 +1607,21 @@ mod tests {
         assert_eq!(ps.button, Some("Install & reopen"));
         let pu = update_page(&rel, &Verdict::Unknown, &InstallPhase::Idle, false);
         assert_eq!(pu.button, Some("Update & reopen"));
+    }
+
+    /// From the download there's nothing to replace: it moves in first, and updates itself from there.
+    #[test]
+    fn a_new_iris_found_from_the_download_offers_the_move() {
+        use crate::updater::{Phase, Status};
+        let page = || {
+            let found = Phase::Answered(Status::NewRelease("v0.15.0".into(), "https://github.com/imaxisXD/iris/releases/latest".into(), None), std::time::Instant::now());
+            super::update_page(&found, &crate::update_policy::Verdict::Unknown, &crate::update_install::InstallPhase::Idle, false)
+        };
+        assert_eq!(page().button, Some("Download"));
+        crate::move_in::pretend("download");
+        let p = page();
+        crate::move_in::pretend("download-off");
+        assert_eq!(p.button, Some("Move to Applications"));
+        assert!(p.lead.starts_with("Move this one to Applications first."), "{}", p.lead);
     }
 }

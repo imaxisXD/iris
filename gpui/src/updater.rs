@@ -113,7 +113,7 @@ fn info(key: &str) -> Option<String> {
         let mut out = HashMap::new();
         autoreleasepool(|_| {
             let Some(dict) = NSBundle::mainBundle().infoDictionary() else { return };
-            for &k in &["CFBundleShortVersionString", "IrisCommit", "IrisSourcePath", "IrisChannel"] {
+            for &k in &["CFBundleName", "CFBundleShortVersionString", "IrisCommit", "IrisSourcePath", "IrisChannel"] {
                 let ns_k = NSString::from_str(k);
                 if let Some(obj) = dict.objectForKey(&ns_k) {
                     let s = match obj.downcast::<NSString>() {
@@ -138,6 +138,11 @@ fn info(key: &str) -> Option<String> {
 #[cfg(not(target_os = "macos"))]
 fn info(_key: &str) -> Option<String> {
     None
+}
+
+/// What this copy is called in Applications ("Iris").
+pub fn app_name() -> Option<String> {
+    info("CFBundleName")
 }
 
 /// "0.1.0", or "dev" for a build without one.
@@ -427,6 +432,7 @@ pub fn words(status: &Status) -> (String, String, bool) {
         Status::UpToDate => ("Up to date".into(), "You have the latest Iris.".into(), false),
         Status::Behind(n, _) => (if *n == 1 { "1 new change".into() } else { format!("{n} new changes") }, "Ready to install.".into(), false),
         Status::NewRelease(_, _, Some(_)) => ("A new Iris is out".into(), "Ready to install. Your settings stay.".into(), false),
+        Status::NewRelease(_, _, None) if crate::move_in::loose() => ("A new Iris is out".into(), "Move this one to Applications first. From there it updates itself.".into(), false),
         Status::NewRelease(_, _, None) => ("A new Iris is out".into(), crate::words::w("Download it, then replace Iris in Applications. Your settings stay.").into(), false),
         Status::RequiredRelease(_, _, _, why) => ("Update Iris".into(), why.clone(), true),
         Status::Recalled(why) => ("Update needed".into(), why.clone(), true),

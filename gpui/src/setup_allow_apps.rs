@@ -15,7 +15,7 @@ const ART: (f32, f32) = (104.0, 90.0);
 
 /// One drawing in the zine's way: a heavy pen line, and pink printed off it. 100 by 86.
 /// Two prints, the pink and the line, so the one can slide from under the other.
-fn drawing(key: &str, n: i64, pink: &[[f32; 2]], lines: &[(&[[f32; 2]], bool, bool)], blots: &[&[[f32; 2]]], scale: f32) -> [Img; 2] {
+pub(super) fn drawing(key: &str, n: i64, pink: &[[f32; 2]], lines: &[(&[[f32; 2]], bool, bool)], blots: &[&[[f32; 2]]], scale: f32) -> [Img; 2] {
     let (w, h) = (104.0, 90.0);
     let plate = Plate { w, h, scale };
     let under = riso::cached(format!("allow-thing-{key}-pink"), &plate, || {

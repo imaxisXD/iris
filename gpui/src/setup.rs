@@ -32,9 +32,9 @@ use gpui::{
 };
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-use crate::garden::Stage;
 use crate::hotkey::ListenerStatus;
 use crate::letters;
+use crate::move_in::{Stage, There, Why};
 use crate::parts::*;
 use crate::pen::{self, Pen};
 use crate::raster::Sheet;
@@ -45,6 +45,8 @@ use crate::setup_storyboard as sb;
 
 #[path = "setup_allow_apps.rs"]
 pub mod allow_apps;
+#[path = "setup_move.rs"]
+mod move_page;
 
 /// Default setup desk content size (plus `settings::TITLE_BAR` = 28pt on top → `960 × 628`).
 pub const WIDTH: f32 = 960.0;
@@ -160,6 +162,8 @@ pub struct Facts {
     pub back_from_settings_untrusted: bool,
     /// This Mac asks app by app (`app_access`): the Allow step is the page for that.
     pub app_by_app: bool,
+    /// Iris runs from its download: moving it to Applications comes before any step.
+    pub move_in: Option<crate::move_in::Stage>,
 }
 
 impl Facts {
@@ -172,6 +176,7 @@ impl Facts {
             finished_before: false,
             back_from_settings_untrusted: false,
             app_by_app: false,
+            move_in: None,
         }
     }
 }
@@ -245,7 +250,7 @@ impl Progress {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.current().is_none()
+        self.current().is_none() && self.0.move_in.is_none()
     }
 
     pub fn is_returning(&self) -> bool {
@@ -297,7 +302,8 @@ impl Progress {
 }
 
 /// The garden's drawing for a stage of setup (tried draws ready, with more butterflies).
-pub fn garden_stage(g: GardenStage) -> Stage {
+pub fn garden_stage(g: GardenStage) -> crate::garden::Stage {
+    use crate::garden::Stage;
     match g {
         GardenStage::Bud => Stage::Bud,
         GardenStage::Allowed => Stage::Allowed,
@@ -343,6 +349,8 @@ pub struct Live {
     pub grant_elapsed: Option<f64>,
     /// Seconds since `Every app` or `Only some apps` was chosen.
     pub reach_elapsed: f64,
+    /// Seconds since `Move to Applications` was pressed.
+    pub move_elapsed: Option<f64>,
     /// Pointer gaze vector `(gx, gy)` in `-1..1` toward the cursor, critically damped.
     pub gaze: (f64, f64),
     /// Seconds since the user clicked the Welcome hero flower (petal burst + butterfly startle).
@@ -386,6 +394,10 @@ pub enum Act {
     HoverStartCta(bool),
     PokeFlower,
     PickDemoTone(usize),
+    /// Move Iris to Applications and open it there (or open the newer one that's there).
+    MoveIn,
+    /// Carry on from the download, until Iris is next opened.
+    NotNow,
     OpenSystemSettings,
     /// `Every app` (false) or `Only some apps` (true).
     PickReach(bool),
@@ -457,6 +469,16 @@ pub fn states() -> Vec<SetupState> {
     let s = |id, facts| SetupState { id, facts, shortcut_taken: false, listener: ListenerStatus::Ready, practice: None, only_some: false, live: None };
     vec![
         s("0-hello", f(false, false)),
+        // Opened from the download, before anything else.
+        s("0-move", Facts { move_in: Some(Stage::Asking(There::Room)), ..f(false, false) }),
+        s("0-move-older", Facts { move_in: Some(Stage::Asking(There::Older)), ..f(false, false) }),
+        s("0-move-newer", Facts { move_in: Some(Stage::Asking(There::Newer)), ..f(false, false) }),
+        s("0-move-moving", Facts { move_in: Some(Stage::Moving(There::Room)), ..f(false, false) }),
+        s("0-move-not-allowed", Facts { move_in: Some(Stage::Stuck(There::Room, Why::NotAllowed)), ..f(false, false) }),
+        s("0-move-no-room", Facts { move_in: Some(Stage::Stuck(There::Room, Why::NoRoom)), ..f(false, false) }),
+        s("0-move-other-app", Facts { move_in: Some(Stage::Stuck(There::Room, Why::OtherApp)), ..f(false, false) }),
+        s("0-move-still-open", Facts { move_in: Some(Stage::Stuck(There::Older, Why::StillOpen)), ..f(false, false) }),
+        s("0-move-failed", Facts { move_in: Some(Stage::Stuck(There::Room, Why::Failed)), ..f(false, false) }),
         s("1-allow", f(false, false)),
         s("1-allow-stuck", Facts { back_from_settings_untrusted: true, ..f(false, false) }),
         s("1-allow-returning", Facts { finished_before: true, ..f(false, true) }),
@@ -507,7 +529,7 @@ pub fn states() -> Vec<SetupState> {
 }
 
 /// Extra tooling-only snapshot states (e.g., download stopped, long accented drive name, and
-/// `/break-ui` worst-case fixtures) that aren't in the canonical 24-state `states()` vector.
+/// `/break-ui` worst-case fixtures) that aren't in the canonical `states()` vector.
 #[cfg(feature = "tooling")]
 fn extra_scene_state(id: &str) -> Option<SetupState> {
     let f = Facts::new;
@@ -742,6 +764,8 @@ fn chosen(state: &SetupState) -> usize {
 /// Which problem the band is about, which says what the page under it changes to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Trouble {
+    /// Before setup: Iris couldn't be moved to Applications.
+    Move,
     /// Step 1: the switch is on and Iris still can't read text.
     Stuck,
     /// Step 2: the folder just picked can't be used; the page's own Download still can.
@@ -786,6 +810,17 @@ pub fn band_says(state: &SetupState) -> Option<BandSays> {
     let primary = |title: Cow<'static, str>, icon: Option<&'static str>, act: Act| BandButton { id: format!("setup-{title}").into(), title, icon, act };
     let link = |title: &'static str, id: &'static str, act: Act| BandButton { title: title.into(), id: id.into(), icon: None, act };
     match station_of(state) {
+        Station::Move => {
+            let Some(Stage::Stuck(_, why)) = state.facts.move_in else { return None };
+            let (lead, sentence) = move_page::trouble(why);
+            Some(BandSays {
+                trouble: Trouble::Move,
+                lead: lead.into(),
+                sentence: sentence.into(),
+                primary: primary("Try again".into(), None, Act::MoveIn),
+                links: vec![link("Not now", "setup-not-now", Act::NotNow)],
+            })
+        }
         Station::Allow if state.facts.back_from_settings_untrusted && state.facts.app_by_app => Some(BandSays {
             trouble: Trouble::Stuck,
             lead: "i'm not allowed in yet".into(),
@@ -955,7 +990,7 @@ fn band_now(state: &SetupState) -> Option<BandNow> {
 fn hosts(st: Station, trouble: Trouble) -> bool {
     matches!(
         (st, trouble),
-        (Station::Allow, Trouble::Stuck) | (Station::Model, Trouble::Refused | Trouble::Failed) | (Station::TryIt, Trouble::Keys | Trouble::Listener)
+        (Station::Move, Trouble::Move) | (Station::Allow, Trouble::Stuck) | (Station::Model, Trouble::Refused | Trouble::Failed) | (Station::TryIt, Trouble::Keys | Trouble::Listener)
     )
 }
 
@@ -1085,6 +1120,8 @@ fn on_pixel(y: f32, k: f32, scale: f32) -> f32 {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Station {
+    /// Opened from the download: Applications first.
+    Move,
     Hello,
     Allow,
     Model,
@@ -1095,6 +1132,9 @@ pub(crate) enum Station {
 
 /// Which setup act a given state resolves to.
 pub(crate) fn station_of(state: &SetupState) -> Station {
+    if state.facts.move_in.is_some() {
+        return Station::Move;
+    }
     if state.id == "0-hello" {
         return Station::Hello;
     }
@@ -1128,7 +1168,8 @@ pub(crate) fn station_of(state: &SetupState) -> Station {
 /// Fine-grained Meadow Plate station (splits `Downloading` vs `Loading`).
 pub(crate) fn sky_station_of(state: &SetupState) -> sb::SkyStation {
     match station_of(state) {
-        Station::Hello => sb::SkyStation::Hello,
+        // The same early sky, bud and all: nothing has begun.
+        Station::Move | Station::Hello => sb::SkyStation::Hello,
         Station::Allow => sb::SkyStation::Allow,
         Station::Model => sb::SkyStation::Model,
         Station::Downloading => match state.facts.activity {
@@ -1163,6 +1204,7 @@ pub fn storyboard_scrub_live(id: &str, at: f64) -> Live {
         allow_just_granted: is_grant,
         grant_elapsed: is_grant.then_some(at),
         reach_elapsed: if is_grant { 10.0 } else { at },
+        move_elapsed: (id == "0-move-moving").then_some(at),
         gaze: if id.starts_with("0-hello") { (0.45, -0.15) } else { (0.30, 0.12) },
         burst_elapsed: if id == "0-hello" && at >= 1.5 { Some(at - 1.5) } else { None },
         plate_h: None,
@@ -1211,6 +1253,7 @@ pub fn tear_scrub(id: &str, opening: bool, at: f64) -> Option<SetupState> {
         wrong
     } else {
         find(match says.trouble {
+            Trouble::Move => "0-move",
             Trouble::Stuck if wrong.facts.app_by_app => if wrong.only_some { "1-allow-apps-some" } else { "1-allow-apps" },
             Trouble::Stuck => "1-allow",
             Trouble::Refused | Trouble::Failed => "2-model",
@@ -1226,6 +1269,7 @@ pub(crate) fn target_plate_h(st: Station, desk_h: f32) -> f32 {
     let compact = desk_h < 480.0;
     let (ratio, lo, hi) = match st {
         Station::Hello => if compact { (0.44, 174.0, 194.0) } else { (0.54, 210.0, 450.0) },
+        Station::Move => if compact { (0.30, 120.0, 134.0) } else { (0.36, 150.0, 316.0) },
         Station::Allow => if compact { (0.26, 102.0, 118.0) } else { (0.34, 136.0, 316.0) },
         Station::Model => if compact { (0.26, 104.0, 122.0) } else { (0.30, 120.0, 276.0) },
         Station::Downloading => if compact { (0.41, 162.0, 184.0) } else { (0.46, 188.0, 420.0) },
@@ -1740,6 +1784,7 @@ fn render_act(
     rest: bool,
 ) -> ActOutput {
     match st {
+        Station::Move => move_page::act(state, sky, iris_x, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
         Station::Hello => act_welcome(state, sky, iris_x, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
         Station::Allow => act_allow(p, state, sky, iris_x, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
         Station::Model => act_model(p, state, sky, iris_x, win_w, col_x, col_w, plate_h, desk_h, time, scale, compact, rest),
@@ -4618,12 +4663,15 @@ mod tests {
     #[test]
     fn canonical_states_cover_all_stations() {
         let all = states();
-        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), 33);
         let station_for = |id: &str| {
             let st = all.iter().find(|s| s.id == id).expect(id);
             station_of(st)
         };
         assert_eq!(station_for("0-hello"), Station::Hello);
+        for s in all.iter().filter(|s| s.id.starts_with("0-move")) {
+            assert_eq!(station_of(s), Station::Move, "{}", s.id);
+        }
         assert_eq!(station_for("1-allow"), Station::Allow);
         assert_eq!(station_for("1-allow-stuck"), Station::Allow);
         assert_eq!(station_for("1-allow-returning"), Station::Allow);
@@ -4702,6 +4750,7 @@ mod tests {
             allow_just_granted: false,
             grant_elapsed: None,
             reach_elapsed: 10.0,
+            move_elapsed: None,
             gaze: (0.0, 0.0),
             burst_elapsed: None,
             plate_h: None,

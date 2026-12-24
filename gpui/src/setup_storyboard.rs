@@ -132,6 +132,13 @@ pub mod timing {
         pub const CTA: f64 = 415.0;             // Start setup CTA arrives last
     }
 
+    pub mod move_in {
+        pub const LIFT: f64 = 60.0;             // the icon leaves its place
+        pub const OVER: f64 = 640.0;            // …along the arrow, to over the folder
+        pub const IN: f64 = 900.0;              // …and down into it
+        pub const SETTLED: f64 = 1160.0;        // the folder has given and come back
+        pub const LEAVE: u64 = 1500;            // Iris closes no sooner than this
+    }
     pub mod allow {
         pub const HEADLINE: f64 = 70.0;         // LET IRIS / ✻ IN riso snap
         pub const COPY_AND_CTA: f64 = 140.0;    // body + InkLabel + button enter together
@@ -496,6 +503,36 @@ pub fn welcome(act_elapsed: f64, rest: bool) -> WelcomeFrame {
         demo: sample_enter(t, timing::welcome::DEMO_SHEET, CARD_OFFSET_Y, CARD_SPRING, false),
         cta: sample_enter(t, timing::welcome::CTA, 12.0, CARD_SPRING, false),
         flower_arrived_age: arrived_age,
+    }
+}
+
+/// Iris's icon on its way into the Applications folder (`setup_move.rs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoveFrame {
+    /// Along the arrow, from where it stood (0) to over the folder's mouth (1).
+    pub along: f32,
+    /// Down into the folder (1: out of sight).
+    pub down: f32,
+    /// The folder gives a little as it lands.
+    pub give: f32,
+}
+
+/// `since`: seconds since the button was pressed (`None`: it hasn't been). Without motion the icon
+/// is where it was, then in the folder.
+pub fn move_in(since: Option<f64>, rest: bool) -> MoveFrame {
+    use timing::move_in::*;
+    let Some(s) = since else { return MoveFrame { along: 0.0, down: 0.0, give: 0.0 } };
+    if rest {
+        return MoveFrame { along: 1.0, down: 1.0, give: 0.0 };
+    }
+    let ms = s.max(0.0) * 1000.0;
+    let part = |from: f64, to: f64| ((ms - from) / (to - from)).clamp(0.0, 1.0);
+    let down = part(OVER, IN);
+    MoveFrame {
+        along: curve::ease_in_out(part(LIFT, OVER)) as f32,
+        // It falls: slow off the top, quick into the folder.
+        down: (down * down) as f32,
+        give: (part(IN - 40.0, SETTLED) * std::f64::consts::PI).sin() as f32,
     }
 }
 
@@ -2197,6 +2234,22 @@ impl<C: Clone + PartialEq + SameProblem> Band<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_icon_goes_along_the_arrow_and_then_into_the_folder() {
+        let at = |ms: f64| move_in(Some(ms / 1000.0), false);
+        assert_eq!(move_in(None, false), MoveFrame { along: 0.0, down: 0.0, give: 0.0 });
+        assert_eq!(at(0.0).along, 0.0);
+        // Never down before it's over the folder, or it would go through the folder's side.
+        for ms in 0..1300 {
+            let f = at(ms as f64);
+            assert!(f.down == 0.0 || f.along == 1.0, "{ms}: {f:?}");
+        }
+        assert_eq!((at(900.0).along, at(900.0).down), (1.0, 1.0));
+        // It has landed and settled well before Iris closes.
+        assert!(at(timing::move_in::SETTLED).give.abs() < 1e-6 && timing::move_in::SETTLED < timing::move_in::LEAVE as f64);
+        assert_eq!(move_in(Some(0.0), true), MoveFrame { along: 1.0, down: 1.0, give: 0.0 });
+    }
 
     #[test]
     fn rest_pose_collapses_all_storyboards_to_exact_endpoints() {

@@ -235,6 +235,7 @@ fn facts_with_trusted(trusted: bool, tried: bool, back_from_settings_untrusted: 
         finished_before,
         back_from_settings_untrusted,
         app_by_app: crate::app_access::asks(),
+        move_in: crate::move_in::stage(),
     }
 }
 
@@ -255,6 +256,10 @@ pub fn progress(cx: &App) -> Progress {
 /// The shortcut and Quick Fix may check (`canCheck`): allowed, setup complete (or already onboarded
 /// while `iris-brain` is starting), and the chosen model ready to run.
 pub fn can_check(cx: &App) -> bool {
+    // Opened from the download: the shortcut brings the page that moves it.
+    if crate::move_in::stage().is_some() {
+        return false;
+    }
     let onboarded = crate::app::with_settings(|s| s.onboarded);
     let Some(b) = brain::get(cx) else {
         return onboarded && trusted();
@@ -274,6 +279,9 @@ pub fn slip_line(cx: &App) -> Option<String> {
 
 /// Same as `slip_line`, reusing an already-computed `Progress`.
 pub fn slip_line_for(p: &Progress, cx: &App) -> Option<String> {
+    if p.0.move_in.is_some() {
+        return Some("Iris runs from its download. Give it a home first.".into());
+    }
     let step = p.current()?;
     let numbered = |what: &str| format!("Step {} of {}: {what}.", step.number(), crate::setup::steps().len());
     Some(match step {
@@ -475,6 +483,8 @@ pub struct SetupLive {
     /// On Macs that ask app by app: `Only some apps` is chosen, and when it changed.
     only_some: bool,
     reach_at: Instant,
+    /// Since when Iris has been moving to Applications.
+    move_at: Option<Instant>,
     shown_step: Option<Option<Step>>,
     shown_station: Option<Station>,
     shown_sky_station: Option<crate::setup_storyboard::SkyStation>,
@@ -636,6 +646,7 @@ impl SetupLive {
             only_some: false,
             // Long ago: the page opens with its choice already made.
             reach_at: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
+            move_at: None,
             shown_step: None,
             shown_station: None,
             shown_sky_station: None,
@@ -826,6 +837,30 @@ impl SetupLive {
                 self.demo_at = Instant::now();
                 self.demo_manual = true;
             }
+            Act::MoveIn => {
+                self.move_at = Some(Instant::now());
+                let least = if self.reduce_motion { 0 } else { crate::setup_storyboard::timing::move_in::LEAVE };
+                let this = cx.entity().downgrade();
+                crate::move_in::start(Duration::from_millis(least), move |moved, cx| {
+                    let _ = this.update(cx, |v, cx| {
+                        v.move_at = v.move_at.filter(|_| moved);
+                        cx.notify();
+                    });
+                    if moved {
+                        crate::move_in::reopen(cx);
+                    }
+                }, cx);
+            }
+            Act::NotNow => {
+                crate::move_in::not_now();
+                // Someone set up already has nothing left to do here.
+                if Progress(self.facts(cx)).is_complete() {
+                    window.remove_window();
+                } else {
+                    self.act_changed_at = Instant::now();
+                    self.plate_from = self.plate_current;
+                }
+            }
             Act::OpenSystemSettings => {
                 self.sent_to_settings = true;
                 if !under_test() {
@@ -1002,6 +1037,7 @@ impl SetupLive {
                 allow_just_granted: grant_elapsed.is_some(),
                 grant_elapsed,
                 reach_elapsed: self.reach_at.elapsed().as_secs_f64(),
+                move_elapsed: self.move_at.map(|t0| t0.elapsed().as_secs_f64()),
                 gaze: self.gaze,
                 burst_elapsed,
                 plate_h: Some(self.plate_current),
@@ -1197,6 +1233,7 @@ impl Render for SetupLive {
         let model_pick_live = !rest_pose && st == Station::Model && self.model_pick_at.elapsed() < Duration::from_millis(750);
         let grant_live = !rest_pose && self.allow_granted_at.is_some();
         let reach_live = !rest_pose && st == Station::Allow && self.reach_at.elapsed() < Duration::from_millis(560);
+        let move_live = !rest_pose && self.move_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(1240));
         let finale_intro_live = !rest_pose
             && st == Station::Done
             && self.finale_at.is_some_and(|t0| t0.elapsed() < Duration::from_millis(3600));
@@ -1211,6 +1248,7 @@ impl Render for SetupLive {
             || model_pick_live
             || grant_live
             || reach_live
+            || move_live
             || finale_intro_live
             || band_live;
         self.raf_active = need_raf;
