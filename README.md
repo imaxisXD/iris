@@ -29,11 +29,11 @@ You can change both in **Settings › Shortcuts**, which also has a practice box
 
 ### Fix, or change the tone
 
-<img src="docs/images/fix.png" alt="The Iris panel on Fix: small corrections marked in pink, the old words struck through, and a Replace button.">
+<img src="docs/images/fix.png" alt="The Iris panel on Fix: small corrections marked in pink, the old words crossed out in blue pencil, and a Replace button.">
 
 Press <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>G</kbd> (<kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>G</kbd> on Windows) in a text box, or select some of the text first. The panel opens on **Fix**. Press <kbd>Tab</kbd> for the next tone, or a number key to jump to one:
 
-<img src="docs/images/tone.png" alt="The Iris panel on Professional: the same message rewritten in a professional tone, the old words struck through and the new ones in pink.">
+<img src="docs/images/tone.png" alt="The Iris panel on Professional: the same message rewritten in a professional tone, the old words crossed out in blue pencil and the new ones in pink.">
 
 **Professional**, **Friendly**, **Shorter** and **Clearer** are built in, **Funny** is one click away in Settings, and you can add your own ("Customer update: polite, says what happens next").
 
