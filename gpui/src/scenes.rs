@@ -17,7 +17,7 @@ use crate::slip::{self, Engine, Slip, rows};
 pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option<AnyElement> {
     Some(match name {
         "opening-full" | "opening-quick" | "opening-away" => {
-            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, late_from: None, waking_exit: None };
             let script = match name { "opening-quick" => opening::QUICK, "opening-away" => opening::AWAY, _ => opening::FULL };
             let (w, h, rgba) = opening::rig_rgba(at, &script, scale);
             let rig = riso::image(w, h, rgba);
@@ -28,12 +28,13 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         // 3 s folding away as Esc puts it. `-note`: with the translated note and a Chinese app's name.
         #[cfg(feature = "tooling")]
         "answer-break-opening" | "answer-break-opening-note" => {
-            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, late_from: None, waking_exit: None };
             let (w, h, rgba) = opening::rig_rgba(at, &opening::AWAY, scale);
             let shown = answer_break(if name.ends_with("note") { "note" } else { "worst" })?.swap_remove(0).2;
             opening::scene(at, &opening::AWAY, &shown, &look, paper_h.get(), paper_h.clone(), Some(&riso::image(w, h, rgba))).into_any_element()
         }
-        // `loading-beats-<width>`: all 4 waking beats stacked on one sheet at `<width>` pt.
+        // `loading-beats-<width>`: all 4 waking beats stacked on one sheet at `<width>` pt
+        // (`--at 9`: the next round of them, where a long load says so).
         #[cfg(feature = "tooling")]
         _ if name.starts_with("loading-beats-") => {
             let pw: f32 = name["loading-beats-".len()..].parse().ok()?;
@@ -42,8 +43,8 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             for b in 0..4 {
                 // Settled mid-beat hold (`b * BEAT_DUR + 1.35`, past the 0.90 s handoff) shows
                 // each beat cleanly at rest; beat 0 uses `None` for the exact snapshot rest frame.
-                let t = if b == 0 { None } else { Some(b as f32 * crate::loading_note::BEAT_DUR + 1.35) };
-                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: t, waking_exit: None };
+                let t = if b == 0 && at < 0.1 { None } else { Some(at as f32 + b as f32 * crate::loading_note::BEAT_DUR + 1.35) };
+                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: t, late_from: Some(crate::loading_note::LATE_FROM), waking_exit: None };
                 let mut p = opening::panel_state();
                 p.original = "hey, i have checked the PR and its look fine but one thing need to change before merge @lead".into();
                 p.phase = crate::model::Phase::Preparing;
@@ -56,7 +57,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         _ if name == "loading-at" || name.starts_with("loading-at-") => {
             let pw: f32 = name.strip_prefix("loading-at-").and_then(|s| s.parse().ok()).unwrap_or(panel::WIDTH);
             panel::set_width(pw);
-            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: Some(at as f32), waking_exit: None };
+            let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: Some(at as f32), late_from: Some(crate::loading_note::LATE_FROM), waking_exit: None };
             let mut p = opening::panel_state();
             p.original = "hey, i have checked the PR and its look fine but one thing need to change before merge @lead".into();
             p.phase = crate::model::Phase::Preparing;
@@ -96,7 +97,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                     phase: crate::model::Phase::Failed(crate::model::Failure { note: crate::brain::note_or_catch_all(Some(note.to_string()), can_retry).into(), can_retry }),
                     ..opening::panel_state()
                 };
-                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, late_from: None, waking_exit: None };
                 col = col.child(panel::panel(&p, &look));
             }
             panel::set_width(panel::WIDTH);
@@ -111,7 +112,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             for (w, room, p) in rows {
                 panel::set_width(w);
                 panel::set_max_body(room);
-                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, late_from: None, waking_exit: None };
                 col = col.child(panel::panel(&p, &look));
             }
             panel::set_width(panel::WIDTH);
@@ -139,7 +140,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let mut col = div().flex().flex_col().gap(px(14.0)).p(px(24.0)).size_full().bg(crate::riso::col(crate::riso::hue::GROUND));
             for (label, w, p) in rewrite_break(&name["rewrite-break-".len()..])? {
                 panel::set_width(w);
-                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, late_from: None, waking_exit: None };
                 col = col.child(div().flex().flex_col().gap(px(4.0))
                     .child(div().text_size(px(11.0)).text_color(gpui::rgb(0x3355CC)).child(format!("{label} · {w} points")))
                     .child(div().w(px(w)).bg(crate::riso::col(crate::riso::ink::PAPER)).child(panel::footer(&p, &look))));
@@ -153,7 +154,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         "footers" => {
             let mut col = div().flex().flex_col().size_full().bg(crate::riso::col(crate::riso::ink::PAPER));
             for (p, waited) in footers() {
-                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: waited, waking_exit: None };
+                let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: waited, late_from: None, waking_exit: None };
                 col = col.child(div().flex().flex_col().flex_none().justify_center().h(px(FOOTER_PITCH)).child(panel::footer(&p, &look)));
             }
             col.into_any_element()
@@ -190,6 +191,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 act: None,
                 update_strip: Some(("Update needed".into(), "Install".into(), noop.clone())),
                 preparing_elapsed: Some(t_panel),
+                late_from: None,
                 waking_exit: None,
             };
             col = col.child(panel::panel(&p1, &l1));
@@ -210,6 +212,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 act: None,
                 update_strip: Some(("Update ready".into(), "Install".into(), noop.clone())),
                 preparing_elapsed: Some(7.4),
+                late_from: None,
                 waking_exit: None,
             };
             col = col.child(panel::panel(&p2, &l2));
@@ -229,6 +232,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 act: None,
                 update_strip: Some(("Update needed".into(), "Install".into(), noop)),
                 preparing_elapsed: Some(7.4),
+                late_from: None,
                 waking_exit: None,
             };
             col = col.child(panel::panel(&p3, &l3));
@@ -247,6 +251,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 act: None,
                 update_strip: None,
                 preparing_elapsed: None,
+                late_from: None,
                 waking_exit: Some((7.4, 0.065)),
             };
             col = col.child(panel::panel(&p4, &l4));
@@ -377,7 +382,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                     outcome: Outcome::Updating,
                     changes: vec![],
                     button: None,
-                    warning: false,
+                    other: None, warning: false,
                     progress: Some(0.54),
                 }),
             };
@@ -403,7 +408,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                     outcome: Outcome::Failed,
                     changes: vec![],
                     button: Some("Download"),
-                    warning: true,
+                    other: None, warning: true,
                     progress: None,
                 }),
             };
@@ -463,7 +468,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                     found_release()
                 };
                 v.update_check = Some(crate::pages::updates::from_watch_status(found));
-                v.install_phase = Some(install_failed());
+                v.install_phase = Some(install_failed(OFFLINE));
                 if name.ends_with("blocked") {
                     v.install_phase = None;
                     v.last_install_error = Some(crate::update_install::BLOCKED.into());
@@ -490,9 +495,13 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             col.into_any_element()
         }
         #[cfg(feature = "tooling")]
-        "slip-updates-install-failed" => {
+        // An update that didn't install, on the menu bar's page: one another go may put right, at the
+        // slip's usual width, and one only the download will, at its narrowest.
+        "slip-updates-install-failed" | "slip-updates-install-blocked" => {
             crate::update_install::pretend_can_self_update();
-            let page = crate::live_slip::update_page(&crate::updater::Phase::Idle, &crate::update_policy::Verdict::Unknown, &install_failed(), false);
+            let blocked = name.ends_with("blocked");
+            let failed = if blocked { install_failed(crate::update_install::BLOCKED) } else { install_failed(OFFLINE) };
+            let page = crate::live_slip::update_page(&crate::updater::Phase::Idle, &crate::update_policy::Verdict::Unknown, &failed, false);
             let st = Slip {
                 engine: Engine::Ready,
                 groups: slip::rows_for_engine(false, true, Engine::Ready, None),
@@ -505,9 +514,12 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 updating: None,
                 page: Some(page),
             };
+            slip::set_max_width(if blocked { slip::MIN_WIDTH } else { slip::MAX_WIDTH });
+            let el = slip::slip(&st, 1000.0, scale);
+            slip::set_max_width(slip::MAX_WIDTH);
             div().size_full().bg(crate::riso::col(crate::riso::hue::GROUND))
                 .flex().items_center().justify_center().p(px(20.0))
-                .child(slip::slip(&st, 1000.0, scale)).into_any_element()
+                .child(el).into_any_element()
         }
         "settings-shortcuts-taken" | "settings-shortcuts-taken-by-macos" | "settings-shortcuts-taken-both" => {
             let page = crate::settings::Page::Shortcuts;
@@ -605,7 +617,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 outcome: Outcome::Updating,
                 changes: vec![],
                 button: Some("Cancel"),
-                warning: false,
+                other: None, warning: false,
                 progress: Some(0.02),
             }, 1001.4);
             // 2. 220 pt minimum slip width · 99% full-bloom + 6 butterflies + long unbreakable URL / CJK / RTL lead
@@ -615,7 +627,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 outcome: Outcome::Updating,
                 changes: vec![],
                 button: None,
-                warning: false,
+                other: None, warning: false,
                 progress: Some(0.99),
             }, 1002.6);
             // 3. 286 pt default width · empty lead "" + 100% progress + Cancel button
@@ -625,7 +637,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 outcome: Outcome::Updating,
                 changes: vec![],
                 button: Some("Cancel"),
-                warning: false,
+                other: None, warning: false,
                 progress: Some(1.0),
             }, 1002.0);
             // 4. 286 pt default width · NaN progress + indeterminate None progress
@@ -635,7 +647,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 outcome: Outcome::Updating,
                 changes: vec![],
                 button: Some("Cancel"),
-                warning: false,
+                other: None, warning: false,
                 progress: Some(f64::NAN),
             }, 1003.1);
             let s5 = make_slip(286.0, Page {
@@ -644,7 +656,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 outcome: Outcome::Updating,
                 changes: vec![],
                 button: None,
-                warning: false,
+                other: None, warning: false,
                 progress: None,
             }, 1002.0);
             div()
@@ -914,6 +926,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             if page == crate::settings::Page::Model && at.abs() > 1e-6 {
                 v.model = Some(crate::pages::model::Live {
                     engine: crate::brain::Engine::Idle,
+                    loading_for: None,
                     chosen: crate::model_compare::recommended(crate::model_compare::mac_memory_gb()).into(),
                     models: vec![],
                     recommended: crate::model_compare::recommended(crate::model_compare::mac_memory_gb()).into(),
@@ -973,10 +986,10 @@ fn slips_sheet(scale: f32) -> gpui::Div {
     for st in [resting, downloading, taken, setup] {
         first = first.child(slip::slip(&st, t, scale));
     }
-    let up_to_date = Slip { page: Some(Page { title: "Up to date".into(), lead: "You have the latest Iris.".into(), outcome: Outcome::UpToDate, changes: vec![], button: None, warning: false, progress: None }),
+    let up_to_date = Slip { page: Some(Page { title: "Up to date".into(), lead: "You have the latest Iris.".into(), outcome: Outcome::UpToDate, changes: vec![], button: None, other: None, warning: false, progress: None }),
         ..base(Engine::Ready, rows(false, true, true), None) };
     let changes = Slip { page: Some(Page { title: "2 new changes".into(), lead: "Ready to install.".into(), outcome: Outcome::Changes(2),
-        changes: vec!["The menu bar flower in pen, with the pink plate".into(), "Names each fix in the margin".into()], button: None, warning: false, progress: None }),
+        changes: vec!["The menu bar flower in pen, with the pink plate".into(), "Names each fix in the margin".into()], button: None, other: None, warning: false, progress: None }),
         ..base(Engine::Ready, rows(false, true, true), None) };
     let second = row()
         .child(slip::slip(&up_to_date, t, scale))
@@ -1090,13 +1103,16 @@ fn found_release() -> crate::updater::Status {
 
 /// An update that couldn't download.
 #[cfg(feature = "tooling")]
-fn install_failed() -> crate::update_install::InstallPhase {
+fn install_failed(message: &str) -> crate::update_install::InstallPhase {
     crate::update_install::InstallPhase::Failed {
         target: "0.15.0".into(),
-        message: "Couldn't reach GitHub. Check your connection and try again.".into(),
+        message: message.into(),
         manual_url: crate::updater::RELEASES.into(),
     }
 }
+
+#[cfg(feature = "tooling")]
+const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
 
 /// The panels whose bottom rows `footers` shows, and how long the model has been waking: every
 /// state, each thing said while it wakes, a reason of each length, and an app whose name Iris's own

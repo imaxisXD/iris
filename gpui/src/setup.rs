@@ -157,6 +157,8 @@ pub struct Facts {
     pub trusted: bool,
     pub model_on_disk: bool,
     pub activity: Activity,
+    /// Seconds the model has been loading.
+    pub loading_for: Option<f32>,
     pub tried: bool,
     pub finished_before: bool,
     pub back_from_settings_untrusted: bool,
@@ -172,6 +174,7 @@ impl Facts {
             trusted,
             model_on_disk,
             activity: Activity::None,
+            loading_for: None,
             tried: false,
             finished_before: false,
             back_from_settings_untrusted: false,
@@ -491,6 +494,7 @@ pub fn states() -> Vec<SetupState> {
         s("2-model", f(true, false)),
         s("2-downloading", Facts { activity: Activity::Downloading(0.37), ..f(true, false) }),
         s("2-loading", Facts { activity: Activity::Loading, ..f(true, false) }),
+        s("2-loading-late", Facts { activity: Activity::Loading, loading_for: Some(30.0), ..f(true, false) }),
         s("2-no-room", Facts { activity: Activity::Failed(Failure::NoRoom { needed: Cow::Borrowed("6.2 GB"), free: Cow::Borrowed("3.1 GB") }), ..f(true, false) }),
         s("2-offline", Facts { activity: Activity::Failed(Failure::Offline), ..f(true, false) }),
         // The model kept on another drive: the line under the headline names it, and what's wrong
@@ -3072,10 +3076,12 @@ fn act_downloading(
     match state.facts.activity {
         Activity::Loading => {
             let dot_t = if rest { 5.86 / 5.0 } else { (time - GARDEN_T) as f32 };
-            prog_row = prog_row
+            let how_long = crate::loading_note::how_long(state.facts.loading_for);
+            let words = sized(col_w, 32.0)
                 .child(at(t("getting ready", brush_px(20.0, scale), hue::I12), 0.0, 1.0))
                 .child(at(ink_dots_at(hue::I11, 4.0, dot_t), 132.0, 11.0))
-                .child(at(t("A few seconds.", crate::parts::body(), hue::I11), 158.0, 5.0));
+                .child(at(t(how_long, crate::parts::body(), hue::I11), 158.0, 5.0));
+            prog_row = prog_row.child(labelled(words, "setup-loading".into(), Role::Label, format!("Getting ready. {how_long}")));
         }
         _ => {
             let (stop, sw) = secondary_button("Stop download", 30.0, Act::StopDownload, "stop", scale);
@@ -4663,7 +4669,7 @@ mod tests {
     #[test]
     fn canonical_states_cover_all_stations() {
         let all = states();
-        assert_eq!(all.len(), 33);
+        assert_eq!(all.len(), 34);
         let station_for = |id: &str| {
             let st = all.iter().find(|s| s.id == id).expect(id);
             station_of(st)
@@ -4681,6 +4687,7 @@ mod tests {
         assert_eq!(station_for("2-model"), Station::Model);
         assert_eq!(station_for("2-downloading"), Station::Downloading);
         assert_eq!(station_for("2-loading"), Station::Downloading);
+        assert_eq!(station_for("2-loading-late"), Station::Downloading);
         assert_eq!(station_for("2-no-room"), Station::Model);
         assert_eq!(station_for("2-offline"), Station::Model);
         assert_eq!(station_for("2-returning"), Station::Model);

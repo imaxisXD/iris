@@ -140,6 +140,10 @@ typedef struct {
 /* Describes the hardware GPU registered by iris_backend_init (with fresh free-VRAM query when
  * available), or zeroed with available=false when CPU-only or before iris_backend_init. */
 void iris_backend_gpu_info(iris_gpu_info * out);
+/* Changes whenever that GPU's driver would have to build its programs again (another version of it,
+ * another card): 16 hex digits, or "" when CPU-only or the driver can't be asked. Asks afresh, which
+ * takes a real driver about a quarter of a second. */
+void iris_backend_gpu_driver(char * out, size_t cap);
 
 /* ---- cancel tokens: ANY THREAD ------------------------------------------------------------- */
 
@@ -279,6 +283,23 @@ int32_t     iris_session_rollback_kind(const iris_session * s);   /* UNSUPPORTED
 typedef struct { double prefill_tok_s, decode_tok_s; } iris_rates;
 iris_status iris_session_warmup(iris_session * s, iris_cancel * cancel, iris_rates * out);
 
+/* One size of work a check asks for: `read` tokens read and the next one picked, then, if `guess`
+ * > 0, that many guessed tokens verified. held_back: picked as with negative biases (a Fix).
+ * goes_on: on top of what the shape before it read, and not from nothing. */
+typedef struct { int32_t read, guess; bool held_back, goes_on; } iris_shape;
+
+/* Runs each shape once, so that a graphics card's driver builds the programs a check needs now and
+ * not in the middle of one. Up to `at_once` side by side: `s` takes them in order, sessions made
+ * from `helper` (small, freed before this returns) take the ones they have room for, last ones
+ * first, on threads of their own that end here too. held_back only ever runs on a helper, so what `s` picks with stays as
+ * it was; it is left out when there is none. A helper that can't be made is done without.
+ * `left` (never NULL): shapes not run. OK: `s` is clean, n_past 0, prefix slots untouched, left 0.
+ * Anything else: `s` may be dirty (iris_session_clear). A program being built is always finished
+ * first, so CANCELLED can take a few seconds on a card that is slow at it. */
+iris_status iris_session_prepare(iris_session * s, const iris_session_params * helper,
+                                 const iris_shape * shapes, int32_t n, int32_t at_once,
+                                 iris_cancel * cancel, int32_t * left);
+
 /* Sampling for prefill(next) / step from now on. `biases` is copied: entries with a token
  * outside [0, n_vocab), a non-finite or zero bias are dropped; duplicates are summed (as MLX's
  * TokenLogitBias). temperature <= 0: greedy, argmax(logits + bias), first maximum on ties.
@@ -296,6 +317,8 @@ typedef struct {
     int32_t           n_biases;
 } iris_sampling;
 iris_status iris_session_set_sampling(iris_session * s, const iris_sampling * p);
+/* Test hook: how many replaced on-card token pickers are being kept until a decode succeeds. */
+int32_t     iris_session_retired_pickers(const iris_session * s);
 
 /* The whole sequence's memory state (attention KV, SWA, recurrent), as caller-owned bytes.
  * Only for the same model with the same n_ctx, KV type and n_rs_seq. A clean session only. */

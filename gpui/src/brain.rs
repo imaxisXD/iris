@@ -111,6 +111,31 @@ impl Engine {
     }
 }
 
+/// How long the load in hand has taken, however late somebody looks. The same model said to be
+/// loading again is the same load.
+#[derive(Default)]
+pub struct LoadClock(Option<(String, Instant)>);
+
+impl LoadClock {
+    /// A word on the model's state, at `now`. True when a load begins with it.
+    fn hear(&mut self, engine: &Engine, now: Instant) -> bool {
+        let Engine::Loading(model) = engine else {
+            self.0 = None;
+            return false;
+        };
+        let begins = self.0.as_ref().is_none_or(|(m, _)| m != model);
+        if begins {
+            self.0 = Some((model.clone(), now));
+        }
+        begins
+    }
+
+    /// Seconds since it began (none: nothing is loading).
+    fn age(&self, now: Instant) -> Option<f32> {
+        self.0.as_ref().map(|(_, since)| now.saturating_duration_since(*since).as_secs_f32())
+    }
+}
+
 /// Why getting the model failed (`ModelFailure`), in the engine's words.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelFailure {
@@ -274,6 +299,7 @@ impl Capabilities {
 /// The brain as the app sees it.
 pub struct Brain {
     pub engine: Engine,
+    load: LoadClock,
     pub models: Vec<ModelInfo>,
     pub recommended: Option<String>,
     /// The model the brain will load: the one chosen in Settings, or the one it starts on.
@@ -289,6 +315,42 @@ pub struct Brain {
     pub capabilities: Capabilities,
     /// Where the helper keeps the models, as its last `hello` said.
     pub place: FolderNews,
+}
+
+impl Brain {
+    /// The one way the model's state changes, so a load is always timed from its start. Whoever
+    /// watches is told, and told once more when the words about a long load change.
+    pub fn set_engine(&mut self, engine: Engine, cx: &mut Context<Self>) {
+        if self.load.hear(&engine, Instant::now()) {
+            self.tell_when_late(cx);
+        }
+        self.engine = engine;
+        cx.notify();
+    }
+
+    fn tell_when_late(&self, cx: &mut Context<Self>) {
+        let left = crate::loading_note::LATE_FROM - self.loading_for().unwrap_or(0.0);
+        if left > 0.0 {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs_f32(left + 0.02)).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+    }
+
+    /// Seconds the model has been loading (none: it isn't).
+    pub fn loading_for(&self) -> Option<f32> {
+        self.load.age(Instant::now())
+    }
+
+    /// Under test: as if the load in hand had begun `seconds` ago.
+    pub fn loading_since(&mut self, seconds: f32, cx: &mut Context<Self>) {
+        if let Some((_, since)) = &mut self.load.0 {
+            *since = Instant::now().checked_sub(Duration::from_secs_f32(seconds.max(0.0))).unwrap_or(*since);
+        }
+        self.tell_when_late(cx);
+    }
 }
 
 /// The `Brain` entity, for anything that wants to watch it.
@@ -370,6 +432,11 @@ pub(crate) enum RespawnDecision {
 /// well is back to the 1 second wait. Once tripped it stays tripped (nothing is running to stop
 /// again). After `shut_down` (Iris quitting) every stop is `Stopping` and no timer may start it.
 ///
+/// From the 2nd stop on, the brain is started without the graphics card (`on_processor`), until
+/// Iris is opened again: a fault only the card brings on would otherwise stop it the same way each
+/// time, all the way to `Tripped`, on a PC whose processor answers fine (0.9.12 to 0.15.1 did).
+/// One stop alone doesn't: that can be a PC waking up, or someone ending the helper by hand.
+///
 /// Each wait has a number (`epoch`): only the timer holding the current one may start the brain,
 /// once, so two timers never start two brains.
 #[derive(Debug)]
@@ -382,11 +449,13 @@ pub(crate) struct RespawnPolicy {
     epoch: u64,
     /// The wait whose timer may still start the brain, if there is one.
     waiting: Option<u64>,
+    /// It stopped twice in the window: started without the graphics card from now on.
+    on_processor: bool,
 }
 
 impl RespawnPolicy {
     pub(crate) const fn new() -> Self {
-        Self { stops: Vec::new(), tripped: false, stopping: false, epoch: 0, waiting: None }
+        Self { stops: Vec::new(), tripped: false, stopping: false, epoch: 0, waiting: None, on_processor: false }
     }
 
     /// The brain stopped at `now` (or couldn't be started): what to do about it.
@@ -405,6 +474,7 @@ impl RespawnPolicy {
             return RespawnDecision::Tripped;
         };
         self.stops.push(now);
+        self.on_processor |= self.stops.len() >= 2;
         self.epoch += 1;
         self.waiting = Some(self.epoch);
         RespawnDecision::RetryAfter(delay)
@@ -443,6 +513,11 @@ impl RespawnPolicy {
     pub(crate) fn shut_down(&mut self) {
         self.stopping = true;
         self.waiting = None;
+    }
+
+    /// Whether the next start must leave the graphics card alone.
+    pub(crate) fn on_processor(&self) -> bool {
+        self.on_processor
     }
 
     pub(crate) fn is_tripped(&self) -> bool {
@@ -1028,6 +1103,7 @@ pub fn start(cx: &mut App) {
     let light_mode = crate::app::with_settings(|s| s.light_mode_active());
     let brain = cx.new(|_| Brain {
         engine: Engine::Idle,
+        load: LoadClock::default(),
         models: vec![],
         recommended: None,
         chosen: None,
@@ -1062,6 +1138,11 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
     // MLX finds its Metal shaders beside the brain (the bundle's Resources, or its build folder).
     if let Some(dir) = path.parent() {
         cmd.current_dir(dir);
+    }
+    // Only the Windows engine reads this; the Mac's has no processor-only way.
+    if RESPAWN.with(|p| p.borrow().on_processor()) {
+        eprintln!("brain: it stopped twice; starting it without the graphics card");
+        cmd.env("IRIS_LLAMA_GPU", "off");
     }
     // Windows: no console window for the brain (or the llama.cpp server it starts), and its log
     // in a file (brain.log beside the settings), since a windowed app has no stderr to share.
@@ -1228,7 +1309,7 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
         // The model went with the brain: one started again has nothing loaded, and says so itself
         // (`state`) when it loads, which is also what fills the prompt in ahead again. If a
         // download was interrupted by a crash, tell the user instead of silently resetting.
-        b.engine = match decision {
+        let engine = match decision {
             RespawnDecision::Tripped => Engine::Failed { model: String::new(), failure: keeps_stopping_failure() },
             _ if drive_gone.is_some() => Engine::Idle,
             _ if downloading_model.is_some() => Engine::Failed {
@@ -1244,7 +1325,7 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
             },
             _ => Engine::Idle,
         };
-        cx.notify();
+        b.set_engine(engine, cx);
     });
     // Fail any in-flight checks so panels don't spin forever and Quick Fix doesn't wedge.
     let pending: Vec<OnEvent> = CHECKS.with(|c| c.borrow_mut().drain().map(|(_, cb)| cb).collect());
@@ -1367,10 +1448,7 @@ fn handle_news(ev: NewsEvent, brain: &Entity<Brain>, cx: &mut App) -> bool {
                     WARMED_KEYS.with(|w| w.borrow_mut().clear());
                 }
             }
-            brain.update(cx, |b, cx| {
-                b.engine = engine;
-                cx.notify();
-            });
+            brain.update(cx, |b, cx| b.set_engine(engine, cx));
             if became_ready {
                 if CHECKS.with(|c| c.borrow().is_empty()) {
                     prewarm_shown_tones();
@@ -1575,8 +1653,7 @@ fn report_send_failed(detail: &'static str) {
                         };
                         if let Some(brain) = get(cx) {
                             brain.update(cx, |b, cx| {
-                                b.engine = Engine::Failed { model: String::new(), failure };
-                                cx.notify();
+                                b.set_engine(Engine::Failed { model: String::new(), failure }, cx);
                             });
                         }
                     });
@@ -2036,6 +2113,28 @@ mod tests {
     const MIN: Duration = Duration::from_secs(60);
     use RespawnDecision::{RetryAfter, Stopping, Tripped};
 
+    /// The words about a long load go by this, wherever they're read and however late a window opens.
+    #[test]
+    fn a_load_is_timed_from_its_start() {
+        let t0 = Instant::now();
+        let after = |s: u64| t0 + Duration::from_secs(s);
+        let loading = |m: &str| Engine::Loading(m.into());
+        let mut c = super::LoadClock::default();
+        assert_eq!(c.age(t0), None);
+        c.hear(&Engine::Downloading { model: "fast".into(), fraction: 1.0 }, t0);
+        assert_eq!(c.age(after(60)), None, "a download isn't a load");
+        assert!(c.hear(&loading("fast"), after(60)));
+        assert!(!c.hear(&loading("fast"), after(65)), "said again, it's the same load");
+        assert_eq!(c.age(after(72)), Some(12.0));
+        assert!(c.hear(&loading("best"), after(73)), "another model starts afresh");
+        assert_eq!(c.age(after(75)), Some(2.0));
+        for over in [Engine::Ready("best".into()), Engine::Idle, Engine::Failed { model: String::new(), failure: super::keeps_stopping_failure() }] {
+            c.hear(&loading("best"), after(80));
+            c.hear(&over, after(81));
+            assert_eq!(c.age(after(99)), None);
+        }
+    }
+
     #[test]
     fn hello_says_where_the_models_are_and_older_helpers_say_nothing() {
         use super::FolderNews;
@@ -2122,6 +2221,27 @@ mod tests {
     fn the_waits_are_exactly_1_5_and_30_seconds() {
         assert_eq!(RESPAWN_BACKOFF, [Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(30)]);
         assert_eq!(RESPAWN_WINDOW, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn the_second_stop_leaves_the_graphics_card_out_until_iris_is_reopened() {
+        let t0 = Instant::now();
+        let mut p = RespawnPolicy::new();
+        assert!(!p.on_processor());
+        p.crashed(t0);
+        assert!(!p.on_processor(), "one stop can be anything");
+        p.crashed(t0 + MIN);
+        assert!(p.on_processor());
+        p.crashed(t0 + 60 * MIN);
+        assert!(p.on_processor(), "it stays off the card however well it runs after");
+
+        // Two stops further apart than the window aren't a pattern, and a pulled drive is no stop.
+        let mut p = RespawnPolicy::new();
+        p.crashed(t0);
+        p.stopped_for_drive();
+        assert!(!p.on_processor());
+        p.crashed(t0 + 11 * MIN);
+        assert!(!p.on_processor());
     }
 
     #[test]

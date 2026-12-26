@@ -135,3 +135,7 @@ echo "    git tag v$VERSION $SHORT && git push origin v$VERSION"
 echo "    gh release create v$VERSION \"$DIST/Iris-$VERSION.zip\" \"$DIST/Iris.zip\" \"$DIST/Iris-$VERSION.dmg\" \"$DIST/Iris.dmg\" --draft --title \"Iris $VERSION\" --notes \"…\""
 echo "  Then publish the signed update feed (after the Mac zip and both Windows installers, x64 and arm64, each signed with gpui/windows/sign-release.py, are live):"
 echo "    uv run --with cryptography python3 scripts/publish-update-feed.py --platform all --latest $VERSION --level recommended --push"
+if [[ -x scripts/offstage.sh ]]; then
+  echo "  Once it's public, try what people download, on a Mac that has never had Iris:"
+  echo "    scripts/offstage.sh check-download $VERSION"
+fi

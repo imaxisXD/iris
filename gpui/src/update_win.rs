@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-use crate::update_install::{self, DownloadControl, HelperStart};
+use crate::update_install::{self, DownloadControl, HelperStart, Unfit};
 
 // This copy's own installer on a release (`update_policy::release_asset` names the same file):
 // the native ARM build updates to ARM installers, every other Windows build to x64 ones.
@@ -293,22 +293,29 @@ pub fn fetch(
 }
 
 /// Re-verifies a staged Windows installer against its signed manifest right before launching.
-pub fn reverify_staged(setup: &Path, expected_version: &str, installed: &str) -> Result<(), String> {
-    let dir = setup.parent().ok_or_else(|| BROKEN.to_string())?;
-    let m = std::fs::read(dir.join(MANIFEST)).map_err(|_| UNSIGNED.to_string())?;
-    let s = std::fs::read(dir.join(SIGNATURE)).map_err(|_| UNSIGNED.to_string())?;
+pub fn reverify_staged(setup: &Path, expected_version: &str, installed: &str) -> Result<(), Unfit> {
+    let broken = || Unfit::Bad(BROKEN.into());
+    let dir = setup.parent().ok_or_else(broken)?;
+    // A file a virus checker is holding can't be read just now; one that's gone or changed is no good.
+    let held = |file: &Path| file.exists().then(|| Unfit::CantUse(update_install::NOT_READY.into()));
+    let read = |name: &str| {
+        let file = dir.join(name);
+        std::fs::read(&file).map_err(|_| held(&file).unwrap_or(Unfit::Bad(UNSIGNED.into())))
+    };
+    let (m, s) = (read(MANIFEST)?, read(SIGNATURE)?);
     let Some((version, sha)) = verified(&m, &s) else {
-        return Err(UNSIGNED.into());
+        return Err(Unfit::Bad(UNSIGNED.into()));
     };
     if crate::update_policy::SemVer::parse(&version) != crate::update_policy::SemVer::parse(expected_version)
         || !crate::update_policy::is_newer_strict(&version, installed)
     {
-        return Err(BROKEN.into());
+        return Err(broken());
     }
-    if sha256_of(setup).as_deref() != Some(sha.as_str()) {
-        return Err(BROKEN.into());
+    match sha256_of(setup) {
+        Some(found) if found == sha => Ok(()),
+        Some(_) => Err(broken()),
+        None => Err(held(setup).unwrap_or_else(broken)),
     }
-    Ok(())
 }
 
 /// Escapes a Windows path as a PowerShell single-quoted literal (`'...'` with `'` doubled) so

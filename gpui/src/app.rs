@@ -452,6 +452,12 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
                 crate::hotkey::pretend_layout(layout)
             } else if what.starts_with("listener-") {
                 crate::hotkey::pretend_listener_status(what)
+            } else if what == "can-update" {
+                // An Iris that can put a new one in its own place, as the installed one can (this build's
+                // folder isn't one), so the update window and card have all their buttons.
+                #[cfg(feature = "tooling")]
+                crate::update_install::pretend_can_self_update();
+                cfg!(feature = "tooling")
             } else if crate::terminals::pretend(what) {
                 true
             } else if crate::app_access::pretend(what) {
@@ -460,7 +466,7 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
             } else {
                 crate::live_setup::pretend(what)
             };
-            if ok { cx.refresh_windows(); "ok".into() } else { "error: pretend untrusted|trusted|no-model|downloading|read-only|in-terminal|listener-blocked|listener-accessibility|listener-ok|conflict-<who>|layout-<name>|app-by-app|app-closed|app-asking|app-open|reach-<every|some>|granted|off|download|download-<state>|place-<state>".into() }
+            if ok { cx.refresh_windows(); "ok".into() } else { "error: pretend untrusted|trusted|no-model|downloading|read-only|in-terminal|listener-blocked|listener-accessibility|listener-ok|can-update|conflict-<who>|layout-<name>|app-by-app|app-closed|app-asking|app-open|reach-<every|some>|granted|off|download|download-<state>|place-<state>".into() }
         }
         // `pick-folder <path>`: what the next Change (where the model is kept) picks, in place of
         // the folder picker, which never opens under test.

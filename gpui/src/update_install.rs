@@ -136,6 +136,9 @@ struct ActiveJob {
 pub struct InstallState {
     pub phase: InstallPhase,
     job: Option<ActiveJob>,
+    /// The failure (`InstallPhase::Failed`) that a quiet go at the download came after: still said
+    /// (`phase_on_page`) unless that one works.
+    kept: Option<InstallPhase>,
 }
 
 struct Handle(Entity<InstallState>);
@@ -145,7 +148,7 @@ pub fn state(cx: &mut App) -> Entity<InstallState> {
     if let Some(h) = cx.try_global::<Handle>() {
         return h.0.clone();
     }
-    let e = cx.new(|_| InstallState { phase: InstallPhase::Idle, job: None });
+    let e = cx.new(|_| InstallState { phase: InstallPhase::Idle, job: None, kept: None });
     cx.set_global(Handle(e.clone()));
     e
 }
@@ -187,9 +190,17 @@ pub fn is_staged_for(target: &SemVer, cx: &App) -> bool {
     found.is_some()
 }
 
+/// Where the download of `version` is kept.
+fn staged_dir(version: &str) -> PathBuf {
+    update_feed::cache_root().join(format!("v-{version}"))
+}
+
 /// Checks disk for a previously verified staged artifact for `version`.
 pub fn staged_artifact_on_disk(version: &str) -> Option<PathBuf> {
-    let dir = update_feed::cache_root().join(format!("v-{version}"));
+    staged_in(&staged_dir(version))
+}
+
+fn staged_in(dir: &Path) -> Option<PathBuf> {
     if !dir.join(".verified").exists() {
         return None;
     }
@@ -209,6 +220,44 @@ pub fn staged_artifact_on_disk(version: &str) -> Option<PathBuf> {
     }
 }
 
+/// Why a download can't be installed.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Unfit {
+    /// It isn't a whole Iris, or not one of ours.
+    Bad(String),
+    /// Nothing is known to be wrong with it: Iris couldn't look (a virus checker has the file, Iris was
+    /// moved while it's open), or it needs a newer Mac.
+    CantUse(String),
+}
+
+impl Unfit {
+    #[cfg(not(windows))]
+    fn why(self) -> String {
+        match self {
+            Self::Bad(why) | Self::CantUse(why) => why,
+        }
+    }
+}
+
+/// The saved download failed its last check before installing. A bad one is thrown away, so another go
+/// downloads a fresh one: kept, it was picked up again and failed the same way at every Try again. The
+/// mark that says it's good goes first: with that gone the next go checks the rest again, should Windows
+/// hold the file.
+fn throw_away_staged(dir: &Path, unfit: Unfit) -> String {
+    let why = match unfit {
+        Unfit::Bad(why) => why,
+        Unfit::CantUse(why) => return why,
+    };
+    crate::live::news(&format!("updates: the saved download isn't good any more: {why}"));
+    let _ = std::fs::remove_file(dir.join(".verified"));
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(dir.join(crate::update_win::SETUP));
+    #[cfg(not(windows))]
+    let _ = std::fs::remove_dir_all(dir.join("unpacked"));
+    invalidate_staged_cache();
+    DAMAGED.into()
+}
+
 // MARK: - Platform environment diagnostics
 
 /// True when running from macOS App Translocation (e.g., opened straight from Downloads).
@@ -226,7 +275,7 @@ pub fn is_app_translocated() -> bool {
     }
 }
 
-/// Cached result of `can_self_update`: `0 = unset`, `1 = false`, `2 = true`.
+/// Cached result of `can_self_update`: `0 = unset`, `1 = false`, `2 = true`, `3 = pretended`.
 static CAN_SELF_UPDATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn compute_can_self_update() -> bool {
@@ -246,21 +295,25 @@ fn compute_can_self_update() -> bool {
 pub fn can_self_update() -> bool {
     match CAN_SELF_UPDATE.load(Ordering::Acquire) {
         1 => return false,
-        2 => return true,
+        2 | 3 => return true,
         _ => {}
     }
     can_self_update_fresh()
 }
 
-/// The scenes draw an Iris that can replace itself, whatever folder this build runs from.
+/// The scenes, and an Iris under test told to (`pretend can-update`), are one that can replace itself,
+/// whatever folder this build runs from.
 #[cfg(feature = "tooling")]
 pub fn pretend_can_self_update() {
-    CAN_SELF_UPDATE.store(2, Ordering::Release);
+    CAN_SELF_UPDATE.store(3, Ordering::Release);
 }
 
 /// Re-probes install-folder writability live (called only when the user actually initiates an
 /// update/install, never inside UI `render()`).
 pub fn can_self_update_fresh() -> bool {
+    if CAN_SELF_UPDATE.load(Ordering::Acquire) == 3 {
+        return true;
+    }
     let ok = compute_can_self_update();
     CAN_SELF_UPDATE.store(if ok { 2 } else { 1 }, Ordering::Release);
     ok
@@ -502,20 +555,40 @@ pub const TOO_SLOW: &str = "Windows took too long to start the update, so nothin
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const NOT_READY: &str = "Iris couldn't get the update ready, so nothing changed. Try again or download it yourself.";
 
+/// The download Iris had kept went bad on the disk before it was installed (`throw_away_staged`).
+const DAMAGED: &str = "The saved update was damaged, so nothing changed. Try again to download a fresh one.";
+
 /// Where the update stands, for everything that shows it (Settings, the menu bar's page and what it
 /// says when pointed at, the update window and card): a failure of another version than the one on
-/// offer isn't theirs to tell, whenever it comes.
+/// offer isn't theirs to tell, whenever it comes. One Iris closed for, and one it's quietly trying
+/// again, are said as much as one that just happened.
 pub fn phase_on_page(cx: &App) -> InstallPhase {
-    match phase(cx) {
-        InstallPhase::Failed { target, .. } if is_old_news(Some(&target), crate::updater::on_offer(cx).as_ref()) => InstallPhase::Idle,
-        now => now,
+    let kept = cx.try_global::<Handle>().and_then(|h| h.0.read(cx).kept.clone());
+    said_on_page(phase(cx), kept.or_else(|| crate::update_watch::failure_before_this_start(cx)), crate::updater::on_offer(cx).as_ref())
+}
+
+fn said_on_page(now: InstallPhase, before: Option<InstallPhase>, offered: Option<&SemVer>) -> InstallPhase {
+    let is_theirs = now.is_user_visible_progress() || matches!(now, InstallPhase::Failed { .. });
+    match before {
+        Some(before) if !is_theirs => said_on_page(before, None, offered),
+        _ => match now {
+            InstallPhase::Failed { target, .. } if is_old_news(Some(&target), offered) => InstallPhase::Idle,
+            now => now,
+        },
     }
 }
 
-/// A failure whose words send people to the download ("Download the installer instead."): the button
-/// beside it is Download, in Settings and in the menu bar.
+/// A failure whose words send people to the download ("Download the installer instead."): Download is
+/// the main button beside it (`ways_on`).
 pub fn sends_to_download(message: &str) -> bool {
     message.ends_with(" instead.")
+}
+
+/// The two ways on after an update that didn't install, for every place that shows one (Settings, the
+/// menu bar's page, the update window and its card): the main button, then the other. The main one is
+/// what the message says to do. A copy that can't replace itself has only the download.
+pub fn ways_on(message: &str) -> (&'static str, &'static str) {
+    if sends_to_download(message) { ("Download", "Try again") } else { ("Try again", "Download") }
 }
 
 /// Whether what's kept about an update that didn't install (`failed`, its version) is about another
@@ -531,10 +604,13 @@ pub fn is_old_news(failed: Option<&str>, offered: Option<&SemVer>) -> bool {
 pub fn clear_failed(cx: &mut App) {
     let st = state(cx);
     st.update(cx, |s, cx| {
+        let kept = s.kept.take().is_some();
         if matches!(s.phase, InstallPhase::Failed { .. }) {
             s.phase = InstallPhase::Idle;
-            cx.notify();
+        } else if !kept {
+            return;
         }
+        cx.notify();
     });
 }
 
@@ -568,6 +644,7 @@ pub fn set_test_phase(kind: &str, cx: &mut App) -> bool {
     let st = state(cx);
     st.update(cx, |s, cx| {
         s.job = None;
+        s.kept = None;
         s.phase = next;
         cx.notify();
     });
@@ -600,6 +677,7 @@ pub fn stage_quietly(target: SemVer, url: String, manual_url: String, cx: &mut A
 pub fn install(target: SemVer, url: String, manual_url: String, cx: &mut App) {
     let _ = can_self_update_fresh();
     invalidate_staged_cache();
+    state(cx).update(cx, |s, _| s.kept = None);
     start_flow(target, url, manual_url, false, cx);
 }
 
@@ -648,6 +726,9 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
         }
         if s.phase.is_busy() {
             return Some(None);
+        }
+        if staged_only && matches!(&s.phase, InstallPhase::Failed { target, .. } if target == &target_s) {
+            s.kept = Some(s.phase.clone());
         }
         None
     });
@@ -784,6 +865,7 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
                     match &fetched {
                         Ok(artifact) => {
                             invalidate_staged_cache();
+                            s.kept = None;
                             s.phase = InstallPhase::Staged { target: target_s.clone(), artifact: artifact.clone() };
                         }
                         Err(msg) => {
@@ -1161,7 +1243,7 @@ fn fetch_and_verify_platform(
 
 #[cfg(windows)]
 fn launch_platform(target: &str, from_version: &str, setup: &Path) -> Result<std::process::Child, String> {
-    crate::update_win::reverify_staged(setup, target, from_version)?;
+    crate::update_win::reverify_staged(setup, target, from_version).map_err(|unfit| throw_away_staged(&staged_dir(target), unfit))?;
     let mut local = LocalUpdateState::load();
     local.pending_update = Some(PendingUpdate {
         from_version: from_version.into(),
@@ -1216,12 +1298,15 @@ fn fetch_and_verify_platform(
 
     verifying.store(true, Ordering::SeqCst);
     run_cmd_cancellable("/usr/bin/ditto", &["-x", "-k", zip.to_str().unwrap_or_default(), unpacked.to_str().unwrap_or_default()], Some(&ctrl))
-        .map_err(|e| if e == "Update cancelled." { e } else { BROKEN.to_string() })?;
+        .map_err(|e| if e == "Update cancelled." { e } else { not_whole(&zip, &unpacked, BROKEN.to_string()) })?;
     if ctrl.cancelled.load(Ordering::SeqCst) {
         let _ = std::fs::remove_dir_all(&unpacked);
         return Err("Update cancelled.".into());
     }
-    let new_app = find_verified_mac_app(&unpacked, target, &current)?;
+    let new_app = find_verified_mac_app(&unpacked, target, &current).map_err(|unfit| match unfit {
+        Unfit::Bad(why) => not_whole(&zip, &unpacked, why),
+        fine => fine.why(),
+    })?;
     if ctrl.cancelled.load(Ordering::SeqCst) {
         let _ = std::fs::remove_dir_all(&unpacked);
         return Err("Update cancelled.".into());
@@ -1279,42 +1364,57 @@ fn run_cmd_cancellable(bin: &str, args: &[&str], ctrl: Option<&DownloadControl>)
     }
 }
 
+/// What was just downloaded is no good: it's deleted. A whole-length `Iris.zip` left there is one curl
+/// takes as finished (the server has no more of it to send), so every Try again unpacked the same one.
 #[cfg(not(windows))]
-fn find_verified_mac_app(unpacked: &Path, target: &str, current: &Path) -> Result<PathBuf, String> {
+fn not_whole(zip: &Path, unpacked: &Path, why: String) -> String {
+    let _ = std::fs::remove_file(zip);
+    let _ = std::fs::remove_dir_all(unpacked);
+    why
+}
+
+#[cfg(not(windows))]
+fn find_verified_mac_app(unpacked: &Path, target: &str, current: &Path) -> Result<PathBuf, Unfit> {
     const BROKEN: &str = "The download wasn't a whole Iris, so nothing changed.";
     const SIGNER: &str = "The download isn't signed like this Iris, so nothing changed.";
+    let broken = || Unfit::Bad(BROKEN.into());
 
+    let Some(ours) = plist_value(current, "CFBundleIdentifier") else {
+        return Err(Unfit::CantUse("Iris couldn't find its own app folder.".into()));
+    };
     let apps: Vec<_> = std::fs::read_dir(unpacked)
-        .map_err(|_| BROKEN.to_string())?
+        .map_err(|_| broken())?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "app"))
         .collect();
     let [new] = apps.as_slice() else {
-        return Err(BROKEN.into());
+        return Err(broken());
     };
-    let same_app = plist_value(new, "CFBundleIdentifier") == plist_value(current, "CFBundleIdentifier");
+    let same_app = plist_value(new, "CFBundleIdentifier") == Some(ours);
     let version = plist_value(new, "CFBundleShortVersionString").unwrap_or_default();
     if !same_app || SemVer::parse(&version) != SemVer::parse(target) {
-        return Err(BROKEN.into());
+        return Err(broken());
     }
     // Never install a build requiring a newer macOS than this Mac runs.
     if let Some(min_os) = plist_value(new, "LSMinimumSystemVersion")
         && !update_policy::meets_min_os(update_feed::current_os_version(), Some(&min_os))
     {
-        return Err(format!("The new Iris needs macOS {min_os} or later, so nothing changed."));
+        return Err(Unfit::CantUse(format!("The new Iris needs macOS {min_os} or later, so nothing changed.")));
     }
     let new_s = new.to_str().unwrap_or_default();
-    run_cmd("/usr/bin/codesign", &["--verify", "--deep", "--strict", new_s]).map_err(|_| BROKEN.to_string())?;
+    run_cmd("/usr/bin/codesign", &["--verify", "--deep", "--strict", new_s]).map_err(|_| broken())?;
+    // From here to `req`, about this Iris: the download has done nothing wrong yet.
+    let ours_unsigned = || Unfit::CantUse(SIGNER.into());
     let shown = run_cmd("/usr/bin/codesign", &["--display", "--requirements", "-", current.to_str().unwrap_or_default()])
-        .map_err(|_| SIGNER.to_string())?;
+        .map_err(|_| ours_unsigned())?;
     let req = shown
         .lines()
         .find_map(|l| l.strip_prefix("designated => "))
-        .ok_or_else(|| SIGNER.to_string())?;
+        .ok_or_else(ours_unsigned)?;
     if req.starts_with("cdhash") {
-        return Err(SIGNER.into());
+        return Err(ours_unsigned());
     }
-    run_cmd("/usr/bin/codesign", &["--verify", &format!("-R={req}"), new_s]).map_err(|_| SIGNER.to_string())?;
+    run_cmd("/usr/bin/codesign", &["--verify", &format!("-R={req}"), new_s]).map_err(|_| Unfit::Bad(SIGNER.into()))?;
     Ok(new.clone())
 }
 
@@ -1324,7 +1424,8 @@ fn launch_platform(target: &str, from_version: &str, new_app: &Path) -> Result<(
     let parent = current.parent().ok_or_else(|| "Iris couldn't find its Applications folder.".to_string())?;
 
     // Re-verify right before handoff.
-    let _ = find_verified_mac_app(new_app.parent().unwrap_or(new_app), target, &current)?;
+    find_verified_mac_app(new_app.parent().unwrap_or(new_app), target, &current)
+        .map_err(|unfit| throw_away_staged(&staged_dir(target), unfit))?;
 
     // Stage and back up beside `Iris.app` on the SAME filesystem so both directory swaps are atomic renames.
     let staged_beside = parent.join(format!(".Iris-update-stage-{}.app", std::process::id()));
@@ -1473,6 +1574,60 @@ mod tests {
         for stage in ["swap", "quit-timeout"] {
             assert!(super::swap_script_v2().contains(&format!("\"stage\":\"{stage}\"")), "the Mac's script still says {stage}");
         }
+    }
+
+    /// Iris closed to install an update, it failed, and once the first card about it had gone nothing but
+    /// Settings said why. A quiet go at the download wiped one that had just happened, too.
+    #[test]
+    fn what_went_wrong_is_said_until_something_newer_happens() {
+        use super::{InstallPhase, SemVer, said_on_page};
+        let failed = |target: &str| InstallPhase::Failed { target: target.into(), message: super::TOO_SLOW.into(), manual_url: String::new() };
+        let quiet = |staged_only| InstallPhase::Downloading { target: "0.16.0".into(), downloaded: 0, total: None, staged_only };
+        let saved = InstallPhase::Staged { target: "0.16.0".into(), artifact: Default::default() };
+        let offered = SemVer::parse("0.16.0");
+        for now in [InstallPhase::Idle, quiet(true), saved] {
+            assert_eq!(said_on_page(now.clone(), Some(failed("0.16.0")), offered.as_ref()), failed("0.16.0"), "{now:?}");
+            assert_eq!(said_on_page(now.clone(), None, offered.as_ref()), now);
+        }
+        assert_eq!(said_on_page(quiet(false), Some(failed("0.16.0")), offered.as_ref()), quiet(false), "the person is trying again");
+        assert_eq!(said_on_page(InstallPhase::Idle, Some(failed("0.15.0")), offered.as_ref()), InstallPhase::Idle, "of another version");
+    }
+
+    /// The main button is what the message says to do, and the other way is always there too.
+    #[test]
+    fn a_failed_update_leads_with_what_its_words_say() {
+        assert_eq!(super::ways_on(super::BLOCKED), ("Download", "Try again"));
+        for message in [super::TOO_SLOW, super::NOT_READY, super::UNFINISHED, super::DAMAGED, "Couldn't reach GitHub. Check your connection and try again."] {
+            assert!(message.to_lowercase().contains("try again"), "{message}");
+            assert_eq!(super::ways_on(message), ("Try again", "Download"), "{message}");
+        }
+    }
+
+    /// A saved download that went bad on the disk was picked up again by every Try again. Thrown away, the
+    /// next go downloads a new one. One the installer couldn't start is still good, and stays.
+    #[test]
+    fn a_damaged_download_is_not_picked_up_again() {
+        let dir = std::env::temp_dir().join(format!("iris-staged-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(windows)]
+        let saved = dir.join(crate::update_win::SETUP);
+        #[cfg(not(windows))]
+        let saved = dir.join("unpacked/Iris.app");
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        #[cfg(windows)]
+        std::fs::write(&saved, "not an installer").unwrap();
+        #[cfg(not(windows))]
+        std::fs::create_dir_all(&saved).unwrap();
+        std::fs::write(dir.join(".verified"), "0.16.0\n").unwrap();
+        assert_eq!(super::staged_in(&dir), Some(saved.clone()));
+        let busy = super::Unfit::CantUse(super::NOT_READY.into());
+        assert_eq!(super::throw_away_staged(&dir, busy), super::NOT_READY, "Iris couldn't look at it");
+        assert_eq!(super::staged_in(&dir), Some(saved.clone()), "so it stays");
+        let said = super::throw_away_staged(&dir, super::Unfit::Bad("test".into()));
+        assert_eq!(super::staged_in(&dir), None);
+        assert!(!saved.exists(), "the damaged copy is gone, so the download doesn't carry on from it");
+        assert_eq!(super::ways_on(&said).0, "Try again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 0.15.0 didn't install, then 0.16.0 came out: its page said "Try again" about an update nobody had tried.

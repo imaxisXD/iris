@@ -129,20 +129,25 @@ enum LlamaBackend {
         return false
     }
 
-    /// Where the DLLs are: IRIS_LLAMA_DIR, else the brain's own folder (Windows). Nil elsewhere:
+    /// Where the DLLs are: IRIS_LLAMA_DIR, else the brain's own folder (Windows). On Linux only
+    /// IRIS_LLAMA_DIR says (the GPU check, scripts/gpu-check.sh). Nil on the Mac:
     /// the Mac links llama.cpp statically into the shim's build (`dir` is ignored).
     static var libraryDirectory: String? {
-        #if os(Windows)
+        #if os(macOS)
+        return nil
+        #else
         if let dir = ProcessInfo.processInfo.environment["IRIS_LLAMA_DIR"], !dir.isEmpty { return dir }
+        #if os(Windows)
         return executableDirectory()
         #else
         return nil
+        #endif
         #endif
     }
 
     /// IRIS_LLAMA_VARIANT on Windows (e.g. "haswell", to try one CPU variant); nil elsewhere.
     static var defaultForcedVariant: String? {
-        #if os(Windows)
+        #if !os(macOS)
         if let v = ProcessInfo.processInfo.environment["IRIS_LLAMA_VARIANT"], !v.isEmpty { return v }
         #endif
         return nil
@@ -570,6 +575,62 @@ struct WarmupCache: Sendable {
     }
 }
 
+// MARK: - Whether the graphics card is prepared
+
+/// Remembers that a card's driver has built every program a check needs (`CardPreparation`), for
+/// this card, model and llama.cpp. On this computer and not beside the model, which can sit on a
+/// drive that goes to another one.
+struct CardPreparationFile: Sendable {
+    let url: URL
+
+    init(folder: URL, modelSHA256: String, backendKey: String) {
+        let raw = "\(CardPreparation.version)|\(modelSHA256)|\(backendKey)"
+        let key = IrisSHA256.hex(IrisSHA256.hash(Array(raw.utf8))).prefix(16)
+        url = folder.appendingPathComponent("card-\(key).txt")
+    }
+
+    /// `%LOCALAPPDATA%\Iris` on Windows; elsewhere (tests) the models' own folder.
+    static func folder(env: [String: String], modelsDirectory: URL) -> URL {
+        guard let local = env["LOCALAPPDATA"], !local.isEmpty else { return modelsDirectory }
+        return URL(fileURLWithPath: local).appendingPathComponent("Iris")
+    }
+
+    var record: CardPreparation.Record {
+        (try? String(contentsOf: url, encoding: .utf8)).flatMap { CardPreparation.Record(text: $0) } ?? .init()
+    }
+
+    /// A folder that can't be written to only means preparing again at the next start.
+    func remember(_ record: CardPreparation.Record) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data(record.text.utf8).write(to: url, options: .atomic)
+    }
+
+    /// Runs `prepare`, noted as begun while it lasts and as done after it. Not at all when that can't
+    /// be noted: one that ends the helper would end it again at every start. Throws when the load was
+    /// cancelled, or when it cost the model its session (`isAlive`), which leaves nothing to answer
+    /// with. Any other failure only means slower first checks, as before Iris prepared cards.
+    func during(
+        _ before: CardPreparation.Record, isAlive: () -> Bool, prepare: () async throws -> Void
+    ) async throws {
+        remember(before.begun)
+        guard record == before.begun else {
+            stderrLog("llama: can't note that the graphics card is being prepared; going on without")
+            return
+        }
+        do {
+            try await prepare()
+            remember(before.done)
+        } catch is CancellationError {
+            // Unless another helper finished it meanwhile.
+            if record == before.begun { remember(before) }
+            throw CancellationError()
+        } catch {
+            stderrLog("llama: couldn't prepare the graphics card (\(error))")
+            if !isAlive() { throw error }
+        }
+    }
+}
+
 // MARK: - The runtime
 
 /// What the worker thread owns.
@@ -733,7 +794,7 @@ final class LlamaRuntime: @unchecked Sendable {
         return healthy
     }
 
-    private func markUnhealthy() {
+    func markUnhealthy() {
         healthLock.lock()
         healthy = false
         healthLock.unlock()
@@ -744,7 +805,8 @@ final class LlamaRuntime: @unchecked Sendable {
     /// A warm-up a check preempted is queued again (behind it) this many times.
     private static let warmUpAttempts = 3
 
-    private init(
+    /// Nothing loaded yet: `start` does that (tests make one as it is).
+    init(
         model: LlamaModel, budget: LlamaBudget, plan: LlamaContextPlan, modelsDirectory: URL,
         systemMemoryGB: Int, lightMode: Bool, gpuOverride: LlamaGpuOverride, prefixSlotsOverride: Int?,
         idleShrinkDelay: Duration
@@ -800,7 +862,8 @@ final class LlamaRuntime: @unchecked Sendable {
         availableMemoryBytes: UInt64? = nil,
         lightMode: Bool = false,
         isARM64: Bool = false,
-        idleShrinkDelay: Duration = LlamaContextPlan.defaultIdleShrinkDelay
+        idleShrinkDelay: Duration = LlamaContextPlan.defaultIdleShrinkDelay,
+        preparesCard: Bool = true
     ) async throws -> LlamaRuntime {
         let plan = LlamaContextPlan.make(budget: budget, family: model.family)
         let initialNCtx = plan.initialNCtx
@@ -844,6 +907,7 @@ final class LlamaRuntime: @unchecked Sendable {
             let gpuReason: String
             let warmupKey: String
             let cachedWarmup: WarmupCache.Entry?
+            let firstWordSeconds: Double
         }
 
         @Sendable func swaFull(for kvType: LlamaKVType, prefixSlots: Int) -> Bool {
@@ -888,6 +952,7 @@ final class LlamaRuntime: @unchecked Sendable {
                 }
 
                 let initialGpuPlan = makeGpuPlan(kvType: plan.kvType)
+                var firstWordSeconds = 0.0
 
                 func finishOutcome(
                     usingGPU: Bool, gpuLayers: Int, prefixSlots: Int, effectiveRepack: Bool,
@@ -910,7 +975,8 @@ final class LlamaRuntime: @unchecked Sendable {
                         prefixSlots: prefixSlots, effectiveRepack: effectiveRepack,
                         kvType: kvType, activeNCtx: state.activeNCtx,
                         effectiveUBatch: state.effectiveUBatch,
-                        gpuReason: gpuReason, warmupKey: key, cachedWarmup: cached)
+                        gpuReason: gpuReason, warmupKey: key, cachedWarmup: cached,
+                        firstWordSeconds: firstWordSeconds)
                 }
 
                 if initialGpuPlan.usesGPU {
@@ -951,7 +1017,9 @@ final class LlamaRuntime: @unchecked Sendable {
                                     prefixSlots: 0, nCtx: initialNCtx, kvType: attemptKV,
                                     swaFull: false, plan: plan, token: token, into: &state, handle: handle)
                             }
+                            let asked = ProcessInfo.processInfo.systemUptime
                             try Self.gpuSmokeTest(state: &state, token: token)
+                            firstWordSeconds = ProcessInfo.processInfo.systemUptime - asked
                             return finishOutcome(
                                 usingGPU: loadedLayers > 0, gpuLayers: loadedLayers,
                                 prefixSlots: loadedLayers > 0 ? effectiveSlots : 0,
@@ -1095,6 +1163,23 @@ final class LlamaRuntime: @unchecked Sendable {
             : "cpu\(slotNote) (\(outcome.gpuReason))"
         stderrLog("llama: \(model.rawValue) ready on \(runtime.backend) [\(execSummary)] "
             + "(n_ctx \(outcome.activeNCtx)/\(plan.nCtx), n_ubatch \(outcome.effectiveUBatch), kv \(outcome.kvType), repack \(outcome.effectiveRepack))")
+        if outcome.usingGPU && preparesCard {
+            // Still loading as far as anybody else knows, so no check's time runs out over it. The
+            // breadcrumb is gone: closing Iris in the middle isn't a load the card broke.
+            do {
+                try await runtime.prepareCard(firstWordSeconds: outcome.firstWordSeconds, env: env)
+            } catch {
+                await runtime.shutdown()
+                if error is CancellationError { throw error }
+                // It cost the model its session (the card is full, or gone). Load once more as before
+                // Iris prepared cards: that decides again between the card and the processor.
+                stderrLog("llama: loading \(model.rawValue) again without preparing the graphics card")
+                return try await start(
+                    model: model, budget: budget, file: file, modelsDirectory: modelsDirectory,
+                    memoryGB: memoryGB, availableMemoryBytes: availableMemoryBytes, lightMode: lightMode,
+                    isARM64: isARM64, idleShrinkDelay: idleShrinkDelay, preparesCard: false)
+            }
+        }
         let canSkipWarmup = outcome.cachedWarmup != nil
             && (!outcome.usingGPU || WarmupCache.hasPopulatedVulkanShaderCache(env: env))
         if let cached = outcome.cachedWarmup, canSkipWarmup {
@@ -1222,6 +1307,85 @@ final class LlamaRuntime: @unchecked Sendable {
         state.model = model
         if info.default_top_k > 0 { state.defaultTopK = Int(info.default_top_k) }
         return info.using_gpu ? Int(info.n_gpu_layers) : 0
+    }
+
+    // MARK: Preparing the graphics card
+
+    /// Has the card's driver build every program a check needs, unless it has them already
+    /// (`CardPreparation`). Throws as `CardPreparationFile.during` does.
+    private func prepareCard(firstWordSeconds: Double, env: [String: String]) async throws {
+        // A processor playing a graphics card (scripts/gpu-check.sh) takes many minutes over this.
+        if env["IRIS_LLAMA_GPU_SOFTWARE"] == "1" && env["IRIS_LLAMA_PREPARE"] != "1" { return }
+        let file = CardPreparationFile(
+            folder: CardPreparationFile.folder(env: env, modelsDirectory: modelsDirectory),
+            modelSHA256: modelSHA256, backendKey: warmupBackendKey)
+        guard CardPreparation.asksDriver(
+            file.record, wholeModel: gpuLayersOffloaded >= model.layerCount, firstWordSeconds: firstWordSeconds)
+        else { return }
+        let card = LlamaBackend.gpuDevice()
+        let room = CardPreparation.room(freeBytes: card?.vramFreeBytes ?? 0, totalBytes: card?.vramTotalBytes ?? 0)
+        guard room > 0 else {
+            stderrLog("llama: too little of the graphics card's memory is free to prepare it")
+            return
+        }
+        var driver = [CChar](repeating: 0, count: 32)
+        iris_backend_gpu_driver(&driver, driver.count)
+        let before = file.record.under(String(cString: driver))
+        guard CardPreparation.isNeeded(before, firstWordSeconds: firstWordSeconds) else { return }
+        let atOnce = CardPreparation.atOnce(
+            before, cores: Int(iris_cpu_physical_cores()), threads: ProcessInfo.processInfo.activeProcessorCount,
+            room: room)
+        let outputs = plan.nOutputsMax
+        let quick = gpuKind == .discrete
+        try await file.during(before, isAlive: { isAlive }) {
+            try await worker.run(priority: .urgent) { [self] state, token in
+                guard let session = state.session else { return }
+                let shapes = CardPreparation.shapes(outputsMax: outputs, quick: quick)
+                    .map {
+                        iris_shape(
+                            read: Int32($0.read), guess: Int32($0.guess), held_back: $0.heldBack, goes_on: $0.goesOn)
+                    }
+                // Room for a guess and nothing more: these sit on the card beside the real session.
+                var helper = iris_session_params(
+                    n_ctx: UInt32(outputs * 2), n_ubatch: UInt32(outputs), n_outputs_max: UInt32(outputs),
+                    n_threads: 0, n_threads_batch: 0, kv_type: state.effectiveKVType.rawValue, n_rs_seq: 0,
+                    n_prefix_slots: 0, offload_kqv: state.effectiveOffloadKQV, swa_full: false, keep_logits: false)
+                var left: Int32 = 0
+                let began = ProcessInfo.processInfo.systemUptime
+                let status = iris_session_prepare(
+                    session.session, &helper, shapes, Int32(shapes.count), Int32(atOnce), token.raw, &left)
+                let took = ProcessInfo.processInfo.systemUptime - began
+                if status == IRIS_CANCELLED { throw CancellationError() }
+                let why = LlamaStatus.lastError(or: "status \(status)")
+                try replaceSession(state: &state)
+                guard status == IRIS_OK, left == 0 else { throw LlamaError.loadFailed(why) }
+                stderrLog(String(
+                    format: "llama: prepared the graphics card in %.1f s (%d shapes, %d at once)",
+                    took, Int32(shapes.count), Int32(atOnce)))
+            }
+        }
+    }
+
+    /// Worker thread: another session just like this one, over the same model. The one that ran every
+    /// size of work keeps the room it grew for them (about 110 MB of the card for Tiny), and after an
+    /// allocation failed in it (a nearly full card), llama.cpp crashes at its next use.
+    private func replaceSession(state: inout LlamaWorkerState) throws {
+        guard let model = state.model else { return }
+        let slots = state.slotTable.capacity
+        let broken = handle.take()
+        state.session = nil
+        if let broken { iris_session_free(broken) }
+        do {
+            try Self.createSessionWithSlotFallback(
+                model: model, nCtx: state.activeNCtx, uBatch: state.effectiveUBatch, kvType: state.effectiveKVType,
+                swaFull: state.effectiveSwaFull, targetSlots: slots, offloadKQV: state.effectiveOffloadKQV,
+                family: family, plan: plan, label: "after preparing the card", into: &state, handle: handle)
+            setLivePrefixSlots(state.slotTable.capacity)
+        } catch {
+            markUnhealthy()
+            setLivePrefixSlots(0)
+            throw error
+        }
     }
 
     // MARK: Warm-up
@@ -1886,7 +2050,10 @@ final class LlamaRuntime: @unchecked Sendable {
     func isQuiet() -> Bool { worker.isQuiet(idleFor: 2) }
 
     /// Loaded, healthy, and not shutting down.
-    var isAlive: Bool { !worker.isClosing && isHealthy }
+    var isAlive: Bool { !isClosing && isHealthy }
+
+    /// `shutdown()` has begun: the model's memory is on its way back.
+    var isClosing: Bool { worker.isClosing }
 
     /// Aborts any decode in flight, frees the session and the model on the worker thread, and
     /// waits for pending disk writes: after it returns, the model file and the prefix folder

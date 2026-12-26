@@ -1068,6 +1068,99 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         #expect(cache.load(modelSHA256: LlamaModel.best.sha256, backendKey: key)?.maxDraft == 4)
     }
 
+    @Test func aPreparedCardIsRemembered() throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func file(key: String = "k", in folder: URL) -> CardPreparationFile {
+            CardPreparationFile(folder: folder, modelSHA256: LlamaModel.tiny.sha256, backendKey: key)
+        }
+        let new = CardPreparation.Record(driver: "one")
+        let card = file(in: dir)
+        #expect(card.record == .init())
+        card.remember(new.begun)   // closed in the middle: the next start knows
+        #expect(file(in: dir).record == new.begun)
+        card.remember(new.done)
+        #expect(file(in: dir).record == new.done)
+        #expect(file(key: "another card", in: dir).record == .init())
+        try Data("garbage".utf8).write(to: card.url)
+        #expect(card.record == .init())
+
+        #expect(CardPreparationFile.folder(env: [:], modelsDirectory: dir) == dir)
+        #expect(CardPreparationFile.folder(env: ["LOCALAPPDATA": "/local"], modelsDirectory: dir).path == "/local/Iris")
+    }
+
+    /// The card filled up or went away in the middle, and the model has no session left: a load that
+    /// says it's ready then answers nothing. Every other failure goes on as before.
+    @Test func aPreparationThatCostTheModelItsSessionIsNotPassedOver() async throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        struct Failed: Error {}
+        let file = CardPreparationFile(folder: dir, modelSHA256: "m", backendKey: "k")
+        let new = CardPreparation.Record(driver: "one")
+
+        try await file.during(new, isAlive: { true }) { throw Failed() }
+        #expect(file.record == new.begun)
+        await #expect(throws: Failed.self) {
+            try await file.during(new, isAlive: { false }) { throw Failed() }
+        }
+        #expect(file.record == new.begun)   // so it isn't tried for ever
+
+        file.remember(new)
+        await #expect(throws: CancellationError.self) {
+            try await file.during(new, isAlive: { true }) { throw CancellationError() }
+        }
+        #expect(file.record == new)
+        await #expect(throws: CancellationError.self) {   // another helper finished it meanwhile
+            try await file.during(new, isAlive: { true }) {
+                file.remember(new.done)
+                throw CancellationError()
+            }
+        }
+        #expect(file.record == new.done)
+
+        file.remember(new)
+        try await file.during(new, isAlive: { true }) { #expect(file.record == new.begun) }
+        #expect(file.record == new.done)
+    }
+
+    /// One that ends the helper would end it again at every start, with nothing to say so.
+    @Test func aCardIsNotPreparedWhenThatCannotBeNoted() async throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let blocked = dir.appendingPathComponent("a file")
+        try Data("x".utf8).write(to: blocked)
+        var ran = false
+        try await CardPreparationFile(folder: blocked, modelSHA256: "m", backendKey: "k")
+            .during(.init(driver: "one"), isAlive: { true }) { ran = true }
+        #expect(!ran)
+    }
+
+    /// A runtime that broke still holds the whole model in memory on its thread. Dropping it without
+    /// ending that left the model there for good, beside the next one.
+    @Test func aBrokenRuntimeIsLetGoOfBeforeTheNextLoad() async {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let budget = LlamaBudget(slots: 1, contextPerSlot: 6144, cacheRamMB: 64, noRepack: true, q8KV: true)
+        let runtime = LlamaRuntime(
+            model: .tiny, budget: budget, plan: LlamaContextPlan.make(budget: budget, family: LlamaModel.tiny.family),
+            modelsDirectory: dir, systemMemoryGB: 8, lightMode: true, gpuOverride: .off, prefixSlotsOverride: nil,
+            idleShrinkDelay: .seconds(60))
+        let engine = LlamaEngine()
+        await engine.pretendLoaded(runtime)
+        #expect(!runtime.isClosing)
+        runtime.markUnhealthy()
+        _ = try? await engine.ready()   // no model to load here: only what becomes of the broken one counts
+        await engine.unload()
+        #expect(runtime.isClosing)
+    }
+
+    /// `CardPreparation.shapes` follows how this llama.cpp picks its programs. When the pin moves,
+    /// look at `CardPreparation.exactSizes` again, and only then change this. On a real card,
+    /// `GGML_VK_PIPELINE_STATS=_` names every program as it's built: none after "ready" is right.
+    @Test func whatACardIsPreparedForWasCountedAgainstThisLlama() {
+        #expect(LlamaPin.tag == "b12110")
+    }
+
     @Test func sha256MatchesIrisCoresForEveryLength() {
         var generator = SystemRandomNumberGenerator()
         for length in Array(0 ... 130) + [1000, 4096, 65_537] {
@@ -1114,9 +1207,19 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         #expect(iris_session_clear(nil) != IRIS_OK)
         #expect(iris_session_trim(nil, 0) != IRIS_OK)
         #expect(iris_session_prefix_slots(nil) == 0)
+        #expect(iris_session_retired_pickers(nil) == 0)
         #expect(iris_session_slot_save(nil, 1) != IRIS_OK)
         #expect(iris_session_slot_load(nil, 1, 1) != IRIS_OK)
         #expect(iris_session_slot_clear(nil, 1) != IRIS_OK)
+        var left: Int32 = 0
+        #expect(iris_session_prepare(nil, nil, nil, 3, 4, nil, &left) != IRIS_OK)
+        #expect(left == 3)
+        #expect(iris_session_prepare(nil, nil, nil, -3, 4, nil, &left) != IRIS_OK)
+        #expect(left == 0)
+        var driver = [CChar](repeating: 1, count: 32)
+        iris_backend_gpu_driver(&driver, driver.count)   // no card in the tests: nothing to say
+        #expect(String(cString: driver).isEmpty)
+        iris_backend_gpu_driver(nil, 0)
     }
 
     @Test(.enabled(if: iris_has_llama() == 0)) func theStubSaysUnavailableEverywhere() async {
@@ -1337,6 +1440,74 @@ struct EndToEndTests {
             #expect(lookup.pldRounds > 0)
             #expect(lookup.pldAccepted > 0)
         }
+    }
+
+    /// What a load does on a graphics card, on the processor: the session answers as if it had never
+    /// happened, all of it runs whether side by side or not, and cancelling stops it.
+    @Test func preparingChangesNoAnswerAndCanBeStopped() throws {
+        _ = try LlamaBackend.initialize()
+        var loaded: OpaquePointer?
+        let status = Self.file.path.withCString { path in
+            var params = iris_model_params(
+                path: path, repack: false, vocab_only: false, n_gpu_layers: 0, host_per_layer_embd: false, cancel: nil)
+            return iris_model_load(&params, &loaded)
+        }
+        #expect(status == IRIS_OK)
+        let model = try #require(loaded)
+        defer { iris_model_free(model) }
+        func params(context: UInt32, batch: UInt32) -> iris_session_params {
+            iris_session_params(
+                n_ctx: context, n_ubatch: batch, n_outputs_max: 16, n_threads: 0, n_threads_batch: 0,
+                kv_type: LlamaKVType.f16.rawValue, n_rs_seq: 0, n_prefix_slots: 1, offload_kqv: false,
+                swa_full: false, keep_logits: false)
+        }
+        var own = params(context: 2048, batch: 256)
+        var created: OpaquePointer?
+        #expect(iris_session_new(model, &own, &created) == IRIS_OK)
+        let session = try #require(created)
+        defer { iris_session_free(session) }
+
+        func answer() -> [Int32] {
+            let prompt = (0 ..< 40).map { Int32(1000 + $0 * 37) }
+            var next: Int32 = 0
+            #expect(iris_session_clear(session) == IRIS_OK)
+            #expect(iris_session_prefill(session, prompt, 40, nil, &next) == IRIS_OK)
+            var out = [next]
+            for _ in 0 ..< 12 {
+                #expect(iris_session_step(session, next, nil, &next) == IRIS_OK)
+                out.append(next)
+            }
+            return out
+        }
+        let before = answer()
+        // A few shapes of each kind: the whole list is a graphics card's work, minutes of a processor's.
+        let shapes = [
+            iris_shape(read: 24, guess: 0, held_back: false, goes_on: false),
+            iris_shape(read: 8, guess: 3, held_back: false, goes_on: true),
+            iris_shape(read: 1, guess: 0, held_back: true, goes_on: false),
+            iris_shape(read: 1, guess: 1, held_back: false, goes_on: false),
+            iris_shape(read: 1, guess: 6, held_back: false, goes_on: false),
+        ]
+        var helper = params(context: 32, batch: 16)
+        helper.n_prefix_slots = 0
+        for atOnce: Int32 in [1, 3] {
+            var left: Int32 = -1
+            #expect(iris_session_prepare(session, &helper, shapes, Int32(shapes.count), atOnce, nil, &left) == IRIS_OK)
+            #expect(left == 0)
+            #expect(!iris_session_is_dirty(session))
+            #expect(iris_session_n_past(session) == 0)
+            #expect(answer() == before)
+        }
+        let token = CancelToken()
+        token.fire()
+        var left: Int32 = -1
+        #expect(iris_session_prepare(session, &helper, shapes, Int32(shapes.count), 3, token.raw, &left) == IRIS_CANCELLED)
+        #expect(left == Int32(shapes.count))
+        #expect(answer() == before)
+        // More than the session holds is refused before anything runs.
+        let tooLong = [iris_shape(read: 2048, guess: 0, held_back: false, goes_on: false)]
+        #expect(iris_session_prepare(session, &helper, tooLong, 1, 1, nil, &left) == IRIS_E_INVALID)
+        #expect(answer() == before)
     }
 
     /// Persistent multi-tone KV/recurrent slots on a real model (`IRIS_LLAMA_ABI == 3`):

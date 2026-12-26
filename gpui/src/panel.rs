@@ -18,8 +18,15 @@ use crate::riso::{self, Img, Plate, Rgb8, col, hue, ink, over};
 
 pub const WIDTH: f32 = 620.0;
 pub const MIN_WIDTH: f32 = 280.0;
-/// Room around the paper for its shadow (`PanelView.margin`).
-pub const MARGIN: (f32, f32, f32) = (26.0, 12.0, 44.0);
+/// The paper's shadow (`paperShadow`): a sheet pulled in at the sides, dropped, and blurred.
+const SHADOW_PULL: f32 = 16.0;
+const SHADOW_DROP: f32 = 18.0;
+const SHADOW_BLUR: f32 = 18.0;
+/// Room around the paper for its shadow (`PanelView.margin`): at the sides, over it and under it. GPUI
+/// draws a blur three times its size out, and all of that has to fit: what doesn't is cut in a straight
+/// line, which showed across the text box under the panel. The window still stops at the screen's end,
+/// where the shadow runs off it (a tall paper stands 8 points above that end).
+pub const MARGIN: (f32, f32, f32) = (3.0 * SHADOW_BLUR - SHADOW_PULL, 3.0 * SHADOW_BLUR - SHADOW_DROP, 3.0 * SHADOW_BLUR + SHADOW_DROP);
 const SUB: f32 = 13.5;
 /// Room round the answer's words where they'd be cut (scrolling, or the paper changing height),
 /// for the pen ring on a fix at their edge.
@@ -137,6 +144,8 @@ pub struct Look<'a> {
     pub update_strip: Option<(String, String, crate::interact::Act)>,
     /// Seconds since entering `Phase::Preparing` (`None` in static snapshots → beat 0 at rest).
     pub preparing_elapsed: Option<f32>,
+    /// When, on that clock, the words about a long load begin (`loading_note::LATE_FROM`).
+    pub late_from: Option<f32>,
     /// Leaving `Phase::Preparing` into `Phase::Generating(_)`: `(frozen_t, exit_elapsed_s)` for
     /// a calm `150 ms` exit dissolve.
     pub waking_exit: Option<(f32, f32)>,
@@ -347,11 +356,11 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
         }))
         // The paper's tooth over everything on it, tiled from one cached 256×256 grain plate.
         .child(riso::grain_layer(scale, 0.22));
-    // `paperShadow(spread: 16, drop: 18, opacity: 0.24)`: a black sheet pulled in 16 points at
-    // the sides, dropped 18 and blurred (sigma 18, which is what GPUI's blur radius is), so the
-    // shadow pools below. The sheet itself is clear: only its shadow is drawn.
-    let sheet = div().absolute().top(z(18.0)).bottom(z(-18.0)).left(z(16.0)).right(z(16.0))
-        .shadow(vec![BoxShadow { color: gpui::black().opacity(0.24), offset: point(z(0.0), z(0.0)), blur_radius: z(18.0), spread_radius: z(0.0), inset: false }]);
+    // `paperShadow(spread: 16, drop: 18, opacity: 0.24)`: a black sheet pulled in at the sides,
+    // dropped and blurred (`SHADOW_BLUR` is its sigma, which is what GPUI's blur radius is), so the
+    // shadow pools below. The sheet itself is clear: only its shadow is drawn, in `MARGIN`'s room.
+    let sheet = div().absolute().top(z(SHADOW_DROP)).bottom(z(-SHADOW_DROP)).left(z(SHADOW_PULL)).right(z(SHADOW_PULL))
+        .shadow(vec![BoxShadow { color: gpui::black().opacity(0.24), offset: point(z(0.0), z(0.0)), blur_radius: z(SHADOW_BLUR), spread_radius: z(0.0), inset: false }]);
     div().relative().w(z(pw)).child(sheet).child(paper)
 }
 
@@ -2177,7 +2186,7 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
                 Some(l) if l.view.is_some() => l.reduce_motion || crate::app::with_settings(|s| s.light_mode_active()),
                 _ => look.preparing_elapsed.is_none(),
             };
-            let (e, w) = crate::loading_note::note(look.preparing_elapsed, still, max_w, scale);
+            let (e, w) = crate::loading_note::note(look.preparing_elapsed, still, look.late_from, max_w, scale);
             (w > 0.0).then_some((e, w))
         }
         Note::None => {
@@ -2187,7 +2196,7 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
                     Some(l) if l.view.is_some() => l.reduce_motion || crate::app::with_settings(|s| s.light_mode_active()),
                     _ => false,
                 };
-                crate::loading_note::exit_note(frozen_t, exit_elapsed, still, max_w, scale)
+                crate::loading_note::exit_note(frozen_t, exit_elapsed, still, look.late_from, max_w, scale)
             } else {
                 None
             }
@@ -2328,7 +2337,9 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
         let mut el = if matches!(f.note, Note::None) {
             div().id("note-exit").child(e)
         } else {
-            div().id("note").role(Role::Label).aria_label(note_words(&f.note, f.left, one)).child(e)
+            let late = look.preparing_elapsed.zip(look.late_from).is_some_and(|(t, l)| t >= l);
+            let words = if late && f.note == Note::Waking { crate::loading_note::voiceover(true).into() } else { note_words(&f.note, f.left, one) };
+            div().id("note").role(Role::Label).aria_label(words).child(e)
         };
         if let Some(tip) = note_tooltip {
             el = el.tooltip(move |_, cx| crate::parts::tooltip_view(tip.clone(), cx));
@@ -2587,7 +2598,7 @@ fn note_words(n: &Note, left: Option<(usize, usize)>, one: One) -> String {
     let (left, all_off) = (left_words(left, one), none_on(left));
     match n {
         Note::Copied => "copied".into(),
-        Note::Waking => crate::loading_note::VOICEOVER.into(),
+        Note::Waking => crate::loading_note::voiceover(false).into(),
         Note::Retry(r) => r.clone(),
         Note::LooksGood => "Looks good, nothing to fix".into(),
         Note::Problem(words) => format!("{words}. Your text wasn't changed."),
@@ -3184,7 +3195,7 @@ mod tests {
         p.phase = Phase::Preparing;
         assert_eq!(p.footer().note, crate::model::Note::Waking);
         assert_eq!(super::spoken(&p), p.original);
-        assert_eq!(super::note_words(&crate::model::Note::Waking, None, One::Fix), crate::loading_note::VOICEOVER);
+        assert_eq!(super::note_words(&crate::model::Note::Waking, None, One::Fix), crate::loading_note::voiceover(false));
 
         // Copied and Retry retain priority over Waking.
         p.retry_note = Some("Came out the same".into());

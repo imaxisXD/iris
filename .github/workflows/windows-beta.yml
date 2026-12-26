@@ -124,6 +124,10 @@ jobs:
       #     Windows' three offered models (no model file needed for that);
       #  2. with the 18 DLLs beside it, as on a PC, its self-test loads llama.cpp and a CPU
       #     variant: the one this runner's CPU picks, then the plainest (x64) and AVX2 (haswell).
+      - uses: actions/setup-python@v7
+        if: always()
+        with:
+          python-version: "3.13"
       - name: Build the Windows brain
         if: always()
         shell: pwsh
@@ -198,6 +202,19 @@ jobs:
             "  backend: $($r.backend)"
           }
           Remove-Item Env:IRIS_LLAMA_GPU -ErrorAction SilentlyContinue
+
+          # 2b. Several checks in a row through the finished helper, with a real model: as on a PC
+          # without a graphics card, then with llama.cpp picking the words as it does on one
+          # (--picker force). The self-test above never answers a check, and the runner has no card:
+          # that is how 0.9.12 to 0.15.1 went out stopping at the second check on PCs with one.
+          $gguf = "$env:RUNNER_TEMP\iris-gguf"
+          New-Item -ItemType Directory -Force $gguf | Out-Null
+          python -I scripts/gpu-check/model.py Sources/IrisLlama/LlamaEngine.swift tiny $gguf
+          if ($LASTEXITCODE -ne 0) { throw "couldn't fetch the model for the checks" }
+          foreach ($picker in 'off', 'force') {
+            python -I scripts/gpu-check/session.py --brain "$brain\iris-brain.exe" --models $gguf --gpu off --picker $picker --pause 0.3 --warm 60
+            if ($LASTEXITCODE -ne 0) { throw "the helper didn't answer every check (words picked: $picker)" }
+          }
 
           # 3. IrisLlamaTests against the real Windows llama.cpp DLLs (C ABI, worker, cancel,
           # snapshot store, and real backend init / variant loader).

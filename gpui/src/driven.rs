@@ -16,7 +16,8 @@
 //!     key <name>         a key in the open panel (tab, shift-tab, escape, return, cmd-r, 1…5)
 //!     slip               the menu bar flower clicked: the slip hangs from a stand-in flower
 //!     settings <page>    Settings asked for at a page
-//!     engine <state>     the model's state as the slip and panel hear it (idle, loading, ready)
+//!     engine <state>     the model's state as the slip and panel hear it (idle, loading, ready;
+//!                        `loading 12`: twelve seconds into it)
 //!     snapshot <path>    the open panel, slip or Settings drawn again offscreen (GPUI's renderer
 //!                        on the window's last scene, not the window server's composite)
 //!     quit
@@ -302,6 +303,8 @@ fn command(line: &str, cx: &mut App) {
         "engine" => {
             use crate::brain::Engine;
             let model = crate::app::settings().model.unwrap_or_else(|| crate::mock::MODEL.into());
+            // `loading 12`: twelve seconds into it.
+            let (arg, since) = arg.split_once(' ').unwrap_or((arg, ""));
             let engine = match arg {
                 "idle" => Engine::Idle,
                 "loading" => Engine::loading(model),
@@ -311,8 +314,10 @@ fn command(line: &str, cx: &mut App) {
             match crate::brain::get(cx) {
                 Some(b) => {
                     b.update(cx, |b, cx| {
-                        b.engine = engine;
-                        cx.notify();
+                        b.set_engine(engine, cx);
+                        if let Ok(seconds) = since.parse() {
+                            b.loading_since(seconds, cx);
+                        }
                     });
                     cx.refresh_windows();
                     say(&format!("ok {line}"));

@@ -57,9 +57,12 @@ pub struct GateModel {
     pub app_translocated: bool,
     pub staged: bool,
     pub install_phase: InstallPhase,
-    pub last_install_error: Option<String>,
     pub checking: bool,
+    /// What Check again found, when the window is still needed after it.
     pub check_note: Option<String>,
+    /// Iris looks for updates by itself. With that off, only Check again finds out that this update isn't
+    /// needed any more, so the window always has it.
+    pub looks_by_itself: bool,
 }
 
 impl GateModel {
@@ -83,9 +86,9 @@ impl GateModel {
             app_translocated: update_install::is_app_translocated(),
             staged,
             install_phase: update_install::phase_on_page(cx),
-            last_install_error: crate::update_watch::last_install_error(cx),
             checking: crate::update_watch::state_checking(cx),
             check_note: None,
+            looks_by_itself: crate::app::with_settings(|s| s.auto_check_updates),
         })
     }
 
@@ -105,12 +108,35 @@ impl GateModel {
             app_translocated: false,
             staged: true,
             install_phase: InstallPhase::Staged { target: "0.9.0".into(), artifact: std::path::PathBuf::new() },
-            last_install_error: None,
             checking: false,
             check_note: None,
+            looks_by_itself: true,
+        };
+        let failed = |message: &str| InstallPhase::Failed {
+            target: "0.9.0".into(),
+            message: message.into(),
+            manual_url: crate::updater::RELEASES.into(),
         };
         Some(match kind {
             "required" => base,
+            "failed" => Self { staged: false, install_phase: failed(update_install::NOT_READY), ..base },
+            "blocked" => Self { install_phase: failed(update_install::BLOCKED), ..base },
+            // The fullest its bottom row gets: it keeps failing, so Use anyway is there too.
+            "keeps-failing" => Self {
+                allow_bypass: true,
+                bypass_reason: Some(BypassReason::RepeatedInstallFailure),
+                install_phase: failed(update_install::TOO_SLOW),
+                ..base
+            },
+            // Automatic checks are off, and only an update this urgent still stops Iris then.
+            "unsafe-asks" | "unsafe-asks-failed" => Self {
+                is_unsafe: true,
+                looks_by_itself: false,
+                staged: false,
+                install_phase: if kind == "unsafe-asks" { InstallPhase::Idle } else { failed(update_install::NOT_READY) },
+                check_note: (kind == "unsafe-asks").then(|| STILL_NEEDED.into()),
+                ..base
+            },
             "unsafe" => Self {
                 is_unsafe: true,
                 why: "This copy of Iris has a serious text-handling issue and needs an update before checking text.".into(),
@@ -158,34 +184,51 @@ impl GateModel {
         }
     }
 
+    /// What went wrong with the update, when it didn't install.
+    fn failure(&self) -> Option<&str> {
+        match &self.install_phase {
+            InstallPhase::Failed { message, .. } => Some(message),
+            _ => None,
+        }
+    }
+
+    /// Update & reopen (or Try again) can work from here.
+    fn can_install(&self) -> bool {
+        self.target.is_some() && self.can_replace && !self.app_translocated
+    }
+
+    /// The main button, the one Return presses, is Download.
+    fn leads_to_download(&self) -> bool {
+        self.target.is_some() && (!self.can_install() || self.failure().is_some_and(|m| update_install::ways_on(m).0 == "Download"))
+    }
+
     fn recovery_note(&self) -> Option<String> {
-        if let InstallPhase::Failed { message, .. } = &self.install_phase {
-            return Some(message.clone());
+        let by_hand = if self.app_translocated {
+            Some("Move Iris into Applications so it can update itself, or download the new copy.")
+        } else if !self.can_replace && self.target.is_some() {
+            Some("Iris can't replace itself in this folder. Download the new copy and replace it.")
+        } else {
+            None
+        };
+        if let Some(note) = &self.check_note {
+            return Some(by_hand.map_or_else(|| note.clone(), |by_hand| format!("{note} {by_hand}")));
         }
-        if self.app_translocated {
-            return Some("Move Iris into Applications so it can update itself, or download the new copy.".into());
-        }
-        if !self.can_replace && self.target.is_some() {
-            return Some("Iris can't replace itself in this folder. Download the new copy and replace it.".into());
-        }
-        if self.bypass_reason == Some(BypassReason::RepeatedInstallFailure)
-            && let Some(err) = &self.last_install_error
-        {
-            return Some(err.clone());
+        if let Some(message) = self.failure().or(by_hand) {
+            return Some(message.into());
         }
         if self.bypass_reason == Some(BypassReason::Offline) {
             return Some("You're offline right now. Connect to update, or keep using this copy for now.".into());
-        }
-        if let Some(note) = &self.check_note {
-            return Some(note.clone());
         }
         None
     }
 }
 
+/// Check again found the same thing.
+const STILL_NEEDED: &str = "Iris just checked, and it still needs this update.";
+
 /// Actions wired into `gate_card` when live (none in headless snapshots).
 pub struct GateActs {
-    pub primary: Act,
+    pub install: Act,
     pub cancel: Act,
     pub bypass: Act,
     pub manual_download: Act,
@@ -254,7 +297,7 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
     }
 
     if let Some(note) = m.recovery_note() {
-        let note_ink = if matches!(m.install_phase, InstallPhase::Failed { .. }) || m.bypass_reason == Some(BypassReason::RepeatedInstallFailure) {
+        let note_ink = if m.check_note.is_none() && m.failure().is_some() {
             hue::RED_TEXT
         } else {
             hue::WARN_TEXT
@@ -273,11 +316,25 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
 
     // Action row: Quit Iris (quiet ghost, always reachable) + optional Use anyway (when bypassable)
     // on the left, primary verb-first action (Update & reopen / Install & reopen / Download / Cancel) on the right.
+    // After an update that didn't install, both ways on are there, the one its words send people to last.
     let noop = || interact::act(|_, _| {});
     let quit_act = acts.map_or_else(noop, |a| a.quit.clone());
     let (quit_btn, _) = c::button(&Button::ghost("Quit Iris").compact().id("gate-quit"), scale, quit_act);
 
+    let check_again = || {
+        let act = acts.map_or_else(noop, |a| a.check_again.clone());
+        let btn = if m.checking {
+            Button::secondary("Checking…").loading(true).enabled(false).reserve("Check again").compact().id("gate-check-again")
+        } else {
+            Button::secondary("Check again").compact().id("gate-check-again")
+        };
+        c::button(&btn, scale, act).0
+    };
+
     let mut left_actions = row().gap(z(8.0)).items_center().child(quit_btn);
+    if !m.looks_by_itself && m.target.is_some() && !m.install_phase.is_user_visible_progress() {
+        left_actions = left_actions.child(check_again());
+    }
     if m.allow_bypass && !m.install_phase.is_user_visible_progress() {
         let bypass_act = acts.map_or_else(noop, |a| a.bypass.clone());
         let (bypass_btn, _) = c::button(&Button::secondary("Use anyway").compact().id("gate-bypass"), scale, bypass_act);
@@ -289,21 +346,24 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
             let cancel_act = acts.map_or_else(noop, |a| a.cancel.clone());
             c::button(&Button::secondary("Cancel").compact().id("gate-cancel"), scale, cancel_act).0
         })
-    } else if m.target.is_some() && m.can_replace && !m.app_translocated {
+    } else if m.can_install() && let Some(message) = m.failure() {
+        let way = |label: &'static str, main: bool| {
+            let button = if main { Button::primary(label).key_chip(crate::keys::key("↩")) } else { Button::secondary(label) };
+            let id = if label == "Download" { "gate-download" } else { "gate-update" };
+            let act = acts.map_or_else(noop, |a| if label == "Download" { a.manual_download.clone() } else { a.install.clone() });
+            c::button(&button.compact().id(id), scale, act).0
+        };
+        let (main, other) = update_install::ways_on(message);
+        Some(row().gap(z(8.0)).items_center().child(way(other, false)).child(way(main, true)).into_any_element())
+    } else if m.can_install() {
         let label = if m.staged { "Install & reopen" } else { "Update & reopen" };
-        let act = acts.map_or_else(noop, |a| a.primary.clone());
+        let act = acts.map_or_else(noop, |a| a.install.clone());
         Some(c::button(&Button::primary(label).compact().key_chip(crate::keys::key("↩")).id("gate-update"), scale, act).0)
     } else if m.target.is_some() {
         let act = acts.map_or_else(noop, |a| a.manual_download.clone());
         Some(c::button(&Button::primary("Download").compact().id("gate-download"), scale, act).0)
     } else {
-        let act = acts.map_or_else(noop, |a| a.check_again.clone());
-        let btn = if m.checking {
-            Button::secondary("Checking…").loading(true).enabled(false).reserve("Check again").compact().id("gate-check-again")
-        } else {
-            Button::secondary("Check again").compact().id("gate-check-again")
-        };
-        Some(c::button(&btn, scale, act).0)
+        Some(check_again())
     };
 
     let mut actions = row()
@@ -312,10 +372,11 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
         .py(z(12.0))
         .gap(z(10.0))
         .items_center()
-        .child(left_actions)
-        .child(grow());
+        // Four of them (it keeps failing, on Windows' wider keys) take a second line.
+        .flex_wrap()
+        .child(left_actions.flex_none());
     if let Some(rb) = right_btn {
-        actions = actions.child(rb);
+        actions = actions.child(div().flex_none().ml_auto().child(rb));
     }
 
     let sheet = column()
@@ -389,14 +450,48 @@ impl Drop for GateView {
 }
 
 impl GateView {
-    fn trigger_primary(&self, cx: &mut App) {
+    /// Return: what the main button does.
+    fn press_main(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = GateModel::from_live(cx) else { return };
+        if m.leads_to_download() && !m.install_phase.is_user_visible_progress() {
+            let page = m.target.as_ref().map(update_policy::release_page_url).unwrap_or_else(|| crate::updater::RELEASES.into());
+            return c::open_url(&page);
+        }
+        if m.target.is_none() {
+            return Self::look_again(&cx.entity(), cx);
+        }
+        self.install(cx);
+    }
+
+    /// Check again: what it found, when the window is still needed, is said in it.
+    fn look_again(view: &Entity<Self>, cx: &mut App) {
+        let view = view.clone();
+        crate::update_watch::check_background_then(5, true, false, cx, move |outcome, cx| {
+            view.update(cx, |v, cx| {
+                v.check_note = if !outcome.online_reachable {
+                    Some("Couldn't reach GitHub. Check your connection and try again.".into())
+                } else if matches!(outcome.verdict, Verdict::Recalled { .. }) {
+                    Some("No fix is out yet. Check again later.".into())
+                } else if outcome.verdict.is_hard() {
+                    Some(STILL_NEEDED.into())
+                } else {
+                    None
+                };
+                cx.notify();
+            });
+        });
+    }
+
+    fn install(&mut self, cx: &mut App) {
         let Some(m) = GateModel::from_live(cx) else { return };
         if m.install_phase.is_user_visible_progress() {
             return;
         }
+        self.check_note = None;
+        let can_install = m.can_install();
         if let Some(target) = m.target {
             let manual = update_policy::release_page_url(&target);
-            if m.can_replace && !m.app_translocated {
+            if can_install {
                 let local_base = update_feed::local_asset_base();
                 if let Some(url) = update_policy::download_url(&target, update_policy::current_platform(), local_base.as_deref()) {
                     update_install::install(target, url, manual, cx);
@@ -404,8 +499,6 @@ impl GateView {
                 }
             }
             c::open_url(&manual);
-        } else {
-            crate::update_watch::check_background(5, true, false, cx);
         }
     }
 }
@@ -436,9 +529,9 @@ impl Render for GateView {
         let on_bypass = self.on_bypass.clone();
         let manual_url = model.target.as_ref().map(update_policy::release_page_url).unwrap_or_else(|| crate::updater::RELEASES.into());
         let acts = GateActs {
-            primary: interact::act({
+            install: interact::act({
                 let e = entity.clone();
-                move |_, cx| e.update(cx, |v, cx| v.trigger_primary(cx))
+                move |_, cx| e.update(cx, |v, cx| v.install(cx))
             }),
             cancel: interact::act(|_, cx| update_install::cancel(cx)),
             bypass: interact::act(move |window, cx| {
@@ -456,21 +549,7 @@ impl Render for GateView {
             manual_download: interact::act(move |_, _| c::open_url(&manual_url)),
             check_again: interact::act({
                 let e = entity.clone();
-                move |_, cx| {
-                    let e = e.clone();
-                    crate::update_watch::check_background_then(5, true, false, cx, move |outcome, cx| {
-                        let _ = e.update(cx, |v, cx| {
-                            v.check_note = if !outcome.online_reachable {
-                                Some("Couldn't reach GitHub. Check your connection and try again.".into())
-                            } else if matches!(outcome.verdict, Verdict::Recalled { .. }) {
-                                Some("No fix is out yet. Check again later.".into())
-                            } else {
-                                None
-                            };
-                            cx.notify();
-                        });
-                    });
-                }
+                move |_, cx| Self::look_again(&e, cx)
             }),
             quit: interact::act(|_, cx| cx.quit()),
         };
@@ -504,7 +583,7 @@ impl Render for GateView {
                         cx.stop_propagation();
                     }
                     "enter" | "return" => {
-                        v.trigger_primary(cx);
+                        v.press_main(cx);
                         cx.stop_propagation();
                     }
                     "q" if cmd => {
@@ -586,7 +665,13 @@ pub fn show(on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) {
                 on_bypass,
                 check_note: None,
                 _watch_policy: cx.observe(&watch_st, |_, _, cx| cx.notify()),
-                _watch_install: cx.observe(&install_st, |_, _, cx| cx.notify()),
+                _watch_install: cx.observe(&install_st, |v: &mut GateView, inst, cx| {
+                    // An update started and failed since, from here or from Settings: that's the news now.
+                    if matches!(inst.read(cx).phase, InstallPhase::Failed { .. }) {
+                        v.check_note = None;
+                    }
+                    cx.notify();
+                }),
             }
         });
         if crate::takes_keys() {
@@ -662,8 +747,12 @@ impl CardModel {
             if !matches!(posture.gate, GatePolicy::Block { .. }) {
                 return None;
             }
-        } else if (!auto_on && !verdict.is_unsafe()) || (verdict.target().is_none() && !verdict.is_hard()) {
-            return None;
+        } else {
+            // With automatic checks off a card stays for the update it's installing, or that just failed.
+            let theirs = install_phase.is_user_visible_progress() || matches!(install_phase, InstallPhase::Failed { .. });
+            if (!auto_on && !verdict.is_unsafe() && !theirs) || (verdict.target().is_none() && !verdict.is_hard()) {
+                return None;
+            }
         }
 
         let target = verdict.target().cloned();
@@ -686,6 +775,10 @@ impl CardModel {
                 ("update needed".to_string(), why.clone())
             }
             _ => return None,
+        };
+        let headline = match (&install_phase, mode) {
+            (InstallPhase::Failed { .. }, CardMode::Proactive) => "couldn't update".into(),
+            _ => headline,
         };
         let allow_bypass = matches!(mode, CardMode::QuickFixBlocked)
             && matches!(posture.gate, GatePolicy::Block { allow_bypass: true, .. });
@@ -746,23 +839,26 @@ impl CardModel {
                 },
                 ..base
             },
-            "failed" => Self {
-                mode: CardMode::InstallFailed {
-                    target: Some(target),
-                    message: "Couldn't reach GitHub. Check your connection and try again.".into(),
-                    manual_url: crate::updater::RELEASES.into(),
-                },
-                is_unsafe: true,
-                headline: "couldn't update".into(),
-                body: "Couldn't reach GitHub. Check your connection and try again.".into(),
-                staged: false,
-                install_phase: InstallPhase::Failed {
-                    target: "0.9.6".into(),
-                    message: "Couldn't reach GitHub. Check your connection and try again.".into(),
-                    manual_url: crate::updater::RELEASES.into(),
-                },
-                ..base
-            },
+            "failed" | "blocked" => {
+                let message = if kind == "blocked" { update_install::BLOCKED } else { "Couldn't reach GitHub. Check your connection and try again." };
+                Self {
+                    mode: CardMode::InstallFailed {
+                        target: Some(target),
+                        message: message.into(),
+                        manual_url: crate::updater::RELEASES.into(),
+                    },
+                    is_unsafe: true,
+                    headline: "couldn't update".into(),
+                    body: message.into(),
+                    staged: false,
+                    install_phase: InstallPhase::Failed {
+                        target: "0.9.6".into(),
+                        message: message.into(),
+                        manual_url: crate::updater::RELEASES.into(),
+                    },
+                    ..base
+                }
+            }
             _ => return None,
         })
     }
@@ -880,10 +976,15 @@ pub fn update_card_view(m: &CardModel, acts: Option<&CardActs>, scale: f32) -> D
     } else if is_failed {
         let dl_act = acts.map_or_else(noop, |a| a.manual_download.clone());
         if m.target.is_some() && m.can_replace && !m.app_translocated {
-            let (dl, _) = c::button(&Button::secondary("Download").compact().id("card-download"), scale, dl_act);
             let retry_act = acts.map_or_else(noop, |a| a.primary.clone());
-            let (retry, _) = c::button(&Button::primary("Try again").compact().id("card-retry"), scale, retry_act);
-            right_actions = right_actions.child(dl).child(retry);
+            let way = |label: &'static str, main: bool| {
+                let button = if main { Button::primary(label) } else { Button::secondary(label) };
+                let (id, act) = if label == "Download" { ("card-download", dl_act.clone()) } else { ("card-retry", retry_act.clone()) };
+                c::button(&button.compact().id(id), scale, act).0
+            };
+            // The main one, where the eye ends, is the one its words send people to.
+            let (main, other) = update_install::ways_on(body_text);
+            right_actions = right_actions.child(way(other, false)).child(way(main, true));
         } else {
             let (dl, _) = c::button(&Button::primary("Download").compact().id("card-download"), scale, dl_act);
             right_actions = right_actions.child(dl);
@@ -1237,4 +1338,35 @@ pub fn open_quick_fix_card(on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App
     }
     LAST_QUICK_FIX_BLOCK.with(|t| t.set(Some(now)));
     let _ = open_card(CardMode::QuickFixBlocked, on_bypass, cx);
+}
+
+#[cfg(all(test, feature = "tooling"))]
+mod tests {
+    use super::GateModel;
+
+    /// Return does what the main button says: Download, once Windows has blocked the updater or this copy
+    /// can't replace itself; the update otherwise.
+    #[test]
+    fn return_presses_the_main_button() {
+        let window = |kind: &str| GateModel::sample(kind).unwrap();
+        assert!(window("blocked").leads_to_download());
+        for kind in ["required", "unsafe", "failed", "keeps-failing", "unsafe-asks-failed"] {
+            assert!(!window(kind).leads_to_download(), "{kind}");
+        }
+        assert!(GateModel { can_replace: false, ..window("failed") }.leads_to_download());
+        assert!(!window("recalled").leads_to_download(), "nothing to download yet");
+    }
+
+    /// What went wrong is said, until Check again has something newer to say.
+    #[test]
+    fn the_window_says_what_went_wrong() {
+        let failed = GateModel::sample("failed").unwrap();
+        assert_eq!(failed.recovery_note().as_deref(), Some(crate::update_install::NOT_READY));
+        let asked = GateModel { check_note: Some(super::STILL_NEEDED.into()), ..failed };
+        assert_eq!(asked.recovery_note().as_deref(), Some(super::STILL_NEEDED));
+        // A copy that can't replace itself still says what to do about it.
+        let stuck = GateModel { can_replace: false, ..asked };
+        let note = stuck.recovery_note().unwrap();
+        assert!(note.starts_with(super::STILL_NEEDED) && note.ends_with("Download the new copy and replace it."), "{note}");
+    }
 }

@@ -276,6 +276,7 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
             let dynamic_rec = crate::model_compare::recommended(crate::model_compare::mac_memory_gb());
             let model = brain.map(|b| crate::pages::model::Live {
                 engine: b.engine.clone(),
+                loading_for: b.loading_for(),
                 chosen: s.model.clone().or_else(|| b.chosen.clone()).unwrap_or_else(|| b.recommended.clone().unwrap_or_else(|| dynamic_rec.into())),
                 models: b.models.clone(),
                 recommended: b.recommended.clone().unwrap_or_else(|| dynamic_rec.into()),

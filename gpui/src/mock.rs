@@ -126,8 +126,7 @@ pub fn start(brain: &Entity<Brain>, cx: &mut App) {
         b.models = vec![model(true)];
         b.recommended = Some(MODEL.into());
         b.chosen = Some(MODEL.into());
-        b.engine = Engine::Idle;
-        cx.notify();
+        b.set_engine(Engine::Idle, cx);
     });
     // The stand-in model's file, in the stand-in's usual folder, so moving it to another folder
     // can be driven for real. A chosen folder already in the settings is used as it is.
@@ -188,7 +187,7 @@ pub fn hold(on: bool, done: Box<dyn FnOnce(bool, &mut App)>, cx: &mut App) {
             b.update(cx, |b, cx| {
                 b.place.held = on;
                 if on {
-                    b.engine = Engine::Idle;
+                    b.set_engine(Engine::Idle, cx);
                 }
                 cx.notify();
             });
@@ -205,10 +204,7 @@ fn loaded(cx: &mut App) {
     if matches!(&b.read(cx).engine, Engine::Ready(m) if *m == model) {
         return;
     }
-    b.update(cx, |b, cx| {
-        b.engine = Engine::Ready(model);
-        cx.notify();
-    });
+    b.update(cx, |b, cx| b.set_engine(Engine::Ready(model), cx));
     cx.refresh_windows();
 }
 

@@ -687,6 +687,11 @@ pub(crate) struct WakingClock {
     last_t: Option<f32>,
     painted_waking: bool,
     exit: Option<(f32, Instant)>,
+    /// Seconds the model had been loading at this frame (none: not yet, or not any more).
+    pub(crate) loading: Option<f32>,
+    /// When, on this clock, the words about a long load begin. Settled as the note comes up and kept
+    /// to its end, so the model turning ready never takes the words back.
+    pub(crate) late_from: Option<f32>,
 }
 
 impl WakingClock {
@@ -714,6 +719,9 @@ impl WakingClock {
         if note_is_waking {
             self.exit = None;
             if footer_visible {
+                if self.since.is_none() {
+                    self.late_from = Some((crate::loading_note::LATE_FROM - self.loading.unwrap_or(0.0)) / slow);
+                }
                 let since = *self.since.get_or_insert(now);
                 let elapsed = now.saturating_duration_since(since).as_secs_f32() / slow;
                 self.last_t = Some(elapsed);
@@ -1038,7 +1046,9 @@ pub fn next_arrival() -> bool {
             s.bud_last_day = Some(today);
         });
     }
-    opening::arrival_is_full(count, first_today, fastrand::u32(0..opening::ARRIVAL_NOW_AND_THEN))
+    // Sealed on the test display it never plays by chance: two pictures of one moment have to agree.
+    let roll = if crate::driven::on() { 1 } else { fastrand::u32(0..opening::ARRIVAL_NOW_AND_THEN) };
+    opening::arrival_is_full(count, first_today, roll)
 }
 
 /// The start of today here, in seconds since 1970 (`Calendar.current.startOfDay`).
@@ -2044,6 +2054,7 @@ impl Render for OpeningView {
         let engine_ready = crate::brain::get(cx)
             .is_some_and(|b| self.cold_wake.is_warm(self.engine_ready_for_chosen(&b, cx)));
         let note_is_waking = self.panel.footer().note == crate::model::Note::Waking;
+        self.waking.loading = crate::brain::get(cx).and_then(|b| b.read(cx).loading_for());
         let (preparing_elapsed, waking_exit) = self.waking.step(
             Instant::now(),
             &self.panel.phase,
@@ -2103,7 +2114,7 @@ impl Render for OpeningView {
             });
             (lead, action_label, on_click)
         });
-        let look = crate::panel::Look { scale, icon: &crate::app_icon, pick: Some(&pick_fn), fix: Some(&fix_fn), act: Some(act), update_strip, preparing_elapsed, waking_exit };
+        let look = crate::panel::Look { scale, icon: &crate::app_icon, pick: Some(&pick_fn), fix: Some(&fix_fn), act: Some(act), update_strip, preparing_elapsed, late_from: self.waking.late_from, waking_exit };
         let body = crate::interact::build(&self.anim, reduce, window, cx, || {
             opening::scene(t, &script, &self.panel, &look, self.paper_h.get(), self.paper_h.clone(), rig.as_ref())
         });
@@ -2126,7 +2137,7 @@ impl Render for OpeningView {
             && footer_visible
             && note_is_waking
             && let Some(pt) = preparing_elapsed
-            && let Some((next_beat, rem)) = crate::loading_note::time_until_next_beat_for(pt, quiet, waking_max_w)
+            && let Some((next_beat, rem)) = crate::loading_note::time_until_next_beat_for(pt, quiet, waking_max_w, self.waking.late_from)
         {
             if !matches!(self.waking_beat_timer, Some((_, b)) if b == next_beat) {
                 self.waking_beat_gen = self.waking_beat_gen.wrapping_add(1);
@@ -2715,6 +2726,27 @@ mod tests {
         assert_eq!(next_prefetch_target(0, 2, |i| i == 1), None);
         // 1-tone panel never prefetches.
         assert_eq!(next_prefetch_target(0, 1, |_| false), None);
+    }
+
+    #[test]
+    fn the_words_about_a_long_load_count_from_its_start_and_never_go_back() {
+        use crate::loading_note::LATE_FROM;
+        let t0 = Instant::now();
+        // Opened 7 s into the load: 3 s to go, on the note's own clock.
+        let mut c = WakingClock { loading: Some(7.0), ..Default::default() };
+        let _ = c.step(t0, &Phase::Preparing, true, true, false, false, 1.0);
+        assert_eq!(c.late_from, Some(LATE_FROM - 7.0));
+        // Ready right at the change, the answer still on its way: the words stay changed, and the
+        // note goes with them as it dissolves.
+        c.loading = None;
+        let _ = c.step(t0 + Duration::from_secs(4), &Phase::Preparing, true, true, false, false, 1.0);
+        assert_eq!(c.late_from, Some(LATE_FROM - 7.0));
+        let (_, exit) = c.step(t0 + Duration::from_millis(4050), &Phase::Generating(String::new()), false, true, true, false, 1.0);
+        assert!(exit.is_some());
+        assert_eq!(c.late_from, Some(LATE_FROM - 7.0));
+        // The next wait is timed afresh. Not loading yet as the note comes up: from now.
+        let _ = c.step(t0 + Duration::from_secs(9), &Phase::Preparing, true, true, false, false, 1.0);
+        assert_eq!(c.late_from, Some(LATE_FROM));
     }
 
     #[test]

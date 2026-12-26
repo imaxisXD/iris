@@ -563,25 +563,33 @@ impl SlipView {
                     crate::updater::start(cx);
                 }
             }
-            // The answer's own button: Update & reopen, Install & reopen, Download, Try again, Cancel.
+            // An update that didn't install: the button does what it says, Try again or Download.
+            "page-action" | "page-other" if matches!(self.install_phase, crate::update_install::InstallPhase::Failed { .. }) => {
+                let page = update_page(&self.update, &self.watch_verdict, &self.install_phase, self.update_staged);
+                let pressed = if id == "page-action" { page.button } else { page.other };
+                let crate::update_install::InstallPhase::Failed { target, manual_url, .. } = &self.install_phase else { return };
+                match (pressed, self.effective_status()) {
+                    (
+                        Some("Try again"),
+                        Some(crate::updater::Status::NewRelease(tag, _, Some(zip)) | crate::updater::Status::RequiredRelease(tag, _, Some(zip), _)),
+                    ) => crate::updater::install_release(tag, zip, cx),
+                    (Some("Try again"), _) => {
+                        let ver = crate::update_policy::SemVer::parse(target);
+                        let url = ver.as_ref().and_then(|ver| {
+                            crate::update_policy::download_url(ver, crate::update_policy::current_platform(), crate::update_feed::local_asset_base().as_deref())
+                        });
+                        match ver.zip(url) {
+                            Some((ver, url)) => crate::update_install::install(ver, url, manual_url.clone(), cx),
+                            None => crate::controls::open_url(manual_url),
+                        }
+                    }
+                    _ => crate::controls::open_url(manual_url),
+                }
+            }
+            // The answer's own button: Update & reopen, Install & reopen, Download, Check again, Cancel.
             "page-action" => {
                 if self.install_phase.is_cancellable() {
                     crate::update_install::cancel(cx);
-                } else if let crate::update_install::InstallPhase::Failed { target, manual_url, message } = &self.install_phase {
-                    if let Some(ver) = crate::update_policy::SemVer::parse(target)
-                        && crate::update_install::can_self_update()
-                        && !crate::update_install::is_app_translocated()
-                        && !crate::update_install::sends_to_download(message)
-                        && let Some(url) = crate::update_policy::download_url(
-                            &ver,
-                            crate::update_policy::current_platform(),
-                            crate::update_feed::local_asset_base().as_deref(),
-                        )
-                    {
-                        crate::update_install::install(ver, url, manual_url.clone(), cx);
-                    } else {
-                        crate::controls::open_url(manual_url);
-                    }
                 } else if let Some(status) = self.effective_status() {
                     match status {
                         // Keep the slip open on the live Updating progress page (never vanish silently!).
@@ -1317,6 +1325,14 @@ fn arrived(
     then(handle, cx);
 }
 
+/// Whether an update that didn't install can be tried again from here: the new Iris this copy knows of is
+/// one it can put in its own place.
+fn can_try_again(known: Option<&crate::updater::Status>) -> bool {
+    use crate::updater::Status;
+    matches!(known, Some(Status::NewRelease(_, _, Some(_)) | Status::RequiredRelease(_, _, Some(_), _)))
+        || (crate::update_install::can_self_update() && !crate::update_install::is_app_translocated())
+}
+
 /// The Updates page for where the check stands (`UpdateCheck.Words`, the slip's page).
 pub(crate) fn update_page(
     phase: &crate::updater::Phase,
@@ -1345,21 +1361,28 @@ pub(crate) fn update_page(
             outcome: Outcome::Updating,
             changes: vec![],
             button: install_phase.is_cancellable().then_some("Cancel"),
-            warning: false,
+            other: None, warning: false,
             progress: install_phase.progress_fraction(),
         };
     }
     if let crate::update_install::InstallPhase::Failed { message, .. } = install_phase {
+        let known = match phase {
+            Phase::Answered(status, _) => Some(status.clone()),
+            _ => Status::from_verdict(watch_verdict),
+        };
+        let (button, other) = if can_try_again(known.as_ref()) {
+            let (first, other) = crate::update_install::ways_on(message);
+            (first, Some(other))
+        } else {
+            ("Download", None)
+        };
         return Page {
             title: "Couldn't update".into(),
             lead: message.chars().take(120).collect(),
             outcome: Outcome::Failed,
             changes: vec![],
-            button: Some(if crate::update_install::can_self_update() && !crate::update_install::is_app_translocated() && !crate::update_install::sends_to_download(message) {
-                "Try again"
-            } else {
-                "Download"
-            }),
+            button: Some(button),
+            other,
             warning: true,
             progress: None,
         };
@@ -1383,7 +1406,7 @@ pub(crate) fn update_page(
             Status::Recalled(_) => Some("Check again"),
             _ => None,
         };
-        Page { title, lead, outcome, changes, button, warning, progress: None }
+        Page { title, lead, outcome, changes, button, other: None, warning, progress: None }
     };
     match phase {
         Phase::Idle => {
@@ -1392,7 +1415,11 @@ pub(crate) fn update_page(
             {
                 return page_for_status(&status);
             }
-            Page { title: "Updates".into(), lead: "Looking for a new Iris…".into(), outcome: Outcome::Looking, changes: vec![], button: None, warning: false, progress: None }
+            // The new Iris this page was offering has been taken back: nobody is looking for one.
+            if matches!(watch_verdict, crate::update_policy::Verdict::UpToDate) {
+                return page_for_status(&Status::UpToDate);
+            }
+            Page { title: "Updates".into(), lead: "Looking for a new Iris…".into(), outcome: Outcome::Looking, changes: vec![], button: None, other: None, warning: false, progress: None }
         }
         Phase::Looking(_) => Page {
             title: "Updates".into(),
@@ -1400,7 +1427,7 @@ pub(crate) fn update_page(
             outcome: Outcome::Looking,
             changes: vec![],
             button: None,
-            warning: false,
+            other: None, warning: false,
             progress: None,
         },
         Phase::Updating(since) => Page {
@@ -1409,7 +1436,7 @@ pub(crate) fn update_page(
             outcome: Outcome::Updating,
             changes: vec![],
             button: None,
-            warning: false,
+            other: None, warning: false,
             progress: Some(crate::updater::progress(since.elapsed().as_secs_f64())),
         },
         Phase::Answered(status, _) => page_for_status(status),
@@ -1586,7 +1613,18 @@ mod tests {
         assert_eq!(pf.title, "Couldn't update");
         assert_eq!(pf.outcome, Outcome::Failed);
         assert!(pf.warning);
-        assert!(matches!(pf.button, Some("Try again" | "Download")));
+        // This build can't replace itself, and nothing says there's one it can install: only the download.
+        assert_eq!((pf.button, pf.other), (Some("Download"), None));
+        // The Iris it was offering has been taken back while the page is open: not "Looking…" for good.
+        let gone = update_page(&Phase::Idle, &Verdict::UpToDate, &InstallPhase::Idle, false);
+        assert_eq!((gone.outcome, gone.button), (Outcome::UpToDate, None));
+        // The words said "try again" over a lone Download: both ways are there, the one they name first.
+        let offered = Phase::Answered(Status::NewRelease("v0.9.9".into(), String::new(), Some("https://example.com/Iris.zip".into())), Instant::now());
+        let pf = update_page(&offered, &Verdict::Unknown, &failed, false);
+        assert_eq!((pf.button, pf.other), (Some("Try again"), Some("Download")));
+        let blocked = InstallPhase::Failed { target: "0.9.9".into(), message: crate::update_install::BLOCKED.into(), manual_url: String::new() };
+        let pb = update_page(&offered, &Verdict::Unknown, &blocked, false);
+        assert_eq!((pb.button, pb.other), (Some("Download"), Some("Try again")));
 
         // WaitingSafeToQuit allows Cancel; Launching hides Cancel.
         let waiting = InstallPhase::WaitingSafeToQuit { target: "0.9.9".into(), reason: "Wait".into() };

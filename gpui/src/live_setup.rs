@@ -231,6 +231,7 @@ fn facts_with_trusted(trusted: bool, tried: bool, back_from_settings_untrusted: 
         trusted,
         model_on_disk: on_disk,
         activity,
+        loading_for: brain::get(cx).and_then(|b| b.read(cx).loading_for()),
         tried,
         finished_before,
         back_from_settings_untrusted,

@@ -81,6 +81,9 @@ pub enum Phase {
 /// Where the check stands, for anything that wants to watch it.
 pub struct State {
     pub phase: Phase,
+    /// The answer came from the list of releases Iris reads by itself (the signed feed), not from a
+    /// checkout or a test's stand-in for GitHub.
+    from_feed: bool,
 }
 
 struct Handle(Entity<State>);
@@ -91,7 +94,7 @@ pub fn state(cx: &mut App) -> Entity<State> {
     if let Some(h) = cx.try_global::<Handle>() {
         return h.0.clone();
     }
-    let e = cx.new(|_| State { phase: Phase::Idle });
+    let e = cx.new(|_| State { phase: Phase::Idle, from_feed: false });
     cx.set_global(Handle(e.clone()));
     e
 }
@@ -110,19 +113,28 @@ pub fn on_offer(cx: &App) -> Option<crate::update_policy::SemVer> {
 }
 
 /// Whether a check's answer has been overtaken: a quiet look has since found an Iris it doesn't name,
-/// that the one it names is urgent, or that this copy has a known fault.
-fn is_overtaken(answer: &Status, found: &crate::update_policy::Verdict) -> bool {
-    !matches!(answer, Status::Behind(..) | Status::NoCheckout | Status::NoRemote)
-        && !matches!(found, crate::update_policy::Verdict::UpToDate | crate::update_policy::Verdict::Unknown)
-        && Status::from_verdict(found).is_some_and(|now| now != *answer)
+/// that the one it names is urgent, that this copy has a known fault, or that what it named has been
+/// taken back. Only the list that named a release can take it back (`from_feed`).
+fn is_overtaken(answer: &Status, found: &crate::update_policy::Verdict, from_feed: bool) -> bool {
+    use crate::update_policy::Verdict;
+    match found {
+        Verdict::Unknown => false,
+        Verdict::UpToDate => from_feed && matches!(answer, Status::NewRelease(..) | Status::RequiredRelease(..) | Status::Recalled(_)),
+        _ => {
+            !matches!(answer, Status::Behind(..) | Status::NoCheckout | Status::NoRemote)
+                && Status::from_verdict(found).is_some_and(|now| now != *answer)
+        }
+    }
 }
 
 /// "Your Iris is the latest", it said for as long as Iris ran after a check, whatever came out since.
-/// With that answer gone, the pages show what's been found.
+/// With that answer gone, the pages show what's been found. A release being installed keeps its answer
+/// (if that fails, the pages still have its buttons) until it's called off.
 pub fn forget_an_older_answer(cx: &mut App) {
     let found = crate::update_watch::verdict(cx);
-    if matches!(phase(cx), Phase::Answered(answer, _) if is_overtaken(&answer, &found)) {
-        let st = state(cx);
+    let st = state(cx);
+    let from_feed = st.read(cx).from_feed && !crate::update_install::phase(cx).is_user_visible_progress();
+    if matches!(phase(cx), Phase::Answered(answer, _) if is_overtaken(&answer, &found, from_feed)) {
         st.update(cx, |s, cx| {
             s.phase = Phase::Idle;
             cx.notify();
@@ -443,11 +455,13 @@ pub fn start(cx: &mut App) {
         cx.background_executor().timer(Duration::from_secs_f64(wait * crate::parts::slow() as f64)).await;
         let _ = cx.update(|cx| {
             crate::live::news(&format!("updates: {status:?}"));
+            let from_feed = outcome.is_some();
             if let Some(out) = outcome {
                 crate::update_watch::apply_outcome(out, false, cx);
             }
             st.update(cx, |s, cx| {
                 s.phase = Phase::Answered(status, Instant::now());
+                s.from_feed = from_feed;
                 cx.notify();
             });
         });
@@ -486,15 +500,36 @@ mod tests {
         let soft = |s: &str| Verdict::Available { target: v(s), notes: vec![] };
         let urgent = |s: &str| Verdict::Required { target: v(s), why: "It can lose words.".into(), notes: vec![] };
         let said = |verdict: &Verdict| Status::from_verdict(verdict).unwrap();
-        assert!(is_overtaken(&Status::UpToDate, &soft("0.16.0")));
-        assert!(is_overtaken(&said(&soft("0.15.0")), &soft("0.16.0")));
-        assert!(is_overtaken(&said(&soft("0.16.0")), &urgent("0.16.0")), "the same one, now urgent");
-        assert!(is_overtaken(&Status::UpToDate, &Verdict::Recalled { is_unsafe: false, why: "A fix is on the way.".into() }));
-        assert!(is_overtaken(&Status::Failed("Couldn't reach GitHub.".into()), &soft("0.16.0")));
-        assert!(!is_overtaken(&said(&soft("0.16.0")), &soft("0.16.0")), "still what the check said");
-        assert!(!is_overtaken(&Status::UpToDate, &Verdict::UpToDate));
-        assert!(!is_overtaken(&Status::UpToDate, &Verdict::Unknown), "offline: what the check said stays");
-        assert!(!is_overtaken(&Status::NoCheckout, &soft("0.16.0")), "a copy built here has its own way");
+        assert!(is_overtaken(&Status::UpToDate, &soft("0.16.0"), true));
+        assert!(is_overtaken(&said(&soft("0.15.0")), &soft("0.16.0"), true));
+        assert!(is_overtaken(&said(&soft("0.16.0")), &urgent("0.16.0"), true), "the same one, now urgent");
+        assert!(is_overtaken(&Status::UpToDate, &Verdict::Recalled { is_unsafe: false, why: "A fix is on the way.".into() }, true));
+        assert!(is_overtaken(&Status::Failed("Couldn't reach GitHub.".into()), &soft("0.16.0"), true));
+        assert!(!is_overtaken(&said(&soft("0.16.0")), &soft("0.16.0"), true), "still what the check said");
+        assert!(!is_overtaken(&Status::UpToDate, &Verdict::UpToDate, true));
+        assert!(!is_overtaken(&Status::UpToDate, &Verdict::Unknown, true), "offline: what the check said stays");
+        assert!(!is_overtaken(&Status::NoCheckout, &soft("0.16.0"), true), "a copy built here has its own way");
+    }
+
+    /// 0.16.0 was found in the morning and taken back at noon: Settings kept offering it until the next
+    /// check or a restart. Only the list that named it can take it back: "nothing new" there says nothing
+    /// about what a checkout or a test's own GitHub found.
+    #[test]
+    fn a_new_iris_taken_back_stops_being_offered() {
+        use super::{Status, is_overtaken};
+        use crate::update_policy::{SemVer, Verdict};
+        let target = SemVer::parse("0.16.0").unwrap();
+        for found in [
+            Verdict::Available { target: target.clone(), notes: vec![] },
+            Verdict::Required { target, why: "It can lose words.".into(), notes: vec![] },
+            Verdict::Recalled { is_unsafe: false, why: "A fix is on the way.".into() },
+        ] {
+            let said = Status::from_verdict(&found).unwrap();
+            assert!(is_overtaken(&said, &Verdict::UpToDate, true), "{said:?}");
+            assert!(!is_overtaken(&said, &Verdict::UpToDate, false), "found another way: {said:?}");
+            assert!(!is_overtaken(&said, &Verdict::Unknown, true), "offline takes nothing back: {said:?}");
+        }
+        assert!(!is_overtaken(&Status::Behind(2, vec![]), &Verdict::UpToDate, true), "a checkout counts its own");
     }
 
     #[test]
@@ -617,6 +652,7 @@ pub fn set_test_phase(kind: &str, cx: &mut App) -> bool {
     let st = state(cx);
     st.update(cx, |s, cx| {
         s.phase = next;
+        s.from_feed = false;
         cx.notify();
     });
     true

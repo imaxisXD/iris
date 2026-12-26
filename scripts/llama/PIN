@@ -19,6 +19,10 @@ WIN_VULKAN_X64_SHA256=9732a5e48887ca54d0bfe4af4324dc85fd56cd8cda19b52df3542fa6eb
 WIN_VULKAN_ARM64_ZIP=llama-b12110-bin-win-vulkan-arm64.zip
 WIN_VULKAN_ARM64_SHA256=2be672cf538aabfc9fcb22c21648422b01d623673f15c2742bd43a9bd1a11ce2
 
+# Upstream's prebuilt Linux Vulkan build of the same commit. Never shipped: scripts/gpu-check.sh runs
+# the brain's GPU path on it, with a software graphics driver.
+LINUX_VULKAN_X64_SHA256=a5d741940956ec62e8783aee7e5a4c7c761af867d6f027c3277a51e1a3ac59b0
+
 # The only DLLs Iris ships from it (19: 4 core + 14 CPU variants + Vulkan GPU), space-separated.
 WIN_RUNTIME_ALLOWLIST=llama.dll ggml.dll ggml-base.dll libomp.dll ggml-vulkan.dll ggml-cpu-x64.dll ggml-cpu-sse42.dll ggml-cpu-sandybridge.dll ggml-cpu-ivybridge.dll ggml-cpu-piledriver.dll ggml-cpu-haswell.dll ggml-cpu-skylakex.dll ggml-cpu-cannonlake.dll ggml-cpu-cascadelake.dll ggml-cpu-icelake.dll ggml-cpu-cooperlake.dll ggml-cpu-zen4.dll ggml-cpu-alderlake.dll ggml-cpu-sapphirerapids.dll
 

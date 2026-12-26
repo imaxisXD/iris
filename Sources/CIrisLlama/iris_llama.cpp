@@ -314,8 +314,11 @@ struct iris_session {
     std::vector<llama_logit_bias> biases;      // merged, sorted by token, in range, finite, != 0
     std::vector<llama_token>      suppress;    // GGUF tokenizer.ggml.suppress_tokens (-inf)
     llama_sampler *               chain                    = nullptr;   // temperature > 0 only
+    // Patterns, never given to the context themselves: `install_backend_sampler` gives it a copy.
     llama_sampler *               backend_greedy           = nullptr;   // GPU argmax chain (temp == 0, unbiased)
     llama_sampler *               backend_topk             = nullptr;   // GPU top-K chain (temp == 0, <=16 neg biases)
+    llama_sampler *               backend_installed        = nullptr;   // the copy the context uses now
+    std::vector<llama_sampler *>  backend_retired;                      // replaced since the last good decode
     bool                          backend_greedy_supported = false;
     bool                          backend_topk_supported   = false;
     BackendSamplerMode            backend_mode             = kBackendNone;
@@ -363,9 +366,21 @@ void log_trampoline(enum ggml_log_level level, const char * text, void *) {
     emit_log(lv, text);
 }
 
+// "<folders>/ggml-vulkan.cpp:6293: GGML_ASSERT(...) failed" from its file name on. The folders are
+// the build machine's; with them in, the log's path filter (`LlamaBackend.redactPaths`) took the
+// whole line, and a crash report said nothing about what had failed.
+const char * without_folders(const char * message) {
+    const char * name = message;
+    for (const char * p = message; *p && *p != '\n'; p++) {
+        if (*p == '/' || *p == '\\') { name = p + 1; }
+        if (*p == ':' && p[1] >= '0' && p[1] <= '9') { return name; }
+    }
+    return message;
+}
+
 void abort_trampoline(const char * message) {
     char buf[1024];
-    std::snprintf(buf, sizeof(buf), "ggml abort: %s", message ? message : "");
+    std::snprintf(buf, sizeof(buf), "ggml abort: %s\n", message ? without_folders(message) : "");
     emit_log(IRIS_LOG_ERROR, buf);
 }
 
@@ -621,6 +636,16 @@ bool env_backend_sampling_enabled() {
     return !(iequals(s, "0") || iequals(s, "off") || iequals(s, "false") || iequals(s, "no"));
 }
 
+// Whether sessions on this model pick tokens inside the graph. Only worth it on a GPU; the test
+// knob IRIS_LLAMA_BACKEND_SAMPLING=force does it on the processor too, so a computer with no
+// graphics card (CI, the box, a VM) runs the same installing and swapping of pickers. Like a real
+// card, IRIS_LLAMA_GPU=off (what Iris starts the helper with after two stops) rules it out.
+bool wants_backend_sampling(const iris_model * m) {
+    if (!env_backend_sampling_enabled()) { return false; }
+    return m->using_gpu ||
+           (iequals(env_string("IRIS_LLAMA_BACKEND_SAMPLING"), "force") && !env_gpu_disabled());
+}
+
 #if defined(_WIN32)
 void set_env_if_unset(const wchar_t * name, const wchar_t * value) {
     if (!name || !value) { return; }
@@ -717,6 +742,7 @@ bool lib_exists(const LibDir & dir, const std::string & file) {
 
 void * lib_sym(void * h, const char * name) { return (void *) GetProcAddress((HMODULE) h, name); }
 void   lib_close(void * h) { if (h) { FreeLibrary((HMODULE) h); } }
+void * vulkan_loader() { return (void *) GetModuleHandleW(L"vulkan-1.dll"); }   // ggml-vulkan.dll loaded it
 
 std::vector<std::string> list_dir(const LibDir & dir) {
     std::vector<std::string> names;
@@ -1063,6 +1089,7 @@ ggml_backend_reg_t safe_backend_init(ggml_backend_reg_t (*init_fn)(void)) {
 }
 
 void * lib_sym(void * h, const char * name) { return dlsym(h, name); }
+void * vulkan_loader() { return dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL); }
 void   lib_close(void * h) { if (h) { dlclose(h); } }
 
 std::vector<std::string> list_dir(const LibDir & dir) {
@@ -1223,6 +1250,72 @@ bool register_cpu_variant(const LibDir & dir, const char * force, std::string * 
     return true;
 }
 
+// The parts of vulkan.h (1.0, fixed for good) that asking a driver who it is takes: ggml doesn't say.
+struct VkInstanceInfo {
+    uint32_t sType; const void * pNext; uint32_t flags; const void * app;
+    uint32_t n_layers; const char * const * layers; uint32_t n_exts; const char * const * exts;
+};
+struct alignas(8) VkDeviceProps {   // VkPhysicalDeviceProperties, whose limits (64-bit ones too) we don't read
+    uint32_t api, driver, vendor, device, type; char name[256]; uint8_t cache_uuid[16]; uint8_t rest[2048];
+};
+using vk_create_fn  = int32_t (*)(const VkInstanceInfo *, const void *, void **);
+using vk_destroy_fn = void (*)(void *, const void *);
+using vk_enum_fn    = int32_t (*)(void *, uint32_t *, void **);
+using vk_props_fn   = void (*)(void *, VkDeviceProps *);
+
+// A sum (so the order doesn't matter) over the devices called `name`: FNV-1a of the driver's version,
+// the card, and the id Vulkan changes whenever programs kept on disk stop being any good. 0: unknown.
+// No C++ objects: it runs under SEH on Windows, where a broken driver can fault in any of these calls.
+uint64_t vulkan_driver_id(vk_create_fn create, vk_destroy_fn destroy, vk_enum_fn list, vk_props_fn props,
+                          const char * name) {
+    uint64_t id = 0;
+    VkInstanceInfo info;
+    std::memset(&info, 0, sizeof(info));
+    info.sType = 1;   // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
+    void * instance = nullptr;
+    if (create(&info, nullptr, &instance) != 0 || !instance) { return 0; }
+    void * devices[16] = {};
+    uint32_t n = 16;
+    const int32_t st = list(instance, &n, devices);
+    for (uint32_t i = 0; (st == 0 || st == 5) && i < n && i < 16; i++) {   // 5: VK_INCOMPLETE
+        VkDeviceProps p;
+        std::memset(&p, 0, sizeof(p));
+        props(devices[i], &p);
+        if (std::strncmp(p.name, name, sizeof(iris_gpu_info::desc) - 1) != 0) { continue; }   // `name` was cut there
+        uint64_t h = 1469598103934665603ull;
+        const uint32_t who[3] = {p.driver, p.vendor, p.device};
+        for (size_t b = 0; b < sizeof(who); b++)          { h = (h ^ ((const uint8_t *) who)[b]) * 1099511628211ull; }
+        for (size_t b = 0; b < sizeof(p.cache_uuid); b++) { h = (h ^ p.cache_uuid[b]) * 1099511628211ull; }
+        id += h;
+    }
+    destroy(instance, nullptr);
+    return id;
+}
+
+uint64_t safe_vulkan_driver_id(vk_create_fn create, vk_destroy_fn destroy, vk_enum_fn list, vk_props_fn props,
+                               const char * name) {
+#if defined(_WIN32)
+    __try {
+        return vulkan_driver_id(create, destroy, list, props, name);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+#else
+    return vulkan_driver_id(create, destroy, list, props, name);
+#endif
+}
+
+uint64_t gpu_driver_id() {
+    void * h = vulkan_loader();
+    if (!h) { return 0; }
+    auto create  = (vk_create_fn) lib_sym(h, "vkCreateInstance");
+    auto destroy = (vk_destroy_fn) lib_sym(h, "vkDestroyInstance");
+    auto list    = (vk_enum_fn) lib_sym(h, "vkEnumeratePhysicalDevices");
+    auto props   = (vk_props_fn) lib_sym(h, "vkGetPhysicalDeviceProperties");
+    if (!create || !destroy || !list || !props) { return 0; }
+    return safe_vulkan_driver_id(create, destroy, list, props, g_gpu_info.desc);
+}
+
 // Best-effort Vulkan probe: loads `ggml-vulkan.dll` from `dir` by absolute path (system32 only
 // for `vulkan-1.dll`), selects the best hardware GPU (discrete > integrated, rejecting software
 // rasterizers), and registers the backend. Any failure (missing driver, broken ICD, no hardware
@@ -1276,7 +1369,9 @@ void try_register_vulkan(const LibDir & dir) {
         if (props.type != GGML_BACKEND_DEVICE_TYPE_GPU && props.type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
             continue;
         }
-        if (is_software_gpu_desc(props.description)) {
+        // Test knob: IRIS_LLAMA_GPU_SOFTWARE=1 lets a software Vulkan driver (lavapipe) stand in for
+        // a graphics card, so the GPU path runs where there is none (scripts/gpu-check.sh).
+        if (is_software_gpu_desc(props.description) && env_string("IRIS_LLAMA_GPU_SOFTWARE") != "1") {
             emit_logf(IRIS_LOG_INFO, "iris_llama: skipping software Vulkan adapter \"%s\"\n",
                       props.description ? props.description : "");
             continue;
@@ -1371,11 +1466,19 @@ void fill_batch(iris_session * s, int32_t n, llama_pos p0, const llama_token * h
     b.n_tokens = n;
 }
 
+void free_retired_samplers(iris_session * s) {
+    for (llama_sampler * old : s->backend_retired) { llama_sampler_free(old); }
+    s->backend_retired.clear();
+}
+
 // The one place llama_decode is called. Any failure leaves the session DIRTY (processed ubatches
 // stay in memory, and an aborted hybrid sequence can't be trimmed back: research §1).
 iris_status decode(iris_session * s, const char * fn) {
     const int32_t r = llama_decode(s->ctx, s->batch);
-    if (r == 0) { return IRIS_OK; }
+    if (r == 0) {
+        free_retired_samplers(s);   // the context's graph is a new one, with the picker it has now
+        return IRIS_OK;
+    }
     s->dirty = true;
     switch (r) {
         case 2:
@@ -1697,11 +1800,31 @@ bool token_is_biased_or_suppressed(const iris_session * s, int32_t tok) {
 constexpr size_t  kBackendTopKMaxBiases = 16u;
 constexpr int32_t kBackendTopKCandidates = 24;
 
+// Gives the context a fresh copy of `pattern` (nullptr: none, the host picks). llama.cpp sets a chain
+// up each time it's installed and aborts the whole process if that chain was ever installed before,
+// so no chain goes in twice: Iris 0.9.12 to 0.15.1 put the same one back when a tone followed a Fix,
+// and stopped on every PC using its graphics card. All installing and removing goes through here.
+// Replaced copies are kept until a decode succeeds, however many changes come first (a cancelled
+// check changes the picker and decodes nothing): until then the context's last graph names one.
+bool install_backend_sampler(iris_session * s, const llama_sampler * pattern) {
+    s->backend_retired.reserve(s->backend_retired.size() + 1);   // may throw: before anything changes
+    llama_sampler * fresh = pattern ? llama_sampler_clone(pattern) : nullptr;
+    const bool ok = llama_set_sampler(s->ctx, 0, fresh) && (fresh != nullptr) == (pattern != nullptr);
+    if (!ok && fresh) {
+        // Declined: the context has dropped the one it had and doesn't hold this one.
+        llama_sampler_free(fresh);
+        fresh = nullptr;
+    }
+    if (s->backend_installed) { s->backend_retired.push_back(s->backend_installed); }
+    s->backend_installed = fresh;
+    return ok;
+}
+
 void sync_backend_sampler(iris_session * s) {
     if (!s || !s->ctx) { return; }
     const size_t neg_count = s->biases.size() + s->suppress.size();
     iris_session::BackendSamplerMode want = iris_session::kBackendNone;
-    if (s->model->using_gpu && !s->keep_logits && s->temperature <= 0.0f) {
+    if (!s->keep_logits && s->temperature <= 0.0f && (s->backend_greedy || s->backend_topk)) {
         if (neg_count == 0 && s->backend_greedy && s->backend_greedy_supported) {
             want = iris_session::kBackendGreedy;
         } else if (!s->has_positive_bias && neg_count > 0 && neg_count <= kBackendTopKMaxBiases &&
@@ -1711,23 +1834,21 @@ void sync_backend_sampler(iris_session * s) {
     }
     if (want == s->backend_mode) { return; }
     if (want == iris_session::kBackendGreedy) {
-        if (llama_set_sampler(s->ctx, 0, s->backend_greedy)) {
+        if (install_backend_sampler(s, s->backend_greedy)) {
             s->backend_mode = iris_session::kBackendGreedy;
         } else {
             s->backend_greedy_supported = false;
-            (void) llama_set_sampler(s->ctx, 0, nullptr);
             s->backend_mode = iris_session::kBackendNone;
         }
     } else if (want == iris_session::kBackendTopK) {
-        if (llama_set_sampler(s->ctx, 0, s->backend_topk)) {
+        if (install_backend_sampler(s, s->backend_topk)) {
             s->backend_mode = iris_session::kBackendTopK;
         } else {
             s->backend_topk_supported = false;
-            (void) llama_set_sampler(s->ctx, 0, nullptr);
             s->backend_mode = iris_session::kBackendNone;
         }
     } else {
-        (void) llama_set_sampler(s->ctx, 0, nullptr);
+        (void) install_backend_sampler(s, nullptr);
         s->backend_mode = iris_session::kBackendNone;
     }
 }
@@ -1743,7 +1864,7 @@ iris_status pick_greedy(iris_session * s, int32_t idx, int32_t keep_row, llama_t
             *out = sampled;
             return IRIS_OK;
         }
-        (void) llama_set_sampler(s->ctx, 0, nullptr);
+        (void) install_backend_sampler(s, nullptr);
         s->backend_mode             = iris_session::kBackendNone;
         s->backend_greedy_supported = false;
     }
@@ -1793,7 +1914,7 @@ iris_status pick_greedy(iris_session * s, int32_t idx, int32_t keep_row, llama_t
                 }
             }
         } else {
-            (void) llama_set_sampler(s->ctx, 0, nullptr);
+            (void) install_backend_sampler(s, nullptr);
             s->backend_mode           = iris_session::kBackendNone;
             s->backend_topk_supported = false;
         }
@@ -1867,10 +1988,6 @@ iris_status prefill_chunks(iris_session * s, const llama_token * toks, int32_t n
 void free_session(iris_session * s) {
     if (!s) { return; }
     if (s->ctx) {
-        if (s->backend_mode != iris_session::kBackendNone) {
-            (void) llama_set_sampler(s->ctx, 0, nullptr);
-            s->backend_mode = iris_session::kBackendNone;
-        }
         llama_detach_threadpool(s->ctx);
         llama_free(s->ctx);
         s->ctx = nullptr;
@@ -1881,8 +1998,11 @@ void free_session(iris_session * s) {
     }
     s->tp = s->tp_batch = nullptr;
     if (s->chain) { llama_sampler_free(s->chain); s->chain = nullptr; }
-    if (s->backend_greedy) { llama_sampler_free(s->backend_greedy); s->backend_greedy = nullptr; }
-    if (s->backend_topk) { llama_sampler_free(s->backend_topk); s->backend_topk = nullptr; }
+    // Only now that the context, and the graph naming them, is gone.
+    free_retired_samplers(s);
+    for (llama_sampler ** b : {&s->backend_greedy, &s->backend_topk, &s->backend_installed}) {
+        if (*b) { llama_sampler_free(*b); *b = nullptr; }
+    }
     if (s->batch_ok) { llama_batch_free(s->batch); s->batch_ok = false; }
     delete s;
 }
@@ -2038,6 +2158,18 @@ void iris_backend_gpu_info(iris_gpu_info * out) {
             // Keep cached values from iris_backend_init if a driver query throws.
         }
     }
+}
+
+void iris_backend_gpu_driver(char * out, size_t cap) {
+    char id[17] = {0};
+#if defined(IRIS_GGML_DL)
+    if (g_backend_ready.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(g_backend_mu);
+        const uint64_t n = g_gpu_dev ? gpu_driver_id() : 0;
+        if (n) { std::snprintf(id, sizeof(id), "%016llx", (unsigned long long) n); }
+    }
+#endif
+    copy_out(id, out, cap);
 }
 
 // ---- model ----
@@ -2327,7 +2459,8 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         cp.kv_unified            = p->n_prefix_slots > 0;
 
         llama_sampler_seq_config sampler_cfg{};
-        if (m->using_gpu && !p->keep_logits && env_backend_sampling_enabled()) {
+        iris_session::BackendSamplerMode init_mode = iris_session::kBackendNone;
+        if (!p->keep_logits && wants_backend_sampling(m)) {
             llama_sampler * greedy_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
             llama_sampler * greedy = greedy_chain ? llama_sampler_init_greedy() : nullptr;
             if (greedy_chain && greedy) {
@@ -2349,9 +2482,11 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
             }
             llama_sampler * init_smpl = s->suppress.empty() ? s->backend_greedy
                 : (s->suppress.size() <= kBackendTopKMaxBiases ? s->backend_topk : nullptr);
-            if (init_smpl) {
+            if (init_smpl) { s->backend_installed = llama_sampler_clone(init_smpl); }
+            if (s->backend_installed) {
+                init_mode = init_smpl == s->backend_greedy ? iris_session::kBackendGreedy : iris_session::kBackendTopK;
                 sampler_cfg.seq_id  = 0;
-                sampler_cfg.sampler = init_smpl;
+                sampler_cfg.sampler = s->backend_installed;
                 cp.samplers         = &sampler_cfg;
                 cp.n_samplers       = 1;
             }
@@ -2362,8 +2497,9 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
             emit_log(IRIS_LOG_INFO, "iris_llama: backend sampler init declined; retrying with host sampling\n");
             cp.samplers   = nullptr;
             cp.n_samplers = 0;
-            if (s->backend_greedy) { llama_sampler_free(s->backend_greedy); s->backend_greedy = nullptr; }
-            if (s->backend_topk) { llama_sampler_free(s->backend_topk); s->backend_topk = nullptr; }
+            for (llama_sampler ** b : {&s->backend_greedy, &s->backend_topk, &s->backend_installed}) {
+                if (*b) { llama_sampler_free(*b); *b = nullptr; }
+            }
             s->ctx = llama_init_from_model(m->model, cp);
         }
         if (!s->ctx) {
@@ -2373,9 +2509,7 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         if (cp.samplers != nullptr) {
             s->backend_greedy_supported = (s->backend_greedy != nullptr);
             s->backend_topk_supported   = (s->backend_topk != nullptr);
-            s->backend_mode = (sampler_cfg.sampler == s->backend_greedy)
-                ? iris_session::kBackendGreedy
-                : iris_session::kBackendTopK;
+            s->backend_mode = init_mode;
         }
         s->on_device_ckpt = m->using_gpu;
         s->mem = llama_get_memory(s->ctx);
@@ -2698,6 +2832,156 @@ iris_status iris_session_warmup(iris_session * s, iris_cancel * cancel, iris_rat
     });
 }
 
+namespace {
+
+// One of `iris_session_prepare`'s shapes. After a held_back one, `s` goes on picking that way.
+iris_status run_shape(iris_session * s, const iris_shape & w, iris_cancel * cancel) {
+    llama_token tok = llama_vocab_bos(s->vocab);
+    if (!valid_token(s, tok)) { tok = 0; }
+    iris_status st = w.goes_on ? IRIS_OK : iris_session_clear(s);
+    if (st == IRIS_OK && w.held_back) {
+        const iris_bias held = {tok, -1.0f};
+        iris_sampling p{};
+        p.top_p    = 1.0f;
+        p.biases   = &held;
+        p.n_biases = 1;
+        st = iris_session_set_sampling(s, &p);
+    }
+    const std::vector<llama_token> toks((size_t) std::max(w.read, w.guess), tok);
+    llama_token next = 0;
+    if (st == IRIS_OK) { st = iris_session_prefill(s, toks.data(), w.read, cancel, &next); }
+    if (st == IRIS_OK && w.guess > 0) {
+        std::vector<llama_token> written((size_t) w.guess + 1);
+        int32_t accepted = 0;
+        st = iris_session_verify(s, tok, toks.data(), w.guess, cancel, written.data(), &accepted);
+    }
+    return st;
+}
+
+} // namespace
+
+iris_status iris_session_prepare(iris_session * s, const iris_session_params * helper,
+                                 const iris_shape * shapes, int32_t n, int32_t at_once,
+                                 iris_cancel * cancel, int32_t * left) {
+    static const char * fn = "iris_session_prepare";
+    if (left) { *left = std::max(0, n); }
+    if (!s || !helper || !left || n < 0 || (n > 0 && !shapes)) {
+        set_error("%s: invalid arguments", fn);
+        return IRIS_E_INVALID;
+    }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        // Where each shape's group ends (it and those that go on from it), and the room it needs: a
+        // replayed guess never takes more than the guess and the word in front of it.
+        std::vector<int32_t> group_end((size_t) n), room((size_t) n);
+        for (int32_t i = 0; i < n; i++) {
+            const iris_shape & w = shapes[i];
+            room[(size_t) i] = w.read + w.guess + 1 + (w.goes_on && i > 0 ? room[(size_t) i - 1] : 0);
+            if (w.read < 1 || w.guess < 0 || w.guess >= (int32_t) s->n_outputs_max || (w.goes_on && i == 0) ||
+                room[(size_t) i] > (int32_t) s->n_ctx) {
+                set_error("%s: a shape this session has no room for", fn);
+                return IRIS_E_INVALID;
+            }
+        }
+        for (int32_t i = n - 1; i >= 0; i--) {
+            group_end[(size_t) i] = i + 1 < n && shapes[i + 1].goes_on ? group_end[(size_t) i + 1] : i + 1;
+        }
+        if (stop_requested(s, cancel)) { return cancelled_before(s, fn); }
+
+        std::mutex        mu;                    // what follows, up to `work`
+        std::vector<bool> taken((size_t) n, false);
+        iris_status       worst     = IRIS_OK;
+        char              why[256]  = {0};       // its message, from the thread it happened on
+        int32_t           done      = 0;
+        std::string       times;                 // how long each took, and on which session (0: `s`)
+        const auto work = [&](iris_session * on, int32_t number) {
+            const bool is_helper = number > 0;
+            for (;;) {
+                int32_t mine = -1;
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    // `s` goes from the front, a helper from the back: two that need the same program
+                    // wait for each other. held_back ones only once a helper has nothing else to do,
+                    // because everything it ran after one would be picked that way too.
+                    for (int32_t k = 0; worst == IRIS_OK && mine < 0 && k < (is_helper ? 2 * n : n); k++) {
+                        const int32_t i = is_helper ? n - 1 - k % n : k;
+                        const iris_shape & w = shapes[i];
+                        const bool fits = is_helper
+                            ? group_end[(size_t) i] == i + 1 && w.held_back == (k >= n) &&
+                                  w.read <= (int32_t) on->n_ubatch && w.guess < (int32_t) on->n_outputs_max &&
+                                  room[(size_t) i] <= (int32_t) on->n_ctx
+                            : !w.held_back;
+                        if (!w.goes_on && !taken[(size_t) i] && fits) { mine = i; }
+                    }
+                    if (mine < 0) { return; }
+                    taken[(size_t) mine] = true;
+                }
+                iris_status st = IRIS_OK;
+                int32_t i = mine;
+                std::string took;
+                while (st == IRIS_OK && i < group_end[(size_t) mine]) {
+                    const auto began = std::chrono::steady_clock::now();
+                    st = session_guard(on, fn, [&] { return run_shape(on, shapes[i], cancel); });
+                    char one[64];
+                    std::snprintf(one, sizeof(one), " %s%d+%d%s@%d %.1f", shapes[i].goes_on ? "." : "",
+                                  (int) shapes[i].read, (int) shapes[i].guess, shapes[i].held_back ? "h" : "", (int) number,
+                                  std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
+                    took += one;
+                    if (st == IRIS_OK) { i++; }
+                }
+                std::lock_guard<std::mutex> lock(mu);
+                times += took;
+                done += i - mine;
+                if (st != IRIS_OK && worst == IRIS_OK) {
+                    worst = st;
+                    std::snprintf(why, sizeof(why), "%s", iris_last_error());
+                }
+            }
+        };
+
+        // Helpers are made and freed on this thread; only their decodes run beside it. llama.cpp lets
+        // sessions of one model decode at the same time (its tests/test-thread-safety.cpp), and its
+        // Vulkan part builds outside its lock, so each builds what the others aren't building.
+        struct Helpers {
+            std::vector<iris_session *> sessions;
+            std::vector<std::thread>    threads;
+            void join() {
+                for (std::thread & t : threads) { t.join(); }
+                threads.clear();
+            }
+            ~Helpers() {
+                join();
+                for (iris_session * h : sessions) { iris_session_free(h); }
+            }
+        } helpers;
+        const size_t want = (size_t) std::max(1, at_once - 1);   // one at a time still needs one: held_back
+        helpers.sessions.reserve(want);
+        helpers.threads.reserve(want);
+        while (helpers.sessions.size() < want && !stop_requested(s, cancel)) {
+            iris_session * h = nullptr;
+            if (iris_session_new(s->model, helper, &h) != IRIS_OK) { break; }
+            helpers.sessions.push_back(h);
+        }
+        for (iris_session * h : helpers.sessions) {
+            if (at_once > 1) { helpers.threads.emplace_back(work, h, (int32_t) helpers.threads.size() + 1); }
+        }
+        work(s, 0);
+        helpers.join();
+        if (at_once <= 1 && !helpers.sessions.empty()) { work(helpers.sessions[0], 1); }
+        // Read+guess@session and seconds: the first start's wait is in here.
+        emit_log(IRIS_LOG_WARN, ("iris_llama: prepared, in seconds:" + times + "\n").c_str());
+        for (int32_t i = 0; i < n && worst == IRIS_OK && helpers.sessions.empty(); i++) {
+            if (shapes[i].held_back) { done++; }   // nothing to run it on
+        }
+        *left = n - done;
+        if (worst != IRIS_OK) {
+            set_error("%s", why);
+            return worst;
+        }
+        return iris_session_clear(s);
+    });
+}
+
 iris_status iris_session_set_sampling(iris_session * s, const iris_sampling * p) {
     static const char * fn = "iris_session_set_sampling";
     if (!s || !p || std::isnan(p->temperature) || std::isnan(p->top_p) || std::isnan(p->min_p) ||
@@ -2780,6 +3064,10 @@ iris_status iris_session_set_sampling(iris_session * s, const iris_sampling * p)
     } catch (...) {
         return internal(fn);
     }
+}
+
+int32_t iris_session_retired_pickers(const iris_session * s) {
+    return s ? (int32_t) s->backend_retired.size() : 0;
 }
 
 size_t iris_session_snapshot_size(iris_session * s) {
@@ -3115,6 +3403,10 @@ void iris_backend_gpu_info(iris_gpu_info * out) {
     if (out) { std::memset(out, 0, sizeof(*out)); }
 }
 
+void iris_backend_gpu_driver(char * out, size_t cap) {
+    if (out && cap > 0) { out[0] = 0; }
+}
+
 iris_status iris_model_load(const iris_model_params *, iris_model ** out) {
     if (out) { *out = nullptr; }
     return unavailable("iris_model_load");
@@ -3168,9 +3460,17 @@ iris_status iris_session_warmup(iris_session *, iris_cancel *, iris_rates *) {
     return unavailable("iris_session_warmup");
 }
 
+iris_status iris_session_prepare(iris_session *, const iris_session_params *, const iris_shape *, int32_t n,
+                                 int32_t, iris_cancel *, int32_t * left) {
+    if (left) { *left = std::max(0, n); }
+    return unavailable("iris_session_prepare");
+}
+
 iris_status iris_session_set_sampling(iris_session *, const iris_sampling *) {
     return unavailable("iris_session_set_sampling");
 }
+
+int32_t iris_session_retired_pickers(const iris_session *) { return 0; }
 
 size_t iris_session_snapshot_size(iris_session *) {
     unavailable("iris_session_snapshot_size");

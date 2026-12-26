@@ -191,7 +191,7 @@ struct PanelView {
 #[cfg(feature = "tooling")]
 impl Render for PanelView {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let look = panel::Look { scale: window.scale_factor(), icon: &app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, waking_exit: None };
+        let look = panel::Look { scale: window.scale_factor(), icon: &app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, late_from: None, waking_exit: None };
         let body = panel::panel(&self.panel, &look);
         div()
             .size_full()
@@ -212,7 +212,8 @@ fn snap(dir: &str, scale: f32) -> anyhow::Result<()> {
         Ok::<(), anyhow::Error>(())
     })?;
     for (i, st) in model::states().into_iter().enumerate() {
-        let win = cx.open_window(size(px(672.0), px(340.0)), |_, cx| {
+        let room = panel::MARGIN;
+        let win = cx.open_window(size(px(panel::WIDTH + 2.0 * room.0), px(284.0 + room.1 + room.2)), |_, cx| {
             cx.new(|_| PanelView { panel: st.panel })
         })?;
         cx.run_until_parked();

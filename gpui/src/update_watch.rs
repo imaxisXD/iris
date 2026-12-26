@@ -57,6 +57,10 @@ pub fn state(cx: &mut App) -> Entity<WatchState> {
     let e = cx.new(|cx| {
         let sub = cx.observe(&install_st, |v: &mut WatchState, inst, cx| {
             v.recompute(cx);
+            // Taken back while it was being installed: the answer that named it was kept until now.
+            if matches!(inst.read(cx).phase, update_install::InstallPhase::Idle) {
+                cx.defer(crate::updater::forget_an_older_answer);
+            }
             // Safety net: if a user-initiated install fails while no update surface is visible
             // (for example, started from the menu bar slip that later closed), show the actionable
             // Update Card instead of swallowing the failure silently.
@@ -110,6 +114,14 @@ pub fn posture(cx: &App) -> Posture {
 pub fn last_install_error(cx: &App) -> Option<String> {
     cx.try_global::<Handle>()
         .and_then(|h| h.0.read(cx).last_install_error.clone())
+}
+
+/// The update Iris closed for, when it came back without it (`last_install_error`), as the failure it is.
+pub fn failure_before_this_start(cx: &App) -> Option<update_install::InstallPhase> {
+    let v = cx.try_global::<Handle>()?.0.read(cx);
+    let target = v.failed_version.clone().or_else(|| v.verdict.target().map(ToString::to_string))?;
+    let manual_url = update_policy::SemVer::parse(&target).map_or_else(|| crate::updater::RELEASES.into(), |t| update_policy::release_page_url(&t));
+    Some(update_install::InstallPhase::Failed { target, message: v.last_install_error.clone()?, manual_url })
 }
 
 /// Clears any stale in-memory post-relaunch install error (e.g. when starting a fresh manual check
@@ -384,10 +396,12 @@ pub fn check_background_then(
 }
 
 /// Fast pre-gate re-check (2 s budget) right before blocking an invocation, so a retracted or
-/// mistakenly flipped hard update clears within seconds instead of waiting 4 hours.
+/// mistakenly flipped hard update clears within seconds instead of waiting 4 hours. With automatic
+/// checks off it asks nobody ("it looks only when you ask"): the window it opens has Check again.
 pub fn pre_gate_recheck(cx: &mut App, then: impl FnOnce(Verdict, Posture, &mut App) + 'static) {
     let st = state(cx);
-    if st.read(cx).test_override.is_some() || update_feed::mock_verdict_from_env().is_some() {
+    let looks_by_itself = crate::app::with_settings(|s| s.auto_check_updates);
+    if !looks_by_itself || st.read(cx).test_override.is_some() || update_feed::mock_verdict_from_env().is_some() {
         recompute_now(cx);
         let (v, p) = (verdict(cx), posture(cx));
         return then(v, p, cx);

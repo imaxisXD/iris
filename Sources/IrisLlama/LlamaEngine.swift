@@ -364,6 +364,8 @@ public actor LlamaEngine {
     private var preferred: LlamaModel = LlamaModel.starting(onDisk: \.isDownloaded)
     private var modelObservers: [@Sendable (LlamaState, LlamaModel?) -> Void] = []
     private var runtime: LlamaRuntime?
+    /// A runtime that broke, being shut down.
+    private var lettingGo: Task<Void, Never>?
     private var loading: Task<Void, Error>?
     /// Bumped by every load that starts its own task: a cancelled load ends on idle only when no
     /// newer one has started (one that already failed has set its own state).
@@ -386,6 +388,11 @@ public actor LlamaEngine {
     }
 
     public var preferredModel: LlamaModel { preferred }
+
+    /// Test knob: IRIS_LLAMA_TIME_SCALE stretches every time limit, for a graphics card played by
+    /// the processor (scripts/gpu-check.sh), which is far slower than any real one.
+    static let testTimeScale = ProcessInfo.processInfo.environment["IRIS_LLAMA_TIME_SCALE"]
+        .flatMap(Double.init).map { min(100, max(1, $0)) } ?? 1
 
     /// Active execution backend label for IPC `hello`: `"vulkan"` when GPU offload is active, else `"cpu"`.
     public var backendKind: String {
@@ -416,7 +423,7 @@ public actor LlamaEngine {
             supportsFastPrefetch: supportsFastPrefetch,
             recommendedPartialIntervalMs: isDiscreteGPU && !lightMode ? 16 : (isAnyGPU ? 32 : 45),
             recommendedPrewarmSlots: prewarmSlots,
-            timeLimitScale: isDiscreteGPU ? 1.0 : 2.0,
+            timeLimitScale: (isDiscreteGPU ? 1.0 : 2.0) * Self.testTimeScale,
             supportsSelftest: true
         )
     }
@@ -591,6 +598,7 @@ public actor LlamaEngine {
                 Self.clearLoadingBreadcrumb()
                 clearBreadcrumbBeforeNextStart = false
             }
+            await lettingGo?.value
             // Cancelling this task (`unload`) fires the load's own cancel token.
             let started = try await LlamaRuntime.start(
                 model: model, budget: budget(for: model), memoryGB: LlamaModel.memoryGB,
@@ -643,6 +651,7 @@ public actor LlamaEngine {
         // The model and its session are freed on their own thread (an answer in flight stops
         // within one graph node first), and saved prefixes finish writing: the file can go.
         await loaded?.shutdown()
+        await lettingGo?.value
         // Wait for a cancelled download or start to let go: curl still writes ".part" until it
         // exits (on Windows holding it open, so Delete can't remove it), and a starting model load
         // is let go of by its own task. Then a Delete, a new download or quitting follows safely.
@@ -684,6 +693,9 @@ public actor LlamaEngine {
     func ready() async throws -> LlamaRuntime {
         if case .ready = state, let runtime {
             if runtime.isAlive { touch(); return runtime }
+            // Its thread holds the model in memory until it's told to end, and the next load waits for
+            // that (`bringUp`): never two at once.
+            lettingGo = Task { await runtime.shutdown() }
             self.runtime = nil
             set(.idle)
         }
@@ -691,6 +703,12 @@ public actor LlamaEngine {
         touch()
         if let runtime { return runtime }
         throw LlamaError.notDownloaded
+    }
+
+    /// What a finished load leaves behind, for tests (they have no model to load).
+    func pretendLoaded(_ loaded: LlamaRuntime) {
+        runtime = loaded
+        set(.ready(loaded.model), for: loaded.model)
     }
 
     private func touch() {

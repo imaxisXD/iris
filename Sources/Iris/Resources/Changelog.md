@@ -12,6 +12,23 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.15.2 · If at first
+date: 2026-12-26
+
+## One check after another on Windows
+On a PC with a graphics card, Iris keeps going after your first fix: change the tone, try again or fix the next thing, as often as you like.
+
+## There's always a way to the new Iris
+When an update doesn't go through, you get two buttons wherever Iris tells you about it: Try again and Download. The dark one is the one most likely to work.
+
+- If a saved update gets damaged on the way, Try again fetches a fresh one.
+- If a new Iris is taken back, Settings and the menu bar stop offering it by themselves.
+- With automatic checks off, Iris looks for updates only when you ask, even when an urgent one is waiting.
+- The panel's shadow fades out softly over the text box below it.
+- On Windows, if the graphics card keeps stopping Iris, it carries on with your PC's processor.
+- On a PC with a graphics card, your first check after installing Iris is answered as quickly as the ones after it, though Iris takes longer to get ready that one time.
+- When Iris needs more than a few seconds to get ready, it says that the first time can take a minute or two.
+
 # 0.15.1 · Say it in Teams
 date: 2026-12-24
 

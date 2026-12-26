@@ -38,6 +38,8 @@ const MODEL_BAND: crate::slip::StatusBandSpec = crate::slip::StatusBandSpec {
 #[derive(Clone, Debug)]
 pub struct Live {
     pub engine: crate::brain::Engine,
+    /// Seconds the model has been loading.
+    pub loading_for: Option<f32>,
     pub chosen: String,
     pub models: Vec<crate::brain::ModelInfo>,
     pub recommended: String,
@@ -84,6 +86,7 @@ impl OfferedModel {
 /// disk, which Delete the pointer is on, the one that suits this Mac.
 struct Look {
     engine: Engine,
+    loading_for: Option<f32>,
     chosen: String,
     offered: Vec<OfferedModel>,
     crossing: Option<String>,
@@ -130,7 +133,7 @@ impl Look {
         let place = std::env::var("IRIS_PLACE_STATE").ok().and_then(|n| crate::live_place::Shown::scene(&n))
             .or_else(|| crate::live_place::Shown::scene("usual"))
             .unwrap_or_else(crate::live_place::Shown::usual);
-        let mut look = Look { engine, chosen: chosen.into(), offered, crossing, previewing, recommended: recommended.into(), garden_t: 1000.0, place };
+        let mut look = Look { engine, loading_for: None, chosen: chosen.into(), offered, crossing, previewing, recommended: recommended.into(), garden_t: 1000.0, place };
         look.settle_away();
         look
     }
@@ -194,7 +197,7 @@ impl Look {
             E::Failed { model, failure } if model.is_empty() || model == &chosen => Engine::Failed(failure.sentence.clone()),
             _ => Engine::Resting,
         };
-        let mut look = Look { engine, chosen, offered, crossing: l.crossing.clone(), previewing: None, recommended, garden_t: l.garden_t, place: l.place.clone() };
+        let mut look = Look { engine, loading_for: l.loading_for, chosen, offered, crossing: l.crossing.clone(), previewing: None, recommended, garden_t: l.garden_t, place: l.place.clone() };
         look.settle_away();
         look
     }
@@ -240,7 +243,7 @@ impl Look {
             Engine::Resting if !self.on_disk(&self.chosen) => self.not_downloaded_note(),
             Engine::Resting => "The model loads on your first check.".into(),
             Engine::Downloading(_) => "Getting the model. One time only.".into(),
-            Engine::Loading => "Getting ready. A few seconds.".into(),
+            Engine::Loading => format!("Getting ready. {}", crate::loading_note::how_long(self.loading_for)),
             Engine::Ready => crate::words::w("Runs on this Mac. Nothing leaves it.").into(),
             Engine::Failed(s) => s.clone(),
         }
@@ -914,6 +917,7 @@ mod tests {
             .collect();
         Look::live(&Live {
             engine,
+            loading_for: None,
             chosen: chosen.into(),
             models,
             recommended: "best".into(),
@@ -921,6 +925,16 @@ mod tests {
             garden_t: 1000.0,
             place: crate::live_place::Shown::usual(),
         })
+    }
+
+    #[test]
+    fn a_long_load_stops_promising_a_few_seconds() {
+        let mut look = live_state(BrainEngine::Loading("best".into()), "best", &["best"]);
+        look.loading_for = Some(4.0);
+        assert_eq!(look.detail(), "Getting ready. A few seconds.");
+        look.loading_for = Some(40.0);
+        assert_eq!(look.detail(), "Getting ready. The first time can take a minute or two.");
+        assert_eq!(look.title(), "Waking up", "which promises nothing");
     }
 
     #[test]
@@ -973,6 +987,7 @@ mod tests {
     fn live_brain_byte_sizes_override_static_fallback() {
         let look = Look::live(&Live {
             engine: BrainEngine::Downloading { model: "fast".into(), fraction: 0.5 },
+            loading_for: None,
             chosen: "fast".into(),
             models: vec![crate::brain::ModelInfo {
                 id: "fast".into(),
@@ -997,6 +1012,7 @@ mod tests {
         for legacy in ["mlx-community/gemma-4-E4B-it-assistant-bf16", "e4b", "e2b"] {
             let look = Look::live(&Live {
                 engine: BrainEngine::Idle,
+                loading_for: None,
                 chosen: legacy.into(),
                 models: vec![],
                 recommended: legacy.into(),

@@ -22,8 +22,25 @@ use crate::parts::{
 use crate::raster;
 use crate::riso::{self, Plate, Rgb8, Rng, hue, ink};
 
-/// Fixed VoiceOver text for the waking note (never churns across beats).
-pub const VOICEOVER: &str = "Waking up. One moment.";
+/// Seconds a model loads before Iris stops saying it takes a few. Past this it's a big model, an
+/// old disk, or a graphics card meeting Iris for the first time, and nobody can tell how long.
+pub const LATE_FROM: f32 = 10.0;
+
+/// How long the model takes, `loading` seconds into it, after "Getting ready": the one line
+/// everybody says who has room for a sentence. The later one is the user's own choice of words.
+pub fn how_long(loading: Option<f32>) -> &'static str {
+    if is_late(loading) { "The first time can take a minute or two." } else { "A few seconds." }
+}
+
+/// The words have changed (they do once in a load, never back).
+pub fn is_late(loading: Option<f32>) -> bool {
+    loading.is_some_and(|s| s >= LATE_FROM)
+}
+
+/// What VoiceOver reads for the waking note: never churns across beats, changes once when `late`.
+pub fn voiceover(late: bool) -> &'static str {
+    if late { "Getting ready. The first time can take a minute or two." } else { "Waking up. One moment." }
+}
 
 /// Footer note row height: matches the primary brush button so leaving `Phase::Preparing` never
 /// shifts the paper's height.
@@ -76,6 +93,12 @@ const HONEST: &str = "naps make me slow";
 const HONEST_TINY: &str = "slow start";
 /// Narrow / icon-less fallback (280 pt floor).
 const WAKING: &str = "waking up";
+/// A long load says so beside the kettle, in as many words as a leaning line has room for: any more
+/// and its end stands more than 4 points over its start.
+const LATE_BEAT: usize = 1;
+const LATE_LEAD: &str = "give it a minute or two";
+/// Where nothing moves (Reduce Motion, light mode) there's only the first beat to say it on.
+const LATE_STILL: &str = "waking up. a minute or two";
 
 type P = [f32; 2];
 const TAU: f32 = std::f32::consts::TAU;
@@ -147,8 +170,13 @@ pub fn transition_active_for(t: f32, still: bool, max_w: f32) -> bool {
 /// Next monotonic beat boundary index (`1, 2, 3, 4, ...`) and seconds remaining until it fires,
 /// or `None` when `still` is true or a narrow text-only paper never changes after mount. Used by
 /// `OpeningView` to schedule exact one-shot wakes so 125 ms / 33 ms paced ticks never cut a swap.
-pub fn time_until_next_beat_for(t: f32, still: bool, max_w: f32) -> Option<(usize, f32)> {
-    if still || !shows_art(max_w) {
+/// Held still, the one thing left to wake for is the words of a long load, at `late_from`.
+pub fn time_until_next_beat_for(t: f32, still: bool, max_w: f32, late_from: Option<f32>) -> Option<(usize, f32)> {
+    if still {
+        let left = late_from? - sanitize_t(t);
+        return (left > 0.0).then_some((usize::MAX, left));
+    }
+    if !shows_art(max_w) {
         return None;
     }
     let t = sanitize_t(t);
@@ -1726,6 +1754,21 @@ fn resolve_beat(beat: usize, max_w: f32) -> Option<Resolved> {
     }
 }
 
+/// The words of the `nth` beat since the note came up, or of the one beat there is held `still`, `t`
+/// seconds in. From `late_from` on (a load that has gone on for `LATE_FROM`) one of them says the wait
+/// can be long: from the next beat that begins, so no line ever changes while it's being read.
+fn resolve_nth(nth: usize, t: f32, still: bool, late_from: Option<f32>, max_w: f32) -> Option<Resolved> {
+    let began = if still { t } else { nth as f32 * BEAT_DUR };
+    let beat = beat_at(began, still);
+    if late_from.is_some_and(|l| began >= l) && (still || beat == LATE_BEAT) {
+        let words = if still { LATE_STILL } else { LATE_LEAD };
+        if let Some((size, text_w)) = fit_line(words, TEXT_SIZE, 17.0, max_w - WIDE - GAP) {
+            return Some(Resolved { beat, with_art: true, words: words.to_string(), size, text_w });
+        }
+    }
+    resolve_beat(beat, max_w)
+}
+
 /// Where the words stand in the row, down from its top.
 fn stands(size: f32) -> f32 {
     H / 2.0 + brush_foot(size)
@@ -1800,14 +1843,15 @@ fn wiped_word(from: Option<&Resolved>, to: &Resolved, k: f32, scale: f32) -> Div
 ///   or `None` for a static snapshot at Beat 0 (three beans on the Sky Brush, no mug).
 /// - `still`: `true` under Reduce Motion or Light Mode (holds Beat 0 with zero travel; gentle
 ///   `140 ms` opacity fade on live mount).
+/// - `late_from`: when, on the same clock, the model will have been loading for `LATE_FROM`.
 /// - `max_w`: available horizontal width in points.
-pub fn note(t: Option<f32>, still: bool, max_w: f32, scale: f32) -> (Div, f32) {
-    let raw_beat = t.map_or(0, |elapsed| beat_at(elapsed, still));
-    let Some(cur) = resolve_beat(raw_beat, max_w) else {
-        return (sized(0.0, H), 0.0);
-    };
+pub fn note(t: Option<f32>, still: bool, late_from: Option<f32>, max_w: f32, scale: f32) -> (Div, f32) {
     let animate = !still && t.is_some();
     let t_val = t.map(sanitize_t).unwrap_or(0.0);
+    let nth = (t_val / BEAT_DUR).floor() as usize;
+    let Some(cur) = resolve_nth(nth, t_val, !animate, late_from, max_w) else {
+        return (sized(0.0, H), 0.0);
+    };
 
     let (art_div, pose) = if cur.with_art {
         let (d, p) = build_art(t, still, scale);
@@ -1816,7 +1860,7 @@ pub fn note(t: Option<f32>, still: bool, max_w: f32, scale: f32) -> (Div, f32) {
         (None, if animate { eval_pose(t_val) } else { rest_pose() })
     };
 
-    let prev_res = pose.word_from.and_then(|fb| resolve_beat(fb, max_w));
+    let prev_res = pose.word_from.and_then(|_| resolve_nth(nth.checked_sub(1)?, t_val, false, late_from, max_w));
     let word_changed = prev_res.as_ref().is_none_or(|p| p.words != cur.words || p.with_art != cur.with_art);
     let wiping = animate && pose.word_k < 0.996 && word_changed;
     let box_w = if wiping {
@@ -1855,7 +1899,7 @@ pub fn note(t: Option<f32>, still: bool, max_w: f32, scale: f32) -> (Div, f32) {
 /// Calm exit dissolve (`150 ms`) when leaving `Phase::Preparing` into `Phase::Generating(_)`.
 /// Freezes the exact visual pose at `frozen_t` so fast or slow wakeups never snap before dissolving.
 /// Opacity fades linearly while the 2 pt upward lift uses strong ease-out.
-pub fn exit_note(frozen_t: f32, exit_elapsed: f32, still: bool, max_w: f32, scale: f32) -> Option<(Div, f32)> {
+pub fn exit_note(frozen_t: f32, exit_elapsed: f32, still: bool, late_from: Option<f32>, max_w: f32, scale: f32) -> Option<(Div, f32)> {
     let e = sanitize_t(exit_elapsed);
     if e >= EXIT_DUR {
         return None;
@@ -1865,7 +1909,7 @@ pub fn exit_note(frozen_t: f32, exit_elapsed: f32, still: bool, max_w: f32, scal
     if alpha <= 0.004 {
         return None;
     }
-    let (inner, w) = note(Some(sanitize_t(frozen_t)), still, max_w, scale);
+    let (inner, w) = note(Some(sanitize_t(frozen_t)), still, late_from, max_w, scale);
     if w <= 0.0 {
         return None;
     }
@@ -1936,19 +1980,89 @@ mod tests {
 
         // 280 pt text-only floor (~91 pt room) never schedules looping beat timers.
         assert!(!transition_active_for(2.30, false, 91.0));
-        assert!(time_until_next_beat_for(0.5, false, 91.0).is_none());
+        assert!(time_until_next_beat_for(0.5, false, 91.0, None).is_none());
 
         // Looping monotonic boundary indices across multiple cycles.
-        let (b1, d1) = time_until_next_beat_for(0.0, false, wide).unwrap();
+        let (b1, d1) = time_until_next_beat_for(0.0, false, wide, None).unwrap();
         assert_eq!(b1, 1);
         assert!((d1 - BEAT_DUR).abs() < 1e-4);
-        let (b4, d4) = time_until_next_beat_for(8.90, false, wide).unwrap();
+        let (b4, d4) = time_until_next_beat_for(8.90, false, wide, None).unwrap();
         assert_eq!(b4, 4);
         assert!((d4 - 0.10).abs() < 1e-4);
-        let (b5, d5) = time_until_next_beat_for(9.05, false, wide).unwrap();
+        let (b5, d5) = time_until_next_beat_for(9.05, false, wide, None).unwrap();
         assert_eq!(b5, 5);
         assert!((d5 - (BEAT_DUR - 0.05)).abs() < 1e-4);
-        assert!(time_until_next_beat_for(0.5, true, wide).is_none());
+        assert!(time_until_next_beat_for(0.5, true, wide, None).is_none());
+    }
+
+    fn words(t: f32, still: bool, late_from: Option<f32>, max_w: f32) -> String {
+        resolve_nth((t / BEAT_DUR).floor() as usize, t, still, late_from, max_w).unwrap().words
+    }
+
+    /// "A few seconds" for the first ten, and then nothing that a load of a minute and a half makes
+    /// untrue (55 and 80 seconds were measured on a real card's first starts).
+    #[test]
+    fn the_words_change_once_ten_seconds_in() {
+        for s in [None, Some(0.0), Some(9.9)] {
+            assert_eq!(how_long(s), "A few seconds.", "{s:?}");
+        }
+        for s in [10.0, 55.0, 80.0, 600.0] {
+            assert_eq!(how_long(Some(s)), "The first time can take a minute or two.", "{s}");
+        }
+        assert!(voiceover(true).ends_with(how_long(Some(LATE_FROM))), "VoiceOver hears what the page says");
+    }
+
+    /// The note says so on the kettle's line, and only from a beat that begins late: a line that
+    /// changed while it's up would jump.
+    #[test]
+    fn a_long_load_is_said_where_a_line_changes_anyway() {
+        let wide = 431.0;
+        let late = Some(LATE_FROM);
+        for step in 0..1200 {
+            let t = step as f32 * 0.05;
+            let beat = (t / BEAT_DUR).floor();
+            assert_eq!(words(t, false, late, wide), words(beat * BEAT_DUR + 0.01, false, late, wide), "the line changed under the reader at {t}");
+        }
+        assert_eq!(words(3.0, false, late, wide), LEADS[1], "the first kettle, 3 s in");
+        assert_eq!(words(11.3, false, late, wide), LATE_LEAD, "the next one, just past ten");
+        // The change falls inside the kettle's beat: that line stays, and the next round says it.
+        assert_eq!(words(12.0, false, Some(11.5), wide), LEADS[1]);
+        assert_eq!(words(20.5, false, Some(11.5), wide), LATE_LEAD);
+        // Opened long after the load began: said in the first round.
+        assert_eq!(words(2.3, false, Some(-40.0), wide), LATE_LEAD);
+        // Never timed (a snapshot): as it always was.
+        assert_eq!(words(30.0, false, None, wide), words(3.0, false, None, wide));
+    }
+
+    /// Reduce Motion and light mode hold the first line, so that one changes, on time, by a wake of
+    /// its own: nothing else redraws there.
+    #[test]
+    fn held_still_the_one_line_changes_and_wakes_for_it() {
+        let late = Some(LATE_FROM);
+        assert_eq!(words(9.9, true, late, 431.0), LEADS[0]);
+        assert_eq!(words(10.0, true, late, 431.0), LATE_STILL);
+        let (_, left) = time_until_next_beat_for(4.0, true, 431.0, late).unwrap();
+        assert!((left - 6.0).abs() < 1e-4);
+        assert!(time_until_next_beat_for(10.0, true, 431.0, late).is_none(), "once");
+    }
+
+    /// Paper with no room for it keeps its own words, and none of these climbs out of its row.
+    #[test]
+    fn a_long_load_fits_every_width() {
+        for line in [LATE_LEAD, LATE_STILL] {
+            let climbs = brush_w(line, TEXT_SIZE) * TEXT_TILT.abs().to_radians().sin();
+            assert!(climbs < 4.0, "{line:?} climbs {climbs}");
+        }
+        for room in 16..440 {
+            for (t, still) in [(12.0, false), (12.0, true)] {
+                let r = resolve_nth(5, t, still, Some(0.0), room as f32).unwrap();
+                assert!(r.total_w() <= room as f32 + 0.1, "{:?} is {} in {room}", r.words, r.total_w());
+                assert!(!r.words.contains('…') || room < 60, "{:?} cut at {room}", r.words);
+            }
+        }
+        assert_eq!(words(2.3, false, Some(0.0), 251.0), LATE_LEAD, "the 440 pt panel");
+        assert_eq!(words(12.0, true, Some(0.0), 251.0), LATE_STILL, "and held still");
+        assert_eq!(words(2.3, false, Some(0.0), 151.0), LEADS[1], "the 340 pt panel");
     }
 
     #[test]
@@ -1956,7 +2070,7 @@ mod tests {
         for room in [0.0f32, 10.0, 28.0, 48.0, 91.0, 140.0, 200.0, 251.0, 340.0, 431.0] {
             for t in [None, Some(0.0), Some(0.25), Some(2.60), Some(4.90), Some(7.10), Some(9.30), Some(120.0)] {
                 for still in [false, true] {
-                    let (_, w) = note(t, still, room, 2.0);
+                    let (_, w) = note(t, still, None, room, 2.0);
                     assert!(
                         w.is_finite() && w >= 0.0 && w <= room + 0.1,
                         "room={room} t={t:?} still={still}: got w={w}"
@@ -1983,10 +2097,10 @@ mod tests {
         assert_eq!(r280.words, WAKING);
         assert!(r280.total_w() <= 91.0 + 0.1);
 
-        assert!(exit_note(3.0, 0.05, false, 431.0, 2.0).is_some());
-        assert!(exit_note(3.0, 0.05, true, 431.0, 2.0).is_some());
-        assert!(exit_note(3.0, EXIT_DUR, false, 431.0, 2.0).is_none());
-        assert!(exit_note(3.0, f32::NAN, false, 431.0, 2.0).is_some());
+        assert!(exit_note(3.0, 0.05, false, None, 431.0, 2.0).is_some());
+        assert!(exit_note(3.0, 0.05, true, None, 431.0, 2.0).is_some());
+        assert!(exit_note(3.0, EXIT_DUR, false, None, 431.0, 2.0).is_none());
+        assert!(exit_note(3.0, f32::NAN, false, None, 431.0, 2.0).is_some());
     }
 
     /// Nothing in the boiling sky passes or any coffee piece holds a ruler-straight line (>= 9 pt).
@@ -2109,7 +2223,7 @@ mod tests {
             let b = beat_at(raw, false);
             assert!(b <= 3);
             let _ = transition_active_for(raw, false, 450.0);
-            if let Some((idx, rem)) = time_until_next_beat_for(raw, false, 450.0) {
+            if let Some((idx, rem)) = time_until_next_beat_for(raw, false, 450.0, None) {
                 assert!(idx >= 1 && rem.is_finite() && rem > 0.0);
             }
             let pose = eval_pose(raw);

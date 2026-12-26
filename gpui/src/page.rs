@@ -38,6 +38,8 @@ pub struct Page {
     pub changes: Vec<String>,
     /// The answer's own button, when it has one ("Download", "Try again", "Cancel").
     pub button: Option<&'static str>,
+    /// A second way on, beside it: after an update that didn't install, Try again and Download both.
+    pub other: Option<&'static str>,
     /// A warning (red title).
     pub warning: bool,
     /// Live install progress (0.0..=1.0), rendered as `ProgressTrack` on the slip's Updates page.
@@ -309,7 +311,8 @@ fn page_button_spec(p: &Page, has_changes: bool) -> Option<(&'static str, bool)>
     } else {
         p.button?
     };
-    let primary = !matches!(title, "Try again" | "Cancel" | "Check again");
+    // Beside another one it's the main button, whatever it says.
+    let primary = p.other.is_some() || !matches!(title, "Try again" | "Cancel" | "Check again");
     Some((title, primary))
 }
 
@@ -319,7 +322,7 @@ pub fn has_action_button(p: &Page) -> bool {
     page_button_spec(p, has_changes).is_some()
 }
 
-/// What a press on the page's button does (`"page-action"`), when the slip is live.
+/// What a press on the page's buttons does (`"page-action"`, `"page-other"`), when the slip is live.
 pub type Press<'a> = Option<&'a dyn Fn(&'static str) -> Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>>;
 
 /// How many lines the page's lead may take beside the letter before it ends in `…`: every message
@@ -343,15 +346,19 @@ pub(crate) fn title_room(text_col_w: f32, inner: f32, lead_lines: usize) -> f32 
 pub fn view_live_w(p: &Page, press: Press, slip_w: f32, t_clock: f64, scale: f32) -> Div {
     let inner = (slip_w - 32.0).max(160.0);
     // The answer's button: the shared kit's (hover, press), the slip hearing the press.
-    let button = |title: &'static str, primary: bool| -> AnyElement {
+    let one = |act: &'static str, title: &'static str, primary: bool| -> AnyElement {
         use crate::controls::{self, Button};
         let b = if primary { Button::primary(title) } else { Button::secondary(title) }.compact().id(format!("page-{title}"));
         let (el, _) = controls::button(&b, scale, crate::interact::act(|_, _| {}));
-        let wrap = div().id("page-action").child(el);
+        let wrap = div().id(act).child(el);
         match press {
-            Some(p) => wrap.on_click(p("page-action")).into_any_element(),
+            Some(p) => wrap.on_click(p(act)).into_any_element(),
             None => wrap.into_any_element(),
         }
+    };
+    let button = |title: &'static str, primary: bool| -> Div {
+        let row = div().flex().flex_row().flex_wrap().gap(z(8.0)).child(one("page-action", title, primary));
+        row.children(p.other.map(|other| one("page-other", other, false)))
     };
 
     // During an active update or download, show the same live raining-lily sky band as the menu
@@ -386,7 +393,7 @@ pub fn view_live_w(p: &Page, press: Press, slip_w: f32, t_clock: f64, scale: f32
             details = details.child(crate::slip::progress_track(frac, inner, scale));
         }
         if let Some((title, primary)) = page_button_spec(p, false) {
-            details = details.child(div().flex().flex_row().child(button(title, primary)));
+            details = details.child(button(title, primary));
         }
         return div()
             .flex()
@@ -444,11 +451,11 @@ pub fn view_live_w(p: &Page, press: Press, slip_w: f32, t_clock: f64, scale: f32
     if !items.is_empty() {
         let mut block = changes(&items, inner);
         if let Some((title, primary)) = btn_spec {
-            block = block.child(div().flex().flex_row().pt(z(2.0)).child(button(title, primary)));
+            block = block.child(button(title, primary).pt(z(2.0)));
         }
         v = v.child(block);
     } else if let Some((title, primary)) = btn_spec {
-        v = v.child(div().flex().flex_row().child(button(title, primary)));
+        v = v.child(button(title, primary));
     }
     v
 }
@@ -1338,7 +1345,7 @@ mod tests {
             outcome: Outcome::Looking,
             changes: vec!["".into(), "   ".into()],
             button: None,
-            warning: false,
+            other: None, warning: false,
             progress: None,
         };
         assert!(!has_action_button(&blank_only));
@@ -1350,7 +1357,7 @@ mod tests {
             outcome: Outcome::Changes(3),
             changes: vec!["Item 1".into()],
             button: Some("Cancel"),
-            warning: false,
+            other: None, warning: false,
             progress: None,
         };
         assert_eq!(page_button_spec(&cancel_with_changes, true), Some(("Cancel", false)));

@@ -95,13 +95,15 @@ fn check_of_status(st: &crate::updater::Status) -> Check {
 /// the other and its button. A message that sends people to the download ("Download the installer
 /// instead.") stands beside Download, and one that already offers both isn't said twice.
 fn after_a_failure(message: &str) -> (&'static str, &'static str, &'static str) {
-    if crate::update_install::sends_to_download(message) {
-        ("Download", "Or try once more from here. Your settings stay.", "Try again")
+    let (first, other) = crate::update_install::ways_on(message);
+    let words = if first == "Download" {
+        "Or try once more from here. Your settings stay."
     } else if message.contains("yourself") {
-        ("Try again", "Your settings stay either way.", "Download")
+        "Your settings stay either way."
     } else {
-        ("Try again", "Or download it from GitHub yourself. Your settings stay.", "Download")
-    }
+        "Or download it from GitHub yourself. Your settings stay."
+    };
+    (first, words, other)
 }
 
 /// Where the new Iris can be downloaded by hand.
