@@ -83,6 +83,10 @@ public enum CardPreparation {
         public var begun: Record { Record(driver: driver, unfinished: min(unfinished, 99) + 1, finished: finished) }
         public var done: Record { Record(driver: driver, finished: min(finished, 99) + 1) }
 
+        /// For a card that was given up on and is being tried again (`LlamaCardRecord.isProving`): one
+        /// more go however many never finished, or it would be back in use with nothing to show for it.
+        public var onceMore: Record { Record(driver: driver, unfinished: min(unfinished, mostTries - 1), finished: finished) }
+
         /// What still counts now that the driver says it's `driver`: nothing, when it was another one.
         public func under(_ driver: String) -> Record { driver == self.driver ? self : Record(driver: driver) }
     }

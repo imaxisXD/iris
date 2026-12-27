@@ -160,6 +160,23 @@ impl Trouble {
     }
 }
 
+impl Outcome {
+    /// How it went, for the record: never the drive's name.
+    pub fn line(&self) -> crate::record::Line {
+        use crate::record::MoveEnd;
+        crate::record::Line::ModelPlace(match self {
+            Outcome::Done { kept_old } if kept_old.is_empty() => MoveEnd::Moved,
+            Outcome::Done { .. } | Outcome::Unconfirmed => MoveEnd::Unconfirmed,
+            Outcome::Stopped => MoveEnd::Stopped,
+            Outcome::Failed(Trouble::Away { .. }) => MoveEnd::DriveGone,
+            Outcome::Failed(Trouble::NoRoom { .. }) => MoveEnd::DriveFull,
+            Outcome::Failed(Trouble::NotAllowed { .. }) => MoveEnd::NotAllowed,
+            Outcome::Failed(Trouble::Busy) => MoveEnd::NotTaken,
+            Outcome::Failed(Trouble::Other) => MoveEnd::Failed,
+        })
+    }
+}
+
 fn capitalised(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -373,6 +390,8 @@ impl Journal {
 }
 
 /// What went wrong, in the reader's terms: a folder that's no longer there means its drive went.
+/// `#[track_caller]`: one nobody foresaw is told from where it came up.
+#[track_caller]
 fn trouble(e: &io::Error, plan: &Plan, fs: &dyn Fs) -> Trouble {
     if !fs.is_dir(&plan.to) {
         return Trouble::Away { drive: plan.to_drive.clone() };
@@ -383,7 +402,10 @@ fn trouble(e: &io::Error, plan: &Plan, fs: &dyn Fs) -> Trouble {
     match e.kind() {
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded | io::ErrorKind::FileTooLarge => Trouble::NoRoom { drive: plan.to_drive.clone() },
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Trouble::NotAllowed { drive: plan.to_drive.clone() },
-        _ => Trouble::Other,
+        _ => {
+            crate::record::unexpected(e);
+            Trouble::Other
+        }
     }
 }
 
@@ -529,7 +551,8 @@ pub fn run(plan: &Plan, at: &Path, fs: &dyn Fs, host: &dyn Host) -> Outcome {
         return Outcome::Failed(Trouble::Busy);
     }
     let mut j = plan.journal();
-    if save(&j, at, fs).is_err() {
+    if let Err(e) = save(&j, at, fs) {
+        crate::record::unexpected(&e);
         return Outcome::Failed(Trouble::Other);
     }
     let rename_across = plan.same_drive && !plan.hard_links;
@@ -602,7 +625,8 @@ pub fn run(plan: &Plan, at: &Path, fs: &dyn Fs, host: &dyn Host) -> Outcome {
     // 3. Switching. Once the setting is saved the model lives in the new folder.
     j.transferred = last.iter().map(|item| item.rel.clone()).collect();
     j.phase = Phase::Switching;
-    if save(&j, at, fs).is_err() || host.save(plan.to_setting.as_ref()).is_err() {
+    if let Err(e) = save(&j, at, fs).and_then(|()| host.save(plan.to_setting.as_ref())) {
+        crate::record::unexpected(&e);
         j.phase = Phase::Copying;
         return end(&j, at, fs, host, true, Outcome::Failed(Trouble::Other));
     }

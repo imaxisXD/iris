@@ -327,7 +327,9 @@ pub fn buttons(p: &Page) -> Vec<(&'static str, &'static str)> {
     let main = page_button_spec(p, has_changes).map(|(title, _)| ("page-action", title));
     // The second one is only ever drawn beside the first.
     let other = main.and(p.other).map(|title| ("page-other", title));
-    main.into_iter().chain(other).collect()
+    // An update that didn't go in is the one that keeps people where they are.
+    let report = (p.outcome == Outcome::NotInstalled).then_some(("page-report", "Report this"));
+    main.into_iter().chain(other).chain(report).collect()
 }
 
 /// The page's button Return presses until Tab goes to another. None when all there is to press is
@@ -341,7 +343,7 @@ pub fn button_id(title: &str) -> String {
     format!("page-{title}")
 }
 
-/// What a press on the page's buttons does (`"page-action"`, `"page-other"`), when the slip is live.
+/// What a press on the page's buttons does (`"page-action"`, `"page-other"`, `"page-report"`), when the slip is live.
 pub type Press<'a> = Option<&'a dyn Fn(&'static str) -> Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>>;
 
 /// How many lines the page's lead may take beside the letter before it ends in `…`: every message
@@ -388,7 +390,7 @@ pub fn view_live_w(p: &Page, press: Press, slip_w: f32, t_clock: f64, scale: f32
     };
     let button = |title: &'static str, primary: bool| -> Div {
         let row = div().flex().flex_row().flex_wrap().gap(z(8.0)).child(one("page-action", title, primary));
-        row.children(p.other.map(|other| one("page-other", other, false)))
+        row.children(buttons(p).into_iter().skip(1).map(|(id, title)| one(id, title, false)))
     };
 
     // During an active update or download, show the same live raining-lily sky band as the menu

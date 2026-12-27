@@ -1,7 +1,10 @@
 //! Settings › Privacy (`PrivacyPage` in SettingsView.swift): one section, four rows, each a
 //! riso icon beside what Iris promises.
 
-use gpui::{Div, ParentElement, Styled};
+use std::cell::Cell;
+use std::time::Duration;
+
+use gpui::{Div, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, div};
 
 use crate::icons::Icon;
 use crate::parts::*;
@@ -19,8 +22,51 @@ pub fn content(_v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         .child(hairline(957, w))
         .child(item(Icon::PaperPlane.image_at(26.0, sc), "Never sends for you", "Iris replaces the text; you still press send. Read it first, especially for customers.", w))
         .child(hairline(959, w))
-        .child(item(Icon::Tray.image_at(26.0, sc), "Keeps no history", crate::words::w("Your text isn't saved. Settings stay on this Mac."), w));
+        .child(kept(w, sc));
     vec![section_wrapped(1, "Privacy", None, None, rows, w, cx.scale)]
+}
+
+thread_local! {
+    /// How the last Delete went, for as long as it's said.
+    static DELETED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+const KEPT: &str = "For 7 days Iris remembers what it did, such as “Fix took 2 seconds”, so you can report a problem. That stays on this Mac.";
+
+/// What Iris keeps (`record`), and Delete.
+fn kept(w: f32, scale: f32) -> Div {
+    let said = DELETED.get();
+    // As wide as Delete whichever is there, so the words beside it don't break anew.
+    let bw = 6.0 + 15.0 + 7.0 + mono_w("Delete", 12.5, -0.12) + 6.0;
+    let button = if said == Some(true) {
+        row().w(z(bw)).justify_end().child(t("Deleted", caption(), hue::I10).id("privacy-deleted").role(Role::Label).aria_value("Deleted")).into_any_element()
+    } else {
+        let ask = crate::interact::act(|window, _| {
+            crate::confirm::ask(window, "Delete what Iris did?",
+                crate::words::w("This clears the last 7 days from this Mac. A problem you report next won't show what happened before. Your settings and words stay."),
+                "Delete", |window, cx| {
+                    DELETED.set(Some(crate::record::delete()));
+                    window.refresh();
+                    let at = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(Duration::from_secs(4)).await;
+                        // A failure stays until Delete is pressed again.
+                        if DELETED.get() == Some(true) {
+                            DELETED.set(None);
+                        }
+                        at.update(cx, |_, window, _| window.refresh()).ok();
+                    })
+                    .detach();
+                });
+        });
+        crate::controls::cross_out("Delete", "privacy-delete", scale, std::rc::Rc::new(|_, _| {}), ask)
+    };
+    let row_w = w - bw - 16.0;
+    let mut words = column().w(z(row_w)).gap(z(4.0)).child(item(Icon::Tray.image_at(26.0, scale), "Never keeps your text", crate::words::w(KEPT), row_w));
+    if said == Some(false) {
+        words = words.child(div().pl(z(38.0)).id("privacy-not-deleted").role(Role::Label).aria_value("Couldn't delete it. Try once more.").child(mono_paragraph("Couldn't delete it. Try once more.", caption(), hue::RED_TEXT, row_w - 38.0, 11.0 * MONO_LINE)));
+    }
+    row().w(z(w)).gap(z(16.0)).items_center().child(words).child(button)
 }
 
 /// A row: the icon at 26 points, lifted 3, then the title over its detail.

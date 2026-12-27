@@ -171,11 +171,46 @@ public enum LlamaModel: String, CaseIterable, Sendable {
         }
     }
 
-    public var downloadSize: String {
-        if downloadBytes < 1_000_000_000 {
-            return String(format: "%.0f MB", Double(downloadBytes) / 1_000_000)
+    /// The small file trained to go with this model's, if Iris has one (`FixAddon`).
+    var addonFile: AddonFile? {
+        switch self {
+        case .tiny:
+            AddonFile(repo: "ImAXISOG/iris-qwen-3.5-0.8b-fix-gguf", revision: "08f18f377b43f53f1e14fb8f665e4da268339637",
+                      name: "iris-qwen-3.5-0.8b-fix-v1-Q8_0.gguf", bytes: 46_021_952,
+                      sha256: "c38d49660631ecec31baedcfc04e1ce693ba39051a85085952099439cfb797f0",
+                      fits: "23c7dc52baaf59bf4cf4edba469416787be68b87bbba6f57dacec91fd6fdcc43")
+        case .fast:
+            AddonFile(repo: "ImAXISOG/iris-qwen-3.5-2b-fix-gguf", revision: "0f02d42832234848f46c4432da3ba22c04d0f2cb",
+                      name: "iris-qwen-3.5-2b-fix-v1-Q8_0.gguf", bytes: 142_988_864,
+                      sha256: "a98c3b862bbca6a84728236ed8dba076909360fad04b144ba788ee435ff8602c",
+                      fits: "84937207d9ef6bbd7b2efeb156a41bf693f163e5e08720c089cce30b93a09871")
+        case .best, .lighter: nil
         }
-        return String(format: "%.1f GB", Double(downloadBytes) / 1_000_000_000)
+    }
+
+    /// The same, once it's public: until then there's nothing to fetch, load, move or delete.
+    private var publicAddon: AddonFile? { addonFile.flatMap { $0.url == nil ? nil : $0 } }
+
+    /// Where its add-on is, or goes: beside the model.
+    var addonURL: URL? { publicAddon.map { LlamaEngine.filesDirectory.appendingPathComponent($0.name) } }
+
+    /// The add-on to load with the model: here, whole, and made for this very file. Never waited for:
+    /// Iris works without it, as it did before there was one.
+    var addon: LlamaAddon? {
+        guard let made = addonFile, made.fits == sha256, let rule = FixAddon.made(for: rawValue),
+              let file = addonURL, made.isWhole(at: file) else { return nil }
+        return LlamaAddon(file: file, bytes: made.bytes, sha256: made.sha256, rule: rule)
+    }
+
+    /// Everything it puts on disk, the model and its add-on once that is public: what the download
+    /// button promises.
+    public var totalDownloadBytes: Int64 { downloadBytes + (publicAddon?.bytes ?? 0) }
+
+    public var downloadSize: String {
+        if totalDownloadBytes < 1_000_000_000 {
+            return String(format: "%.0f MB", Double(totalDownloadBytes) / 1_000_000)
+        }
+        return String(format: "%.1f GB", Double(totalDownloadBytes) / 1_000_000_000)
     }
 
     /// Superseded filenames from earlier Iris releases, pruned automatically after a new pin
@@ -211,14 +246,20 @@ public enum LlamaModel: String, CaseIterable, Sendable {
 
     public var file: URL { LlamaEngine.filesDirectory.appendingPathComponent(fileName) }
 
-    /// What moving this model to another folder takes along, as paths inside it: the file, and a
-    /// download that stopped part way.
-    public var movedPaths: [String] { [fileName, fileName + ".part"] }
+    /// What moving this model to another folder takes along, as paths inside it: the file and its
+    /// add-on, and downloads that stopped part way.
+    public var movedPaths: [String] {
+        [fileName, fileName + ".part"] + addonPaths
+    }
 
     /// Everything of this model's that a folder it moved out of still has.
     public var ownPaths: [String] { movedPaths + legacyFileNames.flatMap { [$0, $0 + ".part"] } }
 
-    /// File entry for `hello.models[].files`.
+    /// Which of those paths are its add-on's.
+    public var addonPaths: [String] { publicAddon.map { [$0.name, $0.name + ".part"] } ?? [] }
+
+    /// File entry for `hello.models[].files`: what has to be right for the model to move. Its add-on
+    /// isn't among them, so a damaged one never keeps a good model where it is (`rightAddon`).
     public var knownFiles: [ModelFiles.KnownFile] {
         [ModelFiles.KnownFile(path: fileName, bytes: downloadBytes, sha256: sha256)]
     }
@@ -367,6 +408,15 @@ public actor LlamaEngine {
     /// A runtime that broke, being shut down.
     private var lettingGo: Task<Void, Never>?
     private var loading: Task<Void, Error>?
+    private struct AddonFetch {
+        let id: Foundation.UUID
+        let model: LlamaModel
+        let task: Task<Void, Never>
+    }
+    /// The add-on being fetched behind the model in use.
+    private var addonFetch: AddonFetch?
+    /// Fetches told to stop, for as long as they may still write.
+    private var endingAddonFetches: [AddonFetch] = []
     /// Bumped by every load that starts its own task: a cancelled load ends on idle only when no
     /// newer one has started (one that already failed has set its own state).
     private var loads = 0
@@ -479,12 +529,29 @@ public actor LlamaEngine {
         return stateModel
     }
 
+    /// Models with a file being written now: their own, or their add-on.
+    public var busyModels: Set<LlamaModel> {
+        Set([isDownloadingModel, addonFetch?.model].compactMap { $0 } + endingAddonFetches.map(\.model))
+    }
+
+    /// How Fix talks to the model in use, with the push that goes with what is really in memory: a
+    /// model that has an add-on here is loaded first, because until then nobody knows whether it takes
+    /// it. Without one there's nothing to find out, and nothing to wait for.
+    public func fixProtocol() async throws -> FixProtocol {
+        if case .ready = state, let runtime, runtime.isAlive {
+            return runtime.model.fixProtocol.with(loaded: runtime.addon?.rule)
+        }
+        guard preferred.addon != nil else { return preferred.fixProtocol }
+        let runtime = try await ready()
+        return runtime.model.fixProtocol.with(loaded: runtime.addon?.rule)
+    }
+
     public func setPreferred(_ model: LlamaModel) async {
         guard model != preferred else { return }
         preferred = model
         // A model still downloading or starting is let go of too, and any failure from the
         // previous model is cleared so it never sticks after switching.
-        if runtime != nil || loading != nil {
+        if runtime != nil || loading != nil || addonFetch != nil {
             await unload()
         } else if case .failed = state {
             set(.idle, for: nil)
@@ -603,7 +670,7 @@ public actor LlamaEngine {
             let started = try await LlamaRuntime.start(
                 model: model, budget: budget(for: model), memoryGB: LlamaModel.memoryGB,
                 availableMemoryBytes: LlamaModel.availableMemoryBytes,
-                lightMode: lightMode, isARM64: Self.isHostARM64)
+                lightMode: lightMode, isARM64: Self.isHostARM64, addon: await Self.rightAddon(for: model))
             if Task.isCancelled {
                 await started.shutdown()
                 throw CancellationError()
@@ -613,6 +680,7 @@ public actor LlamaEngine {
             try Task.checkCancellation()
             set(.ready(model), for: model)
             touch()
+            fetchAddon(for: model)
         } catch {
             // Cancelled by `unload` (a switch, Delete, quitting, idle): it let go of the model.
             // A newer load owns the state and the model: touch neither. Nothing newer: end idle,
@@ -632,6 +700,73 @@ public actor LlamaEngine {
         }
     }
 
+    /// The add-on to load with `model`, once its file is known to be the one Iris was tested with (read
+    /// through once, then only when it has changed). Another one goes, and is fetched once more.
+    private static func rightAddon(for model: LlamaModel) async -> LlamaAddon? {
+        guard let made = model.addonFile, let addon = model.addon else { return nil }
+        do {
+            if try made.isRight(at: addon.file, note: checkNote(of: made)) { return addon }
+            let notes = LoadingBreadcrumb(modelsDirectory: modelsDirectory)
+            notes.setAddonStrikes(notes.addonStrikes(sha256: made.sha256) + 1, sha256: made.sha256)
+            try FileManager.default.removeItem(at: addon.file)
+            HelperNews.addon(.damaged, model: model.rawValue)
+            stderrLog("llama: the add-on for \(model.rawValue) isn't the file it should be; loading without it")
+        } catch {
+            HelperNews.addon(.refused, model: model.rawValue, why: error)
+            stderrLog("llama: the add-on for \(model.rawValue) can't be read; loading without it")
+        }
+        return nil
+    }
+
+    /// Kept with what else Iris notes about its files, which stays here when the files move.
+    private static func checkNote(of made: AddonFile) -> URL {
+        modelsDirectory.appendingPathComponent("addon-\(made.sha256.prefix(8)).right")
+    }
+
+    /// Fetches the model's add-on behind it, once there is a model to work with. Quietly: nobody waits
+    /// for it, whatever goes wrong only means going on as before, and the next load tries again from
+    /// where this one stopped. The model in memory stays as it is; the next load has them both.
+    private func fetchAddon(for model: LlamaModel) {
+        guard addonFetch == nil, let made = model.addonFile, made.url != nil, made.fits == model.sha256,
+              let file = model.addonURL, !made.isWhole(at: file),
+              !LoadingBreadcrumb(modelsDirectory: Self.modelsDirectory).hasGivenUp(addon: made.sha256) else { return }
+        let id = Foundation.UUID(), before = endingAddonFetches.filter { $0.model == model }
+        let task = Task(priority: .utility) {
+            do {
+                // One of the same file that was told to stop gets to its end first.
+                for fetch in before { await fetch.task.value }
+                try Task.checkCancellation()
+                HelperNews.addon(.coming, model: model.rawValue)
+                try await Download.fetch(made, to: file)
+                made.vouch(for: file, in: Self.checkNote(of: made))
+                stderrLog("llama: the add-on for \(model.rawValue) is here; the next load has it")
+                HelperNews.addon(.here, model: model.rawValue)
+            } catch {
+                HelperNews.addon(.notHere, model: model.rawValue, why: error)
+                stderrLog("llama: no add-on for \(model.rawValue) yet (\(error))")
+            }
+            self.addonFetchEnded(id)
+        }
+        addonFetch = AddonFetch(id: id, model: model, task: task)
+        // Said again, with the model now busy (a folder isn't moved while something writes in it).
+        set(state, for: stateModel)
+    }
+
+    private func addonFetchEnded(_ id: Foundation.UUID) {
+        // A newer one may be running by now.
+        if addonFetch?.id == id { addonFetch = nil }
+        endingAddonFetches.removeAll { $0.id == id }
+        set(state, for: stateModel)
+    }
+
+    /// Tells the fetch under way to stop. What it has so far stays, for next time.
+    private func stopFetchingAddon() {
+        guard let fetch = addonFetch else { return }
+        fetch.task.cancel()
+        endingAddonFetches.append(fetch)
+        addonFetch = nil
+    }
+
     /// A download's progress, only while it's still the load in hand: a cancelled one's last
     /// callbacks arrive after `unload` said idle, or while a newer load is showing its own.
     private func downloaded(_ fraction: Double, for model: LlamaModel, by load: Task<Void, Error>?) {
@@ -646,8 +781,10 @@ public actor LlamaEngine {
         let loaded = runtime
         runtime = nil
         idleTimer?.cancel()
+        stopFetchingAddon()
         set(.idle, for: nil)
         CurlDownload.terminateAll()
+        for fetch in endingAddonFetches { await fetch.task.value }
         // The model and its session are freed on their own thread (an answer in flight stops
         // within one graph node first), and saved prefixes finish writing: the file can go.
         await loaded?.shutdown()
@@ -668,10 +805,14 @@ public actor LlamaEngine {
         } else if case .failed = state, stateModel == model {
             set(.idle, for: nil)
         }
+        if addonFetch?.model == model { stopFetchingAddon() }
+        for fetch in endingAddonFetches where fetch.model == model { await fetch.task.value }
         let fm = FileManager.default
-        try? fm.removeItem(at: model.file)
-        try? fm.removeItem(at: model.file.appendingPathExtension("part"))
-        try? fm.removeItem(at: model.file.appendingPathExtension("part").appendingPathExtension("lock"))
+        for file in [model.file, model.addonURL].compactMap({ $0 }) {
+            try? fm.removeItem(at: file)
+            try? fm.removeItem(at: file.appendingPathExtension("part"))
+            try? fm.removeItem(at: file.appendingPathExtension("part").appendingPathExtension("lock"))
+        }
         model.pruneLegacyFiles()
         let slotsRoot = Self.modelsDirectory.appendingPathComponent("slots")
         if let dirs = try? fm.contentsOfDirectory(at: slotsRoot, includingPropertiesForKeys: nil) {
@@ -794,7 +935,8 @@ public struct LlamaGenerator: TextGenerator {
                         logitBiases: request.hints.logitBiases, sectionTokenId: request.hints.sectionTokenId,
                         stopOnFirstTokenId: stopOnFirstTokenId, chunkDelimiterTokenId: request.hints.sectionTokenId,
                         priority: isBackground ? .background : .urgent,
-                        prefillChunkLimit: isBackground ? 128 : 0
+                        prefillChunkLimit: isBackground ? 128 : 0,
+                        addon: request.hints.addon
                     ) {
                         continuation.yield(event)
                     }
@@ -825,7 +967,8 @@ public struct LlamaGenerator: TextGenerator {
                 modeKind: modeKind,
                 logitBiases: logitBiases,
                 sectionTokenId: sectionTokenId,
-                stopOnFirstTokenId: nil
+                stopOnFirstTokenId: nil,
+                addon: FixAddon.named(in: cacheKey)
             ),
             priority: priority
         )
@@ -856,6 +999,25 @@ enum Download {
             throw LlamaError.noServer("download: curl not found")
         }
         try await withCurl(curl, model: model, progress: progress)
+    }
+
+    /// A model's add-on, to `file`. It keeps clear of the room the model itself would need: nothing here
+    /// is worth filling somebody's disk for.
+    static func fetch(_ addon: AddonFile, to file: URL) async throws {
+        guard let url = addon.url else { throw LlamaError.notDownloaded }
+        let have = CurlDownload.size(of: file.appendingPathExtension("part")) ?? 0
+        let remaining = addon.bytes - min(have, addon.bytes)
+        if let place = ModelPlace.chosen {
+            try place.checkRoom(bytes: remaining, largest: addon.bytes, spare: 500_000_000, free: place.freeBytes())
+        } else if let free = ModelPlace.freeBytes(at: file.deletingLastPathComponent()), free < remaining + 500_000_000 {
+            throw ModelDownloadRoom(
+                needed: ModelPlace.formatBytes(remaining + 500_000_000), free: ModelPlace.formatBytes(free))
+        }
+        guard let curl = curlBinary else { throw LlamaError.noServer("download: curl not found") }
+        let part = try await CurlDownload.fetch(url, toPartOf: file, bytes: addon.bytes, curl: curl) { _ in }
+        try checkHash(part, expected: addon.sha256)
+        try Task.checkCancellation()
+        try CurlDownload.finish(part, as: file)
     }
 
     /// Windows' own curl.exe (in every Windows 10 since 1803), or the Mac's. Swift's networking
@@ -935,7 +1097,26 @@ extension ModelFailure {
         case _ where ModelFailure.isOffline(error): self = .offline
         default: self = .other
         }
+        FailureReason.keep(error, as: self)
     }
+}
+
+// Why this engine's errors happened, for the app's record.
+
+extension LlamaError: ReasonedError {
+    public var reason: FailureReason {
+        switch self {
+        case .notDownloaded: FailureReason(.notDownloaded)
+        case .noServer, .unavailable: FailureReason(.noEngine)
+        case .serverDidNotStart, .loadFailed: FailureReason(.loadFailed)
+        case .badDownload: FailureReason(.badDownload)
+        case .decodeFailed(let status): FailureReason(.engine, number: Int(status))
+        }
+    }
+}
+
+extension ModelDownloadRoom: ReasonedError {
+    public var reason: FailureReason { FailureReason(.noRoom) }
 }
 
 extension ProblemNote {

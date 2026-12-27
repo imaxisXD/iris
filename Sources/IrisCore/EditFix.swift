@@ -19,6 +19,8 @@ public struct EditFixConfig: Equatable, Sendable {
     public let deltaSingle: Float
     /// Signed greedy margin applied as `logit_bias[✓] = -deltaMulti` on `>=2`-chunk Fix drafts.
     public let deltaMulti: Float
+    /// The add-on this push was tested with; nil: the model as it is.
+    public let addon: FixAddon?
 
     public init(
         checkTokenId: Int,
@@ -26,7 +28,8 @@ public struct EditFixConfig: Equatable, Sendable {
         checkAliasTokenIds: [Int],
         sectionAliasTokenIds: [Int] = [],
         deltaSingle: Float,
-        deltaMulti: Float
+        deltaMulti: Float,
+        addon: FixAddon? = nil
     ) {
         self.checkTokenId = checkTokenId
         self.sectionTokenId = sectionTokenId
@@ -34,6 +37,7 @@ public struct EditFixConfig: Equatable, Sendable {
         self.sectionAliasTokenIds = sectionAliasTokenIds
         self.deltaSingle = deltaSingle
         self.deltaMulti = deltaMulti
+        self.addon = addon
     }
 
     /// Logit biases applied on every decode step for a Fix attempt.

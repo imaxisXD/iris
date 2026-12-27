@@ -1,4 +1,5 @@
 module CIrisLlama {
     header "iris_llama.h"
+    header "iris_crash_mark.h"
     export *
 }

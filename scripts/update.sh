@@ -3,7 +3,8 @@
 # Run it directly, or use "Check for Updates…" in Iris's menu bar menu.
 #   scripts/update.sh          fetch from GitHub, then build and install the latest main
 #   scripts/update.sh --local  build and install this checkout's latest commit (no fetch)
-#   scripts/update.sh --local --commit <sha>   build and install that commit (ship.sh does this)
+#   scripts/update.sh --local --commit <sha>   build and install that commit
+#     --after-verify   ship.sh adds this: put it in place only once no /verify run is taking pictures
 # It always builds a commit, never the files on disk: uncommitted work (yours, or another
 # session's) can't break an install or end up in the app. An update follows main whatever
 # branch the checkout has out (iris_update_target in lib.sh). After committing here, use
@@ -20,6 +21,7 @@ LOCAL=false
 PULLED=false
 WANT=HEAD
 CHECKOUT=
+AFTER_VERIFY=false
 while (( $# )); do
   case $1 in
     --local) LOCAL=true ;;
@@ -27,6 +29,7 @@ while (( $# )); do
     --pulled) LOCAL=true; PULLED=true ;;
     --checkout) CHECKOUT=${2:?--checkout needs a folder}; shift ;;
     --commit) WANT=${2:?--commit needs a commit}; shift ;;
+    --after-verify) AFTER_VERIFY=true ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -94,6 +97,14 @@ iris_worktree_at "$TREE" "$COMMIT"
 # (the worktree has no .signing-identity of its own). Only the build sees these.
 IRIS_SOURCE_PATH="$PWD" SIGN_IDENTITY="$(iris_signing_identity "$PWD")" "$TREE/scripts/build-app.sh"
 
+# Quitting Iris by its name ends the Irises of a /verify run too, so a ship waits for its turn on the
+# test display like any other run (at the front of the line: it needs a few seconds). The turn is this
+# script's (its pid), so it ends when this does, however it ends.
+if $AFTER_VERIFY && [[ -f "$TREE/scripts/verify/store.py" ]]; then
+  python3 -I "$TREE/scripts/verify/store.py" turn $$ "putting Iris $(git rev-parse --short "$COMMIT") in place"
+  trap 'kill $HEARTBEAT 2>/dev/null || true; python3 -I "$TREE/scripts/verify/store.py" done $$ || true; rmdir "$LOCK" 2>/dev/null || true; drop_copy' EXIT
+fi
+
 # Quit the running copy and wait for it to exit, so the new one can take over the shortcuts.
 iris_quit
 
@@ -101,4 +112,6 @@ mkdir -p "$(dirname "$DEST")"
 rm -rf "$DEST"
 ditto "$TREE/build/Iris.app" "$DEST"
 iris_open "$DEST" || true
+# A run that starts now notes which Iris is running, and fails if that changes: let the new one be there first.
+if $AFTER_VERIFY; then for _ in {1..30}; do pgrep -x Iris >/dev/null && break; sleep 0.2; done; fi
 echo "Installed $(git rev-parse --short "$COMMIT") to $DEST"

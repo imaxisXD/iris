@@ -35,7 +35,8 @@ pub struct ModelSpec {
     pub line: &'static str,
     /// Fallback primary download bytes (what progress `fraction` 0..1 scales against).
     pub model_bytes: u64,
-    /// Fallback total disk bytes (model + drafter on Mac; GGUF file on Windows).
+    /// Fallback total disk bytes (the model, with Best quality's drafter on Mac and the add-on Fast
+    /// and Tiny use for Fix).
     pub download_bytes: u64,
     /// Shown to everyone; `false` appears under "Earlier models" only while on disk.
     pub current: bool,
@@ -61,9 +62,9 @@ pub const MAC_CATALOG: [ModelSpec; 4] = [
         best_for: "8 GB Macs",
         line: "Quick, light, and strong in English.",
         model_bytes: 1_080_000_000,
-        download_bytes: 1_080_000_000,
+        download_bytes: 1_247_698_280,
         current: true,
-        strengths: Strengths { english: 87, hindi: 59, seconds: 0.15, memory_gb: 1.4 },
+        strengths: Strengths { english: 87, hindi: 59, seconds: 0.15, memory_gb: 1.6 },
     },
     ModelSpec {
         id: "tiny",
@@ -71,9 +72,9 @@ pub const MAC_CATALOG: [ModelSpec; 4] = [
         best_for: "Lightest memory",
         line: "Smallest download and fastest replies.",
         model_bytes: 444_000_000,
-        download_bytes: 444_000_000,
+        download_bytes: 501_867_312,
         current: true,
-        strengths: Strengths { english: 78, hindi: 20, seconds: 0.08, memory_gb: 0.9 },
+        strengths: Strengths { english: 78, hindi: 20, seconds: 0.08, memory_gb: 1.0 },
     },
     ModelSpec {
         id: "lighter",
@@ -87,7 +88,7 @@ pub const MAC_CATALOG: [ModelSpec; 4] = [
     },
 ];
 
-/// Windows GGUF catalog (llama.cpp on CPU; byte sizes match `LlamaModel.downloadBytes` verbatim,
+/// Windows GGUF catalog (llama.cpp on CPU; byte sizes match `LlamaModel.totalDownloadBytes` verbatim,
 /// and `strengths.memory_gb` matches measured Windows 11 `llama-server` peak working set).
 pub const WIN_CATALOG: [ModelSpec; 4] = [
     ModelSpec {
@@ -106,7 +107,7 @@ pub const WIN_CATALOG: [ModelSpec; 4] = [
         best_for: "8 GB+ PCs",
         line: "Quick, light, and strong in English.",
         model_bytes: 1_212_055_424,
-        download_bytes: 1_212_055_424,
+        download_bytes: 1_355_044_288,
         current: true,
         strengths: Strengths { english: 87, hindi: 59, seconds: 0.4, memory_gb: 1.6 },
     },
@@ -116,7 +117,7 @@ pub const WIN_CATALOG: [ModelSpec; 4] = [
         best_for: "4 GB PCs",
         line: "Smallest download and fastest replies.",
         model_bytes: 471_482_240,
-        download_bytes: 471_482_240,
+        download_bytes: 517_504_192,
         current: true,
         strengths: Strengths { english: 78, hindi: 20, seconds: 0.2, memory_gb: 0.9 },
     },
@@ -336,11 +337,11 @@ mod tests {
         assert!(current_models().iter().all(|m| m.current));
         assert!(!MAC_CATALOG[3].current && !WIN_CATALOG[3].current);
         assert_eq!(format_size(MAC_CATALOG[0].download_bytes), "4.8 GB");
-        assert_eq!(format_size(MAC_CATALOG[1].download_bytes), "1.1 GB");
-        assert_eq!(format_size(MAC_CATALOG[2].download_bytes), "444 MB");
+        assert_eq!(format_size(MAC_CATALOG[1].download_bytes), "1.2 GB");
+        assert_eq!(format_size(MAC_CATALOG[2].download_bytes), "502 MB");
         assert_eq!(format_size(WIN_CATALOG[0].download_bytes), "4.6 GB");
-        assert_eq!(format_size(WIN_CATALOG[1].download_bytes), "1.2 GB");
-        assert_eq!(format_size(WIN_CATALOG[2].download_bytes), "471 MB");
+        assert_eq!(format_size(WIN_CATALOG[1].download_bytes), "1.4 GB");
+        assert_eq!(format_size(WIN_CATALOG[2].download_bytes), "518 MB");
         assert_eq!(format_downloaded(4_580_000_000, 4_780_000_000, 0.5), "2.3 of 4.8 GB");
         assert_eq!(format_downloaded(444_000_000, 444_000_000, 0.5), "222 of 444 MB");
         // Live brain sizes override static fallbacks when present.

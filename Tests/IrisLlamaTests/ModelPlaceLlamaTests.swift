@@ -126,7 +126,9 @@ struct ModelPlaceLlamaTests {
     @Test func knownFilesCarriesExactSizeAndSha256() {
         for model in LlamaModel.allCases {
             let files = model.knownFiles
+            // Not its add-on: a damaged one would keep a good model from moving.
             #expect(files.count == 1)
+            #expect(model.addonPaths.allSatisfy(model.movedPaths.contains))
             #expect(files[0].path == model.fileName)
             #expect(files[0].bytes == model.downloadBytes)
             #expect(files[0].sha256 == model.sha256)

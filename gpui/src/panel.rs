@@ -1170,13 +1170,13 @@ fn is_printable_ascii_grapheme(g: &str) -> bool {
     g.len() == 1 && (0x20..=0x7E).contains(&g.as_bytes()[0])
 }
 
-fn is_rtl_char(c: char) -> bool {
+pub(crate) fn is_rtl_char(c: char) -> bool {
     let cp = c as u32;
     (0x0590..=0x08FF).contains(&cp) || (0xFB1D..=0xFDFF).contains(&cp) || (0xFE70..=0xFEFF).contains(&cp)
 }
 
 /// Whether `text` reads right to left, by its first letter. None for one without letters.
-fn reads_rtl(text: &str) -> Option<bool> {
+pub(crate) fn reads_rtl(text: &str) -> Option<bool> {
     text.chars().find(|c| c.is_alphabetic()).map(is_rtl_char)
 }
 
@@ -1184,7 +1184,7 @@ fn reads_rtl(text: &str) -> Option<bool> {
 /// with no width. Each line is drawn on its own, and the Mac takes the way it reads from its first
 /// letter: the end of an Arabic name that wrapped in an English sentence went to the far end of its
 /// line, with the English before it. Windows reads every line from the left.
-fn lead(line: &str, rtl: bool) -> &'static str {
+pub(crate) fn lead(line: &str, rtl: bool) -> &'static str {
     if !cfg!(target_os = "macos") || !line.chars().any(is_rtl_char) {
         return "";
     }
@@ -2149,6 +2149,7 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
         let b = match f.action {
             Action::None => return None,
             Action::TryAgain => Button::secondary("Try again"),
+            Action::Report => Button::secondary("Report this"),
             a => {
                 let title = match a {
                     Action::Checking => "Checking…",
@@ -3073,7 +3074,7 @@ mod tests {
         super::set_max_body(f32::INFINITY);
 
         // Preparing is as tall as its draft: the wait is told in the footer.
-        p.phase = Phase::Failed(crate::model::Failure { note: "oops".into(), can_retry: true });
+        p.phase = Phase::Failed(crate::model::Failure { note: "oops".into(), can_retry: true, report: false });
         let h_draft = body_height(&p);
         p.phase = Phase::Preparing;
         assert!((body_height(&p) - h_draft).abs() < 1e-3);

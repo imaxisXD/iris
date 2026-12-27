@@ -218,7 +218,10 @@ fn place(app: &Path, home: &Path, quit: impl Fn() -> bool, whole: impl Fn(&Path)
     let of = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => Why::NotAllowed,
         std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => Why::NoRoom,
-        _ => Why::Failed,
+        _ => {
+            crate::record::unexpected(&e);
+            Why::Failed
+        }
     };
     let me = std::process::id();
     let staged = dir.join(format!(".Iris-move-{me}.app"));
@@ -323,7 +326,7 @@ pub fn start(at_least: std::time::Duration, done: impl FnOnce(bool, &mut App) + 
             let ok = result.is_ok();
             match result {
                 Ok(r) => REOPEN.with(|c| *c.borrow_mut() = Some(r)),
-                Err(why) => set(Stage::Stuck(there, why)),
+                Err(why) => stuck_at(there, why),
             }
             done(ok, cx);
         });
@@ -348,8 +351,20 @@ pub fn reopen(cx: &mut App) {
     if started.is_ok_and(|s| s.success()) {
         cx.quit();
     } else if let Some(there) = stage().map(Stage::there) {
-        set(Stage::Stuck(there, Why::Failed));
+        stuck_at(there, Why::Failed);
     }
+}
+
+fn stuck_at(there: There, why: Why) {
+    use crate::record::{Line, MoveInWhy, say};
+    say(Line::MoveIn(match why {
+        Why::NotAllowed => MoveInWhy::NotAllowed,
+        Why::NoRoom => MoveInWhy::NoRoom,
+        Why::OtherApp => MoveInWhy::OtherApp,
+        Why::StillOpen => MoveInWhy::StillOpen,
+        Why::Failed => MoveInWhy::Failed,
+    }));
+    set(Stage::Stuck(there, why));
 }
 
 const REOPEN_SCRIPT: &str = r#"pid=$1; app=$2; before=$3; word=$4

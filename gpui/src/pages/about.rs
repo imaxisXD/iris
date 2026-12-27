@@ -60,17 +60,6 @@ fn link_url(title: &str) -> &'static str {
 /// `Updater.repo`.
 pub const REPO: &str = "https://github.com/imaxisXD/iris";
 
-/// `ProblemReport.url`: a new GitHub issue with the questions to answer and this copy's
-/// versions filled in.
-pub fn problem_report_url() -> String {
-    let body = crate::words::ws(format!("**What happened?**\n\n\n**What did you expect?**\n\n\n**How can I make it happen again?**\n1.\n\n---\n{} · macOS {}", this_iris(), mac_os()));
-    let mut q = String::new();
-    for b in body.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { q.push(b as char) } else { q.push_str(&format!("%{b:02X}")) }
-    }
-    format!("{REPO}/issues/new?body={q}")
-}
-
 /// The OS version as people know it ("26.1" on macOS, "11 25H2 (build 26300)" on Windows).
 pub fn mac_os() -> &'static str {
     // Windows: "11 25H2 (build 26300)" directly from HKLM via RegGetValueW (zero `reg.exe` spawn).

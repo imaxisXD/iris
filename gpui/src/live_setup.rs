@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use gpui::*;
 
+use crate::record::SetupStep;
 use crate::brain;
 use crate::rig::curve;
 use crate::setup::{self, Act, Activity, Facts, Failure, Live, Progress, SetupState, Station, Step};
@@ -1121,6 +1122,14 @@ impl Render for SetupLive {
             self.anim.borrow_mut().reset();
             news(&format!("setup: step {}", step.map_or("done".into(), |s| format!("{}", s as i32))));
         }
+        if self.shown_step != Some(step) {
+            crate::record::say(crate::record::Line::Setup(match step {
+                Some(Step::Allow) => SetupStep::Allow,
+                Some(Step::Model) => SetupStep::Model,
+                Some(Step::TryIt) => SetupStep::TryIt,
+                None => SetupStep::Done,
+            }));
+        }
         self.shown_step = Some(step);
 
         // Living Plate spring height + Meadow Plate station tracking + Done finale timestamp!
@@ -1328,7 +1337,7 @@ mod tests {
 
     #[test]
     fn the_helpers_drive_failures_keep_the_drives_name() {
-        let f = |kind: &str, drive: &str| brain::ModelFailure { kind: kind.into(), sentence: String::new(), can_retry: false, needed: "5.3 GB".into(), free: "3.1 GB".into(), drive: drive.into() };
+        let f = |kind: &str, drive: &str| brain::ModelFailure { kind: kind.into(), sentence: String::new(), can_retry: false, needed: "5.3 GB".into(), free: "3.1 GB".into(), drive: drive.into(), ..Default::default() };
         assert_eq!(failure_of(&f("noRoom", "Samsung T7")), Failure::NoRoomOn { drive: "Samsung T7".into(), needed: "5.3 GB".into(), free: "3.1 GB".into() });
         assert!(matches!(failure_of(&f("noRoom", "")), Failure::NoRoom { .. }), "the computer's own drive keeps Open Storage Settings");
         assert_eq!(failure_of(&f("away", "drive D:")), Failure::Away { drive: "drive D:".into() });

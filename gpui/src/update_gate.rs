@@ -81,6 +81,8 @@ pub enum Press {
     Cancel,
     CheckAgain,
     UseAnyway,
+    /// The sheet a report is written on, once an update didn't install.
+    Report,
     Quit,
 }
 
@@ -92,6 +94,7 @@ impl Press {
             Press::Cancel => "gate-cancel",
             Press::CheckAgain => "gate-check-again",
             Press::UseAnyway => "gate-bypass",
+            Press::Report => "gate-report",
             Press::Quit => "gate-quit",
         }
     }
@@ -104,6 +107,9 @@ impl GateModel {
         let mut left = vec![Press::Quit];
         if self.install_phase.is_user_visible_progress() {
             return (left, if self.install_phase.is_cancellable() { vec![Press::Cancel] } else { vec![] });
+        }
+        if self.failure().is_some() {
+            left.push(Press::Report);
         }
         if !self.looks_by_itself && self.target.is_some() {
             left.push(Press::CheckAgain);
@@ -220,6 +226,14 @@ impl GateModel {
             "keeps-failing" => Self {
                 allow_bypass: true,
                 bypass_reason: Some(BypassReason::RepeatedInstallFailure),
+                install_phase: failed(update_install::TOO_SLOW),
+                ..base
+            },
+            // Every button there is at once: that, and automatic checks are off.
+            "fullest" => Self {
+                allow_bypass: true,
+                bypass_reason: Some(BypassReason::RepeatedInstallFailure),
+                looks_by_itself: false,
                 install_phase: failed(update_install::TOO_SLOW),
                 ..base
             },
@@ -434,6 +448,7 @@ pub fn gate_card(m: &GateModel, press: Option<&dyn Fn(Press) -> Act>, scale: f32
     let button = |p: Press| {
         let b = match p {
             Press::Quit => Button::ghost("Quit Iris"),
+            Press::Report => Button::secondary("Report this"),
             Press::UseAnyway => Button::secondary(ANYWAY),
             Press::Cancel => Button::secondary("Cancel"),
             Press::CheckAgain if m.checking => Button::secondary("Checking…").loading(true).enabled(false).reserve("Check again"),
@@ -453,7 +468,7 @@ pub fn gate_card(m: &GateModel, press: Option<&dyn Fn(Press) -> Act>, scale: f32
         c::button(&b.compact().id(p.id()), scale, act(p)).0
     };
     let (left, right) = m.row();
-    let left_actions = left.into_iter().fold(row().gap(z(8.0)).items_center(), |r, p| r.child(button(p)));
+    let left_actions = left.into_iter().fold(row().flex_wrap().gap(z(8.0)).items_center(), |r, p| r.child(button(p)));
     let right_actions = (!right.is_empty()).then(|| right.into_iter().fold(row().gap(z(8.0)).items_center(), |r, p| r.child(button(p))));
 
     let mut actions = row()
@@ -464,7 +479,7 @@ pub fn gate_card(m: &GateModel, press: Option<&dyn Fn(Press) -> Act>, scale: f32
         .items_center()
         // Four of them (it keeps failing, on Windows' wider keys) take a second line.
         .flex_wrap()
-        .child(left_actions.flex_none());
+        .child(left_actions.max_w_full());
     if let Some(right) = right_actions {
         actions = actions.child(div().flex_none().ml_auto().child(right));
     }
@@ -543,6 +558,8 @@ enum Leaving {
     /// Esc: only this window.
     Away,
     UseAnyway,
+    /// The sheet is over Settings, which this window would cover. The next check brings it back.
+    Report,
     Quit,
 }
 
@@ -566,6 +583,7 @@ impl GateView {
             Press::CheckAgain if crate::update_watch::state_checking(cx) => {}
             Press::CheckAgain => Self::look_again(&cx.entity(), cx),
             Press::UseAnyway => self.leave(Leaving::UseAnyway, window, cx),
+            Press::Report => self.leave(Leaving::Report, window, cx),
             Press::Quit => self.leave(Leaving::Quit, window, cx),
         }
     }
@@ -589,6 +607,9 @@ impl GateView {
                 how => {
                     let asked_for = v.on_bypass.take().filter(|_| how == Some(Leaving::UseAnyway));
                     window.remove_window();
+                    if how == Some(Leaving::Report) {
+                        crate::live_settings::report(cx);
+                    }
                     carry_on(asked_for, cx);
                 }
             });
@@ -1531,7 +1552,7 @@ mod tests {
     fn return_presses_the_main_button() {
         let window = |kind: &str| GateModel::sample(kind).unwrap();
         assert_eq!(window("blocked").main(), Some(Press::Download));
-        for kind in ["required", "unsafe", "failed", "keeps-failing", "unsafe-asks-failed"] {
+        for kind in ["required", "unsafe", "failed", "keeps-failing", "fullest", "unsafe-asks-failed"] {
             assert_eq!(window(kind).main(), Some(Press::Update), "{kind}");
         }
         assert_eq!(GateModel { can_replace: false, ..window("failed") }.main(), Some(Press::Download));
@@ -1555,7 +1576,7 @@ mod tests {
     /// button in the row is reached, each once, whichever way Tab goes, and none that isn't there.
     #[test]
     fn tab_reaches_every_button() {
-        for kind in ["required", "failed", "blocked", "looking", "keeps-failing", "unsafe-asks", "unsafe-asks-failed", "unsafe", "offline", "by-hand", "downloading", "recalled"] {
+        for kind in ["required", "failed", "blocked", "looking", "keeps-failing", "fullest", "unsafe-asks", "unsafe-asks-failed", "unsafe", "offline", "by-hand", "downloading", "recalled"] {
             let m = GateModel::sample(kind).unwrap();
             let (left, right) = m.row();
             let drawn = left.len() + right.len();
@@ -1580,6 +1601,17 @@ mod tests {
         assert_eq!(press("required", None), Some(Press::Update));
         // The most urgent kind never offers it, by the keyboard either.
         assert!(!GateModel::sample("unsafe").unwrap().order().contains(&Press::UseAnyway));
+    }
+
+    /// The window people got stuck behind has Report this once its update failed, and never before.
+    #[test]
+    fn a_failed_update_can_be_reported() {
+        for kind in ["failed", "blocked", "keeps-failing", "fullest", "unsafe-asks-failed"] {
+            assert!(GateModel::sample(kind).unwrap().order().contains(&Press::Report), "{kind}");
+        }
+        for kind in ["required", "unsafe", "offline", "by-hand", "downloading", "recalled", "looking"] {
+            assert!(!GateModel::sample(kind).unwrap().order().contains(&Press::Report), "{kind}");
+        }
     }
 
     /// What went wrong is said, until Check again has something newer to say.

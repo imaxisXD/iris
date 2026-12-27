@@ -46,7 +46,7 @@
 extern "C" {
 #endif
 
-#define IRIS_LLAMA_ABI 4u
+#define IRIS_LLAMA_ABI 5u
 
 typedef int32_t iris_status;
 #define IRIS_OK              0
@@ -191,6 +191,15 @@ void        iris_model_get_info(const iris_model * m, iris_model_info * out);
 /* After every session on it is freed. NULL is a no-op. */
 void        iris_model_free(iris_model * m);
 
+/* The model's add-on: a small file trained to go with this very model (llama.cpp's LoRA GGUF). Its
+ * matrices are added while a session has it on (iris_session_use_addon); the model's own weights
+ * never change. One per model, before the first session on it (a session's working memory is sized
+ * with it), freed with the model. IRIS_E_LOAD for a file that is damaged or made for another shape
+ * of model: `m` is then as it was. That it was made for this very model is the caller's to know: two
+ * trainings of one model have the same shape. */
+iris_status iris_model_load_addon(iris_model * m, const char * path);
+bool        iris_model_has_addon(const iris_model * m);   /* false for NULL */
+
 /* Tokenizes `n_bytes` of UTF-8 (no NUL needed). Returns the token count (<= cap), or -(needed)
  * when cap is too small (`out` may be NULL with cap 0 to ask), or INT32_MIN on invalid
  * arguments or overflow (see iris_last_error). add_special: BOS/EOS as the model wants;
@@ -243,6 +252,14 @@ int32_t     iris_session_n_past(const iris_session * s);
 bool        iris_session_is_dirty(const iris_session * s);
 /* Empties the sequence: n_past 0, clean. Keeps sampling settings. */
 iris_status iris_session_clear(iris_session * s);
+/* Whether `s` reads and writes with its model's add-on from now on. Off in a new session. A change
+ * empties the sequence, because what the other weights read is no start for these: nothing would
+ * fail, the answer would just be another. Resident slots stay: each knows which weights read it, and
+ * iris_session_slot_load refuses one of the other's. The caller keeps its snapshots apart the same
+ * way. llama.cpp plans its work anew at the next decode after a change, which takes a few
+ * milliseconds, so don't change it back and forth for nothing. IRIS_E_STATE when the model has none. */
+iris_status iris_session_use_addon(iris_session * s, bool on);
+bool        iris_session_uses_addon(const iris_session * s);   /* false for NULL */
 /* In-place KV trim to `n_keep` tokens (0 <= n_keep <= n_past) on a clean attention-only session
  * (IRIS_ROLLBACK_ATTN). Avoids re-uploading a saved prefix snapshot over PCIe/RAM on consecutive
  * requests sharing the same prefix. Returns IRIS_E_STATE when the session isn't trimmable. */
@@ -254,7 +271,8 @@ int32_t     iris_session_prefix_slots(const iris_session * s);
  * the session is dirty, empty, or the prefix cannot be pinned cleanly. */
 iris_status iris_session_slot_save(iris_session * s, int32_t slot);
 /* Clears active sequence 0 and copies resident slot `slot` into sequence 0 via zero-copy KV cell
- * sharing / GPU-to-GPU recurrent COW, verifying it holds `n_past` tokens. Leaves slots untouched. */
+ * sharing / GPU-to-GPU recurrent COW, verifying it holds `n_past` tokens. Leaves slots untouched.
+ * IRIS_E_STATE for a slot saved with the add-on the other way (iris_session_use_addon). */
 iris_status iris_session_slot_load(iris_session * s, int32_t slot, int32_t n_past);
 /* Evicts resident slot `slot` (1 .. n_prefix_slots), freeing its cells without touching seq 0. */
 iris_status iris_session_slot_clear(iris_session * s, int32_t slot);
@@ -288,8 +306,8 @@ iris_status iris_session_warmup(iris_session * s, iris_cancel * cancel, iris_rat
  * goes_on: on top of what the shape before it read, and not from nothing. */
 typedef struct { int32_t read, guess; bool held_back, goes_on; } iris_shape;
 
-/* Runs each shape once, so that a graphics card's driver builds the programs a check needs now and
- * not in the middle of one. Up to `at_once` side by side: `s` takes them in order, sessions made
+/* Runs each shape once, with the add-on as `s` has it now, so that a graphics card's driver builds the
+ * programs a check needs now and not in the middle of one. Up to `at_once` side by side: `s` takes them in order, sessions made
  * from `helper` (small, freed before this returns) take the ones they have room for, last ones
  * first, on threads of their own that end here too. held_back only ever runs on a helper, so what `s` picks with stays as
  * it was; it is left out when there is none. A helper that can't be made is done without.

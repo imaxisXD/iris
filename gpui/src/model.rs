@@ -946,14 +946,25 @@ impl One {
 pub struct Failure {
     pub note: std::borrow::Cow<'static, str>,
     pub can_retry: bool,
+    /// Iris can't get out of this one by itself: the footer's button is Report this.
+    pub report: bool,
+}
+
+impl From<crate::brain::Problem> for Failure {
+    fn from(p: crate::brain::Problem) -> Failure {
+        let report = p.why == crate::record::CheckWhy::Model(crate::record::ModelWhy::KeepsStopping);
+        Failure { note: p.note.into(), can_retry: p.can_retry, report }
+    }
 }
 
 #[cfg(any(test, feature = "tooling"))]
-pub const TIMED_OUT: Failure = Failure { note: std::borrow::Cow::Borrowed("ran out of time. one more go?"), can_retry: true };
+pub const KEEPS_STOPPING: Failure = Failure { note: std::borrow::Cow::Borrowed("i keep stopping. quit and reopen me"), can_retry: false, report: true };
 #[cfg(any(test, feature = "tooling"))]
-pub const TOO_LONG: Failure = Failure { note: std::borrow::Cow::Borrowed("that's a lot. select a part and call me again"), can_retry: false };
+pub const TIMED_OUT: Failure = Failure { note: std::borrow::Cow::Borrowed("ran out of time. one more go?"), can_retry: true, report: false };
 #[cfg(any(test, feature = "tooling"))]
-pub const NOT_DOWNLOADED: Failure = Failure { note: std::borrow::Cow::Borrowed("i need my model first. open setup from the menu bar"), can_retry: false };
+pub const TOO_LONG: Failure = Failure { note: std::borrow::Cow::Borrowed("that's a lot. select a part and call me again"), can_retry: false, report: false };
+#[cfg(any(test, feature = "tooling"))]
+pub const NOT_DOWNLOADED: Failure = Failure { note: std::borrow::Cow::Borrowed("i need my model first. open setup from the menu bar"), can_retry: false, report: false };
 
 #[derive(Clone, Debug)]
 pub enum Phase {
@@ -1093,6 +1104,8 @@ pub enum Action {
     Copy,
     Done,
     TryAgain,
+    /// Brings up the sheet a report is written on.
+    Report,
     None,
 }
 
@@ -1234,7 +1247,7 @@ impl Panel {
         let as_it_was = !changes.is_empty() && on == 0;
         let (action, clean, done) = match &self.phase {
             Phase::Preparing | Phase::Generating(_) => (if fix { Action::Checking } else { Action::Writing }, false, None),
-            Phase::Failed(f) => (if f.can_retry { Action::TryAgain } else { Action::None }, false, None),
+            Phase::Failed(f) => (if f.report { Action::Report } else if f.can_retry { Action::TryAgain } else { Action::None }, false, None),
             Phase::Done(a) => {
                 let action = if a.verdict == Some(Verdict::Unchanged) || as_it_was {
                     Action::Done
@@ -1423,7 +1436,7 @@ pub fn states() -> Vec<State> {
 
 #[cfg(any(test, feature = "tooling"))]
 fn failed(note: &'static str, can_retry: bool) -> Phase {
-    Phase::Failed(Failure { note: std::borrow::Cow::Borrowed(note), can_retry })
+    Phase::Failed(Failure { note: std::borrow::Cow::Borrowed(note), can_retry, report: false })
 }
 
 #[cfg(test)]
@@ -1445,6 +1458,20 @@ mod tests {
             Seg::Added(",".into()),
             Seg::Same(" but".into()),
         ]);
+    }
+
+    /// Report this stands only where Iris can't go on by itself: any other failure has its own way out.
+    #[test]
+    fn only_an_iris_that_keeps_stopping_offers_a_report() {
+        use crate::record::{CheckWhy, ModelWhy};
+        let action = |phase| Panel { phase, ..states().swap_remove(11).panel }.footer().action;
+        assert_eq!(action(Phase::Failed(KEEPS_STOPPING)), Action::Report);
+        for other in [TIMED_OUT, TOO_LONG, NOT_DOWNLOADED] {
+            assert_ne!(action(Phase::Failed(other)), Action::Report);
+        }
+        let from = |why| Failure::from(crate::brain::Problem { note: "x".into(), lead: "".into(), detail: "".into(), can_retry: false, circled: false, check_failed: true, why, number: None });
+        assert!(from(CheckWhy::Model(ModelWhy::KeepsStopping)).report);
+        assert!(!from(CheckWhy::HelperStopped).report && !from(CheckWhy::DriveAway).report);
     }
 
     #[test]

@@ -295,6 +295,15 @@ pub fn rows_for_engine_with_listener(
     vec![check, vec![model], vec![settings, update], quit]
 }
 
+/// The rows with Report this under the model's, there only while Iris `keeps_stopping`: the header says
+/// what's wrong, and the row is what can be done about it.
+pub fn with_report(mut groups: Vec<Vec<Command>>, keeps_stopping: bool) -> Vec<Vec<Command>> {
+    if keeps_stopping && let Some(group) = groups.iter_mut().find(|g| g.iter().any(|c| c.id == "model")) {
+        group.push(Command { id: "report", title: "Report this…".into(), keys: vec![], key_prefix: None, key_suffix: None, icon: Some(Icon::PaperPlane) });
+    }
+    groups
+}
+
 /// The slip's notice when something else answers to Iris's shortcuts.
 pub fn conflict_line(conflicts: crate::hotkey::Conflicts) -> Option<String> {
     use crate::hotkey::Holder;
@@ -1409,6 +1418,13 @@ mod tests {
             key_suffix: None,
             icon,
         }
+    }
+
+    #[test]
+    fn report_this_is_a_row_only_while_iris_keeps_stopping() {
+        let ids = |stopping| super::with_report(rows_for_engine(false, true, Engine::Idle, None), stopping).concat().into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert!(!ids(false).contains(&"report"));
+        assert_eq!(ids(true), ["check", "quick", "model", "report", "settings", "update", "quit"]);
     }
 
     #[test]

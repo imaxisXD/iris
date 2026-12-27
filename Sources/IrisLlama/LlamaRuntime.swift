@@ -289,6 +289,14 @@ final class CLLamaTokenSession: LlamaTokenSession {
 
     func clear() throws { try LlamaStatus.check(iris_session_clear(session)) }
 
+    /// Reads and writes with the model's add-on from now on, or without. True when that is a change:
+    /// the sequence is empty then.
+    func useAddon(_ on: Bool) throws -> Bool {
+        guard iris_session_uses_addon(session) != on else { return false }
+        try LlamaStatus.check(iris_session_use_addon(session, on))
+        return true
+    }
+
     func trim(to nKeep: Int) throws -> Bool {
         guard let keep = Int32(exactly: nKeep), keep >= 0 else { return false }
         return iris_session_trim(session, keep) == IRIS_OK
@@ -433,9 +441,9 @@ final class SessionHandle: @unchecked Sendable {
 // MARK: - Safe mode
 
 /// A file written just before a model is loaded and removed right after (including a 1-token
-/// Vulkan smoke check when GPU offload is active): one found at startup for the same model means
-/// the last load crashed the brain, so this load skips repacking or disables Vulkan for the
-/// current llama.cpp pin, and the brain doesn't crash-loop on every launch.
+/// Vulkan smoke check when GPU offload is active): one found by the next load means the helper went
+/// away in between. The same model is then loaded once without repacking. What it says about the
+/// graphics card is `LlamaCardMemory`'s to judge, whichever model comes next.
 struct LoadingBreadcrumb {
     let modelsDirectory: URL
     let url: URL
@@ -445,46 +453,70 @@ struct LoadingBreadcrumb {
         url = modelsDirectory.appendingPathComponent("loading.breadcrumb")
     }
 
-    /// Whether the last load of `model` started with repacking and never finished.
-    func crashedWithRepack(model: String) -> Bool {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
-        let lines = Set(text.split(whereSeparator: \.isNewline).map(String.init))
-        return lines.contains("model=\(model)") && lines.contains("repack=1")
+    func read() -> LlamaLoadMark? {
+        (try? String(contentsOf: url, encoding: .utf8)).flatMap(LlamaLoadMark.init(text:)) // dropped: no file, nothing went wrong
     }
 
-    /// Whether the last load/smoke of `model` started with Vulkan GPU offload and never finished.
-    func crashedWithGPU(model: String, commit: String = LlamaPin.commit) -> Bool {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
-        let lines = Set(text.split(whereSeparator: \.isNewline).map(String.init))
-        guard lines.contains("model=\(model)"), lines.contains("gpu=1") else { return false }
-        // If a commit line is present, only blame the current llama.cpp pin.
-        if let commitLine = lines.first(where: { $0.hasPrefix("commit=") }) {
-            return commitLine == "commit=\(commit)"
-        }
+    /// Whether the last load of `model` started with repacking and never finished.
+    func crashedWithRepack(model: String) -> Bool {
+        guard let mark = read() else { return false }
+        return mark.model == model && mark.repack
+    }
+
+    /// `card`: the graphics card it loads on, nil for the processor. `preparing`: it has loaded, and
+    /// the card is being prepared with this many sessions side by side. `addon`: the add-on it has.
+    /// False when it couldn't be written (a full disk): the file is then as it was before.
+    @discardableResult
+    func write(
+        model: String, repack: Bool, card: String? = nil, preparing: Int? = nil, commit: String = LlamaPin.commit,
+        addon: String? = nil
+    ) -> Bool {
+        let mark = LlamaLoadMark(
+            model: model, repack: repack, gpu: card != nil && preparing == nil, commit: commit,
+            id: card == nil ? nil : String(UUID().uuidString.prefix(8)), card: card, preparing: preparing,
+            pid: Self.pid, addon: addon)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true) // dropped: writing says so
+        do { try Data(mark.text.utf8).write(to: url, options: .atomic) } catch { return false }
         return true
     }
 
-    func gpuDisableFlagURL(commit: String = LlamaPin.commit) -> URL {
-        let prefix = String(commit.prefix(8))
-        return modelsDirectory.appendingPathComponent("gpu-disabled-\(prefix).flag")
+    /// The load goes on without its add-on: what happens from here on isn't held against that.
+    func dropAddon() {
+        guard var mark = read(), mark.addon != nil else { return }
+        mark.addon = nil
+        try? Data(mark.text.utf8).write(to: url, options: .atomic) // dropped: then the add-on gets the blame, and is left out once
     }
 
-    func isGPUDisabled(commit: String = LlamaPin.commit) -> Bool {
-        FileManager.default.fileExists(atPath: gpuDisableFlagURL(commit: commit).path)
+    /// Loads with this add-on (and this llama.cpp) that didn't finish, one after the other. A PC that
+    /// was switched off in the middle of one looks just like a crash, so once isn't enough to give it up.
+    private func addonStrikesURL(sha256: String, commit: String) -> URL {
+        modelsDirectory.appendingPathComponent("addon-\(sha256.prefix(8))-\(commit.prefix(8)).strikes")
+    }
+    static let mostAddonStrikes = 2
+
+    func addonStrikes(sha256: String, commit: String = LlamaPin.commit) -> Int {
+        // dropped: no file, no strikes
+        let text = try? String(contentsOf: addonStrikesURL(sha256: sha256, commit: commit), encoding: .utf8)
+        return max(0, text.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0)
     }
 
-    func markGPUDisabled(commit: String = LlamaPin.commit) {
-        try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
-        try? Data("commit=\(commit)\n".utf8).write(to: gpuDisableFlagURL(commit: commit), options: .atomic)
+    /// False when it couldn't be kept.
+    @discardableResult
+    func setAddonStrikes(_ count: Int, sha256: String, commit: String = LlamaPin.commit) -> Bool {
+        let file = addonStrikesURL(sha256: sha256, commit: commit)
+        guard count > 0 else { try? FileManager.default.removeItem(at: file); return true } // dropped: the next load that finishes tries again
+        try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true) // dropped: writing says so
+        do { try Data("\(min(count, 99))\n".utf8).write(to: file, options: .atomic) } catch { return false }
+        return true
     }
 
-    func write(model: String, repack: Bool, gpu: Bool = false, commit: String = LlamaPin.commit) {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let payload = "model=\(model)\nrepack=\(repack ? 1 : 0)\ngpu=\(gpu ? 1 : 0)\ncommit=\(commit)\n"
-        try? Data(payload.utf8).write(to: url, options: .atomic)
-    }
+    /// That has happened `mostAddonStrikes` times in a row: it isn't loaded any more.
+    func hasGivenUp(addon sha256: String) -> Bool { addonStrikes(sha256: sha256) >= Self.mostAddonStrikes }
 
     func clear() { try? FileManager.default.removeItem(at: url) }
+
+    /// This helper's process id, in every mark it writes.
+    static let pid = Int(ProcessInfo.processInfo.processIdentifier)
 }
 
 // MARK: - Warm-up speed cache
@@ -633,10 +665,27 @@ struct CardPreparationFile: Sendable {
 
 // MARK: - The runtime
 
+/// An add-on on this PC, ready to be loaded with the model it was made for.
+struct LlamaAddon: Equatable, Sendable {
+    let file: URL
+    let bytes: Int64
+    let sha256: String
+    /// When it's on, and how hard Fix is pushed with it.
+    let rule: FixAddon
+}
+
 /// What the worker thread owns.
 struct LlamaWorkerState {
     var model: OpaquePointer?
     var session: CLLamaTokenSession?
+    /// The add-on to load with the model (nil: none, or the last try with it failed).
+    var addonFile: URL?
+    /// Why that try failed.
+    var addonRefusal: Error?
+    /// The note about the load in progress.
+    var breadcrumb: LoadingBreadcrumb?
+    /// Whether the model in memory has it.
+    var hasAddon = false
     /// Active session context window (starts at `plan.initialNCtx` = 2048; lazily expands to `plan.nCtx` = 6144).
     var activeNCtx: Int = LlamaContextPlan.initialDynamicContextTokens
     /// Effective KV type of the active session (`q8_0` default, or `f16` if GPU fell back).
@@ -768,6 +817,9 @@ final class LlamaRuntime: @unchecked Sendable {
     private let handle: SessionHandle
     private let idleShrink: IdleShrinkController
     private let modelSHA256: String
+    /// The add-on in memory with the model, and what it goes by. Set before `start` returns, and the
+    /// same for as long as this runtime lives: one that is downloaded meanwhile waits for the next.
+    private(set) var addon: LlamaAddon?
     private let systemMemoryGB: Int
     private let lightMode: Bool
     private let gpuOverride: LlamaGpuOverride
@@ -863,24 +915,35 @@ final class LlamaRuntime: @unchecked Sendable {
         lightMode: Bool = false,
         isARM64: Bool = false,
         idleShrinkDelay: Duration = LlamaContextPlan.defaultIdleShrinkDelay,
-        preparesCard: Bool = true
+        preparesCard: Bool = true,
+        addon: LlamaAddon? = nil
     ) async throws -> LlamaRuntime {
         let plan = LlamaContextPlan.make(budget: budget, family: model.family)
         let initialNCtx = plan.initialNCtx
         let breadcrumb = LoadingBreadcrumb(modelsDirectory: modelsDirectory)
-        let safeModeRepack = breadcrumb.crashedWithRepack(model: model.rawValue)
+        let cardMemory = LlamaCardMemory(folder: modelsDirectory, commit: LlamaPin.commit)
+        let env = ProcessInfo.processInfo.environment
+        // What the last load left, read once and before this one writes over it. One thing gets the blame:
+        // the add-on, or else the graphics card (`cardMemory`) and repacking.
+        let leftover = breadcrumb.read()?.told(by: env, reader: LoadingBreadcrumb.pid)
+        let blamed = cardMemory.addonToBlame(leftover)
+        if let blamed {
+            // Counted, so it goes: a start that stops before its own mark mustn't count it again.
+            if breadcrumb.setAddonStrikes(breadcrumb.addonStrikes(sha256: blamed) + 1, sha256: blamed) { breadcrumb.clear() }
+        }
+        let blamesAddon = blamed != nil
+        let allowed = addon.flatMap { $0.sha256 != blamed && !breadcrumb.hasGivenUp(addon: $0.sha256) ? $0 : nil }
+        if blamesAddon { stderrLog("llama: the last load with an add-on didn't finish; leaving it out this time") }
+        if let addon, allowed == nil {
+            HelperNews.addon(breadcrumb.hasGivenUp(addon: addon.sha256) ? .givenUp : .leftOut, model: model.rawValue)
+        }
+        let safeModeRepack = !blamesAddon && breadcrumb.crashedWithRepack(model: model.rawValue)
         let dynamicRepack = LlamaContextPlan.shouldEnableDynamicRepack(
             baseRepack: plan.repack, memoryGB: memoryGB, availableMemoryBytes: availableMemoryBytes,
             modelDownloadBytes: model.downloadBytes, isARM64: isARM64)
         let repack = dynamicRepack && !safeModeRepack
         if safeModeRepack { stderrLog("llama: the last load of \(model.rawValue) didn't finish; loading without repacking") }
-        if breadcrumb.crashedWithGPU(model: model.rawValue, commit: LlamaPin.commit) {
-            breadcrumb.markGPUDisabled(commit: LlamaPin.commit)
-            stderrLog("llama: the last GPU load of \(model.rawValue) didn't finish; disabling Vulkan for this build")
-        }
-        let gpuSafeMode = breadcrumb.isGPUDisabled(commit: LlamaPin.commit)
 
-        let env = ProcessInfo.processInfo.environment
         let gpuOverride = LlamaGpuOverride.fromEnvironment(env)
         let prefixSlotsOverride = LlamaGpuOverride.prefixSlotsFromEnvironment(env)
         let runtime = LlamaRuntime(
@@ -908,6 +971,11 @@ final class LlamaRuntime: @unchecked Sendable {
             let warmupKey: String
             let cachedWarmup: WarmupCache.Entry?
             let firstWordSeconds: Double
+            let hasAddon: Bool
+            /// Whether this load had one to try: not while the card is on trial.
+            let triedAddon: Bool
+            let addonRefusal: Error?
+            let cardIsProving: Bool
         }
 
         @Sendable func swaFull(for kvType: LlamaKVType, prefixSlots: Int) -> Bool {
@@ -921,13 +989,34 @@ final class LlamaRuntime: @unchecked Sendable {
             // On the worker, not this task's thread: on Windows the backend loads its DLLs,
             // selects the CPU variant, and probes Vulkan. Urgent: nothing may preempt the load.
             outcome = try await runtime.worker.run(priority: .urgent) { state, token in
+                // Nothing is written over what the last load left before `beforeLoad` has counted it: starting
+                // the engine can fail, and crash, by itself.
                 let backend = try LlamaBackend.initialize()
                 let gpuDevice = LlamaBackend.gpuDevice()
                 let detectedGpuKind = gpuDevice?.kind ?? .none
+                // The last load, if it never finished, is counted here unless the add-on got the blame.
+                let card = gpuOverride == .off ? nil : gpuDevice.map { LlamaCardMemory.key($0.description) }
+                let cardAnswer = cardMemory.beforeLoad(card: card, leftover: blamesAddon ? nil : leftover)
+                if let news = cardAnswer.news {
+                    stderrLog("llama: \(cardAnswer.note ?? "")")
+                    HelperNews.card(news)
+                }
+                let gpuSafeMode = card != nil && !cardAnswer.useCard
+                // A card on trial is tried by itself: a stop then can only be the card's, and an add-on that
+                // crashes can't have a good card turned off. The next load has it again.
+                var addon = cardAnswer.isTrial ? nil : allowed
+                state.breadcrumb = breadcrumb
+
+                // Written down before the model is touched. With an add-on nobody could blame for a crash
+                // there's no try.
+                func note(repack: Bool, card: String? = nil) {
+                    if !breadcrumb.write(model: model.rawValue, repack: repack, card: card, addon: addon?.sha256) { addon = nil }
+                    state.addonFile = addon?.file
+                }
 
                 func makeGpuPlan(kvType: LlamaKVType) -> LlamaGpuPlan {
                     let basePlan = LlamaGpuPlan.make(
-                        device: gpuDevice, modelDownloadBytes: model.downloadBytes,
+                        device: gpuDevice, modelDownloadBytes: model.downloadBytes + (addon?.bytes ?? 0),
                         layerCount: model.layerCount,
                         kvEstimateBytes: model.kvEstimateBytes(for: kvType, nCtx: initialNCtx, swaFull: false),
                         perLayerEmbdBytes: model.perLayerEmbdBytes,
@@ -939,7 +1028,7 @@ final class LlamaRuntime: @unchecked Sendable {
                         // Re-evaluate Gemma 4 slots using accurate full-SWA KV bytes so `swa_full`
                         // never overcommits VRAM on 4-6 GB GPUs.
                         return LlamaGpuPlan.make(
-                            device: gpuDevice, modelDownloadBytes: model.downloadBytes,
+                            device: gpuDevice, modelDownloadBytes: model.downloadBytes + (addon?.bytes ?? 0),
                             layerCount: model.layerCount,
                             kvEstimateBytes: model.kvEstimateBytes(for: kvType, nCtx: initialNCtx, swaFull: true),
                             perLayerEmbdBytes: model.perLayerEmbdBytes,
@@ -976,13 +1065,19 @@ final class LlamaRuntime: @unchecked Sendable {
                         kvType: kvType, activeNCtx: state.activeNCtx,
                         effectiveUBatch: state.effectiveUBatch,
                         gpuReason: gpuReason, warmupKey: key, cachedWarmup: cached,
-                        firstWordSeconds: firstWordSeconds)
+                        firstWordSeconds: firstWordSeconds, hasAddon: state.hasAddon,
+                        triedAddon: addon != nil || state.addonRefusal != nil,
+                        addonRefusal: state.addonRefusal, cardIsProving: cardAnswer.isProving)
                 }
 
-                if initialGpuPlan.usesGPU {
+                if initialGpuPlan.usesGPU, let card {
                     let gpuRepack = initialGpuPlan.nGpuLayers < 0 ? false : repack
-                    breadcrumb.write(model: model.rawValue, repack: gpuRepack, gpu: true, commit: LlamaPin.commit)
-                    defer { breadcrumb.clear() }
+                    note(repack: gpuRepack, card: card)
+                    iris_crash_mark_arm(breadcrumb.url.path)
+                    defer {
+                        iris_crash_mark_disarm()
+                        breadcrumb.clear()
+                    }
 
                     // Try primary KV type (`Q8_0`), then fall back to `F16` on GPU before CPU fallback.
                     let kvAttempts: [LlamaKVType] = plan.kvType == .q8_0 ? [.q8_0, .f16] : [plan.kvType]
@@ -1020,6 +1115,7 @@ final class LlamaRuntime: @unchecked Sendable {
                             let asked = ProcessInfo.processInfo.systemUptime
                             try Self.gpuSmokeTest(state: &state, token: token)
                             firstWordSeconds = ProcessInfo.processInfo.systemUptime - asked
+                            if loadedLayers > 0 { cardMemory.loadFinished(card: card) }
                             return finishOutcome(
                                 usingGPU: loadedLayers > 0, gpuLayers: loadedLayers,
                                 prefixSlots: loadedLayers > 0 ? effectiveSlots : 0,
@@ -1040,7 +1136,10 @@ final class LlamaRuntime: @unchecked Sendable {
                     }
 
                     stderrLog("llama: Vulkan load failed (\(lastGpuError.map(String.init(describing:)) ?? "unknown")); falling back to CPU")
-                    breadcrumb.write(model: model.rawValue, repack: repack, gpu: false, commit: LlamaPin.commit)
+                    iris_crash_mark_disarm()
+                    // The card's trial is over, so the add-on may come. Not one that was refused just now.
+                    addon = state.addonRefusal == nil ? allowed : nil
+                    note(repack: repack)
                     var cpuSlots = cpuPrefixSlots
                     var cpuKV: LlamaKVType = plan.kvType
                     do {
@@ -1088,7 +1187,8 @@ final class LlamaRuntime: @unchecked Sendable {
                             ? "CPU fallback after Vulkan error (F16 KV)"
                             : "CPU fallback after Vulkan error")
                 } else {
-                    breadcrumb.write(model: model.rawValue, repack: repack, gpu: false, commit: LlamaPin.commit)
+                    addon = allowed  // no card in this load, so none on trial
+                    note(repack: repack)
                     defer { breadcrumb.clear() }
                     var effectiveSlots = cpuPrefixSlots
                     var effectiveKV = plan.kvType
@@ -1149,6 +1249,10 @@ final class LlamaRuntime: @unchecked Sendable {
         runtime.setLivePrefixSlots(outcome.prefixSlots)
         runtime.effectiveKVType = outcome.kvType
         runtime.warmupBackendKey = outcome.warmupKey
+        if outcome.triedAddon {
+            if outcome.hasAddon { runtime.addon = allowed }
+            HelperNews.addon(outcome.hasAddon ? .inUse : .refused, model: model.rawValue, why: outcome.addonRefusal)
+        }
         if outcome.usingGPU || outcome.kvType != plan.kvType {
             runtime.store = PrefixSnapshotStore(
                 modelsDirectory: modelsDirectory, model: model.rawValue, modelSHA256: model.sha256,
@@ -1162,12 +1266,14 @@ final class LlamaRuntime: @unchecked Sendable {
             ? "gpu \(outcome.gpuLayers) layers\(slotNote) (\(outcome.gpuReason))"
             : "cpu\(slotNote) (\(outcome.gpuReason))"
         stderrLog("llama: \(model.rawValue) ready on \(runtime.backend) [\(execSummary)] "
-            + "(n_ctx \(outcome.activeNCtx)/\(plan.nCtx), n_ubatch \(outcome.effectiveUBatch), kv \(outcome.kvType), repack \(outcome.effectiveRepack))")
+            + "(n_ctx \(outcome.activeNCtx)/\(plan.nCtx), n_ubatch \(outcome.effectiveUBatch), kv \(outcome.kvType), repack \(outcome.effectiveRepack), "
+            + "add-on \(runtime.addon.map { String($0.sha256.prefix(8)) } ?? "none"))")
         if outcome.usingGPU && preparesCard {
-            // Still loading as far as anybody else knows, so no check's time runs out over it. The
-            // breadcrumb is gone: closing Iris in the middle isn't a load the card broke.
+            // Still loading as far as anybody else knows, so no check's time runs out over it. It has
+            // a mark of its own: closing Iris in the middle isn't a load the card broke, a crash is.
             do {
-                try await runtime.prepareCard(firstWordSeconds: outcome.firstWordSeconds, env: env)
+                try await runtime.prepareCard(
+                    firstWordSeconds: outcome.firstWordSeconds, isProving: outcome.cardIsProving, env: env)
             } catch {
                 await runtime.shutdown()
                 if error is CancellationError { throw error }
@@ -1177,9 +1283,12 @@ final class LlamaRuntime: @unchecked Sendable {
                 return try await start(
                     model: model, budget: budget, file: file, modelsDirectory: modelsDirectory,
                     memoryGB: memoryGB, availableMemoryBytes: availableMemoryBytes, lightMode: lightMode,
-                    isARM64: isARM64, idleShrinkDelay: idleShrinkDelay, preparesCard: false)
+                    isARM64: isARM64, idleShrinkDelay: idleShrinkDelay, preparesCard: false, addon: runtime.addon)
             }
         }
+        // It finished, and so did preparing the card, whether the add-on was any good or not: nothing crashed.
+        // Not before: one that crashes while the card is prepared for it would never be given up.
+        if outcome.triedAddon, let allowed { breadcrumb.setAddonStrikes(0, sha256: allowed.sha256) }
         let canSkipWarmup = outcome.cachedWarmup != nil
             && (!outcome.usingGPU || WarmupCache.hasPopulatedVulkanShaderCache(env: env))
         if let cached = outcome.cachedWarmup, canSkipWarmup {
@@ -1201,6 +1310,21 @@ final class LlamaRuntime: @unchecked Sendable {
         if let session { iris_session_free(session) }
         if let model = state.model { iris_model_free(model) }
         state.model = nil
+        state.hasAddon = false
+    }
+
+    /// Worker thread: one word read with the add-on, then back to without. While the breadcrumb is
+    /// still on disk, and before anybody asks: here it costs a load without it, there it would cost
+    /// somebody their Fix.
+    private static func tryAddon(session: CLLamaTokenSession, token: CancelToken) throws {
+        _ = try session.useAddon(true)
+        var tok = try CLLamaTokenSession.tokenize(
+            model: session.model, "hi", addSpecial: true, parseSpecial: false).first ?? 0
+        var sampled: iris_token = 0
+        let status = iris_session_prefill(session.session, &tok, 1, token.raw, &sampled)
+        if status == IRIS_CANCELLED { throw CancellationError() }
+        try LlamaStatus.check(status)
+        _ = try session.useAddon(false)
     }
 
     /// Worker thread: 1-token forward + sampling pass right after a GPU load to validate Vulkan
@@ -1257,9 +1381,41 @@ final class LlamaRuntime: @unchecked Sendable {
         handle.publish(session)
     }
 
+    /// Worker thread: the model with its add-on, if there is one, else without. Whatever goes wrong with
+    /// it in (a damaged file, no memory left for both), the same load is tried without it before
+    /// anything else is given up for it: the model alone is what Iris had before.
+    private static func load(
+        path: String, repack: Bool, nGpuLayers: Int, gpuKind: LlamaGpuKind, family: LlamaModelFamily,
+        offloadKQV: Bool, hostPerLayerEmbd: Bool,
+        prefixSlots: Int, nCtx: Int, kvType: LlamaKVType, swaFull: Bool,
+        plan: LlamaContextPlan, token: CancelToken,
+        into state: inout LlamaWorkerState, handle: SessionHandle
+    ) throws -> Int {
+        func once(_ state: inout LlamaWorkerState) throws -> Int {
+            try loadOnce(
+                path: path, repack: repack, nGpuLayers: nGpuLayers, gpuKind: gpuKind, family: family,
+                offloadKQV: offloadKQV, hostPerLayerEmbd: hostPerLayerEmbd, prefixSlots: prefixSlots,
+                nCtx: nCtx, kvType: kvType, swaFull: swaFull, plan: plan, token: token,
+                into: &state, handle: handle)
+        }
+        guard state.addonFile != nil else { return try once(&state) }
+        do {
+            return try once(&state)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            stderrLog("llama: loading with the add-on failed (\(error)); once more without it")
+            teardownWorker(state: &state, handle: handle)
+            state.addonFile = nil
+            state.addonRefusal = error
+            state.breadcrumb?.dropAddon()
+            return try once(&state)
+        }
+    }
+
     /// Worker thread: the model, its session, and the session's publication for shutdown.
     /// Returns the actual number of layers offloaded to GPU (0 on CPU).
-    private static func load(
+    private static func loadOnce(
         path: String, repack: Bool, nGpuLayers: Int, gpuKind: LlamaGpuKind, family: LlamaModelFamily,
         offloadKQV: Bool, hostPerLayerEmbd: Bool,
         prefixSlots: Int, nCtx: Int, kvType: LlamaKVType, swaFull: Bool,
@@ -1297,6 +1453,13 @@ final class LlamaRuntime: @unchecked Sendable {
             baseUBatch: plan.nUBatch, nCtx: nCtx, usingGPU: info.using_gpu,
             gpuKind: gpuKind, family: family)
         do {
+            if let file = state.addonFile {
+                // Before the session: its working memory is sized with the add-on.
+                let status = file.path.withCString { iris_model_load_addon(model, $0) }
+                guard status == IRIS_OK else {
+                    throw LlamaError.loadFailed(LlamaStatus.lastError(or: "couldn't load the add-on"))
+                }
+            }
             try Self.createSession(
                 model: model, nCtx: nCtx, uBatch: effectiveUBatch, kvType: kvType, swaFull: swaFull,
                 prefixSlots: prefixSlots, offloadKQV: offloadKQV, plan: plan, into: &state, handle: handle)
@@ -1305,6 +1468,10 @@ final class LlamaRuntime: @unchecked Sendable {
             throw error
         }
         state.model = model
+        if iris_model_has_addon(model), let session = state.session {
+            try tryAddon(session: session, token: token)
+            state.hasAddon = true
+        }
         if info.default_top_k > 0 { state.defaultTopK = Int(info.default_top_k) }
         return info.using_gpu ? Int(info.n_gpu_layers) : 0
     }
@@ -1313,14 +1480,15 @@ final class LlamaRuntime: @unchecked Sendable {
 
     /// Has the card's driver build every program a check needs, unless it has them already
     /// (`CardPreparation`). Throws as `CardPreparationFile.during` does.
-    private func prepareCard(firstWordSeconds: Double, env: [String: String]) async throws {
+    private func prepareCard(firstWordSeconds: Double, isProving: Bool, env: [String: String]) async throws {
         // A processor playing a graphics card (scripts/gpu-check.sh) takes many minutes over this.
         if env["IRIS_LLAMA_GPU_SOFTWARE"] == "1" && env["IRIS_LLAMA_PREPARE"] != "1" { return }
         let file = CardPreparationFile(
             folder: CardPreparationFile.folder(env: env, modelsDirectory: modelsDirectory),
-            modelSHA256: modelSHA256, backendKey: warmupBackendKey)
+            modelSHA256: weightsSHA256(addon: addon != nil), backendKey: warmupBackendKey)
+        let noted = isProving ? file.record.onceMore : file.record
         guard CardPreparation.asksDriver(
-            file.record, wholeModel: gpuLayersOffloaded >= model.layerCount, firstWordSeconds: firstWordSeconds)
+            noted, wholeModel: gpuLayersOffloaded >= model.layerCount, firstWordSeconds: firstWordSeconds)
         else { return }
         let card = LlamaBackend.gpuDevice()
         let room = CardPreparation.room(freeBytes: card?.vramFreeBytes ?? 0, totalBytes: card?.vramTotalBytes ?? 0)
@@ -1330,16 +1498,24 @@ final class LlamaRuntime: @unchecked Sendable {
         }
         var driver = [CChar](repeating: 0, count: 32)
         iris_backend_gpu_driver(&driver, driver.count)
-        let before = file.record.under(String(cString: driver))
+        let before = noted.under(String(cString: driver))
         guard CardPreparation.isNeeded(before, firstWordSeconds: firstWordSeconds) else { return }
         let atOnce = CardPreparation.atOnce(
             before, cores: Int(iris_cpu_physical_cores()), threads: ProcessInfo.processInfo.activeProcessorCount,
             room: room)
         let outputs = plan.nOutputsMax
         let quick = gpuKind == .discrete
+        let mark = LoadingBreadcrumb(modelsDirectory: modelsDirectory)
+        let cardKey = card.map { LlamaCardMemory.key($0.description) }
         try await file.during(before, isAlive: { isAlive }) {
             try await worker.run(priority: .urgent) { [self] state, token in
                 guard let session = state.session else { return }
+                mark.write(model: model.rawValue, repack: false, card: cardKey, preparing: atOnce)
+                iris_crash_mark_arm(mark.url.path)
+                defer {
+                    iris_crash_mark_disarm()
+                    mark.clear()
+                }
                 let shapes = CardPreparation.shapes(outputsMax: outputs, quick: quick)
                     .map {
                         iris_shape(
@@ -1352,8 +1528,17 @@ final class LlamaRuntime: @unchecked Sendable {
                     n_prefix_slots: 0, offload_kqv: state.effectiveOffloadKQV, swa_full: false, keep_logits: false)
                 var left: Int32 = 0
                 let began = ProcessInfo.processInfo.systemUptime
-                let status = iris_session_prepare(
+                var status = iris_session_prepare(
                     session.session, &helper, shapes, Int32(shapes.count), Int32(atOnce), token.raw, &left)
+                if status == IRIS_OK, left == 0, state.hasAddon {
+                    // The add-on's own sums are of kinds the model has none of. Whatever the card has
+                    // built by now it only builds once, so this is much the shorter half.
+                    _ = try session.useAddon(true)
+                    // What the card builds from here on is the add-on's, and so is a crash.
+                    mark.write(model: model.rawValue, repack: false, card: cardKey, preparing: atOnce, addon: addon?.sha256)
+                    status = iris_session_prepare(
+                        session.session, &helper, shapes, Int32(shapes.count), Int32(atOnce), token.raw, &left)
+                }
                 let took = ProcessInfo.processInfo.systemUptime - began
                 if status == IRIS_CANCELLED { throw CancellationError() }
                 let why = LlamaStatus.lastError(or: "status \(status)")
@@ -1467,9 +1652,18 @@ final class LlamaRuntime: @unchecked Sendable {
             family: family, usingGPU: usingGPU, startingNCtx: plan.initialNCtx, startingSlots: prefixSlots)
     }
 
-    private func metadata(for prefix: LlamaPrefixPlan, state: LlamaWorkerState) -> LlamaSnapshotMetadata {
+    /// What read a saved prompt: the model alone, or the model with this very add-on.
+    private func weightsSHA256(addon on: Bool) -> String {
+        guard on, let addon else { return modelSHA256 }
+        return IrisSHA256.hex(IrisSHA256.hash(Array("\(modelSHA256)+\(addon.sha256)".utf8)))
+    }
+
+    private func metadata(
+        for prefix: LlamaPrefixPlan, cacheKey: String, state: LlamaWorkerState
+    ) -> LlamaSnapshotMetadata {
         LlamaSnapshotMetadata(
-            abiVersion: IRIS_LLAMA_ABI, llamaCommit: LlamaPin.commit, modelSHA256: modelSHA256,
+            abiVersion: IRIS_LLAMA_ABI, llamaCommit: LlamaPin.commit,
+            modelSHA256: weightsSHA256(addon: FixAddon.named(in: cacheKey) != nil),
             nCtx: filing.nCtx(active: state.activeNCtx), kvType: UInt32(clamping: state.effectiveKVType.rawValue),
             nRsSeq: UInt32(clamping: plan.nRsSeq), swaFull: state.effectiveSwaFull,
             nSeqMax: filing.nSeqMax(activeSlots: state.slotTable.capacity),
@@ -1512,7 +1706,7 @@ final class LlamaRuntime: @unchecked Sendable {
         let key = Self.ramKey(cacheKey, prefix)
         if let blob = state.ram.get(key) { return blob }
         guard let blob = store.load(
-            key: cacheKey, expected: metadata(for: prefix, state: state), anySlotCount: filing.anySession)
+            key: cacheKey, expected: metadata(for: prefix, cacheKey: cacheKey, state: state), anySlotCount: filing.anySession)
         else { return nil }
         if state.slotTable.capacity == 0 {
             state.ram.put(key, blob)
@@ -1527,7 +1721,7 @@ final class LlamaRuntime: @unchecked Sendable {
         if keepInRam {
             state.ram.put(Self.ramKey(cacheKey, prefix), blob)
         }
-        store.save(key: cacheKey, metadata: metadata(for: prefix, state: state), blob: blob)
+        store.save(key: cacheKey, metadata: metadata(for: prefix, cacheKey: cacheKey, state: state), blob: blob)
     }
 
     /// Persists a freshly-pinned prefix slot to disk once the worker has been quiet for 2s,
@@ -1555,7 +1749,7 @@ final class LlamaRuntime: @unchecked Sendable {
                       state.slotTable.slot(for: key, nPast: prefix.prefixTokens.count) == slot
                 else { return }
                 guard let blob = try? session.snapshotSlot(slot) else { return }
-                self.store.save(key: cacheKey, metadata: self.metadata(for: prefix, state: state), blob: blob)
+                self.store.save(key: cacheKey, metadata: self.metadata(for: prefix, cacheKey: cacheKey, state: state), blob: blob)
             }
         }
     }
@@ -1581,6 +1775,13 @@ final class LlamaRuntime: @unchecked Sendable {
                     return
                 }
                 guard !token.isFired else { return }
+                // The name says which weights are to read it. Not loaded (any more): nothing to read ahead.
+                let addon = FixAddon.named(in: cacheKey)
+                guard addon == nil || (state.hasAddon && addon == self.addon?.rule) else { return }
+                if try session.useAddon(addon != nil) {
+                    state.activePrefixKey = nil
+                    state.activePrefixCount = 0
+                }
                 if let existing = savedState(cacheKey: cacheKey, prefix: prefix, state: &state) {
                     guard !token.isFired else { return }
                     // Already on disk/RAM: if a free prefix slot is available, hydrate it in the
@@ -1653,8 +1854,11 @@ final class LlamaRuntime: @unchecked Sendable {
         turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
         modeKind: GenerationModeKind? = nil, logitBiases: [(Int, Float)],
         sectionTokenId: Int?, stopOnFirstTokenId: Int? = nil, chunkDelimiterTokenId: Int? = nil,
-        priority: InferenceWorker<LlamaWorkerState>.Priority = .urgent, prefillChunkLimit: Int = 0
+        priority: InferenceWorker<LlamaWorkerState>.Priority = .urgent, prefillChunkLimit: Int = 0,
+        addon: FixAddon? = nil
     ) -> AsyncThrowingStream<TextStreamEvent, Error> {
+        // A name that says otherwise than the request would file its prompt under the other weights'.
+        let cacheKey = FixAddon.named(in: cacheKey) == addon ? cacheKey : nil
         if priority == .urgent {
             idleShrink.cancel()
         }
@@ -1672,7 +1876,7 @@ final class LlamaRuntime: @unchecked Sendable {
                     cacheKey: cacheKey, modeKind: modeKind, logitBiases: logitBiases,
                     sectionTokenId: sectionTokenId, stopOnFirstTokenId: stopOnFirstTokenId,
                     chunkDelimiterTokenId: chunkDelimiterTokenId, prefillChunkLimit: prefillChunkLimit,
-                    yield: yield)
+                    addon: addon, yield: yield)
             } catch {
                 throw LlamaStatus.publicError(error)
             }
@@ -1862,7 +2066,7 @@ final class LlamaRuntime: @unchecked Sendable {
     private func generate(
         state: inout LlamaWorkerState, token: CancelToken, turns: [PromptTurn], temperature: Float, maxTokens: Int,
         cacheKey: String?, modeKind: GenerationModeKind?, logitBiases: [(Int, Float)], sectionTokenId: Int?,
-        stopOnFirstTokenId: Int?, chunkDelimiterTokenId: Int?, prefillChunkLimit: Int,
+        stopOnFirstTokenId: Int?, chunkDelimiterTokenId: Int?, prefillChunkLimit: Int, addon: FixAddon?,
         yield: (TextStreamEvent) -> Void
     ) throws {
         var yieldedAny = false
@@ -1876,7 +2080,7 @@ final class LlamaRuntime: @unchecked Sendable {
                 cacheKey: cacheKey, modeKind: modeKind, logitBiases: logitBiases,
                 sectionTokenId: sectionTokenId, stopOnFirstTokenId: stopOnFirstTokenId,
                 chunkDelimiterTokenId: chunkDelimiterTokenId, prefillChunkLimit: prefillChunkLimit,
-                yield: wrappedYield)
+                addon: addon, yield: wrappedYield)
         } catch let err where !yieldedAny && state.activeNCtx < plan.nCtx && Self.expansionRequiredTokens(err) != nil {
             let required = Self.expansionRequiredTokens(err) ?? plan.nCtx
             let target = LlamaContextPlan.nextContextTokens(
@@ -1887,7 +2091,7 @@ final class LlamaRuntime: @unchecked Sendable {
                 cacheKey: cacheKey, modeKind: modeKind, logitBiases: logitBiases,
                 sectionTokenId: sectionTokenId, stopOnFirstTokenId: stopOnFirstTokenId,
                 chunkDelimiterTokenId: chunkDelimiterTokenId, prefillChunkLimit: prefillChunkLimit,
-                yield: yield)
+                addon: addon, yield: yield)
         }
     }
 
@@ -1901,10 +2105,17 @@ final class LlamaRuntime: @unchecked Sendable {
     private func generateOnce(
         state: inout LlamaWorkerState, token: CancelToken, turns: [PromptTurn], temperature: Float, maxTokens: Int,
         cacheKey: String?, modeKind: GenerationModeKind?, logitBiases: [(Int, Float)], sectionTokenId: Int?,
-        stopOnFirstTokenId: Int?, chunkDelimiterTokenId: Int?, prefillChunkLimit: Int,
+        stopOnFirstTokenId: Int?, chunkDelimiterTokenId: Int?, prefillChunkLimit: Int, addon: FixAddon?,
         yield: (TextStreamEvent) -> Void
     ) throws {
         guard let session = state.session else { throw LlamaError.unavailable("no model loaded") }
+        // Its push was chosen for that very add-on, and the model was loaded again without it meanwhile, or
+        // is another one with its own: a switch in the middle of a check (`LlamaGenerator.checkProtocol`).
+        guard addon == nil || (state.hasAddon && addon == self.addon?.rule) else { throw CancellationError() }
+        if try session.useAddon(addon != nil) {
+            state.activePrefixKey = nil
+            state.activePrefixCount = 0
+        }
         session.cancel = token
         session.restoreFailed = false
         defer { session.cancel = nil }
@@ -1972,7 +2183,7 @@ final class LlamaRuntime: @unchecked Sendable {
             pldEnabled: plan.pldEnabled, maxDraft: state.maxDraft)
         var savePinned: (() -> Void)?
         if filing.anySession, let cacheKey, let prefix {
-            let metadata = metadata(for: prefix, state: state)
+            let metadata = metadata(for: prefix, cacheKey: cacheKey, state: state)
             savePinned = { [store] in
                 guard let slot = pinnedFreshSlot, let blob = try? session.snapshotSlot(slot) else { return }
                 store.save(key: cacheKey, metadata: metadata, blob: blob)
@@ -1991,7 +2202,7 @@ final class LlamaRuntime: @unchecked Sendable {
                         return ramHit
                     }
                     guard let diskHit = store.load(
-                        key: cacheKey, expected: metadata(for: prefix, state: currentStateSnapshot),
+                        key: cacheKey, expected: metadata(for: prefix, cacheKey: cacheKey, state: currentStateSnapshot),
                         anySlotCount: filing.anySession)
                     else { return nil }
                     loadedExistingSnapshot = true

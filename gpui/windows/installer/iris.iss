@@ -692,7 +692,7 @@ end;
 // or recursive delete on a user-chosen model folder.
 function KnownModelFileNames(): TArrayOfString;
 begin
-  SetArrayLength(Result, 7);
+  SetArrayLength(Result, 9);
   Result[0] := 'iris-gemma-4-e4b-it-v0.8-Q4_K_M.gguf';
   Result[1] := 'iris-qwen-3.5-2b-v0.8-Q4_K_S.gguf';
   Result[2] := 'iris-qwen-3.5-0.8b-v0.8-Q4_K_S.gguf';
@@ -700,6 +700,9 @@ begin
   Result[4] := 'iris-gemma-4-e4b-it-Q4_K_M.gguf';
   Result[5] := 'iris-qwen-3.5-2b-Q4_K_S.gguf';
   Result[6] := 'iris-qwen-3.5-0.8b-Q4_K_S.gguf';
+  // The add-ons Fix uses with Fast and Tiny (LlamaModel.addonFile).
+  Result[7] := 'iris-qwen-3.5-2b-fix-v1-Q8_0.gguf';
+  Result[8] := 'iris-qwen-3.5-0.8b-fix-v1-Q8_0.gguf';
 end;
 
 function FileSizeBytes(Path: String): Int64;
@@ -810,6 +813,9 @@ begin
   DeleteFile(Dir + '\loading.breadcrumb');
   DeleteCacheFiles(Dir, 'warmup-????????-????????.txt');
   DeleteCacheFiles(Dir, 'gpu-disabled-????????.flag');
+  DeleteCacheFiles(Dir, 'addon-????????-????????.strikes');
+  DeleteCacheFiles(Dir, 'addon-????????.right');
+  DeleteCacheFiles(Dir, 'graphics-card-????????-????????.txt');
   DeleteModelSnapshots(Dir + '\prefix', 'v1-*-????????-*-*-????????*', '*-????????.irs');
   DeleteModelSnapshots(Dir + '\slots', '*-*-q8kv-*', '*.bin');
   DeleteModelSnapshots(Dir + '\slots', '*-*-f16kv-*', '*.bin');
@@ -860,6 +866,9 @@ begin
   DelTree(Iris + '\update', True, True, True);
   DelTree(Iris + '\vulkan-cache', True, True, True);
   DeleteFile(Iris + '\update.log');
+  // What Iris did in the last 7 days (gpui/src/record.rs): with no Iris to clear it, it would stay for good.
+  DeleteFile(Iris + '\record.log');
+  DeleteFile(Iris + '\record.new');
 
   ChosenModels := '';
   HasChosenHint := RegQueryStringValue(HKEY_CURRENT_USER, IRIS_REG_SUBKEY, 'ModelFolder', ChosenModels);

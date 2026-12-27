@@ -20,6 +20,7 @@ use std::time::Duration;
 use gpui::*;
 
 use crate::live::news;
+use crate::record::{AppName, Doing, Job, Line, ReplaceWhy, Told};
 use crate::textbridge::{self, Captured, Clipboard, Scope};
 
 type ClipboardJob = Box<dyn FnOnce(&mut App)>;
@@ -57,30 +58,53 @@ pub enum Went {
     /// Not into the text: it's on the clipboard, for the person to paste.
     Copied,
     /// Not even there.
-    Nowhere,
+    Nowhere(Told),
 }
 
 /// Pastes `text` over what `captured` read. `then` hears where it ended up.
 pub fn replace_then(captured: Captured, text: String, cx: &mut App, then: impl FnOnce(Went, &mut App) + 'static) {
+    let job = Replacing { job: Job::start(Doing::Replace), app: AppName::of(captured.app_name.as_deref()) };
     // Iris's own box (setup's practice box): written directly, an edit of its own.
     if captured.own {
         let ok = crate::live_setup::write_practice(&text, cx);
         news(if ok { "replaced practice box" } else { "replace failed" });
-        if ok { then(Went::Pasted, cx) } else { copy_instead(text, cx, then) }
+        if ok { job.pasted(true, cx, then) } else { copy_instead(text, job, ReplaceWhy::BoxRefused, cx, then) }
         return;
     }
     if textbridge::under_test() {
-        let ok = !textbridge::shut_out(captured.pid) && textbridge::write_for_test(&captured, &text);
+        let kept_out = textbridge::shut_out(captured.pid);
+        let ok = !kept_out && textbridge::write_for_test(&captured, &text);
         news(&if ok { format!("replaced {}", if captured.scope == Scope::WholeField { "box" } else { "selection" }) } else { "replace failed".into() });
-        if ok { then(Went::Pasted, cx) } else { copy_instead(text, cx, then) }
+        let why = if kept_out { ReplaceWhy::KeptOut } else { ReplaceWhy::BoxRefused };
+        if ok { job.pasted(true, cx, then) } else { copy_instead(text, job, why, cx, then) }
         return;
     }
-    in_turn(cx, move |cx| start_replace(captured, text, cx, then));
+    in_turn(cx, move |cx| start_replace(captured, text, job, cx, then));
+}
+
+/// A Replace on its way, for the record: how it ended, and in which app when it didn't work.
+struct Replacing {
+    job: Job,
+    app: Option<AppName>,
+}
+
+impl Replacing {
+    /// `seen`: Iris saw the box change.
+    fn pasted(self, seen: bool, cx: &mut App, then: impl FnOnce(Went, &mut App)) {
+        let ms = self.job.ms();
+        self.job.end(Line::Replaced { ms, seen });
+        then(Went::Pasted, cx);
+    }
+
+    fn not_pasted(self, why: ReplaceWhy, copied: bool, cx: &mut App, then: impl FnOnce(Went, &mut App)) {
+        let told = self.job.end(Line::NotReplaced { why, app: self.app, copied });
+        then(if copied { Went::Copied } else { Went::Nowhere(told) }, cx);
+    }
 }
 
 /// The box is gone: the answer goes on the clipboard, for the person to paste.
-fn copy_instead(text: String, cx: &mut App, then: impl FnOnce(Went, &mut App) + 'static) {
-    crate::live::put_on_clipboard_then(text, cx, move |landed, cx| then(if landed { Went::Copied } else { Went::Nowhere }, cx));
+fn copy_instead(text: String, job: Replacing, why: ReplaceWhy, cx: &mut App, then: impl FnOnce(Went, &mut App) + 'static) {
+    crate::live::put_on_clipboard_then(text, cx, move |landed, cx| job.not_pasted(why, landed.is_ok(), cx, then));
 }
 
 /// Adaptive polling steps while waiting for the target app to regain keyboard focus (~600 ms max).
@@ -153,12 +177,14 @@ fn took_the_formatting(captured: &Captured) -> bool {
 }
 
 /// Windows, after the paste keys: watches the box Iris read take the answer, and pastes once
-/// more when it's seen untouched. False when it's still untouched after that.
+/// more when it's seen untouched.
 ///
 /// `plain`: the answer, when what was pasted had the box's formatting in it. An app that turned
 /// that down gets the words alone the second time.
+///
+/// Whether it was seen to change, or why nothing got there.
 #[cfg(windows)]
-fn see_it_land(captured: &Captured, ours: &mut isize, plain: Option<&str>) -> bool {
+fn see_it_land(captured: &Captured, ours: &mut isize, plain: Option<&str>) -> Result<bool, ReplaceWhy> {
     use textbridge::PasteLook;
     let mut sent_again = false;
     loop {
@@ -186,11 +212,11 @@ fn see_it_land(captured: &Captured, ours: &mut isize, plain: Option<&str>) -> bo
             AfterPaste::Landed => {
                 let saw = if seen == PasteLook::Changed { "changed" } else { "not readable" };
                 news(&format!("paste: box {saw} after {waited} ms{again}"));
-                return true;
+                return Ok(seen == PasteLook::Changed);
             }
             AfterPaste::GaveUp => {
                 news(&format!("paste: box untouched after {waited} ms{again}; giving up"));
-                return false;
+                return Err(ReplaceWhy::Untouched);
             }
             AfterPaste::SendAgain => {
                 news(&format!("paste: box untouched after {waited} ms; pasting again"));
@@ -199,7 +225,7 @@ fn see_it_land(captured: &Captured, ours: &mut isize, plain: Option<&str>) -> bo
                 }
                 if !textbridge::select_all_and_paste(captured.pid, true) {
                     news("paste: focus lost before pasting again");
-                    return false;
+                    return Err(ReplaceWhy::LostFocus);
                 }
                 sent_again = true;
             }
@@ -207,7 +233,7 @@ fn see_it_land(captured: &Captured, ours: &mut isize, plain: Option<&str>) -> bo
     }
 }
 
-fn start_replace(captured: Captured, text: String, cx: &mut App, then: impl FnOnce(Went, &mut App) + 'static) {
+fn start_replace(captured: Captured, text: String, job: Replacing, cx: &mut App, then: impl FnOnce(Went, &mut App) + 'static) {
     let pid = captured.pid;
     let whole = captured.scope == Scope::WholeField;
     cx.spawn(async move |cx| {
@@ -221,7 +247,7 @@ fn start_replace(captured: Captured, text: String, cx: &mut App, then: impl FnOn
                 let borrow = textbridge::begin_replace_borrow();
                 // The answer stays on the clipboard, for the person to paste.
                 if textbridge::shut_out(pid) {
-                    return Err((borrow, false, "paste: the Mac keeps Iris out of this app now", leave(&text)));
+                    return Err((borrow, false, (ReplaceWhy::KeptOut, "paste: the Mac keeps Iris out of this app now"), leave(&text)));
                 }
                 let saved = Clipboard::take();
                 // The answer didn't get there, and Windows may have emptied the clipboard on the way:
@@ -234,7 +260,7 @@ fn start_replace(captured: Captured, text: String, cx: &mut App, then: impl FnOn
                 };
                 let leave = |text: &str| leave(text) || nowhere();
                 let Some(mut ours) = textbridge::put_on_clipboard(&text, true) else {
-                    return Err((borrow, false, "paste: clipboard write failed; aborting replace", nowhere()));
+                    return Err((borrow, false, (ReplaceWhy::ClipboardHeld, "paste: clipboard write failed; aborting replace"), nowhere()));
                 };
                 // Check focus IMMEDIATELY before calling `activate` or sleeping: Quick Fix never
                 // stole focus and macOS `give_up_keys` returns focus synchronously, avoiding an
@@ -252,30 +278,30 @@ fn start_replace(captured: Captured, text: String, cx: &mut App, then: impl FnOn
                 }
                 if !has {
                     // Not transient any more: it's the person's to paste now.
-                    return Err((borrow, false, "paste: target app never regained keyboard", leave(&text)));
+                    return Err((borrow, false, (ReplaceWhy::NotInFront, "paste: target app never regained keyboard"), leave(&text)));
                 }
                 // Windows: the app's menu bar may have taken the keyboard from the box.
                 #[cfg(windows)]
                 if !textbridge::leave_menu(&captured) {
-                    return Err((borrow, true, "paste: a menu has the keyboard", leave(&text)));
+                    return Err((borrow, true, (ReplaceWhy::MenuOpen, "paste: a menu has the keyboard"), leave(&text)));
                 }
                 // The box's own copy, with only the words that changed changed. Everything is
                 // selected once: a second time selects the whole page in some apps (Notion).
                 if whole && !textbridge::select_all(pid) {
-                    return Err((borrow, true, "paste: focus lost before paste", leave(&text)));
+                    return Err((borrow, true, (ReplaceWhy::LostFocus, "paste: focus lost before paste"), leave(&text)));
                 }
                 let copy = textbridge::rich_copy(pid);
                 let answered = copy.is_some();
                 let rich = copy.and_then(|copy| copy.carry(&captured.text, &text));
                 if rich.is_some() || textbridge::clipboard_count() != ours {
                     let Some(now) = textbridge::put_rich_on_clipboard(&text, rich.as_ref(), true) else {
-                        return Err((borrow, true, "paste: clipboard write failed; aborting replace", nowhere()));
+                        return Err((borrow, true, (ReplaceWhy::ClipboardHeld, "paste: clipboard write failed; aborting replace"), nowhere()));
                     };
                     ours = now;
                 }
                 news(if rich.is_some() { "paste: sent with the box's formatting" } else { "paste: plain text" });
                 if !textbridge::select_all_and_paste(pid, false) {
-                    return Err((borrow, true, "paste: focus lost before paste", leave(&text)));
+                    return Err((borrow, true, (ReplaceWhy::LostFocus, "paste: focus lost before paste"), leave(&text)));
                 }
                 // A slow app answers the copy only now, writing the old text over the answer, and
                 // pastes that: the answer goes back on the clipboard, and into the box again.
@@ -285,47 +311,56 @@ fn start_replace(captured: Captured, text: String, cx: &mut App, then: impl FnOn
                     match again.filter(|_| whole && textbridge::select_all_and_paste(pid, true)) {
                         Some(now) => ours = now,
                         None => {
-                            return Err((borrow, true, "paste: nothing was pasted", leave(&text)));
+                            return Err((borrow, true, (ReplaceWhy::LateCopy, "paste: nothing was pasted"), leave(&text)));
                         }
                     }
                 }
                 // Windows: a whole box is watched taking the answer, and pasted into once more
                 // when it's seen untouched.
                 #[cfg(windows)]
-                if can_see_it_land(whole, &captured.text, &text) && !see_it_land(&captured, &mut ours, rich.is_some().then_some(&*text)) {
-                    return Err((borrow, true, "paste: nothing was pasted", leave(&text)));
-                }
+                let seen = if can_see_it_land(whole, &captured.text, &text) {
+                    match see_it_land(&captured, &mut ours, rich.is_some().then_some(&*text)) {
+                        Ok(seen) => seen,
+                        Err(why) => return Err((borrow, true, (why, "paste: nothing was pasted"), leave(&text))),
+                    }
+                } else {
+                    false
+                };
                 // Mac: only a paste with formatting in it is watched; the words alone always land.
                 #[cfg(target_os = "macos")]
-                if rich.is_some() && can_see_it_land(whole, &captured.text, &text) && !took_the_formatting(&captured) {
+                let seen = rich.is_some() && can_see_it_land(whole, &captured.text, &text) && took_the_formatting(&captured);
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let seen = false;
+                #[cfg(target_os = "macos")]
+                if rich.is_some() && can_see_it_land(whole, &captured.text, &text) && !seen {
                     news("paste: the box still holds the old text; pasting the words alone");
                     match textbridge::put_on_clipboard(&text, true) {
                         Some(now) if textbridge::select_all_and_paste(pid, true) => ours = now,
                         _ => {
-                            return Err((borrow, true, "paste: focus lost before pasting again", leave(&text)));
+                            return Err((borrow, true, (ReplaceWhy::LostFocus, "paste: focus lost before pasting again"), leave(&text)));
                         }
                     }
                 }
-                Ok((borrow, saved, ours))
+                Ok((borrow, saved, ours, seen))
             })
             .await;
 
-        let (borrow, saved, ours) = match prep {
+        let (borrow, saved, ours, seen) = match prep {
             Ok(ok) => {
                 news(&format!("paste: {pid} has the keyboard: true"));
                 ok
             }
-            Err((borrow, had_focus, msg, left)) => {
+            Err((borrow, had_focus, (why, msg), left)) => {
                 news(&format!("paste: {pid} has the keyboard: {had_focus} ({msg})"));
                 drop(borrow);
                 let _ = cx.update(|cx| {
-                    then(if left { Went::Copied } else { Went::Nowhere }, cx);
+                    job.not_pasted(why, left, cx, then);
                     done(cx);
                 });
                 return;
             }
         };
-        let _ = cx.update(|cx| then(Went::Pasted, cx));
+        let _ = cx.update(|cx| job.pasted(seen, cx, then));
         // Give the app time to read the clipboard before putting the person's back (off main thread).
         cx.background_executor().timer(Duration::from_millis(450)).await;
         cx.background_executor()

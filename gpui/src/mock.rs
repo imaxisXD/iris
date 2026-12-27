@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use gpui::*;
 
+use crate::record::CheckWhy;
 use crate::brain::{self, Brain, Engine, Event, Mode, ModelInfo};
 use crate::model::{Answer, Seg, Verdict};
 
@@ -235,6 +236,11 @@ pub fn answer_later(id: i64, text: &str, mode: &Mode) {
             target.saturating_duration_since(now).max(DELAY)
         };
         acx.background_executor().timer(wait).await;
+        // `engine stopped`: nothing is left to answer, and the panel says so.
+        if acx.update(|cx| brain::get(cx).is_some_and(|b| b.read(cx).engine.keeps_stopping())) {
+            acx.update(|cx| brain::deliver(id, Event::Failed(brain::gone_problem(true)), cx));
+            return;
+        }
         // The model answered, so it's loaded now, as the real brain's is after its first check.
         acx.update(loaded);
         let failed = failure(&text);
@@ -272,15 +278,15 @@ pub fn answer_later(id: i64, text: &str, mode: &Mode) {
 /// A check that fails, in the words the model's failures have (`ProblemNote`), or none.
 pub fn failure(text: &str) -> Option<brain::Problem> {
     let read = text.trim();
-    let (note, lead, detail, can_retry, circled) = if read.chars().count() == 1 {
+    let (note, lead, detail, can_retry, circled, why) = if read.chars().count() == 1 {
         ("just one letter? give me a sentence", "too short to rewrite",
-         format!("Iris read \u{201C}{read}\u{201D}, which is too short to rewrite. Your text wasn't changed."), false, true)
+         format!("Iris read \u{201C}{read}\u{201D}, which is too short to rewrite. Your text wasn't changed."), false, true, CheckWhy::Empty)
     } else if read.to_lowercase().contains(TIMEOUT_CUE) {
-        ("ran out of time. one more go?", "ran out of time", "Iris stopped and left your text alone. Try again.".into(), true, false)
+        ("ran out of time. one more go?", "ran out of time", "Iris stopped and left your text alone. Try again.".into(), true, false, CheckWhy::TimedOut)
     } else {
         return None;
     };
-    Some(brain::Problem { note: note.into(), lead: lead.into(), detail, can_retry, circled, check_failed: true })
+    Some(brain::Problem { note: note.into(), lead: lead.into(), detail, can_retry, circled, check_failed: true, why, number: None })
 }
 
 /// The canned answer for `text` in `mode` (`MockAnswers.answer`), and how many words it changed.

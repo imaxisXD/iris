@@ -276,8 +276,9 @@ const PHRASE_MIN_DELTA_BYTES: usize = 36;
 const PHRASE_MIN_INTERVAL_SECS: f64 = 0.16;
 const SLOW_WORD_FALLBACK_SECS: f64 = 0.35;
 /// Debounce window (ms) on keyboard `Tab`/`Shift-Tab`/`Left`/`Right` before cancelling prior
-/// in-flight work and dispatching an uncached check. Visual tab selection, cached results, and
-/// promoting an already-running check remain 0 ms.
+/// in-flight work and dispatching an uncached check, when there is something to lose by asking at
+/// once (`step_waits`). Visual tab selection, cached results, and promoting an already-running
+/// check remain 0 ms.
 const TAB_DEBOUNCE_MS: u64 = 150;
 /// Quiet settle window (ms) after the active tone finishes before starting a low-priority
 /// speculative prefetch for the next uncached tone on fast backends.
@@ -659,8 +660,20 @@ pub(crate) enum ToneSwitchDecision {
     /// cancelling `in_flight` and dispatching (keyboard Tab/arrow navigation).
     DebounceDispatch,
     /// Target tone is uncached and differs from `in_flight`: cancel & dispatch immediately
-    /// (direct click or number key).
+    /// (direct click or number key, or a key with nothing to lose: `step_waits`).
     ImmediateDispatch,
+}
+
+/// Whether a tone reached by a key (`Tab`, `Shift-Tab`, an arrow) waits `TAB_DEBOUNCE_MS` before
+/// it's asked for. Only when asking at once could throw something away:
+/// - `held`: the key is held down, so the tone is only passed by;
+/// - `since_last`: a key changed the tone moments ago, so this one may be passed by too. The first
+///   of several quick steps is asked for, never one in the middle: one check more at most;
+/// - `writing`: a check somebody asked for is still running, and stepping back must find it going.
+///   One read ahead isn't: it was only a guess, and a click stops it as well;
+/// - `quick_fix`: a Quick Fix is running, which a new check stops.
+pub(crate) fn step_waits(held: bool, since_last: Option<Duration>, writing: bool, quick_fix: bool) -> bool {
+    held || writing || quick_fix || since_last.is_some_and(|t| t < Duration::from_millis(TAB_DEBOUNCE_MS))
 }
 
 pub(crate) fn plan_tone_switch(
@@ -846,6 +859,8 @@ pub struct OpeningView {
     pub(crate) check_token: u64,
     /// Generation counter for 150 ms keyboard Tab debounce timers.
     pub(crate) tab_debounce_gen: u64,
+    /// When a key last changed the tone, onto a tone with an answer too (`step_waits`).
+    pub(crate) stepped_at: Option<Instant>,
     /// Generation counter for 250 ms idle-time speculative prefetch timers.
     pub(crate) prefetch_gen: u64,
     /// The text box the panel is for (none: the stand-in draft).
@@ -1176,6 +1191,7 @@ impl OpeningView {
             in_flight: None,
             check_token: 0,
             tab_debounce_gen: 0,
+            stepped_at: None,
             prefetch_gen: 0,
             captured: None,
             anim: Default::default(),
@@ -1285,7 +1301,7 @@ impl OpeningView {
         v.panel.app_bundle = captured.bundle_id.clone();
         v.panel.can_replace = captured.can_replace;
         v.panel.selected = 0;
-        v.panel.phase = Phase::Failed(model::Failure { note: problem.note.into(), can_retry: problem.can_retry });
+        v.panel.phase = Phase::Failed(problem.into()); // told: brain_record::heard
         v.captured = Some(captured);
         v.full = next_arrival();
         v.read_immediately();
@@ -1482,7 +1498,7 @@ impl OpeningView {
                                 if is_visible {
                                     v.reveal.clear_pending();
                                     v.panel.streaming_patch = false;
-                                    v.panel.phase = Phase::Failed(model::Failure { note: p.note.into(), can_retry: p.can_retry });
+                                    v.panel.phase = Phase::Failed(p.into()); // told: brain_record::heard
                                     // A failed check leaves the flower shut; the panel says what's wrong.
                                     v.read_now();
                                     cx.notify();
@@ -1686,9 +1702,11 @@ impl OpeningView {
         };
         let Some(brain) = crate::brain::get(cx) else {
             self.panel.streaming_patch = false;
+            // told: brain::start, when the helper didn't
             self.panel.phase = Phase::Failed(model::Failure {
                 note: "iris isn't running. reopen iris and try again.".into(),
                 can_retry: false,
+                report: false,
             });
             self.read_immediately();
             return;
@@ -1801,13 +1819,21 @@ impl OpeningView {
     }
 
     fn pick(&mut self, tone: usize, cx: &mut Context<Self>) {
-        self.pick_with_debounce(tone, false, cx);
+        self.pick_with_debounce(tone, None, cx);
     }
 
-    fn pick_with_debounce(&mut self, tone: usize, debounced: bool, cx: &mut Context<Self>) {
+    /// `key_held`: none for a click or a number key, which are always asked for at once; for a key
+    /// that steps from tone to tone, whether it was already down.
+    fn pick_with_debounce(&mut self, tone: usize, key_held: Option<bool>, cx: &mut Context<Self>) {
         if !self.open() || tone >= self.panel.tones.len().max(1) || (tone == self.panel.selected && self.due.is_none()) {
             return;
         }
+        let waits = key_held.is_some_and(|held| {
+            let now = cx.background_executor().now();
+            let since_last = self.stepped_at.replace(now).map(|at| now.saturating_duration_since(at));
+            let writing = self.in_flight.as_ref().is_some_and(|f| !f.is_prefetch);
+            step_waits(held, since_last, writing, crate::flow::is_busy())
+        });
         self.panel.selected = tone;
         self.panel.picked = None;
         self.tab_debounce_gen = self.tab_debounce_gen.wrapping_add(1);
@@ -1819,7 +1845,7 @@ impl OpeningView {
                 cached.is_some(),
                 self.in_flight.as_ref().map(|f| f.mode_id.as_str()),
                 &mode.id,
-                debounced,
+                waits,
             );
             match decision {
                 ToneSwitchDecision::UseCached | ToneSwitchDecision::PromoteInFlight | ToneSwitchDecision::ImmediateDispatch => {
@@ -1832,6 +1858,8 @@ impl OpeningView {
                     self.panel.copied = Copied::No;
                     self.panel.retry_note = None;
                     self.panel.streaming_patch = false;
+                    // The held-back words (Windows) are the tone's just left: never under this one.
+                    self.reveal.clear_pending();
                     let ready = self.engine_ready_for_chosen(&brain, cx);
                     self.panel.phase = if self.cold_wake.check_preparing(ready) {
                         Phase::Preparing
@@ -1989,6 +2017,10 @@ impl OpeningView {
                 self.ask(tone, true, cx);
                 cx.notify();
             }
+            model::Action::Report => {
+                self.go(false, window, cx);
+                crate::live_settings::report(cx);
+            }
             _ => {}
         }
     }
@@ -2027,10 +2059,10 @@ impl OpeningView {
             }
             // The panel may be gone by now, or be about something else.
             let here = window.update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| v.copy_went(landed, &done, window, cx)).unwrap_or(false)
+                view.update(cx, |v, cx| v.copy_went(landed.is_ok(), &done, window, cx)).unwrap_or(false)
             });
             if !here.unwrap_or(false) {
-                let m = if landed { crate::toast::Message::copied() } else { crate::toast::Message::not_copied() };
+                let m = landed.map_or_else(crate::toast::Message::not_copied, |()| crate::toast::Message::copied());
                 crate::notes_live::show(m, None, frame, cx);
             }
         });
@@ -2128,18 +2160,19 @@ impl OpeningView {
             return k.is_some_and(|k| self.panel.keys.find(k).is_some());
         }
         if let Some((action, tone)) = does {
-            self.act(action, tone, window, cx);
+            self.act(action, tone, held, window, cx);
         }
         true
     }
 
-    /// What each key does (`PanelController.handle`). `tone`: which one, for a number.
-    fn act(&mut self, action: Does, tone: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    /// What each key does (`PanelController.handle`). `tone`: which one, for a number. `held`: the key
+    /// was already down.
+    fn act(&mut self, action: Does, tone: Option<usize>, held: bool, window: &mut Window, cx: &mut Context<Self>) {
         let n = self.panel.tones.len().max(1);
         match action {
             Does::Replace => self.accept(window, cx),
-            Does::NextTone => self.pick_with_debounce((self.panel.selected + 1) % n, true, cx),
-            Does::PreviousTone => self.pick_with_debounce((self.panel.selected + n - 1) % n, true, cx),
+            Does::NextTone => self.pick_with_debounce((self.panel.selected + 1) % n, Some(held), cx),
+            Does::PreviousTone => self.pick_with_debounce((self.panel.selected + n - 1) % n, Some(held), cx),
             Does::NextFix => self.step(true, cx),
             Does::PreviousFix => self.step(false, cx),
             Does::UndoFix => {
@@ -2432,8 +2465,8 @@ impl OpeningView {
 ///
 /// Never on the main thread: when the app that last filled the clipboard has stopped answering, Windows
 /// waits about 5 seconds for it, and Iris's own windows stood dead that long. `then` hears whether the
-/// words are really there. One at a time, and in turn with a Replace (`paste::in_turn`).
-pub fn put_on_clipboard_then(text: String, cx: &mut App, then: impl FnOnce(bool, &mut App) + 'static) {
+/// words are really there; that they aren't is in the record by then. One at a time, and in turn with a Replace (`paste::in_turn`).
+pub fn put_on_clipboard_then(text: String, cx: &mut App, then: impl FnOnce(Result<(), crate::record::Told>, &mut App) + 'static) {
     crate::paste::in_turn(cx, move |cx| {
         let test = crate::textbridge::under_test();
         let fails = COPY_FAILS.with(|f| f.get());
@@ -2450,7 +2483,7 @@ pub fn put_on_clipboard_then(text: String, cx: &mut App, then: impl FnOnce(bool,
                 !fails
             };
             let _ = cx.update(|cx| {
-                then(landed, cx);
+                then(if landed { Ok(()) } else { Err(crate::record::told(crate::record::Line::NotCopied)) }, cx);
                 crate::paste::done(cx);
             });
         })
@@ -2499,7 +2532,7 @@ mod tests {
     use super::{
         AnswerMemo, ColdWake, INITIAL_BLOOM_HOLD_SECS, INITIAL_FIRST_WORDS_SECS, MEMO_LIMIT, MEMO_LIMIT_LIGHT, NEARLY_DONE_BYTES,
         RevealAction, RevealGate, TAB_FIRST_WORDS_SECS, TAB_SWITCH_HOLD_SECS, ToneSwitchDecision, WakingClock, memo_key, memo_limit,
-        next_prefetch_target, plan_tone_switch,
+        next_prefetch_target, plan_tone_switch, step_waits,
     };
     use crate::brain::Mode;
     use crate::model::{Answer, Phase, TIMED_OUT};
@@ -2863,6 +2896,20 @@ mod tests {
     }
 
     #[test]
+    fn a_step_by_key_waits_only_when_asking_at_once_could_lose_something() {
+        let (ms, long_ago) = (Duration::from_millis, Some(Duration::from_secs(2)));
+        // The panel's first step, or one long after the last, with nothing running.
+        assert!(!step_waits(false, None, false, false));
+        assert!(!step_waits(false, long_ago, false, false));
+        assert!(!step_waits(false, Some(ms(TAB_DEBOUNCE_MS)), false, false));
+        // Any one of these is enough to wait.
+        assert!(step_waits(false, Some(ms(TAB_DEBOUNCE_MS - 1)), false, false), "the last step was moments ago");
+        assert!(step_waits(true, long_ago, false, false), "the key is held down");
+        assert!(step_waits(false, None, true, false), "a check is running");
+        assert!(step_waits(false, None, false, true), "a Quick Fix is running");
+    }
+
+    #[test]
     fn answer_memo_true_lru_cap_and_remove() {
         assert_eq!(MEMO_LIMIT, 64);
         let mut memo = AnswerMemo::default();
@@ -3069,7 +3116,7 @@ mod tests {
     // MARK: - A check stopped for a newer one (`Event::Stopped`)
 
     use crate::brain::stand_in::{self, Helper, captured, failed, finished, hear, stopped};
-    use super::{Does, Keymap, OpeningView, PREFETCH_DELAY_MS};
+    use super::{Does, Keymap, OpeningView, PREFETCH_DELAY_MS, TAB_DEBOUNCE_MS};
     use gpui::{AppContext as _, Entity, TestAppContext};
 
     /// A panel on Fix, its check asked for.
@@ -3204,5 +3251,279 @@ mod tests {
         pass(100, cx);
         assert!(helper.checks().iter().skip(4).all(|(_, tone)| tone != "professional"));
         assert_eq!(phase(&view, cx), "done");
+    }
+
+    // MARK: - Stepping from tone to tone by key (`step_waits`)
+
+    /// `panel`, long since open, with nothing read ahead (`light`: as on a Mac with 8 GB).
+    fn open_panel_on_fix(light: bool, cx: &mut TestAppContext) -> (std::sync::Arc<Helper>, Entity<OpeningView>) {
+        crate::app::set_for_tests(|s| s.light_mode = Some(light));
+        let (helper, view) = panel(cx);
+        view.update(cx, |v, _| v.start -= Duration::from_secs(5));
+        assert!(view.read_with(cx, |v, _| v.open()), "a step is only taken once the panel is open");
+        (helper, view)
+    }
+
+    fn answer(helper: &Helper, tone: &str, cx: &mut TestAppContext) {
+        let (id, asked) = helper.checks().last().cloned().expect("a check");
+        assert_eq!(asked, tone);
+        cx.update(|cx| hear(finished(id, tone, "I have an apple."), cx));
+    }
+
+    /// Tab (`by` 1) or Shift-Tab (-1), pressed or held.
+    fn tab(view: &Entity<OpeningView>, by: isize, held: bool, cx: &mut TestAppContext) {
+        view.update(cx, |v, cx| {
+            let to = (v.panel.selected as isize + by).rem_euclid(v.modes.len() as isize);
+            v.pick_with_debounce(to as usize, Some(held), cx);
+        });
+    }
+
+    fn asked(helper: &Helper) -> Vec<String> {
+        helper.checks().into_iter().map(|(_, tone)| tone).collect()
+    }
+
+    /// The tone whose check is running now, as the panel has it.
+    fn running(view: &Entity<OpeningView>, cx: &mut TestAppContext) -> Option<String> {
+        view.read_with(cx, |v, _| v.in_flight.as_ref().map(|f| f.mode_id.clone()))
+    }
+
+    #[gpui::test]
+    fn one_tab_from_a_finished_answer_is_asked_for_at_once(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        answer(&helper, "fix", cx);
+        tab(&view, 1, false, cx);
+        assert_eq!((asked(&helper), phase(&view, cx)), (vec!["fix".into(), "professional".into()], "waiting"));
+        pass(1_000, cx);
+        assert_eq!(asked(&helper).len(), 2, "and only once");
+        // From its answer to the next tone, the same.
+        answer(&helper, "professional", cx);
+        tab(&view, 1, false, cx);
+        assert_eq!(asked(&helper), ["fix", "professional", "friendly"]);
+    }
+
+    #[gpui::test]
+    fn quick_steps_ask_for_the_first_and_the_last_alone(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        answer(&helper, "fix", cx);
+        for _ in 0..4 {
+            tab(&view, 1, false, cx);
+            pass(100, cx);
+        }
+        assert_eq!(asked(&helper), ["fix", "professional"], "none of those passed by");
+        assert_eq!(running(&view, cx).as_deref(), Some("professional"), "still there to step back to");
+        pass(TAB_DEBOUNCE_MS, cx);
+        assert_eq!(asked(&helper), ["fix", "professional", "clearer"]);
+        assert_eq!(running(&view, cx).as_deref(), Some("clearer"), "the first one was stopped");
+    }
+
+    #[gpui::test]
+    fn tab_tab_and_back_finds_the_first_still_going(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        answer(&helper, "fix", cx);
+        tab(&view, 1, false, cx);
+        pass(80, cx);
+        tab(&view, 1, false, cx);
+        pass(80, cx);
+        tab(&view, -1, false, cx);
+        pass(1_000, cx);
+        assert_eq!(asked(&helper), ["fix", "professional"], "never stopped, never asked for again");
+        answer(&helper, "professional", cx);
+        assert_eq!(phase(&view, cx), "done");
+    }
+
+    #[gpui::test]
+    fn a_fix_still_being_written_outlives_a_tab_passing_through(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        tab(&view, 1, false, cx);
+        pass(100, cx);
+        tab(&view, -1, false, cx);
+        pass(1_000, cx);
+        assert_eq!((asked(&helper), running(&view, cx).as_deref()), (vec!["fix".to_string()], Some("fix")));
+        // Staying there does ask, once the pause is over.
+        tab(&view, 1, false, cx);
+        pass(TAB_DEBOUNCE_MS - 1, cx);
+        assert_eq!(asked(&helper), ["fix"]);
+        pass(1, cx);
+        assert_eq!(asked(&helper), ["fix", "professional"]);
+    }
+
+    /// A key held down goes on after its first press by itself, at any pace the person has set.
+    #[gpui::test]
+    fn a_held_tab_asks_for_the_first_tone_and_the_one_it_stops_on(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        answer(&helper, "fix", cx);
+        tab(&view, 1, false, cx);
+        pass(400, cx);
+        answer(&helper, "professional", cx);
+        for _ in 0..3 {
+            tab(&view, 1, true, cx);
+            pass(40, cx);
+        }
+        assert_eq!(asked(&helper), ["fix", "professional"]);
+        pass(TAB_DEBOUNCE_MS, cx);
+        assert_eq!(asked(&helper), ["fix", "professional", "clearer"]);
+    }
+
+    #[gpui::test]
+    fn a_tone_with_an_answer_shows_at_once_and_stepping_on_from_it_is_passing_by(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        answer(&helper, "fix", cx);
+        tab(&view, 1, false, cx);
+        answer(&helper, "professional", cx);
+        tab(&view, -1, false, cx);
+        assert_eq!((asked(&helper).len(), phase(&view, cx)), (2, "done"));
+        pass(1_000, cx);
+        tab(&view, 1, false, cx);
+        assert_eq!((asked(&helper).len(), phase(&view, cx)), (2, "done"));
+        pass(80, cx);
+        tab(&view, 1, false, cx);
+        assert_eq!(asked(&helper).len(), 2);
+        pass(TAB_DEBOUNCE_MS, cx);
+        assert_eq!(asked(&helper), ["fix", "professional", "friendly"]);
+    }
+
+    #[gpui::test]
+    fn a_click_or_a_number_key_never_waits(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        view.update(cx, |v, cx| v.pick(2, cx));
+        view.update(cx, |v, cx| v.pick(3, cx));
+        assert_eq!(asked(&helper), ["fix", "friendly", "concise"]);
+        assert!(view.read_with(cx, |v, _| v.stepped_at.is_none()));
+    }
+
+    /// Only a guess: a step elsewhere stops it, as a click does.
+    #[gpui::test]
+    fn a_tone_read_ahead_holds_up_no_other(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(false, cx);
+        answer(&helper, "fix", cx);
+        pass(PREFETCH_DELAY_MS + 10, cx);
+        assert_eq!(asked(&helper), ["fix", "professional"], "read ahead");
+        tab(&view, -1, false, cx);
+        assert_eq!(asked(&helper), ["fix", "professional", "clearer"]);
+        assert_eq!(running(&view, cx).as_deref(), Some("clearer"));
+    }
+
+    #[gpui::test]
+    fn a_tone_read_ahead_and_landed_on_is_worth_keeping(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(false, cx);
+        answer(&helper, "fix", cx);
+        pass(PREFETCH_DELAY_MS + 10, cx);
+        tab(&view, 1, false, cx);
+        assert_eq!(asked(&helper), ["fix", "professional"], "taken up where it is");
+        pass(1_000, cx);
+        tab(&view, 1, false, cx);
+        assert_eq!(asked(&helper).len(), 2, "being written for somebody now");
+        pass(TAB_DEBOUNCE_MS, cx);
+        assert_eq!(asked(&helper), ["fix", "professional", "friendly"]);
+    }
+
+    #[gpui::test]
+    fn a_tab_with_the_model_asleep_wakes_it_at_once(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        answer(&helper, "fix", cx);
+        cx.update(|cx| crate::brain::get(cx).expect("a helper").update(cx, |b, cx| b.set_engine(crate::brain::Engine::Idle, cx)));
+        tab(&view, 1, false, cx);
+        assert_eq!(asked(&helper), ["fix", "professional"]);
+        assert!(view.read_with(cx, |v, _| matches!(v.panel.phase, Phase::Preparing)));
+        // Still loading at the next step: that check waits for the model, and is worth keeping.
+        cx.update(|cx| {
+            let brain = crate::brain::get(cx).expect("a helper");
+            brain.update(cx, |b, cx| b.set_engine(crate::brain::Engine::Loading("fast".into()), cx));
+        });
+        pass(1_000, cx);
+        tab(&view, 1, false, cx);
+        assert_eq!(asked(&helper).len(), 2);
+        pass(TAB_DEBOUNCE_MS, cx);
+        assert_eq!(asked(&helper), ["fix", "professional", "friendly"]);
+        assert!(view.read_with(cx, |v, _| matches!(v.panel.phase, Phase::Preparing)));
+    }
+
+    #[gpui::test]
+    fn a_tab_while_the_panel_opens_does_nothing(cx: &mut TestAppContext) {
+        let (helper, view) = panel(cx);
+        tab(&view, 1, false, cx);
+        pass(1_000, cx);
+        assert_eq!(asked(&helper), ["fix"]);
+        assert!(view.read_with(cx, |v, _| v.panel.selected == 0 && v.stepped_at.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_tab_never_throws_away_a_try_again_it_only_passes(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        answer(&helper, "fix", cx);
+        view.update(cx, |v, cx| v.ask(0, true, cx));
+        tab(&view, 1, false, cx);
+        pass(100, cx);
+        tab(&view, -1, false, cx);
+        pass(1_000, cx);
+        assert_eq!((asked(&helper), phase(&view, cx)), (vec!["fix".into(), "fix".into()], "waiting"));
+        // Try again right after a Tab: one new check, not another once the pause would have ended.
+        answer(&helper, "fix", cx);
+        tab(&view, 1, false, cx);
+        view.update(cx, |v, cx| v.ask(1, true, cx));
+        pass(1_000, cx);
+        assert_eq!(asked(&helper)[2..], ["professional", "professional"]);
+    }
+
+    /// Any new check stops a Quick Fix: a Tab leaves it the time it always had to finish.
+    #[gpui::test]
+    fn a_tab_during_a_quick_fix_waits(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        answer(&helper, "fix", cx);
+        crate::flow::pretend_quick_fix(true);
+        tab(&view, 1, false, cx);
+        pass(TAB_DEBOUNCE_MS - 1, cx);
+        assert_eq!(asked(&helper), ["fix"]);
+        crate::flow::pretend_quick_fix(false);
+        pass(1, cx);
+        assert_eq!(asked(&helper), ["fix", "professional"]);
+    }
+
+    #[gpui::test]
+    fn a_key_changed_in_settings_during_the_pause_changes_nothing_asked(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        tab(&view, 1, false, cx);
+        let (had, key) = (Keymap::now(), crate::panel_keys::named("f5").expect("a key"));
+        crate::app::set_for_tests(|s| s.panel_keys.choose(&had, Does::NextTone, key));
+        cx.update(|cx| crate::app::settings_signal(cx).update(cx, |_, cx| cx.notify()));
+        pass(TAB_DEBOUNCE_MS, cx);
+        assert_eq!(asked(&helper), ["fix", "professional"]);
+        // Its new key steps as the old one did.
+        answer(&helper, "professional", cx);
+        assert_eq!(view.read_with(cx, |v, _| crate::panel::does(&v.panel, key).map(|(a, _)| a)), Some(Does::NextTone));
+        tab(&view, 1, false, cx);
+        assert_eq!(asked(&helper), ["fix", "professional", "friendly"]);
+    }
+
+    #[gpui::test]
+    fn a_panel_closed_during_the_pause_asks_for_nothing(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        tab(&view, 1, false, cx);
+        pass(100, cx);
+        view.update(cx, |v, _| v.went = Some((v.t(), false)));
+        pass(1_000, cx);
+        assert_eq!(asked(&helper), ["fix"]);
+    }
+
+    /// On Windows the first words are held back a moment (`RevealGate`). The end of that moment, met
+    /// in the pause before the next tone is asked for, showed them under that tone's name.
+    #[gpui::test]
+    fn words_held_back_for_one_tone_never_show_under_the_next(cx: &mut TestAppContext) {
+        let (helper, view) = open_panel_on_fix(true, cx);
+        answer(&helper, "fix", cx);
+        view.update(cx, |v, _| {
+            v.reveal = RevealGate::new(true);
+            v.panel.original = "x".repeat(600);
+        });
+        tab(&view, 1, false, cx);
+        let words = serde_json::json!({"event": "partial_delta", "id": helper.newest(), "offset": 0, "text": "Hi team, quick", "kind": "stream"});
+        cx.update(|cx| hear(words, cx));
+        pass(120, cx);
+        tab(&view, 1, false, cx);
+        // Time for the hold to end, on the panel's own clock and on the timers', but not the pause.
+        view.update(cx, |v, _| v.start -= Duration::from_millis(250));
+        pass(100, cx);
+        assert_eq!(asked(&helper), ["fix", "professional"], "still in the pause");
+        assert!(view.read_with(cx, |v, _| matches!(&v.panel.phase, Phase::Generating(shown) if shown.is_empty())));
     }
 }

@@ -14,6 +14,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+use crate::record::{LeftWhy, Nothing};
 use crate::terminals::{self, Copied, Take};
 
 /// Where the text came from: the selection, or the whole box.
@@ -28,7 +29,7 @@ pub enum Scope {
 pub enum CaptureError {
     NotTrusted,
     SecureField,
-    NothingToCheck,
+    NothingToCheck(Nothing),
     /// The Mac hasn't let Iris into this app (`app_access`: Macs that ask app by app).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     NotAllowedHere {
@@ -52,6 +53,10 @@ pub fn under_test() -> bool {
 /// Bumped by every new `copy_selection` or Replace so an earlier late-copy watchdog stops.
 #[cfg(any(target_os = "macos", windows))]
 static LATE_COPY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The app the last read went to: an overlay, or a box's own app, can take the place of the one in
+/// front. For the record, when there was nothing to read.
+#[cfg(target_os = "macos")]
+pub static READ_IN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 /// Tracks active Replace clipboard borrows so `copy_selection` waits instead of snapshotting
 /// Iris's own transient clipboard entry.
 #[cfg(any(target_os = "macos", windows))]
@@ -361,9 +366,9 @@ mod other {
     pub fn focused_app() -> Option<i32> { None }
     pub fn focused_app_fast() -> Option<i32> { None }
     pub fn bundle_id_of(_pid: i32) -> Option<String> { None }
-    pub fn capture(_pid: i32) -> Result<Captured, CaptureError> { Err(CaptureError::NothingToCheck) }
-    pub fn capture_checked(_pid: i32, _explicit_target: bool, _excluded: &[String]) -> Result<Captured, CaptureError> { Err(CaptureError::NothingToCheck) }
-    pub fn still_holds(_c: &Captured) -> bool { false }
+    pub fn capture(_pid: i32) -> Result<Captured, CaptureError> { Err(CaptureError::NothingToCheck(Nothing::NoText)) }
+    pub fn capture_checked(_pid: i32, _explicit_target: bool, _excluded: &[String]) -> Result<Captured, CaptureError> { Err(CaptureError::NothingToCheck(Nothing::NoText)) }
+    pub fn still_holds(_c: &Captured) -> Result<(), LeftWhy> { Err(LeftWhy::NoAnswer) }
     impl Captured {
         pub fn element_known(&self) -> bool { false }
     }
@@ -760,6 +765,7 @@ mod mac {
                 }
             }
         }
+        super::READ_IN.store(pid, std::sync::atomic::Ordering::SeqCst);
         // Before anything is read or copied: from an app the Mac keeps Iris out of, both come back
         // empty, which would look like there was nothing to read.
         if kept_out(pid) {
@@ -784,10 +790,11 @@ mod mac {
         // The box itself says which app it lives in: the one a Replace must paste into.
         if let Some(owner) = read.owner.filter(|o| *o != pid) {
             if under_test() {
-                return Err(CaptureError::NothingToCheck);
+                return Err(CaptureError::NothingToCheck(Nothing::OtherApp));
             }
             if can_own_text_box(owner) {
                 pid = owner;
+                super::READ_IN.store(pid, std::sync::atomic::Ordering::SeqCst);
             }
         }
         let (app_name, bundle_id) = app_info(pid);
@@ -812,7 +819,7 @@ mod mac {
         let says_where = is_settled_web_role(&read.role) && read.role != "AXWebArea";
         let can_replace = read.editable && terminal.is_none() && !terminals::may_be_in_one(judged, says_where);
         if take == Some(Take::Nothing) {
-            return Err(CaptureError::NothingToCheck);
+            return Err(CaptureError::NothingToCheck(Nothing::Terminal));
         }
         let tidy = |text: String| if terminal.is_some() { terminals::selected(text) } else { text };
         if let Some(text) = read.text.clone().filter(|_| take != Some(Take::Copy)).map(tidy) {
@@ -821,13 +828,13 @@ mod mac {
         }
         // Copying borrows the clipboard and presses ⌘C: never under test.
         if under_test() {
-            return Err(CaptureError::NothingToCheck);
+            return Err(CaptureError::NothingToCheck(Nothing::NoText));
         }
         let Some((copied, notes)) = copy_selection(pid).filter(|c| !c.0.trim().is_empty()) else {
-            return Err(CaptureError::NothingToCheck);
+            return Err(CaptureError::NothingToCheck(Nothing::NothingCopied));
         };
         let (text, can_replace) = match terminals::copied(bundle_id.as_deref(), &notes) {
-            Copied::Line => return Err(CaptureError::NothingToCheck),
+            Copied::Line => return Err(CaptureError::NothingToCheck(Nothing::WholeLine)),
             Copied::InTerminal => (terminals::selected(copied), false),
             Copied::Selection => (tidy(copied), can_replace),
         };
@@ -1320,11 +1327,11 @@ mod mac {
 
     /// Whether the box Iris read still holds the same text (a Quick Fix that finished late
     /// must never paste over something else). Lightweight check: 1 batched multi-attr AX IPC.
-    pub fn still_holds(c: &Captured) -> bool {
-        let Some(element) = &c.element else { return false };
-        let Some(now) = Element::app(c.pid).and_then(|app| focused_element(&app)) else { return false };
+    pub fn still_holds(c: &Captured) -> Result<(), LeftWhy> {
+        let Some(element) = &c.element else { return Err(LeftWhy::NoAnswer) };
+        let Some(now) = Element::app(c.pid).and_then(|app| focused_element(&app)) else { return Err(LeftWhy::OtherBox) };
         if !now.same(element) {
-            return false;
+            return Err(LeftWhy::OtherBox);
         }
         unsafe { AXUIElementSetMessagingTimeout(now.0, AX_TIMEOUT) };
         let attrs = now.attrs_batch(&["AXSelectedText", "AXValue", "AXPlaceholderValue"]);
@@ -1337,7 +1344,11 @@ mod mac {
                     .filter(|v| !v.trim().is_empty())
                     .filter(|v| Some(v) != cf_str(&attrs[2]).map(clean).as_ref())
             });
-        text.as_deref() == Some(c.text.as_str())
+        match text {
+            None => Err(LeftWhy::NoAnswer),
+            Some(text) if text == c.text => Ok(()),
+            Some(_) => Err(LeftWhy::Changed),
+        }
     }
 
     /// What the box holds now.

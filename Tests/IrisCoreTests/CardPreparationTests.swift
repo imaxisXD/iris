@@ -143,6 +143,17 @@ import Testing
         #expect(tries == 3)
     }
 
+    /// Given up on and now tried again: it has to show it can, one at a time, not be used unprepared.
+    @Test func aCardOnTrialGetsOneMoreGo() {
+        let new = CardPreparation.Record(driver: "one")
+        let tired = new.begun.begun.begun
+        #expect(!CardPreparation.isNeeded(tired, firstWordSeconds: 0.05))
+        #expect(CardPreparation.isNeeded(tired.onceMore, firstWordSeconds: 0.05))
+        #expect(atOnce(tired.onceMore, cores: 16) == 1)
+        #expect(!CardPreparation.isNeeded(tired.onceMore.begun, firstWordSeconds: 0.05))
+        for other in [new, new.begun, new.done, new.done.done] { #expect(other.onceMore == other) }
+    }
+
     private func atOnce(_ record: CardPreparation.Record, cores: Int, threads: Int? = nil, freeMB: UInt64 = 6000) -> Int {
         CardPreparation.atOnce(
             record, cores: cores, threads: threads ?? cores,

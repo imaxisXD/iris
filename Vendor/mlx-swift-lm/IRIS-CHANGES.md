@@ -88,8 +88,16 @@ stock model on 732 test drafts, at the same speed, with 1.6 to 1.9 GB less memor
     speculative burst in a single `.tokens([Int])` event so downstream detokenizers decode once per burst instead of
     once per token, with zero delay on single-token steps.
 
+**One model with two sets of weights, for an add-on** (`Libraries/MLXLLM/Models/Qwen35Addon.swift`, and the
+lines marked `Iris:` in `Libraries/MLXLLM/Models/{Qwen35,Qwen3Next}.swift` and
+`Libraries/MLXLMCommon/FusedQuantizedLinear.swift`): `Qwen35Model.takeAddon` makes a second model
+(`withAddon.model`) that shares every weight of the first and adds two thin matrices to each projection,
+`x W + (x a) b`. Iris answers Fix with that one and everything else with the first, whose answers stay
+the same bit for bit. The projections are stored once, each with its `a` right behind it, so the second
+model costs only the add-on's own size. Off until `takeAddon` is called.
+
 ## Updating
 
 Copy the new upstream commit over `Libraries` and `Package.swift` (dropping the test targets
-again), then reapply the changes: `Gemma4TextOnly.swift` is self-contained; across the remaining
+again), then reapply the changes: `Gemma4TextOnly.swift` and `Qwen35Addon.swift` are self-contained; across the remaining
 files listed above, search for `Iris:`.

@@ -2194,7 +2194,7 @@ fn scroll_thumb(len: f32, scale: f32) -> AnyElement {
 }
 
 /// The thumb at `len` from the two ends of the longest one there can be (`room`).
-fn scroll_thumb_cut(len: f32, room: f32, scale: f32) -> AnyElement {
+pub fn scroll_thumb_cut(len: f32, room: f32, scale: f32) -> AnyElement {
     let (len, whole) = (len.round().max(12.0), room.round().max(12.0));
     if len >= whole {
         return scroll_thumb(len, scale);

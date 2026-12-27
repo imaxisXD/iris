@@ -63,6 +63,17 @@ import Testing
         #expect(await stage.models.made == [.fast, .fast])
     }
 
+    /// A Fix is pushed harder or softer to go with the weights it was made for (`FixAddon`), so one made
+    /// for the model with its add-on isn't answered by a model that came back without it.
+    @Test func aFixForTheAddonIsNotAnsweredWithoutIt() async throws {
+        let stage = await Stage()
+        await stage.fast.open()
+        _ = try await stage.engine.load(.fast)
+        #expect(try await stage.engine.fixProtocol() == ModelChoice.fast.fixProtocol, "nothing in memory to push for")
+        #expect(await stage.check(cacheKey: "fix-v2:1") == .reachedTheModel)
+        #expect(await stage.check(cacheKey: "fix-v2:1+addon-fast") == .cancelled)
+    }
+
     /// Let go of in the moment the model is in and nobody waiting for it has woken yet.
     @Test func letGoBeforeAnyoneWakes() async throws {
         let stage = await Stage()
@@ -176,11 +187,11 @@ private struct Stage {
         return waiter
     }
 
-    private func check() async -> Outcome {
+    func check(cacheKey: String? = nil) async -> Outcome {
         do {
             let request = GenerationRequest.legacy(
                 turns: Prompts.fixTurns(for: "teh cat", editFix: false, markedChunks: nil),
-                temperature: 0, maxTokens: 4, cacheKey: nil, priority: .foreground)
+                temperature: 0, maxTokens: 4, cacheKey: cacheKey, priority: .foreground)
             for try await _ in engine.stream(request) {}
             return .ended
         } catch is ReachedTheModel { return .reachedTheModel

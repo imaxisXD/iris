@@ -13,6 +13,7 @@
 //! Never registers global hotkeys under test (`IRIS_CONTROL` / `--on-display`): tests drive the
 //! handlers directly so they never collide with the installed Iris.
 
+use crate::record::{KeysWhy, Line};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
@@ -372,12 +373,27 @@ pub fn set_stage_router(f: Option<StageRouter>) {
 fn set_listener_status(status: ListenerStatus) {
     let changed = LISTENER_STATUS.with(|s| s.replace(status) != status);
     if changed {
+        crate::record::say(Line::Keys(match status {
+            ListenerStatus::Ready => KeysWhy::Listening,
+            ListenerStatus::NeedsAccessibility => KeysWhy::NeedsAccessibility,
+            ListenerStatus::NeedsInputMonitoring => KeysWhy::NeedsInputMonitoring,
+            ListenerStatus::NeedsRelaunch => KeysWhy::NeedsReopening,
+            ListenerStatus::Unavailable => KeysWhy::NoListener,
+        }));
         crate::app::notify_settings();
     }
 }
 
 fn set_conflicts(now: Conflicts) {
-    if CONFLICTS.with(|c| c.replace(now) != now) {
+    let before = CONFLICTS.with(|c| c.replace(now));
+    if before != now {
+        for (was, is) in before.iter().zip(&now).filter(|(was, is)| was != is) {
+            match is.or(*was).map(|c| c.action) {
+                Some(Action::Open) if is.is_some() => crate::record::say(Line::Keys(KeysWhy::OpenTaken)),
+                Some(Action::QuickFix) if is.is_some() => crate::record::say(Line::Keys(KeysWhy::QuickFixTaken)),
+                _ => crate::record::say(Line::Keys(KeysWhy::Listening)),
+            }
+        }
         crate::app::notify_settings();
     }
     if held_by_an_app(now) {

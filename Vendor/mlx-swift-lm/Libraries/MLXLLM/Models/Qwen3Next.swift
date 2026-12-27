@@ -132,6 +132,10 @@ public final class Qwen3NextAttention: Module {
 }
 
 final class Qwen3NextMLP: Module, UnaryLayer {
+    /// Iris: the projections in and out with an add-on, in the Qwen 3.5 that has one (`Qwen35Addon.swift`).
+    @ModuleInfo(key: "addon_in") var addonIn: ThinAddition?
+    @ModuleInfo(key: "addon_out") var addonOut: ThinAddition?
+
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
@@ -143,7 +147,11 @@ final class Qwen3NextMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
+        if let addonIn, let addonOut {
+            let both = addonIn(x).split(parts: 2, axis: -1)
+            return addonOut(silu(both[0]) * both[1])
+        }
+        return downProj(silu(gateProj(x)) * upProj(x))
     }
 }
 

@@ -42,17 +42,22 @@ public struct DecodeHints: Equatable, Sendable {
     /// When set, the backend may stop generation immediately after emitting this exact token
     /// at position 0 (e.g. Hybrid Edit Fix's `✓` clean sentinel) without running a second step.
     public let stopOnFirstTokenId: Int?
+    /// Answer with this add-on (nil: with the model as it is). The biases above were chosen for it, so
+    /// an engine that hasn't loaded this very one refuses the request instead of answering without.
+    public let addon: FixAddon?
 
     public init(
         modeKind: GenerationModeKind = .tone,
         logitBiases: [(Int, Float)] = [],
         sectionTokenId: Int? = nil,
-        stopOnFirstTokenId: Int? = nil
+        stopOnFirstTokenId: Int? = nil,
+        addon: FixAddon? = nil
     ) {
         self.modeKind = modeKind
         self.logitBiases = logitBiases
         self.sectionTokenId = sectionTokenId
         self.stopOnFirstTokenId = stopOnFirstTokenId
+        self.addon = addon
     }
 
     /// Reconstructs `DecodeHints` from legacy `TextGenerator.stream` arguments.
@@ -76,7 +81,8 @@ public struct DecodeHints: Equatable, Sendable {
             modeKind: modeKind,
             logitBiases: logitBiases,
             sectionTokenId: sectionTokenId,
-            stopOnFirstTokenId: resolvedStop
+            stopOnFirstTokenId: resolvedStop,
+            addon: FixAddon.named(in: cacheKey)
         )
     }
 
@@ -84,6 +90,7 @@ public struct DecodeHints: Equatable, Sendable {
         lhs.modeKind == rhs.modeKind
             && lhs.sectionTokenId == rhs.sectionTokenId
             && lhs.stopOnFirstTokenId == rhs.stopOnFirstTokenId
+            && lhs.addon == rhs.addon
             && lhs.logitBiases.count == rhs.logitBiases.count
             && zip(lhs.logitBiases, rhs.logitBiases).allSatisfy { $0.0 == $1.0 && $0.1 == $1.1 }
     }

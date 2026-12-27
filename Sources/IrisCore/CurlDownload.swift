@@ -331,7 +331,9 @@ public enum CurlDownload {
                 continue
             }
             // curl's own codes for no connection: 6 (host), 7 (connect), 28 (timed out), 35 (TLS), 56 (receive).
-            if [6, 7, 28, 35, 56].contains(result.status) { throw URLError(.notConnectedToInternet) }
+            if [6, 7, 28, 35, 56].contains(result.status) {
+                throw URLError(.notConnectedToInternet, userInfo: [FailureReason.curlStatus: Int(result.status)])
+            }
             throw Failure.stopped(result.status, String(result.stderr.prefix(200)))
         }
     }

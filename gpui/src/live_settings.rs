@@ -25,6 +25,8 @@ pub struct SettingsView {
     last_max_scroll: Rc<Cell<f32>>,
     focus: FocusHandle,
     fields: [Entity<TextField>; 5],
+    /// The sheet a report is written on, up or not.
+    report: Entity<crate::report_sheet::ReportSheet>,
     /// The recorders' keyboard: where keys go while one listens.
     keys: [FocusHandle; 3],
     /// The key a recorder just had may still be down: the page waits for the next one.
@@ -57,6 +59,8 @@ thread_local! {
     /// Settings asked for and not open yet, and the page last asked for meanwhile.
     static OPENING: crate::winopen::Slot = const { crate::winopen::Slot::new() };
     static PAGE_ON_ITS_WAY: Cell<Option<Page>> = const { Cell::new(None) };
+    /// The sheet for a report is to be up when Settings opens.
+    static REPORT_ON_ITS_WAY: Cell<bool> = const { Cell::new(false) };
 }
 
 /// True when the Settings window is open and showing `page`.
@@ -112,6 +116,11 @@ impl SettingsView {
         }
         let reduce_motion = crate::live_slip::reduce_motion();
         OPEN_PAGE.with(|p| p.set(Some(page)));
+        let focus = cx.focus_handle();
+        let report = cx.new(|cx| crate::report_sheet::ReportSheet::new(focus.clone(), cx));
+        if REPORT_ON_ITS_WAY.take() {
+            report.update(cx, |r, cx| r.show(window, cx));
+        }
         let mut view = SettingsView {
             page,
             values: Values::default(),
@@ -122,8 +131,9 @@ impl SettingsView {
             scroll: ScrollHandle::new(),
             rail_scroll: ScrollHandle::new(),
             last_max_scroll: Rc::new(Cell::new(-1.0)),
-            focus: cx.focus_handle(),
+            focus,
             fields,
+            report,
             keys,
             not_ours: false,
             tick_task: None,
@@ -534,7 +544,7 @@ impl Render for SettingsView {
                 let does = crate::hotkey::pressed(e).and_then(|k| v.values.panel_keys.find(k)).map(|(a, _)| a);
                 let typing = v.fields.iter().any(|f| f.read(cx).focus_handle().is_focused(window))
                     || crate::pages::shortcuts::is_recording();
-                if typing || crate::menu_panel::is_up(window) || crate::confirm::is_up(window) {
+                if typing || crate::menu_panel::is_up(window) || crate::confirm::is_up(window) || v.report.read(cx).is_up() {
                     return;
                 }
                 if v.page == Page::Shortcuts && v.values.bench.panel_open {
@@ -571,6 +581,7 @@ impl Render for SettingsView {
             }))
             .child(page)
             .children(crate::windows_chrome(scale, window.is_maximized()))
+            .child(self.report.clone())
             .child(crate::menu_panel::layer(window, cx))
             .child(crate::confirm::layer(window, cx))
             .child(sync_scroll)
@@ -604,6 +615,32 @@ pub fn open_or_focus(page: Page, make_bounds: impl FnOnce(&mut App) -> Bounds<Pi
     }
     let bounds = make_bounds(cx);
     open_bounds(bounds, page, cx);
+}
+
+/// Brings up the sheet a report is written on, over Settings, opened for it if need be.
+pub fn report(cx: &mut App) {
+    // Later: the button that asked is Settings' own.
+    cx.defer(|cx| {
+        let show = |v: &mut SettingsView, window: &mut Window, cx: &mut Context<SettingsView>| {
+            crate::pages::shortcuts::stop(None);
+            crate::menu_panel::close_now(window, cx);
+            // A question still open would lie over the sheet.
+            crate::confirm::dismiss(window);
+            v.report.update(cx, |r, cx| r.show(window, cx));
+        };
+        let open = WINDOW.with(|w| *w.borrow());
+        if open.is_some_and(|h| h.update(cx, |v, window, cx| {
+            show(v, window, cx);
+            window.activate_window();
+        }).is_ok()) {
+            if !crate::textbridge::under_test() {
+                cx.activate(true);
+            }
+            return;
+        }
+        REPORT_ON_ITS_WAY.set(true);
+        crate::open_settings(Page::General, cx);
+    });
 }
 
 /// Opens Settings at `page`, its top left at `origin` (screen points) at the preferred size.

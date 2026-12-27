@@ -106,6 +106,18 @@ fn after_a_failure(message: &str) -> (&'static str, &'static str, &'static str) 
     (first, words, other)
 }
 
+/// Under an update that didn't install: telling us about it.
+fn report_row(w: f32, scale: f32) -> Div {
+    let (btn, btn_w) = crate::controls::button(&crate::controls::Button::secondary("Report this").compact().id("update-report"), scale, crate::interact::act(|_, cx| crate::live_settings::report(cx)));
+    row()
+        .w(z(w))
+        .gap(z(12.0))
+        .justify_between()
+        .items_center()
+        .child(para_floor("Keeps happening? Tell us, and see what we get before it goes.", caption(), hue::I10, (w - btn_w - 12.0).max(120.0)))
+        .child(btn)
+}
+
 /// Where the new Iris can be downloaded by hand.
 fn release_page() -> String {
     match facts() {
@@ -1231,6 +1243,7 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
                     .child(para_floor(words, caption(), hue::I10, (w - btn_w - 12.0).max(120.0)))
                     .child(btn_el),
             );
+            col = col.child(report_row(w, s));
         } else if !matches!(check, Check::Looking | Check::UpToDate) {
             if let Some(crate::update_install::InstallPhase::Failed { message, manual_url, .. }) = &v.install_phase {
                 let url = manual_url.clone();
@@ -1247,12 +1260,13 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
                         .child(para_floor(message, caption(), hue::RED_TEXT, (w - dl_w - 12.0).max(120.0)))
                         .child(dl),
                 );
+                col = col.child(report_row(w, s));
             } else if let Some(err) = &v.last_install_error
                 && !matches!(check, Check::Failed)
             {
                 let primary_is_download = matches!(check, Check::Release | Check::Required) && !can_self_install;
                 if primary_is_download {
-                    col = col.child(para_floor(err, caption(), hue::RED_TEXT, w));
+                    col = col.child(para_floor(err, caption(), hue::RED_TEXT, w)).child(report_row(w, s));
                 } else {
                     let url = release_page();
                     let (dl, dl_w) = c::button(
@@ -1267,7 +1281,8 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
                             .items_center()
                             .child(para_floor(err, caption(), hue::RED_TEXT, (w - dl_w - 12.0).max(120.0)))
                             .child(dl),
-                    );
+                    )
+                    .child(report_row(w, s));
                 }
             }
         }

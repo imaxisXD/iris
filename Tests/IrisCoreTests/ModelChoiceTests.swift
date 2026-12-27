@@ -51,15 +51,18 @@ import MLX
         #expect(ModelChoice.starting(setUpBefore: true, onDisk: { _ in false }, memoryGB: 8) == .fast)
     }
 
-    /// Gemma models include their MTP drafter folder; Qwen models have no separate drafter.
-    @Test func cacheDirectoriesIncludeOwnDrafterOnly() {
+    /// Gemma models include their MTP drafter folder; Fast and Tiny have no drafter, and include the
+    /// folder of the trained add-on Fix uses. What people are told to download counts it too.
+    @Test func cacheDirectoriesIncludeWhatEachModelDownloads() {
         #expect(ModelChoice.best.cacheDirectories.count == 2)
         #expect(ModelChoice.best.cacheDirectories[0].lastPathComponent == "models--ImAXISOG--iris-gemma-4-e4b-it-mlx")
         #expect(ModelChoice.lighter.cacheDirectories.count == 2)
-        #expect(ModelChoice.fast.cacheDirectories.count == 1)
-        #expect(ModelChoice.tiny.cacheDirectories.count == 1)
-        #expect(ModelChoice.tiny.downloadSize == "444 MB")
-        #expect(ModelChoice.fast.downloadSize == "1.1 GB")
+        for small in [ModelChoice.fast, .tiny] {
+            #expect(small.cacheDirectories.map(\.lastPathComponent)
+                == [small.configuration.name, small.addonFile!.repo].map(ModelChoice.cacheFolderName(for:)))
+        }
+        #expect(ModelChoice.tiny.downloadSize == "502 MB")
+        #expect(ModelChoice.fast.downloadSize == "1.2 GB")
     }
 
     @Test func irisModelsArePinnedToTheTestedUpload() {

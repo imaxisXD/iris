@@ -511,45 +511,101 @@ pub fn cross_out(title: &str, id: &str, scale: f32, on_hover: Rc<dyn Fn(bool, &m
     name(el, Role::Button, title).into_any_element()
 }
 
+/// `open_url`, and then `then` with whether the browser took it. Windows never tells, so there only
+/// a program that couldn't start counts as no.
+pub fn open_url_then(url: &str, cx: &mut App, then: impl FnOnce(bool, &mut App) + 'static) {
+    let on_its_way = hand_to_browser(url);
+    let taken = cx.background_executor().spawn(async move { on_its_way.taken() });
+    cx.spawn(async move |cx| {
+        let taken = taken.await;
+        cx.update(|cx| then(taken, cx));
+    })
+    .detach();
+}
+
 /// Opens `url` in the browser (`NSWorkspace.open`). Under test (`IRIS_CONTROL`) nothing opens on
 /// anyone's screen: the address is written to `<home>/opened.log` instead.
 pub fn open_url(url: &str) {
-    if crate::textbridge::under_test() {
-        use std::io::Write;
-        eprintln!("open: {url}");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::store::home().join("opened.log")) {
-            let _ = writeln!(f, "{url}");
-        }
-        return;
+    let on_its_way = hand_to_browser(url);
+    if let OnItsWay::Asked(_) = on_its_way {
+        std::thread::spawn(move || on_its_way.taken());
     }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(mut child) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
+}
+
+/// The program that takes an address to the browser, started.
+enum OnItsWay {
+    Asked(std::process::Child),
+    /// A test's: nothing was started.
+    Done(bool),
+}
+
+impl OnItsWay {
+    fn taken(self) -> bool {
+        let error = match self {
+            OnItsWay::Done(taken) => return taken,
+            OnItsWay::Asked(mut child) => match child.wait() {
+                Ok(ended) if ended.success() || cfg!(windows) => return true,
+                Ok(ended) => ended.code(),
+                Err(e) => e.raw_os_error(),
+            },
+        };
+        crate::record::say(crate::record::Line::PageNotOpened { error });
+        false
     }
-    #[cfg(windows)]
+}
+
+fn hand_to_browser(url: &str) -> OnItsWay {
+    #[cfg(test)]
+    return OnItsWay::Done(opened_in_tests(url));
+    #[cfg(not(test))]
     {
-        // Only pass http(s) URLs to ShellExecute/FileProtocolHandler so unexpected schemes can't launch executables.
-        if url.starts_with("https://") || url.starts_with("http://") {
-            use std::os::windows::process::CommandExt;
-            if let Ok(mut child) = std::process::Command::new("rundll32.exe")
-                .args(["url.dll,FileProtocolHandler", url])
-                .creation_flags(0x0800_0000)
-                .spawn()
-            {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+        if crate::textbridge::under_test() {
+            use std::io::Write;
+            eprintln!("open: {url}");
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::store::home().join("opened.log")) {
+                writeln!(f, "{url}").ok(); // dropped: a test's own list, which the test then finds short
+            }
+            return OnItsWay::Done(true);
+        }
+        match start_browser(url) {
+            Ok(child) => OnItsWay::Asked(child),
+            Err(e) => {
+                crate::record::say(crate::record::Line::PageNotOpened { error: e.raw_os_error() });
+                OnItsWay::Done(false)
             }
         }
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = url;
+}
+
+#[cfg(all(not(test), not(windows)))]
+fn start_browser(url: &str) -> std::io::Result<std::process::Child> {
+    std::process::Command::new("/usr/bin/open").arg(url).spawn()
+}
+
+#[cfg(all(not(test), windows))]
+fn start_browser(url: &str) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    // Only pass http(s) URLs to ShellExecute/FileProtocolHandler so unexpected schemes can't launch executables.
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
+    std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).creation_flags(0x0800_0000).spawn()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The addresses a test opened, and whether the next one fails.
+    pub static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+    pub static OPENING_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn opened_in_tests(url: &str) -> bool {
+    if OPENING_FAILS.with(|f| f.get()) {
+        return false;
+    }
+    OPENED.with(|o| o.borrow_mut().push(url.into()));
+    true
 }
 
 // MARK: - TactileButton, one for every surface

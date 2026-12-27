@@ -397,7 +397,7 @@ pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) ->
         for &delay_ms in schedule {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             if menu && unsafe { GetForegroundWindow() } != window {
-                return Err(CaptureError::NothingToCheck);
+                return Err(CaptureError::NothingToCheck(Nothing::OtherApp));
             }
             read = ask();
             if read.as_ref().is_some_and(|r| settled(r) || (menu && r.menu.is_none() && !chromium)) {
@@ -419,14 +419,14 @@ pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) ->
         }
         // Never send Ctrl+C to a menu or to a window that lost focus during the gesture.
         if read.as_ref().is_some_and(|r| r.menu.is_some()) || (menu && read.is_none()) {
-            return Err(CaptureError::NothingToCheck);
+            return Err(CaptureError::NothingToCheck(Nothing::MenuOpen));
         }
     }
     if chromium && read.as_ref().is_some_and(|r| settled(r) || r.tree_ready) {
         CHROMIUM_READY.lock().unwrap().insert(pid);
     }
     if chromium && terminals::may_be_in_one(bundle_id.as_deref(), read.as_ref().is_some_and(|r| r.tree_ready)) {
-        return Err(CaptureError::NothingToCheck);
+        return Err(CaptureError::NothingToCheck(Nothing::MaybeTerminal));
     }
     let read = read.filter(|r| !chromium || settled(r));
     if let Some(r) = &read {
@@ -456,7 +456,7 @@ pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) ->
         field_frame: frame, can_replace: editable && terminal.is_none(), own: false,
     };
     if take == Some(Take::Nothing) {
-        return Err(CaptureError::NothingToCheck);
+        return Err(CaptureError::NothingToCheck(Nothing::Terminal));
     }
     if let Some(r) = read.clone().filter(|_| take != Some(Take::Copy)) {
         if let Some(text) = r.text.filter(|t| !t.trim().is_empty()) {
@@ -466,7 +466,7 @@ pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) ->
     // Nothing exposed: copy the selection, never in a console and never under test.
     let keys_do_more = terminal == Some(Terminal::InPage) && !terminals::copies_with_shift(bundle_id.as_deref());
     if under_test() || terminal == Some(Terminal::App) || keys_do_more {
-        return Err(CaptureError::NothingToCheck);
+        return Err(CaptureError::NothingToCheck(if terminal.is_some() { Nothing::Terminal } else { Nothing::NoText }));
     }
     let copied = if terminals::copies_with_insert(bundle_id.as_deref(), terminal) {
         copy_with_insert(pid)
@@ -475,10 +475,10 @@ pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) ->
     } else {
         copy_selection(pid)
     };
-    let Some((copied, notes)) = copied.filter(|c| !c.0.trim().is_empty()) else { return Err(CaptureError::NothingToCheck) };
+    let Some((copied, notes)) = copied.filter(|c| !c.0.trim().is_empty()) else { return Err(CaptureError::NothingToCheck(Nothing::NothingCopied)) };
     let editable = read.as_ref().is_none_or(|r| r.editable);
     match terminals::copied(bundle_id.as_deref(), &notes) {
-        Copied::Line => Err(CaptureError::NothingToCheck),
+        Copied::Line => Err(CaptureError::NothingToCheck(Nothing::WholeLine)),
         Copied::InTerminal => Ok(base(terminals::selected(copied), Scope::Selection, None, false)),
         Copied::Selection => Ok(base(copied, Scope::Selection, None, editable)),
     }
@@ -760,8 +760,12 @@ fn range_rect(range: &IUIAutomationTextRange) -> Option<RECT> {
 /// Whether the box Iris read still holds the same text. Lightweight check: verifies foreground
 /// window first (<0.01 ms), checks focus directly on `expected_el` (zero DOM `FindFirst` walk!),
 /// and reads text only (skipping `BoundingRectangle`, `IsPassword`, `IsReadOnly`, and `GetCaretRange`).
-pub fn still_holds(c: &Captured) -> bool {
-    holds(c, false) == Some(true)
+pub fn still_holds(c: &Captured) -> Result<(), LeftWhy> {
+    match holds(c, false) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(LeftWhy::Changed),
+        Err(why) => Err(why),
+    }
 }
 
 /// What a look at the box shows after Ctrl+A and Ctrl+V over all of it.
@@ -780,23 +784,23 @@ pub enum PasteLook {
 /// The whole box is read, never the selection: Ctrl+A has selected everything by now.
 pub fn look_after_paste(c: &Captured) -> PasteLook {
     match holds(c, true) {
-        Some(true) => PasteLook::Untouched,
-        Some(false) => PasteLook::Changed,
-        None => PasteLook::Unknown,
+        Ok(true) => PasteLook::Untouched,
+        Ok(false) => PasteLook::Changed,
+        Err(_) => PasteLook::Unknown,
     }
 }
 
-/// Whether the box Iris read has the keyboard and holds the same text; `None` when it doesn't
-/// have the keyboard or has no text to read.
-fn holds(c: &Captured, whole_box: bool) -> Option<bool> {
-    let expected_el = c.element.clone()?;
+/// Whether the box Iris read has the keyboard and holds the same text, or why that
+/// can't be told.
+fn holds(c: &Captured, whole_box: bool) -> Result<bool, LeftWhy> {
+    let expected_el = c.element.clone().ok_or(LeftWhy::NoAnswer)?;
     let fg = unsafe { GetForegroundWindow() };
     let root = unsafe { GetAncestor(fg, GA_ROOT) };
     if c.window != 0 && root.0 as isize != c.window && fg.0 as isize != c.window {
-        return None;
+        return Err(LeftWhy::OtherWindow);
     }
     if !has_keyboard(c.pid) {
-        return None;
+        return Err(LeftWhy::OtherWindow);
     }
     let expected_text = c.text.clone();
     on_uia(move |ua, _| unsafe {
@@ -810,7 +814,7 @@ fn holds(c: &Captured, whole_box: bool) -> Option<bool> {
             Err(_) => false,
         };
         if !focused_match {
-            return None;
+            return Err(LeftWhy::OtherBox);
         }
         let mut text: Option<String> = None;
         if let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
@@ -833,10 +837,10 @@ fn holds(c: &Captured, whole_box: bool) -> Option<bool> {
         {
             text = bstr(vp.CurrentValue());
         }
-        let normalized = text.map(|t| t.replace("\r\n", "\n").replace('\r', "\n"))?;
-        Some(normalized == expected_text)
+        let normalized = text.map(|t| t.replace("\r\n", "\n").replace('\r', "\n")).ok_or(LeftWhy::NoAnswer)?;
+        Ok(normalized == expected_text)
     })
-    .flatten()
+    .unwrap_or(Err(LeftWhy::NoAnswer))
 }
 
 /// What the box holds now.

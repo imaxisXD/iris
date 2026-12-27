@@ -730,6 +730,61 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         crumb.clear()
         #expect(!FileManager.default.fileExists(atPath: crumb.url.path))
     }
+
+    @Test func theMarkNamesTheCardAndEveryLoadIsItsOwn() throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let crumb = LoadingBreadcrumb(modelsDirectory: dir)
+        crumb.write(model: "fast", repack: false, card: "abcd1234", commit: "aaaa1111bbbb")
+        let first = try #require(crumb.read())
+        #expect(first.gpu && first.card == "abcd1234" && first.commit == "aaaa1111bbbb" && !first.crashed)
+        #expect(first.pid == Int(ProcessInfo.processInfo.processIdentifier))
+        crumb.write(model: "fast", repack: false, card: "abcd1234", commit: "aaaa1111bbbb")
+        #expect(crumb.read()?.id != first.id)
+        crumb.write(model: "fast", repack: false)
+        #expect(crumb.read()?.gpu == false)
+        crumb.write(model: "fast", repack: false, card: "abcd1234", preparing: 3, commit: "aaaa1111bbbb")
+        let preparing = try #require(crumb.read())
+        #expect(preparing.pid == first.pid)
+        #expect(preparing.preparing == 3 && preparing.card == "abcd1234" && preparing.id != nil && !preparing.gpu)
+        #expect(!crumb.crashedWithRepack(model: "fast"))
+    }
+
+    // A process of its own really crashes, and the file says so afterwards. The file's name is
+    // fixed: such a process can't be handed one.
+    static let crashFile = FileManager.default.temporaryDirectory.appendingPathComponent("iris-crash-mark-test.txt")
+
+    @Test func aCrashDuringALoadLeavesItsWord() async throws {
+        defer { try? FileManager.default.removeItem(at: Self.crashFile) }
+        try Data("model=fast\ngpu=1\n".utf8).write(to: Self.crashFile)
+        await #expect(processExitsWith: .failure) {
+            iris_crash_mark_arm(LoadingBreadcrumbTests.crashFile.path)
+            abort()
+        }
+        #expect(LlamaLoadMark(text: try String(contentsOf: Self.crashFile, encoding: .utf8))?.crashed == true)
+
+        try Data("model=fast\ngpu=1\n".utf8).write(to: Self.crashFile)
+        await #expect(processExitsWith: .failure) {
+            iris_crash_mark_arm(LoadingBreadcrumbTests.crashFile.path)
+            UnsafeMutablePointer<Int>(bitPattern: 8)!.pointee = 1
+        }
+        #expect(LlamaLoadMark(text: try String(contentsOf: Self.crashFile, encoding: .utf8))?.crashed == true)
+
+        // After the load it's nobody's business, and with the file gone nothing makes a new one.
+        try Data("model=fast\ngpu=1\n".utf8).write(to: Self.crashFile)
+        await #expect(processExitsWith: .failure) {
+            iris_crash_mark_arm(LoadingBreadcrumbTests.crashFile.path)
+            iris_crash_mark_disarm()
+            abort()
+        }
+        #expect(LlamaLoadMark(text: try String(contentsOf: Self.crashFile, encoding: .utf8))?.crashed == false)
+        try FileManager.default.removeItem(at: Self.crashFile)
+        await #expect(processExitsWith: .failure) {
+            iris_crash_mark_arm(LoadingBreadcrumbTests.crashFile.path)
+            abort()
+        }
+        #expect(!FileManager.default.fileExists(atPath: Self.crashFile.path))
+    }
 }
 
 // MARK: - Saved prefix states on disk
@@ -1028,10 +1083,10 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
 @Suite struct CIrisLlamaShimTests {
     @Test func abiVersionIsTheHeadersOne() {
         #expect(iris_abi_version() == IRIS_LLAMA_ABI)
-        #expect(IRIS_LLAMA_ABI == 4)
+        #expect(IRIS_LLAMA_ABI == 5)
     }
 
-    @Test func gpuInfoIsNullSafeAndBreadcrumbTracksGPUCrashPerPin() {
+    @Test func gpuInfoIsNullSafeAndEveryModelCanBePlanned() {
         iris_backend_gpu_info(nil)
         var info = iris_gpu_info()
         info.available = true
@@ -1041,25 +1096,6 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
             #expect(!info.available)
             #expect(info.kind == IRIS_GPU_NONE)
         }
-
-        let dir = temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let crumb = LoadingBreadcrumb(modelsDirectory: dir)
-        #expect(!crumb.crashedWithGPU(model: "fast", commit: "aaaa1111bbbb"))
-        #expect(!crumb.isGPUDisabled(commit: "aaaa1111bbbb"))
-
-        crumb.write(model: "fast", repack: false, gpu: true, commit: "aaaa1111bbbb")
-        #expect(crumb.crashedWithGPU(model: "fast", commit: "aaaa1111bbbb"))
-        #expect(!crumb.crashedWithGPU(model: "best", commit: "aaaa1111bbbb"))
-        #expect(!crumb.crashedWithGPU(model: "fast", commit: "cccc2222dddd"))
-
-        crumb.markGPUDisabled(commit: "aaaa1111bbbb")
-        #expect(crumb.isGPUDisabled(commit: "aaaa1111bbbb"))
-        // Updating the llama.cpp pin automatically re-enables Vulkan probing.
-        #expect(!crumb.isGPUDisabled(commit: "cccc2222dddd"))
-
-        crumb.clear()
-        #expect(!crumb.crashedWithGPU(model: "fast", commit: "aaaa1111bbbb"))
 
         // Every shipped model carries positive layer count, KV and prefix-slot estimates for VRAM planning.
         for m in LlamaModel.allCases {

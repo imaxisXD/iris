@@ -12,6 +12,22 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.17.0 · A sharper eye
+date: 2026-12-28
+
+## Fix catches more mistakes with Fast and Tiny
+If you use the Fast or Tiny model, Fix now finds and corrects more of what's wrong. The first time, Iris downloads a small extra file for it by itself, at most 170 MB, and uses it from the next time the model starts. Until then, Fix works as it did.
+
+## Report a problem without the detective work
+Press “Report a bug” in Settings and Iris writes the report for you: which version you have, what kind of computer, and what Iris did just before. You see every word of it first, and nothing goes anywhere until you press “Open on GitHub”, or copy it and paste it yourself. What you write and what Iris answers are never in it, unless you add an example.
+
+## Your graphics card stays on the job
+On Windows, you can close or update Iris while it's waking up and it keeps using your graphics card. If an earlier Iris had given up on your card, this one tries it again.
+
+- Press Tab for another tone and Iris starts writing it right away, as it does when you click one.
+- When Iris keeps stopping or an update won't install, “Report this” is right beside the message.
+- So you have something to report, Iris remembers what it did for 7 days, only on your computer and never with your text. Delete it any time in Settings › Privacy.
+
 # 0.16.0 · Your keys, your way
 date: 2026-12-26
 

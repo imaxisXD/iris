@@ -70,8 +70,8 @@ There are three models, and Iris recommends one that suits your computer. You ca
 | | Suits | Mac: disk, memory | Windows: disk, memory |
 |---|---|---|---|
 | **Best quality** | 16 GB of memory or more, and the best results in Hindi | 4.8 GB, 3.7 GB | 4.6 GB, 5.5 GB |
-| **Fast** | 8 GB of memory | 1.1 GB, 1.4 GB | 1.2 GB, 1.6 GB |
-| **Tiny** | Windows PCs with 4 GB, or using the least memory | 444 MB, 0.9 GB | 471 MB, 0.9 GB |
+| **Fast** | 8 GB of memory | 1.2 GB, 1.6 GB | 1.4 GB, 1.6 GB |
+| **Tiny** | Windows PCs with 4 GB, or using the least memory | 502 MB, 1.0 GB | 518 MB, 0.9 GB |
 
 Short on space? Keep the model in a folder on another drive. Iris moves it there without downloading it again, and moves it back when you ask. If that drive isn't connected, Iris tells you, and carries on once it is.
 
@@ -112,7 +112,7 @@ The model is downloaded once, from Hugging Face, during setup.
 
 **Why does macOS ask?** Apple charges a yearly fee to vouch for apps, which this project doesn't pay. Every release is signed with the same certificate instead, so macOS treats an update as the same app and keeps the permission you gave Iris. The source is all here if you'd rather check it, or build it yourself.
 
-**To remove Iris:** delete each model you downloaded in **Settings › Model & memory**, quit Iris from its menu, and move it from Applications to the Trash.
+**To remove Iris:** delete each model you downloaded in **Settings › Model & memory** and what Iris did in **Settings › Privacy**, quit Iris from its menu, and move it from Applications to the Trash.
 
 <details>
 <summary>If something goes wrong on a Mac</summary>
@@ -132,7 +132,14 @@ The model is downloaded once, from Hugging Face, during setup.
 
 **The installer isn't signed with a publisher certificate**, so Windows can't tell you who made it. Download it only from this page or the [releases page](https://github.com/imaxisXD/iris/releases/latest).
 
-**To remove Iris:** uninstall it from Windows Settings like any other app. It asks whether to delete the model too. Your Iris settings stay, in case you come back.
+**To remove Iris:** uninstall it from Windows Settings like any other app. It asks whether to delete the model too. Your Iris settings stay, in case you come back. The list of what Iris did goes with it.
+
+## If Iris won't open
+
+[Tell us on GitHub](https://github.com/imaxisXD/iris/issues/new/choose) which version you have, your system, and what you see. You can add the list of what Iris did last. It's a text file without any of your writing, but read it before you share it, because GitHub is public:
+
+- **Mac:** `~/Library/Logs/Iris/record.log`. In Finder, choose **Go › Go to Folder…** and paste that.
+- **Windows:** `%LOCALAPPDATA%\Iris\record.log`. Press **Windows+R** and paste that.
 
 ## Updates
 
@@ -145,12 +152,13 @@ You can turn automatic checks off in **Settings › Updates** and use **Check fo
 ## Privacy
 
 - **Your text stays on your computer.** Iris reads the text box you're in when you ask it to, and the model runs locally. After you replace text, Iris watches that box for up to 25 seconds, only to notice if you put a word back.
-- **Iris goes online for three things:** the model, from huggingface.co; a small signed file on GitHub that says which version is newest; and the new version itself. Your text is never part of any of them, and the version check doesn't send a user ID or say which Iris you have.
+- **Iris goes online for three things:** the model, from huggingface.co, and with Fast and Tiny a small extra file that makes Fix better; a small signed file on GitHub that says which version is newest; and the new version itself. Your text is never part of any of them, and the version check doesn't send a user ID or say which Iris you have.
 - **Accessibility**, on a Mac, is the permission that lets Iris read the box you're in, paste the fix back and notice its double tap. Windows doesn't ask for one.
 - **Key presses:** to notice a double tap, Iris is told when keys are pressed. It never records what you type.
 - **Your clipboard** is borrowed for a moment to paste the fix, marked so that clipboard managers and Windows clipboard history can skip it, and put back afterwards. In apps that don't share their text, Iris borrows it the same way to copy what you've selected.
 - **One copy Iris can't mark:** to keep your bold text and links, Replace first has the app copy your draft. The app makes that copy, not Iris, and it's usually gone within a few hundredths of a second. A clipboard manager or Windows clipboard history could still save it.
-- No analytics, no crash reporting, no account.
+- **What Iris did, for 7 days:** Iris keeps a list on your computer of what it did, such as “Fix took 2 seconds” or “couldn't read in Teams”, so you can report a problem. It never has your text, Iris's answer, or the name of a file or a person. An app is named only when reading or replacing failed in it. **Settings › Privacy › Delete** clears it.
+- **Nothing is sent by itself.** No analytics, no automatic crash reports, no account. When you report a problem, you see the whole report first. **Open on GitHub** puts it on GitHub's page, and it's public only once you submit it there.
 
 ## Known limits
 
@@ -228,7 +236,7 @@ Build through the scripts rather than `swift build` or `cargo build` alone: only
 Iris is maintained independently with limited review time, so small, focused bug fixes are the most likely to be merged. New features need a [Discussion in Ideas](https://github.com/imaxisXD/iris/discussions/categories/ideas) first.
 
 - Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
-- Report bugs through [GitHub Issues](https://github.com/imaxisXD/iris/issues/new/choose), or report security/privacy issues privately via [SECURITY.md](SECURITY.md).
+- Report a bug from Iris itself: **Settings › Report a bug** fills in what we need and shows you all of it before you send it. If Iris doesn't open, use [GitHub Issues](https://github.com/imaxisXD/iris/issues/new/choose) and see [If Iris won't open](#if-iris-wont-open). Please report security/privacy issues privately via [SECURITY.md](SECURITY.md).
 
 ## Support & contact
 

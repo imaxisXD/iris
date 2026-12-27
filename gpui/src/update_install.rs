@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use gpui::*;
 
+use crate::record::{self, Doing, Job, Line, UpdateStep, UpdateWhy, Version};
 use crate::textbridge::under_test;
 use crate::update_feed::{self, LastUpdateResult, LocalUpdateState, PendingUpdate};
 use crate::update_policy::{self, SemVer};
@@ -220,19 +221,56 @@ fn staged_in(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Why an update stopped: the words for the person, and the reason for the record (`record.rs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Halt {
+    /// None: the person called it off.
+    pub why: Option<UpdateWhy>,
+    /// The download program's, the installer's or the system's number for it.
+    pub number: Option<i32>,
+    /// Free space where it ran out.
+    pub free: Option<u64>,
+    pub words: String,
+}
+
+impl Halt {
+    pub fn new(why: UpdateWhy, words: impl Into<String>) -> Halt {
+        Halt { why: Some(why), number: None, free: None, words: words.into() }
+    }
+
+    fn called_off() -> Halt {
+        Halt { why: None, number: None, free: None, words: "Update cancelled.".into() }
+    }
+
+    pub fn numbered(self, number: Option<i32>) -> Halt {
+        Halt { number, ..self }
+    }
+
+    pub fn with_free(self, free: Option<u64>) -> Halt {
+        Halt { free, ..self }
+    }
+
+    /// Its line, for the update to `target`.
+    pub fn line(&self, target: &str, step: UpdateStep) -> Line {
+        let Some(why) = self.why else { return Line::Dropped };
+        let free_gb = self.free.map(|b| (b / 1_000_000_000) as u32);
+        Line::UpdateFailed { to: Version::read(target), step, why, number: self.number, free_gb }
+    }
+}
+
 /// Why a download can't be installed.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Unfit {
     /// It isn't a whole Iris, or not one of ours.
-    Bad(String),
+    Bad(Halt),
     /// Nothing is known to be wrong with it: Iris couldn't look (a virus checker has the file, Iris was
     /// moved while it's open), or it needs a newer Mac.
-    CantUse(String),
+    CantUse(Halt),
 }
 
 impl Unfit {
     #[cfg(not(windows))]
-    fn why(self) -> String {
+    fn why(self) -> Halt {
         match self {
             Self::Bad(why) | Self::CantUse(why) => why,
         }
@@ -243,19 +281,19 @@ impl Unfit {
 /// downloads a fresh one: kept, it was picked up again and failed the same way at every Try again. The
 /// mark that says it's good goes first: with that gone the next go checks the rest again, should Windows
 /// hold the file.
-fn throw_away_staged(dir: &Path, unfit: Unfit) -> String {
-    let why = match unfit {
-        Unfit::Bad(why) => why,
-        Unfit::CantUse(why) => return why,
+fn throw_away_staged(dir: &Path, unfit: Unfit) -> Halt {
+    let halt = match unfit {
+        Unfit::Bad(halt) => halt,
+        Unfit::CantUse(halt) => return halt,
     };
-    crate::live::news(&format!("updates: the saved download isn't good any more: {why}"));
+    crate::live::news(&format!("updates: the saved download isn't good any more: {}", halt.words));
     let _ = std::fs::remove_file(dir.join(".verified"));
     #[cfg(windows)]
     let _ = std::fs::remove_file(dir.join(crate::update_win::SETUP));
     #[cfg(not(windows))]
     let _ = std::fs::remove_dir_all(dir.join("unpacked"));
     invalidate_staged_cache();
-    DAMAGED.into()
+    Halt { words: DAMAGED.into(), ..halt }
 }
 
 // MARK: - Platform environment diagnostics
@@ -406,6 +444,7 @@ pub fn reconcile_on_startup() -> StartupReport {
             state.boot_strikes = 0;
             state.boot_version = Some(current.clone());
             report.just_updated = true;
+            record::say(Line::Updated);
             // Re-store previous_backup path inside a marker file so boot confirmation cleans it up.
             if let Some(prev) = pending.previous_backup {
                 let _ = std::fs::write(update_feed::cache_root().join("previous-backup.path"), prev);
@@ -419,7 +458,9 @@ pub fn reconcile_on_startup() -> StartupReport {
                 state.failed_install_version = Some(target.clone());
                 state.failed_install_attempts = 1;
             }
-            let detail = why_it_failed(result);
+            let halt = why_it_failed(result);
+            record::say(halt.line(&target, UpdateStep::Installing));
+            let detail = halt.words;
             state.last_install_error = Some(detail.clone());
             report.failed_message = Some(detail);
         }
@@ -525,19 +566,19 @@ fn is_here(failed: &str, current: &str) -> bool {
 
 /// Why the update that ran while Iris was closed didn't finish, for the person using Iris. The
 /// script's own words ("Could not move the current Iris aside.") are in the log it keeps.
-fn why_it_failed(result: Option<LastUpdateResult>) -> String {
-    let Some(r) = result else { return UNFINISHED.into() };
+fn why_it_failed(result: Option<LastUpdateResult>) -> Halt {
+    let Some(r) = result else { return Halt::new(UpdateWhy::Unfinished, UNFINISHED) };
     if let Some(error) = &r.error {
         crate::live::news(&format!("updates: the last one failed ({}): {error}", r.stage));
     }
     match r.stage.as_str() {
-        "quit-timeout" => "Iris took too long to close, so the update didn't finish. Try again or download it yourself.".into(),
+        "quit-timeout" => Halt::new(UpdateWhy::StillOpen, "Iris took too long to close, so the update didn't finish. Try again or download it yourself."),
         "inno" => {
             let code = r.exit_code.map_or_else(|| "unknown".into(), |c| c.to_string());
-            format!("The installer didn't finish (code {code}). Try again, or download the new Iris yourself.")
+            Halt::new(UpdateWhy::Installer, format!("The installer didn't finish (code {code}). Try again, or download the new Iris yourself.")).numbered(r.exit_code)
         }
-        "swap" => "Iris couldn't replace itself with the new version, so nothing changed. Try again or download it yourself.".into(),
-        _ => UNFINISHED.into(),
+        "swap" => Halt::new(UpdateWhy::NotSwapped, "Iris couldn't replace itself with the new version, so nothing changed. Try again or download it yourself."),
+        _ => Halt::new(UpdateWhy::Unfinished, UNFINISHED),
     }
 }
 
@@ -634,6 +675,7 @@ pub fn set_test_phase(kind: &str, cx: &mut App) -> bool {
         },
         "launching" => InstallPhase::Launching { target: "0.9.9".into() },
         // One another go may put right, one only the download will, and one about a version before the one on offer.
+        // told: made up for a test
         "failed" | "blocked" | "failed-older" => InstallPhase::Failed {
             target: if kind == "failed-older" { "0.9.8" } else { "0.9.9" }.into(),
             message: if kind == "blocked" { BLOCKED } else { "Couldn't reach GitHub. Check your connection and try again." }.into(),
@@ -831,12 +873,10 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
 
     let installed = crate::updater::version();
     let st_done = st.clone();
+    let job = Job::start(Doing::Update(UpdateStep::Downloading));
     cx.spawn(async move |cx| {
-        let dl = downloaded.clone();
-        let tot = total.clone();
-        let ver = verifying.clone();
-        let pid = child_pid.clone();
-        let can = cancelled.clone();
+        let tries = Arc::new(AtomicU32::new(0));
+        let ctrl = DownloadControl { downloaded, total, verifying: verifying.clone(), child_pid, cancelled: cancelled.clone(), tries: tries.clone() };
         let tgt_bg = target_s.clone();
         let url_bg = url.clone();
         let inst_bg = installed.clone();
@@ -844,9 +884,14 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
         let fetched = cx
             .background_executor()
             .spawn(async move {
-                fetch_and_verify_platform(&url_bg, &tgt_bg, &inst_bg, dl, tot, ver, pid, can)
+                fetch_and_verify_platform(&url_bg, &tgt_bg, &inst_bg, ctrl)
             })
             .await;
+        job.end(match &fetched {
+            _ if cancelled.load(Ordering::SeqCst) => Line::Dropped,
+            Ok(_) => Line::UpdateDownloaded { tries: tries.load(Ordering::SeqCst).max(1) },
+            Err(halt) => halt.line(&target_s, if verifying.load(Ordering::SeqCst) { UpdateStep::Checking } else { UpdateStep::Downloading }),
+        });
 
         let _ = cx.update(|cx| {
             let was_cancelled = cancelled.load(Ordering::SeqCst);
@@ -868,10 +913,10 @@ fn start_flow(target: SemVer, url: String, manual_url: String, staged_only: bool
                             s.kept = None;
                             s.phase = InstallPhase::Staged { target: target_s.clone(), artifact: artifact.clone() };
                         }
-                        Err(msg) => {
+                        Err(halt) => {
                             // Quiet background staging failures stay silent (never pop red UI).
                             s.phase = if should_install {
-                                InstallPhase::Failed { target: target_s.clone(), message: msg.clone(), manual_url: manual_url.clone() }
+                                InstallPhase::Failed { target: target_s.clone(), message: halt.words.clone(), manual_url: manual_url.clone() }
                             } else {
                                 InstallPhase::Idle
                             };
@@ -920,10 +965,13 @@ fn proceed_to_launch(target: String, artifact: PathBuf, manual_url: String, cx: 
                         }
                     }
                     if Instant::now() >= deadline {
+                        let halt = Halt::new(UpdateWhy::Busy, "Finish your current download or check first, then try again.");
+                        record::say(halt.line(&target, UpdateStep::Installing));
                         st.update(cx, |s, cx| {
+                            // told: just above
                             s.phase = InstallPhase::Failed {
                                 target: target.clone(),
-                                message: "Finish your current download or check first, then try again.".into(),
+                                message: halt.words,
                                 manual_url: manual_url.clone(),
                             };
                             cx.notify();
@@ -990,6 +1038,8 @@ fn launch_now(target: String, artifact: PathBuf, manual_url: String, cx: &mut Ap
         cx.notify();
     });
 
+    // Its end is the next Iris's to say (`reconcile_on_startup`).
+    record::say(Line::Started(Doing::Update(UpdateStep::Installing)));
     let from_version = crate::updater::version();
     let target_bg = target.clone();
     let artifact_bg = artifact.clone();
@@ -1015,11 +1065,12 @@ fn launch_now(target: String, artifact: PathBuf, manual_url: String, cx: &mut Ap
                 crate::live::news(&format!("updates: quitting to install Iris {target}"));
                 cx.quit();
             }
-            Err(msg) => {
+            Err(halt) => {
+                record::say(halt.line(&target, UpdateStep::Installing));
                 // Clear pending marker if launcher never started.
                 forget_pending_update();
                 st.update(cx, |s, cx| {
-                    s.phase = InstallPhase::Failed { target, message: msg, manual_url };
+                    s.phase = InstallPhase::Failed { target, message: halt.words, manual_url }; // told: just above
                     cx.notify();
                 });
             }
@@ -1034,10 +1085,11 @@ fn launch_now(target: String, artifact: PathBuf, manual_url: String, cx: &mut Ap
 pub(crate) struct DownloadControl {
     pub downloaded: Arc<AtomicU64>,
     pub total: Arc<AtomicU64>,
-    #[cfg(windows)]
     pub verifying: Arc<AtomicBool>,
     pub child_pid: Arc<AtomicU32>,
     pub cancelled: Arc<AtomicBool>,
+    /// How many times curl was started for the file.
+    pub tries: Arc<AtomicU32>,
 }
 
 /// Builds a `curl` command with `CREATE_NO_WINDOW` on Windows so background fetches never flash a console.
@@ -1071,16 +1123,17 @@ impl Offered {
     }
 }
 
-/// Asks what's at `url` before fetching it. `None`: nobody answered at that address (or Cancel).
+/// Asks what's at `url` before fetching it. `Err`: nobody answered at that address (or Cancel), with curl's
+/// number for it.
 /// A server that answers but won't say gives an empty `Offered`; the download goes ahead without.
-fn curl_offered(url: &str, ctrl: Option<&DownloadControl>) -> Option<Offered> {
+fn curl_offered(url: &str, ctrl: Option<&DownloadControl>) -> Result<Offered, Option<i32>> {
     let mut child = curl_cmd()
         .args(["--head", "--location", "--fail", "--silent", "--max-time", "15", "--write-out", "\nconnected %{time_connect}", url])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+        .map_err(|e| not_started(&e))?;
     if let Some(c) = ctrl {
         c.child_pid.store(child.id(), Ordering::SeqCst);
     }
@@ -1100,16 +1153,24 @@ fn curl_offered(url: &str, ctrl: Option<&DownloadControl>) -> Option<Offered> {
         c.child_pid.store(0, Ordering::SeqCst);
     }
     if !ended {
-        return None;
+        return Err(None);
     }
-    let out = child.wait_with_output().ok()?;
+    let out = child.wait_with_output().map_err(|e| e.raw_os_error())?;
     let text = String::from_utf8_lossy(&out.stdout);
     if out.status.success() {
-        return Some(Offered::read(&text));
+        return Ok(Offered::read(&text));
     }
     // "connected 0.000000" (or "0,000000"): it never got as far as a connection.
     let connected = text.rsplit("connected ").next().is_some_and(|t| t.contains(|c: char| ('1'..='9').contains(&c)));
-    connected.then(Offered::default)
+    if connected { Ok(Offered::default()) } else { Err(out.status.code()) }
+}
+
+/// The download program itself couldn't be started (it's missing, or something blocks it), which is
+/// another thing than a download that didn't come.
+#[track_caller]
+pub(crate) fn not_started(e: &std::io::Error) -> Option<i32> {
+    record::unexpected(e);
+    e.raw_os_error()
 }
 
 /// How one run of curl ended.
@@ -1125,10 +1186,14 @@ enum Ended {
     Refused,
 }
 
+/// The site's answer ("503"). Exit 22, or 56 over HTTP/2 (the Mac's curl 8.7 from GitHub): the number is
+/// only in the words.
+fn site_answer(stderr: &str) -> Option<&str> {
+    stderr.split("returned error: ").nth(1).and_then(|n| n.get(..3))
+}
+
 fn how_it_ended(code: Option<i32>, stderr: &str) -> Ended {
-    // Exit 22, or 56 over HTTP/2 (the Mac's curl 8.7 from GitHub): the number is only in the words.
-    let answer = stderr.split("returned error: ").nth(1).and_then(|n| n.get(..3));
-    match (code, answer) {
+    match (code, site_answer(stderr)) {
         (Some(0), _) => Ended::Whole,
         (Some(33), _) | (_, Some("416")) => Ended::FromTheStart,
         // The answers curl's own --retry calls passing.
@@ -1174,8 +1239,11 @@ fn pause(wait: Duration, cancelled: impl Fn() -> bool) {
     }
 }
 
+/// curl's number for how it ended, and the site's answer.
+type Numbers = (Option<i32>, Option<u16>);
+
 /// Runs curl once, adding to what's in `to` (`carry_on`) or writing it from the start.
-fn curl_once(url: &str, to: &Path, carry_on: bool, left: Duration, ctrl: Option<&DownloadControl>) -> Ended {
+fn curl_once(url: &str, to: &Path, carry_on: bool, left: Duration, ctrl: Option<&DownloadControl>) -> (Ended, Numbers) {
     let mut cmd = curl_cmd();
     cmd.args(["--location", "--fail", "--silent", "--show-error"]);
     if carry_on {
@@ -1192,7 +1260,10 @@ fn curl_once(url: &str, to: &Path, carry_on: bool, left: Duration, ctrl: Option<
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn();
-    let Ok(mut child) = child else { return Ended::Refused };
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) => return (Ended::Refused, (not_started(&e), None)),
+    };
     if let Some(c) = ctrl {
         c.child_pid.store(child.id(), Ordering::SeqCst);
     }
@@ -1215,16 +1286,16 @@ fn curl_once(url: &str, to: &Path, carry_on: bool, left: Duration, ctrl: Option<
                     use std::io::Read;
                     let _ = err.read_to_string(&mut said);
                 }
-                break how_it_ended(status.code(), &said);
+                break (how_it_ended(status.code(), &said), (status.code(), site_answer(&said).and_then(|a| a.parse().ok())));
             }
             Ok(None) => {}
-            Err(_) => break Ended::Refused,
+            Err(e) => break (Ended::Refused, (e.raw_os_error(), None)),
         }
         let quiet = grew.is_some_and(|t| t.elapsed() >= QUIET);
         if quiet || ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
             let _ = child.kill();
             let _ = child.wait();
-            break Ended::Dropped;
+            break (Ended::Dropped, (None, None));
         }
         std::thread::sleep(Duration::from_millis(120));
     };
@@ -1244,9 +1315,8 @@ pub(crate) fn curl_download_tracked(
     mut free_disk: Option<u64>,
     ctrl: Option<&DownloadControl>,
     no_space_msg: &str,
-) -> Result<(), String> {
+) -> Result<(), Halt> {
     const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
-    const CANCELLED: &str = "Update cancelled.";
     let cancelled = || ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst));
     // Which file the part on disk is of, kept beside it for the next go.
     let tag_file = to.with_extension("tag");
@@ -1255,21 +1325,24 @@ pub(crate) fn curl_download_tracked(
     let mut longest: Option<u64> = None;
     let (mut idle, mut came, mut can_carry_on, mut further) = (0, false, true, started);
     let mut began_again = false;
+    let mut tries = 0;
+    // The last go's numbers, for a download that's given up.
+    let mut last: Numbers;
     loop {
         if cancelled() {
-            return Err(CANCELLED.into());
+            return Err(Halt::called_off());
         }
         // Asked before every try: GitHub's storage ignores `If-Range`, so only its tag tells whether the
         // rest is still the rest of the same file.
         let offered = curl_offered(url, ctrl);
         if cancelled() {
-            return Err(CANCELLED.into());
+            return Err(Halt::called_off());
         }
-        if let Some(offered) = offered {
+        if let Ok(offered) = &offered {
             if let Some(free) = free_disk.take() {
                 let need = offered.len.map_or(250 * 1024 * 1024, |t| t.saturating_mul(3).max(250 * 1024 * 1024));
                 if free < need {
-                    return Err(no_space_msg.into());
+                    return Err(Halt::new(UpdateWhy::NoRoom, no_space_msg).with_free(Some(free)));
                 }
             }
             let kept = std::fs::read_to_string(&tag_file).ok();
@@ -1279,7 +1352,7 @@ pub(crate) fn curl_download_tracked(
                 let _ = std::fs::remove_file(to);
                 longest = None;
             }
-            if let Some(tag) = offered.tag.filter(|t| kept.as_ref() != Some(t)) {
+            if let Some(tag) = offered.tag.as_ref().filter(|t| kept.as_ref() != Some(t)) {
                 let _ = std::fs::write(&tag_file, tag);
             }
             let have = length_of(to);
@@ -1299,13 +1372,21 @@ pub(crate) fn curl_download_tracked(
             // `start_over` again: Windows keeps a file that a virus checker is reading.
             let carry_on = can_carry_on && have > 0 && !start_over;
             let whole = |len: u64| offered.len.is_none_or(|all| all == len);
-            let ended = if carry_on && offered.len == Some(have) {
-                Ended::Whole
+            let (ended, numbers) = if carry_on && offered.len == Some(have) {
+                (Ended::Whole, (None, None))
             } else {
+                tries += 1;
+                if let Some(c) = ctrl {
+                    c.tries.store(tries, Ordering::SeqCst);
+                }
                 curl_once(url, to, carry_on, LONGEST_DOWNLOAD.saturating_sub(started.elapsed()), ctrl)
             };
             if cancelled() {
-                return Err(CANCELLED.into());
+                return Err(Halt::called_off());
+            }
+            last = numbers;
+            if ended != Ended::Whole {
+                record::say(Line::UpdateTry { number: numbers.0, answer: numbers.1, tries });
             }
             match ended {
                 // One from the start has had its length checked by curl. One pieced together hasn't: curl
@@ -1321,10 +1402,10 @@ pub(crate) fn curl_download_tracked(
                     }
                     continue;
                 }
-                Ended::NoSpace => return Err(no_space_msg.into()),
+                Ended::NoSpace => return Err(Halt::new(UpdateWhy::NoRoom, no_space_msg).numbered(numbers.0)),
                 // What's there now came from the start, so the next try can ask for the rest of it.
                 Ended::Dropped => can_carry_on = true,
-                _ => return Err(OFFLINE.into()),
+                _ => return Err(Halt::new(UpdateWhy::NoDownload, OFFLINE).numbered(numbers.0)),
             }
             let now = length_of(to);
             if now >= best + FURTHER {
@@ -1333,10 +1414,11 @@ pub(crate) fn curl_download_tracked(
                 idle += 1;
             }
         } else {
+            last = (offered.err().flatten(), None);
             idle += 1;
         }
         let Some(wait) = wait_before_next(idle, came, further.elapsed(), started.elapsed()) else {
-            return Err(OFFLINE.into());
+            return Err(Halt::new(UpdateWhy::NoDownload, OFFLINE).numbered(last.0));
         };
         pause(wait, cancelled);
     }
@@ -1345,24 +1427,18 @@ pub(crate) fn curl_download_tracked(
 // MARK: - Platform fetch, verify, and atomic handoff
 
 #[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
 fn fetch_and_verify_platform(
     url: &str,
     target: &str,
     installed: &str,
-    downloaded: Arc<AtomicU64>,
-    total: Arc<AtomicU64>,
-    verifying: Arc<AtomicBool>,
-    child_pid: Arc<AtomicU32>,
-    cancelled: Arc<AtomicBool>,
-) -> Result<PathBuf, String> {
-    let ctrl = DownloadControl { downloaded, total, verifying, child_pid, cancelled };
+    ctrl: DownloadControl,
+) -> Result<PathBuf, Halt> {
     let (setup, _ver) = crate::update_win::fetch(url, installed, Some(target), Some(&ctrl))?;
     Ok(setup)
 }
 
 #[cfg(windows)]
-fn launch_platform(target: &str, from_version: &str, setup: &Path) -> Result<std::process::Child, String> {
+fn launch_platform(target: &str, from_version: &str, setup: &Path) -> Result<std::process::Child, Halt> {
     crate::update_win::reverify_staged(setup, target, from_version).map_err(|unfit| throw_away_staged(&staged_dir(target), unfit))?;
     let mut local = LocalUpdateState::load();
     local.pending_update = Some(PendingUpdate {
@@ -1376,26 +1452,21 @@ fn launch_platform(target: &str, from_version: &str, setup: &Path) -> Result<std
 }
 
 #[cfg(not(windows))]
-#[allow(clippy::too_many_arguments)]
 fn fetch_and_verify_platform(
     url: &str,
     target: &str,
     _installed: &str,
-    downloaded: Arc<AtomicU64>,
-    total: Arc<AtomicU64>,
-    verifying: Arc<AtomicBool>,
-    child_pid: Arc<AtomicU32>,
-    cancelled: Arc<AtomicBool>,
-) -> Result<PathBuf, String> {
+    ctrl: DownloadControl,
+) -> Result<PathBuf, Halt> {
     const BROKEN: &str = "The download wasn't a whole Iris, so nothing changed.";
     const NO_SPACE: &str = "Not enough free space on this Mac to download the update.";
 
     if is_app_translocated() {
-        return Err("Move Iris to Applications first so it can update itself, or download the new copy.".into());
+        return Err(Halt::new(UpdateWhy::NotInApplications, "Move Iris to Applications first so it can update itself, or download the new copy."));
     }
-    let current = crate::updater::current_app_path().ok_or_else(|| "Iris couldn't find its own app folder.".to_string())?;
+    let current = crate::updater::current_app_path().ok_or_else(|| Halt::new(UpdateWhy::NotInApplications, "Iris couldn't find its own app folder."))?;
     let ver_dir = update_feed::cache_root().join(format!("v-{target}"));
-    std::fs::create_dir_all(&ver_dir).map_err(|_| "Iris couldn't make room for the download.".to_string())?;
+    std::fs::create_dir_all(&ver_dir).map_err(|e| Halt::new(UpdateWhy::NoFolder, "Iris couldn't make room for the download.").numbered(e.raw_os_error()))?;
     let zip = ver_dir.join("Iris.zip");
     let unpacked = ver_dir.join("unpacked");
     let verified_marker = ver_dir.join(".verified");
@@ -1410,18 +1481,17 @@ fn fetch_and_verify_platform(
     let _ = std::fs::remove_file(&verified_marker);
     let _ = std::fs::remove_dir_all(&unpacked);
 
-    let ctrl = DownloadControl { downloaded, total, child_pid, cancelled };
     curl_download_tracked(url, &zip, mac_free_disk_bytes(&ver_dir), Some(&ctrl), NO_SPACE)?;
     if ctrl.cancelled.load(Ordering::SeqCst) {
-        return Err("Update cancelled.".into());
+        return Err(Halt::called_off());
     }
 
-    verifying.store(true, Ordering::SeqCst);
+    ctrl.verifying.store(true, Ordering::SeqCst);
     run_cmd_cancellable("/usr/bin/ditto", &["-x", "-k", zip.to_str().unwrap_or_default(), unpacked.to_str().unwrap_or_default()], Some(&ctrl))
-        .map_err(|e| if e == "Update cancelled." { e } else { not_whole(&zip, &unpacked, BROKEN.to_string()) })?;
+        .map_err(|halt| if halt.why.is_none() { halt } else { not_whole(&zip, &unpacked, Halt { words: BROKEN.into(), ..halt }) })?;
     if ctrl.cancelled.load(Ordering::SeqCst) {
         let _ = std::fs::remove_dir_all(&unpacked);
-        return Err("Update cancelled.".into());
+        return Err(Halt::called_off());
     }
     let new_app = find_verified_mac_app(&unpacked, target, &current).map_err(|unfit| match unfit {
         Unfit::Bad(why) => not_whole(&zip, &unpacked, why),
@@ -1429,7 +1499,7 @@ fn fetch_and_verify_platform(
     })?;
     if ctrl.cancelled.load(Ordering::SeqCst) {
         let _ = std::fs::remove_dir_all(&unpacked);
-        return Err("Update cancelled.".into());
+        return Err(Halt::called_off());
     }
     let _ = run_cmd("/usr/bin/xattr", &["-dr", "com.apple.quarantine", new_app.to_str().unwrap_or_default()]);
     let _ = std::fs::write(&verified_marker, format!("{target}\n"));
@@ -1438,17 +1508,18 @@ fn fetch_and_verify_platform(
 }
 
 #[cfg(not(windows))]
-fn run_cmd_cancellable(bin: &str, args: &[&str], ctrl: Option<&DownloadControl>) -> Result<String, String> {
+fn run_cmd_cancellable(bin: &str, args: &[&str], ctrl: Option<&DownloadControl>) -> Result<String, Halt> {
     if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
-        return Err("Update cancelled.".into());
+        return Err(Halt::called_off());
     }
+    let failed = |number| Halt::new(UpdateWhy::NotWhole, "").numbered(number);
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| "spawn".to_string())?;
+        .map_err(|e| failed(e.raw_os_error()))?;
     if let Some(c) = ctrl {
         c.child_pid.store(child.id(), Ordering::SeqCst);
     }
@@ -1459,35 +1530,35 @@ fn run_cmd_cancellable(bin: &str, args: &[&str], ctrl: Option<&DownloadControl>)
             if let Some(c) = ctrl {
                 c.child_pid.store(0, Ordering::SeqCst);
             }
-            return Err("Update cancelled.".into());
+            return Err(Halt::called_off());
         }
         match child.try_wait() {
             Ok(Some(_)) => {
                 if let Some(c) = ctrl {
                     c.child_pid.store(0, Ordering::SeqCst);
                 }
-                break child.wait_with_output().map_err(|_| "wait".to_string())?;
+                break child.wait_with_output().map_err(|e| failed(e.raw_os_error()))?;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(40)),
-            Err(_) => {
+            Err(e) => {
                 if let Some(c) = ctrl {
                     c.child_pid.store(0, Ordering::SeqCst);
                 }
-                return Err("wait".into());
+                return Err(failed(e.raw_os_error()));
             }
         }
     };
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(format!("exit {:?}", out.status.code()))
+        Err(failed(out.status.code()))
     }
 }
 
 /// What was just downloaded is no good: it's deleted. A whole-length `Iris.zip` left there is one curl
 /// takes as finished (the server has no more of it to send), so every Try again unpacked the same one.
 #[cfg(not(windows))]
-fn not_whole(zip: &Path, unpacked: &Path, why: String) -> String {
+fn not_whole(zip: &Path, unpacked: &Path, why: Halt) -> Halt {
     let _ = std::fs::remove_file(zip);
     let _ = std::fs::remove_dir_all(unpacked);
     why
@@ -1497,10 +1568,10 @@ fn not_whole(zip: &Path, unpacked: &Path, why: String) -> String {
 fn find_verified_mac_app(unpacked: &Path, target: &str, current: &Path) -> Result<PathBuf, Unfit> {
     const BROKEN: &str = "The download wasn't a whole Iris, so nothing changed.";
     const SIGNER: &str = "The download isn't signed like this Iris, so nothing changed.";
-    let broken = || Unfit::Bad(BROKEN.into());
+    let broken = || Unfit::Bad(Halt::new(UpdateWhy::NotWhole, BROKEN));
 
     let Some(ours) = plist_value(current, "CFBundleIdentifier") else {
-        return Err(Unfit::CantUse("Iris couldn't find its own app folder.".into()));
+        return Err(Unfit::CantUse(Halt::new(UpdateWhy::NotInApplications, "Iris couldn't find its own app folder.")));
     };
     let apps: Vec<_> = std::fs::read_dir(unpacked)
         .map_err(|_| broken())?
@@ -1519,12 +1590,12 @@ fn find_verified_mac_app(unpacked: &Path, target: &str, current: &Path) -> Resul
     if let Some(min_os) = plist_value(new, "LSMinimumSystemVersion")
         && !update_policy::meets_min_os(update_feed::current_os_version(), Some(&min_os))
     {
-        return Err(Unfit::CantUse(format!("The new Iris needs macOS {min_os} or later, so nothing changed.")));
+        return Err(Unfit::CantUse(Halt::new(UpdateWhy::NeedsNewerSystem, format!("The new Iris needs macOS {min_os} or later, so nothing changed."))));
     }
     let new_s = new.to_str().unwrap_or_default();
     run_cmd("/usr/bin/codesign", &["--verify", "--deep", "--strict", new_s]).map_err(|_| broken())?;
     // From here to `req`, about this Iris: the download has done nothing wrong yet.
-    let ours_unsigned = || Unfit::CantUse(SIGNER.into());
+    let ours_unsigned = || Unfit::CantUse(Halt::new(UpdateWhy::NotSigned, SIGNER));
     let shown = run_cmd("/usr/bin/codesign", &["--display", "--requirements", "-", current.to_str().unwrap_or_default()])
         .map_err(|_| ours_unsigned())?;
     let req = shown
@@ -1534,14 +1605,14 @@ fn find_verified_mac_app(unpacked: &Path, target: &str, current: &Path) -> Resul
     if req.starts_with("cdhash") {
         return Err(ours_unsigned());
     }
-    run_cmd("/usr/bin/codesign", &["--verify", &format!("-R={req}"), new_s]).map_err(|_| Unfit::Bad(SIGNER.into()))?;
+    run_cmd("/usr/bin/codesign", &["--verify", &format!("-R={req}"), new_s]).map_err(|_| Unfit::Bad(Halt::new(UpdateWhy::NotSigned, SIGNER)))?;
     Ok(new.clone())
 }
 
 #[cfg(not(windows))]
-fn launch_platform(target: &str, from_version: &str, new_app: &Path) -> Result<(), String> {
-    let current = crate::updater::current_app_path().ok_or_else(|| "Iris couldn't find its own app folder.".to_string())?;
-    let parent = current.parent().ok_or_else(|| "Iris couldn't find its Applications folder.".to_string())?;
+fn launch_platform(target: &str, from_version: &str, new_app: &Path) -> Result<(), Halt> {
+    let current = crate::updater::current_app_path().ok_or_else(|| Halt::new(UpdateWhy::NotInApplications, "Iris couldn't find its own app folder."))?;
+    let parent = current.parent().ok_or_else(|| Halt::new(UpdateWhy::NotInApplications, "Iris couldn't find its Applications folder."))?;
 
     // Re-verify right before handoff.
     find_verified_mac_app(new_app.parent().unwrap_or(new_app), target, &current)
@@ -1551,7 +1622,7 @@ fn launch_platform(target: &str, from_version: &str, new_app: &Path) -> Result<(
     let staged_beside = parent.join(format!(".Iris-update-stage-{}.app", std::process::id()));
     let _ = std::fs::remove_dir_all(&staged_beside);
     run_cmd("/usr/bin/ditto", &[new_app.to_str().unwrap_or_default(), staged_beside.to_str().unwrap_or_default()])
-        .map_err(|_| "Iris couldn't prepare the new copy in Applications.".to_string())?;
+        .map_err(|_| Halt::new(UpdateWhy::HelperNotReady, "Iris couldn't prepare the new copy in Applications.").with_free(mac_free_disk_bytes(parent)))?;
 
     let backup = parent.join(format!(".Iris-previous-{from_version}.app"));
     let result_file = update_feed::result_path();
@@ -1589,9 +1660,9 @@ fn launch_platform(target: &str, from_version: &str, new_app: &Path) -> Result<(
             });
             Ok(())
         }
-        Err(_) => {
+        Err(e) => {
             let _ = std::fs::remove_dir_all(&staged_beside);
-            Err("Iris couldn't start installing. Try again.".into())
+            Err(Halt::new(UpdateWhy::HelperBlocked, "Iris couldn't start installing. Try again.").numbered(e.raw_os_error()))
         }
     }
 }
@@ -1686,10 +1757,10 @@ mod tests {
     fn a_failed_update_is_told_in_plain_words() {
         for stage in ["swap", "quit-timeout", "inno", "", "something-new"] {
             let raw = "Could not move the current Iris aside.";
-            let said = super::why_it_failed(serde_json::from_value(serde_json::json!({ "ok": false, "stage": stage, "error": raw })).ok());
+            let said = super::why_it_failed(serde_json::from_value(serde_json::json!({ "ok": false, "stage": stage, "error": raw })).ok()).words;
             assert!(!said.contains(raw) && said.contains("Try again") && said.contains("download"), "{stage}: {said}");
         }
-        assert_eq!(super::why_it_failed(None), super::UNFINISHED);
+        assert_eq!(super::why_it_failed(None).words, super::UNFINISHED);
         #[cfg(not(windows))]
         for stage in ["swap", "quit-timeout"] {
             assert!(super::swap_script_v2().contains(&format!("\"stage\":\"{stage}\"")), "the Mac's script still says {stage}");
@@ -1740,10 +1811,10 @@ mod tests {
         std::fs::create_dir_all(&saved).unwrap();
         std::fs::write(dir.join(".verified"), "0.16.0\n").unwrap();
         assert_eq!(super::staged_in(&dir), Some(saved.clone()));
-        let busy = super::Unfit::CantUse(super::NOT_READY.into());
-        assert_eq!(super::throw_away_staged(&dir, busy), super::NOT_READY, "Iris couldn't look at it");
+        let busy = super::Unfit::CantUse(super::Halt::new(super::UpdateWhy::HelperNotReady, super::NOT_READY));
+        assert_eq!(super::throw_away_staged(&dir, busy).words, super::NOT_READY, "Iris couldn't look at it");
         assert_eq!(super::staged_in(&dir), Some(saved.clone()), "so it stays");
-        let said = super::throw_away_staged(&dir, super::Unfit::Bad("test".into()));
+        let said = super::throw_away_staged(&dir, super::Unfit::Bad(super::Halt::new(super::UpdateWhy::NotWhole, "test"))).words;
         assert_eq!(super::staged_in(&dir), None);
         assert!(!saved.exists(), "the damaged copy is gone, so the download doesn't carry on from it");
         assert_eq!(super::ways_on(&said).0, "Try again");
@@ -1846,14 +1917,14 @@ mod tests {
         super::DownloadControl {
             downloaded: Default::default(),
             total: Default::default(),
-            #[cfg(windows)]
             verifying: Default::default(),
+            tries: Default::default(),
             child_pid: Default::default(),
             cancelled: Default::default(),
         }
     }
 
-    fn fetch(url: &str, name: &str, before: Option<(&[u8], &str)>, ctrl: &super::DownloadControl) -> (Result<(), String>, Vec<u8>) {
+    fn fetch(url: &str, name: &str, before: Option<(&[u8], &str)>, ctrl: &super::DownloadControl) -> (Result<(), super::Halt>, Vec<u8>) {
         let dir = std::env::temp_dir().join(format!("iris-download-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1977,7 +2048,26 @@ mod tests {
             }
         });
         let said = fetch(&url, "for-ever", None, &ctrl).0.unwrap_err();
-        assert!(said.starts_with("Couldn't reach GitHub"), "{said} {:?}", asked.lock().unwrap());
+        assert!(said.words.starts_with("Couldn't reach GitHub"), "{said:?} {:?}", asked.lock().unwrap());
+    }
+
+    /// "Couldn't reach GitHub" hid a page that was gone, a full disk and a blocked line alike.
+    #[test]
+    fn the_record_has_the_numbers_of_a_download_that_never_came() {
+        use crate::record::{Line, UpdateStep, UpdateWhy, take_for_test};
+        use std::io::Write;
+        take_for_test();
+        let (url, _) = server(move |_, _, to| {
+            let _ = to.write_all(&head("404 Not Found", 0, "a"));
+        });
+        let halt = fetch(&url, "gone", None, &control()).0.unwrap_err();
+        let lines: Vec<Line> = take_for_test().into_iter().map(|e| e.line).collect();
+        assert!(matches!(lines[..], [Line::UpdateTry { number: Some(22 | 56), answer: Some(404), tries: 1 }]), "{lines:?}");
+        assert!(matches!(halt.line("0.17.0", UpdateStep::Downloading), Line::UpdateFailed { why: UpdateWhy::NoDownload, number: Some(22 | 56), .. }));
+
+        let halt = fetch("http://127.0.0.1:1/Iris.zip", "nobody", None, &control()).0.unwrap_err();
+        assert_eq!((halt.why, halt.number), (Some(UpdateWhy::NoDownload), Some(7)), "no connection");
+        assert_eq!(super::Halt::called_off().line("0.17.0", UpdateStep::Downloading), Line::Dropped, "Cancel is no failure");
     }
 
     #[test]
@@ -1989,7 +2079,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(500));
             stop.store(true, super::Ordering::SeqCst);
         });
-        assert_eq!(fetch("http://127.0.0.1:1/Iris.zip", "cancel", None, &ctrl).0, Err("Update cancelled.".into()));
+        assert_eq!(fetch("http://127.0.0.1:1/Iris.zip", "cancel", None, &ctrl).0, Err(super::Halt::called_off()));
         // Pressed during the longest wait: it doesn't sit it out.
         let from = super::Instant::now();
         super::pause(std::time::Duration::from_secs(60), || from.elapsed().as_millis() > 200);

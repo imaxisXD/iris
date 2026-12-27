@@ -17,6 +17,7 @@ use gpui::*;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::interact::{self as live, Act, Curve, Live, alpha};
+use crate::panel::{is_rtl_char, lead, reads_rtl};
 use crate::parts::*;
 use crate::riso::{col, hue, ink};
 
@@ -93,11 +94,18 @@ pub struct TextField {
     /// Several lines (setup's practice box): Return starts a new line, the text wraps, ↑ ↓ move
     /// between lines.
     multiline: bool,
-    /// Several lines: each paragraph's start in the text, its wrapped layout and its top, as
-    /// last drawn, and how far the box is scrolled down.
-    paragraphs: std::rc::Rc<Vec<(usize, WrappedLine, Pixels)>>,
+    /// How much of it may be kept (none: all of it): what doesn't fit isn't put in.
+    most: Option<fn(&str) -> bool>,
+    /// Something didn't fit the last time it was typed in.
+    pub full: bool,
+    /// Several lines: its rows as last drawn, and how far the box is scrolled down.
+    rows: std::rc::Rc<Vec<Row>>,
     line_height: Pixels,
     scroll_y: Pixels,
+    /// Several lines: how far the box can be scrolled, and what the caret was last brought into sight
+    /// for. Until that changes, the wheel may leave the caret out of sight.
+    travel: Pixels,
+    followed: Option<(std::time::Instant, usize, usize, Size<Pixels>)>,
     /// When the caret last moved (the caret shows solid after a move, then blinks), and whether
     /// the field had the keyboard when last drawn (only then does it blink).
     moved: std::time::Instant,
@@ -106,6 +114,11 @@ pub struct TextField {
 }
 
 impl TextField {
+    /// Several lines, as last drawn: how far it's scrolled down, and how far it can be, in points.
+    pub fn scrolled(&self) -> (f32, f32) {
+        (f32::from(self.scroll_y) / zoom(), f32::from(self.travel) / zoom())
+    }
+
     /// Clears cached focus state when the field is unmounted (e.g. switching Settings pages)
     /// so its caret blink loop stops waking the parent view.
     pub fn clear_focus_state(&mut self) {
@@ -152,18 +165,23 @@ impl TextField {
             scroll: px(0.0),
             selecting: false,
             multiline: false,
-            paragraphs: Default::default(),
+            most: None,
+            full: false,
+            rows: Default::default(),
             line_height: px(20.0),
             scroll_y: px(0.0),
+            travel: px(0.0),
+            followed: None,
             moved: std::time::Instant::now(),
             had_keys: false,
             blink_active: false,
         })
     }
 
-    /// Whether the caret shows now: solid for a moment after it moves, then on and off.
+    /// Whether the caret shows now: solid for a moment after it moves, then on and off. A sealed run
+    /// compares pictures, so there it holds still, as every animation does.
     fn caret_shows(&self) -> bool {
-        (self.moved.elapsed().as_millis() / BLINK_MS as u128) % 2 == 0
+        crate::driven::on() || (self.moved.elapsed().as_millis() / BLINK_MS as u128) % 2 == 0
     }
 
     /// A field of several lines, holding `text`.
@@ -174,6 +192,24 @@ impl TextField {
             f.set(text, cx);
         });
         e
+    }
+
+    /// Keeps only what `fits` says there's room for, from now on.
+    pub fn keep_to(&mut self, fits: fn(&str) -> bool) {
+        self.most = Some(fits);
+    }
+
+    /// As much of `text` as may go where `r` is, cut between letters.
+    fn room_for(&mut self, r: &Range<usize>, text: &str) -> String {
+        let Some(fits) = self.most else { return text.into() };
+        let with = |t: &str| format!("{}{t}{}", &self.content[..r.start], &self.content[r.end..]);
+        let mut ends: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).chain([text.len()]).collect();
+        // More always takes more room, so the longest that fits is found by halves.
+        let n = ends.partition_point(|&end| end == 0 || fits(&with(&text[..end])));
+        ends.truncate(n.max(1));
+        let end = ends.last().copied().unwrap_or(0);
+        self.full = end < text.len();
+        text[..end].into()
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -239,6 +275,7 @@ impl TextField {
         let r = self.clamp_range(raw_range);
         // One line: a pasted line break becomes a space.
         let text = if self.multiline { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.replace(['\n', '\r'], " ") };
+        let text = self.room_for(&r, &text);
         self.content.replace_range(r.clone(), &text);
         let end = r.start + text.len();
         self.selected = end..end;
@@ -317,19 +354,27 @@ impl TextField {
     /// Several lines: where index `i` is drawn, from the box's top left (scrolled), if laid out.
     fn area_position(&self, i: usize) -> Option<Point<Pixels>> {
         let lh = self.line_height.max(px(1.0));
-        let (start, line, top) = self.paragraphs.iter().rev().find(|(start, _, _)| *start <= i)?;
-        let p = line.position_for_index((i - start).min(line.len()), lh)?;
-        Some(point(p.x, p.y + *top - self.scroll_y))
+        let p = Row::holding(&self.rows, i)?.position(i, lh)?;
+        Some(point(p.x, p.y - self.scroll_y))
     }
 
     /// Several lines: the index nearest a point given from the box's top left.
     fn area_index(&self, p: Point<Pixels>) -> usize {
         let lh = self.line_height.max(px(1.0));
         let y = p.y + self.scroll_y;
-        let Some((start, line, top)) = self.paragraphs.iter().rev().find(|(_, _, top)| *top <= y).or(self.paragraphs.first()) else { return 0 };
-        let local = point(p.x.max(px(0.0)), (y - *top).max(px(0.0)));
-        let i = match line.closest_index_for_position(local, lh) { Ok(i) | Err(i) => i };
-        self.clamp_boundary(start + i)
+        let Some(row) = self.rows.iter().rev().find(|r| r.top <= y).or(self.rows.first()) else { return 0 };
+        self.clamp_boundary(row.index(point(p.x.max(px(0.0)), (y - row.top).max(px(0.0))), lh))
+    }
+
+    /// Several lines: the wheel moves the text and leaves the caret where it is. True if it moved.
+    pub(crate) fn wheel(&mut self, dy: Pixels, cx: &mut Context<Self>) -> bool {
+        let to = (self.scroll_y - dy).min(self.travel).max(px(0.0));
+        if to == self.scroll_y {
+            return false;
+        }
+        self.scroll_y = to;
+        cx.notify();
+        true
     }
 
     /// ↑ or ↓ a line (several lines only; one line: to the start or the end).
@@ -537,6 +582,7 @@ impl EntityInputHandler for TextField {
 
     fn replace_and_mark_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, new_selected: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
         let r = self.clamp_range(r.as_ref().map(|r| self.range_from_utf16(r)).or(self.marked.clone()).unwrap_or(self.selected.clone()));
+        let text = &*self.room_for(&r, text);
         self.content.replace_range(r.clone(), text);
         self.marked = (!text.is_empty()).then(|| r.start..r.start + text.len());
         let start16 = self.to_utf16(r.start);
@@ -645,6 +691,8 @@ pub struct Field {
     focus: FocusHandle,
     pub text: String,
     pub focused: bool,
+    /// Several lines, as last drawn: how far it's scrolled down, and how far it can be, in points.
+    pub scrolled: (f32, f32),
 }
 
 impl std::fmt::Debug for Field {
@@ -656,7 +704,7 @@ impl std::fmt::Debug for Field {
 impl Field {
     pub fn of(entity: &Entity<TextField>, window: &Window, cx: &App) -> Field {
         let f = entity.read(cx);
-        Field { entity: entity.clone(), focus: f.focus.clone(), text: f.content.clone(), focused: f.focus.is_focused(window) }
+        Field { entity: entity.clone(), focus: f.focus.clone(), text: f.content.clone(), focused: f.focus.is_focused(window), scrolled: f.scrolled() }
     }
 
     /// What's typed, trimmed.
@@ -939,7 +987,19 @@ pub fn type_into(window: &mut Window, text: &str, cx: &mut App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{word_end, word_start};
+    use super::{broken, word_end, word_start};
+
+    #[test]
+    fn rows_keep_every_letter_in_order() {
+        let short = |s: &str| s.chars().count() <= 8;
+        for s in ["", "شيء", "عند الضغط على إصلاح", "ab abcdefghijklmnopqrs cd", "a  b   c    d     e ", "12345678 x"] {
+            let rows = broken(s, short);
+            assert_eq!(rows.concat(), s);
+            assert!(rows.iter().all(|r| short(r.trim_end())), "{rows:?}");
+        }
+        assert_eq!(broken("عند الضغط على", short), ["عند ", "الضغط ", "على"]);
+        assert_eq!(broken("12345678 x", short), ["12345678 ", "x"]);
+    }
 
     #[test]
     fn word_moves() {
@@ -957,6 +1017,64 @@ mod tests {
 
 // MARK: - Several lines
 
+/// A piece of the text as it's drawn: a paragraph, which wraps by itself, or one row of a paragraph
+/// with Arabic or Hebrew in it, which would be drawn with its last row first.
+struct Row {
+    /// Where it starts in the text, and the last place in it the caret can be put by a click.
+    start: usize,
+    end: usize,
+    /// How many bytes come before its text in `line`: a mark that says which way it reads.
+    lead: usize,
+    line: WrappedLine,
+    top: Pixels,
+}
+
+impl Row {
+    /// The one index `i` is in. Between two rows it's the lower one's.
+    fn holding(rows: &[Row], i: usize) -> Option<&Row> {
+        rows.iter().rev().find(|r| r.start <= i)
+    }
+
+    /// Where index `i` is drawn, unscrolled.
+    fn position(&self, i: usize, lh: Pixels) -> Option<Point<Pixels>> {
+        let p = self.line.position_for_index((i - self.start + self.lead).min(self.line.len()), lh)?;
+        Some(point(p.x, p.y + self.top))
+    }
+
+    /// The index nearest a point given from its own top left.
+    fn index(&self, p: Point<Pixels>, lh: Pixels) -> usize {
+        let i = match self.line.closest_index_for_position(p, lh) { Ok(i) | Err(i) => i };
+        (self.start + i.saturating_sub(self.lead)).min(self.end)
+    }
+}
+
+/// `para` in rows that `fit`, broken after a space, or inside a word too long for a row of its own.
+/// Together they're all of it: the space a row ends on stays with it.
+fn broken<'a>(para: &'a str, fits: impl Fn(&str) -> bool) -> Vec<&'a str> {
+    let (mut rows, mut from, mut to) = (vec![], 0, 0);
+    for word in para.split_inclusive(' ') {
+        let end = to + word.len();
+        if !fits(para[from..end].trim_end()) {
+            if to > from {
+                rows.push(&para[from..to]);
+                from = to;
+            }
+            if !fits(word.trim_end()) {
+                for g in word.graphemes(true) {
+                    if to > from && !fits(para[from..to + g.len()].trim_end()) {
+                        rows.push(&para[from..to]);
+                        from = to;
+                    }
+                    to += g.len();
+                }
+            }
+        }
+        to = end;
+    }
+    rows.push(&para[from..]);
+    rows
+}
+
 /// The text of a field of several lines, wrapped to the box, `pitch` points a line, scrolled
 /// down so the caret stays in sight; the selection under it, the caret over it. Put it in a box
 /// of the height it should show (its parent's height is what it fills).
@@ -966,7 +1084,7 @@ pub struct AreaElement {
 }
 
 pub struct AreaPrepaint {
-    paragraphs: std::rc::Rc<Vec<(usize, WrappedLine, Pixels)>>,
+    rows: std::rc::Rc<Vec<Row>>,
     quads: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
 }
@@ -999,35 +1117,51 @@ impl Element for AreaElement {
         let (cursor, selected) = (f.cursor(), f.selected.clone());
         let mut scroll_y = f.scroll_y;
         // Shape paragraph by paragraph, so each knows where it starts in the text.
-        let mut paragraphs = Vec::new();
+        let mut rows = Vec::new();
         let mut top = px(0.0);
         let mut start = 0;
         for para in content.split('\n') {
-            let text = SharedString::from(para.to_string());
-            let run = TextRun { len: text.len(), font: style.font(), color: style.color, background_color: None, underline: None, strikethrough: None };
-            let lines = window.text_system().shape_text(text, size, &[run], Some(bounds.size.width), None).unwrap_or_default();
-            let line = lines.into_iter().next().unwrap_or_default();
-            let h = line.size(lh).height.max(lh);
-            paragraphs.push((start, line, top));
-            top += h;
-            start += para.len() + 1;
+            let run = |len| TextRun { len, font: style.font(), color: style.color, background_color: None, underline: None, strikethrough: None };
+            let own = para.chars().any(is_rtl_char);
+            let rtl = own && reads_rtl(para).unwrap_or(false);
+            let pieces = if own {
+                broken(para, |s| window.text_system().shape_line(s.to_string().into(), size, &[run(s.len())], None).width <= bounds.size.width)
+            } else {
+                vec![para]
+            };
+            let last = pieces.len() - 1;
+            for (n, piece) in pieces.into_iter().enumerate() {
+                let mark = if own { lead(piece, rtl) } else { "" };
+                let text = SharedString::from(format!("{mark}{piece}"));
+                let runs = [run(text.len())];
+                let lines = window.text_system().shape_text(text, size, &runs, (!own).then_some(bounds.size.width), None).unwrap_or_default();
+                let line = lines.into_iter().next().unwrap_or_default();
+                let h = line.size(lh).height.max(lh);
+                let end = start + if n == last { piece.len() } else { piece.trim_end().len() };
+                rows.push(Row { start, end, lead: mark.len(), line, top });
+                top += h;
+                start += piece.len();
+            }
+            start += 1;
         }
         let total = top;
         // Where an index is drawn, unscrolled.
         let at = |i: usize| -> Point<Pixels> {
-            let Some((s, line, t)) = paragraphs.iter().rev().find(|(s, _, _)| *s <= i) else { return point(px(0.0), px(0.0)) };
-            let p = line.position_for_index((i - s).min(line.len()), lh).unwrap_or_default();
-            point(p.x, p.y + *t)
+            Row::holding(&rows, i).and_then(|r| r.position(i, lh)).unwrap_or_default()
         };
-        // Keep the caret in sight.
+        // Bring the caret into sight when it moved, the text changed or the box did.
         let c = at(cursor);
-        if c.y + lh - scroll_y > bounds.size.height {
-            scroll_y = c.y + lh - bounds.size.height;
+        let follow = Some((f.moved, cursor, content.len(), bounds.size));
+        if f.followed != follow {
+            if c.y + lh - scroll_y > bounds.size.height {
+                scroll_y = c.y + lh - bounds.size.height;
+            }
+            if c.y < scroll_y {
+                scroll_y = c.y;
+            }
         }
-        if c.y < scroll_y {
-            scroll_y = c.y;
-        }
-        scroll_y = scroll_y.min((total - bounds.size.height).max(px(0.0))).max(px(0.0));
+        let travel = (total - bounds.size.height).max(px(0.0));
+        scroll_y = scroll_y.min(travel).max(px(0.0));
         let origin = point(bounds.left(), bounds.top() - scroll_y);
         let mut quads = Vec::new();
         let mut caret = None;
@@ -1048,15 +1182,17 @@ impl Element for AreaElement {
                 y += lh;
             }
         }
-        let paragraphs = std::rc::Rc::new(paragraphs);
-        let shown = paragraphs.clone();
+        let rows = std::rc::Rc::new(rows);
+        let shown = rows.clone();
         self.field.update(cx, |f, _| {
-            f.paragraphs = shown;
+            f.rows = shown;
             f.line_height = lh;
             f.scroll_y = scroll_y;
+            f.travel = travel;
+            f.followed = follow;
             f.last_bounds = Some(bounds);
         });
-        AreaPrepaint { paragraphs, quads, caret }
+        AreaPrepaint { rows, quads, caret }
     }
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), p: &mut AreaPrepaint, window: &mut Window, cx: &mut App) {
@@ -1070,8 +1206,8 @@ impl Element for AreaElement {
             for q in p.quads.drain(..) {
                 window.paint_quad(q);
             }
-            for (_, line, top) in p.paragraphs.iter() {
-                let _ = line.paint(point(bounds.left(), bounds.top() + *top - scroll_y), lh, TextAlign::Left, None, window, cx);
+            for row in p.rows.iter() {
+                let _ = row.line.paint(point(bounds.left(), bounds.top() + row.top - scroll_y), lh, TextAlign::Left, None, window, cx);
             }
             let focused = focus.is_focused(window);
             let shows = self.field.read(cx).caret_shows();
@@ -1096,6 +1232,15 @@ pub fn area(field: &Field, label: &str, w: f32, h: f32, ts: Ts, pitch: f32) -> A
         .on_click({
             let f = field.focus.clone();
             move |_, window, cx| window.focus(&f, cx)
+        })
+        .on_scroll({
+            let f = entity.clone();
+            move |e, _, cx| {
+                let dy = e.delta.pixel_delta(z(pitch)).y;
+                if f.update(cx, |f, cx| f.wheel(dy, cx)) {
+                    cx.stop_propagation();
+                }
+            }
         })
         .cursor(CursorStyle::IBeam)
         .role(Role::TextInput)

@@ -135,9 +135,7 @@ mod tests {
             kind: "offline".into(),
             sentence: String::new(),
             can_retry: true,
-            needed: String::new(),
-            free: String::new(),
-            drive: String::new(),
+            ..Default::default()
         };
         Engine::Failed { model: "best".into(), failure }
     }

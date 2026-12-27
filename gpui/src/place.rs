@@ -122,6 +122,19 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// For the record: never the drive's name.
+    pub fn line(&self) -> crate::record::Line {
+        use crate::record::MoveEnd;
+        crate::record::Line::ModelPlace(match self {
+            Refusal::SyncedOnline => MoveEnd::SyncedOnline,
+            Refusal::Network => MoveEnd::NoLetter,
+            Refusal::NotThere => MoveEnd::NotThere,
+            Refusal::NotAllowed { .. } => MoveEnd::NotAllowed,
+            Refusal::CantHold { .. } => MoveEnd::CantHold,
+            Refusal::NoRoom { .. } => MoveEnd::DriveFull,
+        })
+    }
+
     /// The whole story in one plain sentence (Settings, and setup after its red-pen lead).
     pub fn sentence(&self) -> String {
         match self {

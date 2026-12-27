@@ -16,7 +16,7 @@
 //!     key <name>         a key in the open panel (tab, shift-tab, escape, return, r, 1…5; `panel_keys::named`)
 //!     slip               the menu bar flower clicked: the slip hangs from a stand-in flower
 //!     settings <page>    Settings asked for at a page
-//!     engine <state>     the model's state as the slip and panel hear it (idle, loading, ready;
+//!     engine <state>     the model's state as the slip and panel hear it (idle, loading, ready, stopped;
 //!                        `loading 12`: twelve seconds into it)
 //!     snapshot <path>    the open panel, slip or Settings drawn again offscreen (GPUI's renderer
 //!                        on the window's last scene, not the window server's composite)
@@ -203,6 +203,8 @@ pub fn run() {
     prepare();
     crate::refuse_keys();
     gpui_platform::application().run(move |cx: &mut App| {
+        // In this run's own folder too: what Iris did here can be read in a report, and deleted.
+        crate::record::open(cx);
         crate::start(cx);
         // A Mac that has finished setup, as a person's is (in this run's own folder).
         crate::app::change(|s| s.onboarded = true);
@@ -309,6 +311,8 @@ fn command(line: &str, cx: &mut App) {
                 "idle" => Engine::Idle,
                 "loading" => Engine::loading(model),
                 "ready" => Engine::Ready(model),
+                // It stopped too often to be started again, as the helper going five times says it.
+                "stopped" => Engine::Failed { model: String::new(), failure: crate::brain::keeps_stopping_failure() }, // told: brain_record::model
                 _ => return say(&format!("error engine: unknown state {arg}")),
             };
             match crate::brain::get(cx) {

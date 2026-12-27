@@ -82,6 +82,8 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                     (590.0, "couldn't make sense of this. one more go?", true, 5),
                     (440.0, "that's a lot. select a part and call me again", false, 5),
                     (panel::MIN_WIDTH, "no room for my model on this pc", false, 5),
+                    (590.0, "i keep stopping. quit and reopen me", false, 5),
+                    (panel::MIN_WIDTH, "i keep stopping. quit and reopen me", false, 5),
                     (panel::MIN_WIDTH, "dropped a name or link. one more go?", true, 5),
                 ],
                 "empty" => vec![(panel::WIDTH, "", true, 5), (panel::WIDTH, "", false, 5)],
@@ -94,7 +96,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 let p = crate::model::Panel {
                     tones: crate::model::TONES.iter().take(tones).map(|t| t.to_string()).collect(),
                     // Through the wire's reading, as the brain's notes come.
-                    phase: crate::model::Phase::Failed(crate::model::Failure { note: crate::brain::note_or_catch_all(Some(note.to_string()), can_retry).into(), can_retry }),
+                    phase: crate::model::Phase::Failed(crate::model::Failure { note: crate::brain::note_or_catch_all(Some(note.to_string()), can_retry).into(), can_retry, report: note.starts_with("i keep stopping") }),
                     ..opening::panel_state()
                 };
                 let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, late_from: None, waking_exit: None };
@@ -465,6 +467,24 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 .flex().items_center().justify_center().p(px(20.0))
                 .child(slip::slip(&st, 1000.0, scale)).into_any_element()
         }
+        // Iris has stopped too often to be started again: the only time the slip has Report this.
+        "slip-keeps-stopping" => {
+            let st = Slip {
+                engine: Engine::Idle,
+                groups: slip::with_report(slip::rows_for_engine(false, true, Engine::Idle, None), true),
+                highlighted: Some("report"),
+                busy: vec![],
+                setup_line: None,
+                setup_garden: None,
+                update_line: None,
+                problem_line: Some("Iris keeps stopping. Quit and reopen Iris.".into()),
+                updating: None,
+                page: None,
+            };
+            div().size_full().bg(crate::riso::col(crate::riso::hue::GROUND))
+                .flex().items_center().justify_center().p(px(20.0))
+                .child(slip::slip(&st, 1000.0, scale)).into_any_element()
+        }
         "slip-model-not-downloaded" => {
             let st = Slip {
                 engine: Engine::NotDownloaded,
@@ -756,6 +776,15 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let turn = crate::settings::Turn { press: &press };
             let viewport = crate::settings::asked_size().unwrap_or((crate::settings::WIDTH, crate::settings::TITLE_BAR + crate::settings::LIVE_H));
             crate::settings::window_live(crate::settings::Page::General, &crate::settings::Values::default(), &turn, viewport, None, None, &crate::settings::Ctx { scale }).into_any_element()
+        }
+        // The sheet a report is written on, over the live window (`report-<empty|written|hindi|full|
+        // copied|opened|failed|no-app|no-names|newer>`, `--size 680x420` for the narrowest).
+        #[cfg(feature = "tooling")]
+        _ if name.starts_with("report-") => {
+            let viewport = crate::settings::asked_size().unwrap_or((crate::settings::WIDTH, crate::settings::TITLE_BAR + crate::settings::LIVE_H));
+            let under = build("settings-live", at, scale, paper_h)?;
+            let shown = crate::report_sheet::sample(&name["report-".len()..])?;
+            div().size_full().relative().child(under).child(crate::report_sheet::picture(&shown, viewport.0, viewport.1, scale)).into_any_element()
         }
         _ if name.strip_prefix("settings-live-").and_then(crate::settings::Page::from_slug).is_some() => {
             let page = crate::settings::Page::from_slug(&name["settings-live-".len()..])?;

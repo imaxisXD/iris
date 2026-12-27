@@ -206,7 +206,7 @@ impl Demo<'_> {
             Note::Replaced | Note::UndoKeys => Message::fixed(4, self.shows_undo_keys),
             Note::Checking => Message::checking(),
             Note::Clean => Message::looks_good(),
-            Note::Excluded => Message::turned_off(Some("1Password"), generic_app_icon()),
+            Note::Excluded => Message::turned_off(Some("1Password"), generic_app_icon(), crate::record::Told::already()), // told: a picture of the message
         }
     }
 }

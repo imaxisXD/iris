@@ -2,6 +2,8 @@
 //! persistence (never roaming `%APPDATA%`), and test stand-ins (`IRIS_UPDATE_FEED_URL` on
 //! `127.0.0.1` and `IRIS_UPDATE_POLICY` for sealed snapshots and `/verify`).
 
+use crate::record::UpdateWhy;
+use crate::update_install::Halt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -289,7 +291,7 @@ fn active_policy_keys(allow_test_key: bool) -> Vec<(&'static str, &'static str)>
 pub enum FetchResult {
     NotModified,
     Fetched { raw: Vec<u8>, etag: Option<String> },
-    Failed(String),
+    Failed(Halt),
 }
 
 const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
@@ -319,14 +321,16 @@ pub fn fetch_policy(url: &str, etag: Option<&str>, timeout_secs: u64) -> FetchRe
     let hdr_text = std::fs::read_to_string(&hdr_file).unwrap_or_default();
     let _ = std::fs::remove_file(&hdr_file);
 
-    let Ok(out) = out else {
-        return FetchResult::Failed(OFFLINE.into());
+    let offline = |number| FetchResult::Failed(Halt::new(UpdateWhy::NoDownload, OFFLINE).numbered(number));
+    let out = match out {
+        Ok(out) => out,
+        Err(e) => return offline(crate::update_install::not_started(&e)),
     };
     if !out.status.success() {
-        return FetchResult::Failed(OFFLINE.into());
+        return offline(out.status.code());
     }
     let Some(split) = out.stdout.iter().rposition(|&b| b == b'\n') else {
-        return FetchResult::Failed(OFFLINE.into());
+        return offline(None);
     };
     let body = &out.stdout[..split];
     let code = std::str::from_utf8(&out.stdout[split + 1..]).unwrap_or("").trim();
@@ -335,13 +339,13 @@ pub fn fetch_policy(url: &str, etag: Option<&str>, timeout_secs: u64) -> FetchRe
         "304" => FetchResult::NotModified,
         "200" => {
             if body.len() > POLICY_MAX_BYTES {
-                return FetchResult::Failed("The update notice was larger than expected.".into());
+                return FetchResult::Failed(Halt::new(UpdateWhy::NotWhole, "The update notice was larger than expected."));
             }
             let new_etag = extract_etag(&hdr_text);
             FetchResult::Fetched { raw: body.to_vec(), etag: new_etag }
         }
         // For the signed feed, 404 is NEVER "Up to date" — treat as unreachable so we fail safely.
-        _ => FetchResult::Failed(OFFLINE.into()),
+        _ => offline(code.parse().ok()),
     }
 }
 
@@ -433,7 +437,10 @@ pub fn check_feed(timeout_secs: u64, force_fresh: bool) -> CheckOutcome {
     // Read only now: the fetch can take as long as its timeout, and what else was saved meanwhile
     // (`confirm_boot_health` clearing the crash strikes) must not be written over.
     let mut state = LocalUpdateState::load();
-    let cached_fallback = |state: &LocalUpdateState, error: String| match state.verified_cached_policy() {
+    let cached_fallback = |state: &LocalUpdateState, halt: Halt| {
+        crate::record::say(halt.line("", crate::record::UpdateStep::Looking));
+        let error = halt.words;
+        match state.verified_cached_policy() {
         Some(payload) => CheckOutcome {
             verdict: update_policy::evaluate(&payload, platform, &installed, os),
             online_reachable: false,
@@ -446,6 +453,7 @@ pub fn check_feed(timeout_secs: u64, force_fresh: bool) -> CheckOutcome {
             used_cache: false,
             error: Some(error),
         },
+        }
     };
     match fetched {
         FetchResult::NotModified => {
@@ -463,12 +471,7 @@ pub fn check_feed(timeout_secs: u64, force_fresh: bool) -> CheckOutcome {
                 if !force_fresh {
                     return check_feed(timeout_secs, true);
                 }
-                CheckOutcome {
-                    verdict: Verdict::Unknown,
-                    online_reachable: false,
-                    used_cache: false,
-                    error: Some(OFFLINE.into()),
-                }
+                cached_fallback(&state, Halt::new(UpdateWhy::NoDownload, OFFLINE).numbered(Some(304)))
             }
         }
         FetchResult::Fetched { raw, etag: new_etag } => {
@@ -490,12 +493,12 @@ pub fn check_feed(timeout_secs: u64, force_fresh: bool) -> CheckOutcome {
                     state.last_check_epoch = Some(now);
                     state.consecutive_failures = state.consecutive_failures.saturating_add(1);
                     let _ = state.save();
-                    let err_msg = match err {
-                        PolicyError::InvalidSignature => "Iris couldn't verify the update notice, so nothing changed.",
-                        PolicyError::RollbackSeq { .. } => "The update notice looked out of date, so Iris ignored it.",
-                        _ => "GitHub sent an answer Iris couldn't read. Try again later.",
+                    let (why, err_msg) = match err {
+                        PolicyError::InvalidSignature => (UpdateWhy::NotSigned, "Iris couldn't verify the update notice, so nothing changed."),
+                        PolicyError::RollbackSeq { .. } => (UpdateWhy::NotNewer, "The update notice looked out of date, so Iris ignored it."),
+                        _ => (UpdateWhy::NotWhole, "GitHub sent an answer Iris couldn't read. Try again later."),
                     };
-                    cached_fallback(&state, err_msg.into())
+                    cached_fallback(&state, Halt::new(why, err_msg))
                 }
             }
         }

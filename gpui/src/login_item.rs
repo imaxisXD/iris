@@ -39,9 +39,9 @@ mod mac {
         }
     }
 
-    /// Registers or unregisters; the error's words when macOS refused.
-    pub fn set(on: bool) -> Result<(), String> {
-        let Some(app) = main_app() else { return Err("no SMAppService".into()) };
+    /// Registers or unregisters; macOS's number for it when it refused, if it gave one.
+    pub fn set(on: bool) -> Result<(), Option<i32>> {
+        let Some(app) = main_app() else { return Err(None) };
         let mut error: *mut AnyObject = std::ptr::null_mut();
         let ok: Bool = unsafe {
             if on { msg_send![app, registerAndReturnError: &mut error] } else { msg_send![app, unregisterAndReturnError: &mut error] }
@@ -50,11 +50,10 @@ mod mac {
             return Ok(());
         }
         if error.is_null() {
-            return Err("refused".into());
+            return Err(None);
         }
-        let words: *mut AnyObject = unsafe { msg_send![error, localizedDescription] };
-        let s: *const std::ffi::c_char = unsafe { msg_send![words, UTF8String] };
-        Err(if s.is_null() { "refused".into() } else { unsafe { std::ffi::CStr::from_ptr(s) }.to_string_lossy().into_owned() })
+        let code: isize = unsafe { msg_send![error, code] };
+        Err(Some(code as i32))
     }
 }
 
@@ -150,13 +149,13 @@ mod win {
         }
     }
 
-    pub fn set(on: bool) -> Result<(), String> {
+    pub fn set(on: bool) -> Result<(), Option<i32>> {
         let n = name();
         unsafe {
             if on {
-                let cmd: Vec<u16> = command().ok_or("no path")?.encode_utf16().chain([0]).collect();
+                let cmd: Vec<u16> = command().ok_or(None)?.encode_utf16().chain([0]).collect();
                 RegSetKeyValueW(HKEY_CURRENT_USER, RUN, PCWSTR(n.as_ptr()), REG_SZ.0, Some(cmd.as_ptr() as _), (cmd.len() * 2) as u32)
-                    .ok().map_err(|e| e.to_string())?;
+                    .ok().map_err(|e| Some(e.code().0))?;
                 // On again after Task Manager turned it off: Task Manager's switch goes with it.
                 let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, PCWSTR(n.as_ptr()));
             } else {
@@ -223,13 +222,14 @@ pub fn set(on: bool) {
     #[cfg(windows)]
     let result = win::set(on);
     #[cfg(not(any(target_os = "macos", windows)))]
-    let result: Result<(), String> = Err("not on this system".into());
+    let result: Result<(), Option<i32>> = Err(None);
     let st = status();
     let problem = match result {
         Ok(()) if on && st == Status::RequiresApproval => Some("Approve Iris in System Settings → General → Login Items.".to_string()),
         Ok(()) => None,
-        Err(e) => {
-            eprintln!("login item: {e}");
+        Err(error) => {
+            crate::record::say(crate::record::Line::LoginNotSet { error });
+            eprintln!("login item: {error:?}");
             Some(refused().to_string())
         }
     };

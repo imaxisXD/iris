@@ -65,6 +65,50 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
+    /// The small file trained to go with this model's weights, if Iris has one (`FixAddon`): fetched in
+    /// the background once the model is ready, as the drafter is, and added when it next loads.
+    var addonFile: AddonFile? {
+        switch self {
+        case .fast: AddonFile(repo: "ImAXISOG/iris-qwen-3.5-2b-fix-mlx", revision: "35d91ab69756c33bc4fbc97921cdb474160f6744",
+                              name: "iris-qwen-3.5-2b-fix-v1.safetensors", bytes: 167_698_280,
+                              sha256: "9b4175a9777af935951ac7cb77ab1041b2760b22e133aae543fe1c604c296cc1",
+                              fits: "ccfad542ea1a3596d8170198240f807c9e835610")
+        case .tiny: AddonFile(repo: "ImAXISOG/iris-qwen-3.5-0.8b-fix-mlx", revision: "d867a8d17e27e1b5378e7150d02f8e2dbb7437e2",
+                              name: "iris-qwen-3.5-0.8b-fix-v1.safetensors", bytes: 57_867_312,
+                              sha256: "25064da37a3ba08940c648dfdb7568c9fccc2b58a3779d72ea7bf7a1cb671ae1",
+                              fits: "e3e0106d2a79f1725643f2fb5e968e74951f8d76")
+        case .best, .lighter: nil
+        }
+    }
+
+    /// The same, once it's public: until then there's nothing to fetch, move or delete.
+    private var publicAddon: (repo: String, revision: String, file: AddonFile)? {
+        addonFile.flatMap { made in made.revision.map { (made.repo, $0, made) } }
+    }
+
+    /// Where its add-on is, or goes.
+    var addonURL: URL? {
+        publicAddon.map {
+            Self.cacheDirectory(for: $0.repo).appendingPathComponent("snapshots/\($0.revision)/\($0.file.name)")
+        }
+    }
+
+    /// Its add-on, whole and made for this very commit of the model; nil without one here. Never waited
+    /// for: Iris works without it, as it did before there was one.
+    var addon: LocalAddon? {
+        guard let made = addonFile, made.fits == pinnedRevision, let rule = FixAddon.made(for: rawValue),
+              let file = addonURL, made.isWhole(at: file) else { return nil }
+        return LocalAddon(made: made, file: file, rule: rule)
+    }
+
+    /// What Iris notes about an add-on's file is kept with what else it knows of a model's files.
+    static func note(_ what: String, of made: AddonFile) -> String {
+        ".metadata/\(cacheFolderName(for: made.repo))/\(made.sha256.prefix(8)).\(what)"
+    }
+    static func trial(of made: AddonFile) -> AddonTrial {
+        AddonTrial(note: hubDirectory.appendingPathComponent(note("load", of: made)))
+    }
+
     /// Bytes of the model itself, for the free-space check (Gemma's drafter follows in the
     /// background once the model is ready).
     public var modelBytes: Int64 {
@@ -77,16 +121,20 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     }
     private static let drafterBytes: Int64 = 200_000_000
 
-    /// Everything it puts on disk, the model and its drafter (if any): what the download button
-    /// promises, what progress counts towards and what Delete frees.
+    /// What it needs room for: the model and its drafter (if any). Not its add-on, which only comes
+    /// where there's room to spare, so that it never stands in the way of the model.
     public var downloadBytes: Int64 { modelBytes + (drafter == nil ? 0 : Self.drafterBytes) }
 
-    /// `downloadBytes` as people read it: ("4.8", "GB") or ("444", "MB").
+    /// Everything it puts on disk, its add-on too: what the download button promises, and what Delete
+    /// frees.
+    public var totalDownloadBytes: Int64 { downloadBytes + (publicAddon?.file.bytes ?? 0) }
+
+    /// `totalDownloadBytes` as people read it: ("4.8", "GB") or ("444", "MB").
     public var downloadFigure: (value: String, unit: String) {
-        if downloadBytes < 1_000_000_000 {
-            return (String(format: "%.0f", Double(downloadBytes) / 1e6), "MB")
+        if totalDownloadBytes < 1_000_000_000 {
+            return (String(format: "%.0f", Double(totalDownloadBytes) / 1e6), "MB")
         }
-        return (String(format: "%.1f", Double(downloadBytes) / 1e9), "GB")
+        return (String(format: "%.1f", Double(totalDownloadBytes) / 1e9), "GB")
     }
     /// "4.8 GB" or "444 MB".
     public var downloadSize: String { "\(downloadFigure.value) \(downloadFigure.unit)" }
@@ -125,10 +173,9 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     /// Where the Hugging Face client keeps these weights.
     public var cacheDirectory: URL { Self.cacheDirectory(for: configuration.name) }
 
-    /// Every folder deleting this model frees: the model, and its drafter if it has one.
+    /// Every folder deleting this model frees: the model, and its drafter and add-on if it has them.
     public var cacheDirectories: [URL] {
-        guard let drafter else { return [cacheDirectory] }
-        return [cacheDirectory, Self.cacheDirectory(for: drafter.name)]
+        [cacheDirectory] + [drafter?.name, publicAddon?.repo].compactMap { $0 }.map(Self.cacheDirectory(for:))
     }
 
     /// The folder the models are in: the one the person chose, else Hugging Face's own cache.
@@ -151,19 +198,30 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
+    /// Those, and its add-on's: everything Iris keeps for this model.
+    private var allRepositories: [(name: String, revision: String)] {
+        repositories + (publicAddon.map { [($0.repo, $0.revision)] } ?? [])
+    }
+
     /// What moving this model to another folder takes along, as paths inside the models folder:
-    /// the pinned snapshot of the model and its drafter, and the lists of what's in them.
-    public var movedPaths: [String] {
-        repositories.flatMap { repo in
-            let folder = Self.cacheFolderName(for: repo.name)
-            return ["\(folder)/snapshots/\(repo.revision)", ".metadata/\(folder)/\(repo.revision).json"]
-        }
+    /// the pinned snapshot of the model, its drafter and its add-on, and the lists of what's in them.
+    public var movedPaths: [String] { repositories.flatMap(Self.movedPaths(of:)) + addonPaths }
+
+    /// Which of those are its add-on's: also the note of how loading it went, so that one Iris has given
+    /// up isn't tried anew in the other folder.
+    public var addonPaths: [String] {
+        publicAddon.map { Self.movedPaths(of: ($0.repo, $0.revision)) + [Self.note("load", of: $0.file)] } ?? []
+    }
+
+    private static func movedPaths(of repo: (name: String, revision: String)) -> [String] {
+        let folder = cacheFolderName(for: repo.name)
+        return ["\(folder)/snapshots/\(repo.revision)", ".metadata/\(folder)/\(repo.revision).json"]
     }
 
     /// What the model leaves behind once it has moved: everything Iris or Hugging Face's client
     /// keeps for it.
     public var ownPaths: [String] {
-        repositories.flatMap { repo in
+        allRepositories.flatMap { repo in
             let folder = Self.cacheFolderName(for: repo.name)
             return [folder, ".metadata/\(folder)", ".locks/\(folder)"]
         }
@@ -173,8 +231,9 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     /// that big.
     public var largestFileBytes: Int64 { modelBytes }
 
-    /// Files known for this model (and its drafter, if any), relative to `hubDirectory` with
-    /// native separators, for `hello.models[].files`.
+    /// Files known for this model (and its drafter, if any), relative to `hubDirectory` with native
+    /// separators, for `hello.models[].files`: what has to be right for it to move. Its add-on isn't
+    /// among them, so a damaged one never keeps a good model where it is (`LocalAddon.isRight`).
     public var knownFiles: [ModelFiles.KnownFile] {
         let hub = Self.hubDirectory
         return repositories.flatMap { repo in
@@ -235,6 +294,33 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     var cacheLimitBytes: Int { 128 * 1024 * 1024 }
 }
 
+/// A model's add-on on this Mac, whole.
+struct LocalAddon: Sendable {
+    let made: AddonFile
+    let file: URL
+    let rule: FixAddon
+
+    /// Whether it's the very file Iris was tested with: read through once, then only when it has
+    /// changed. Another one goes, and is fetched once more. One that can't be read isn't used this time.
+    func isRight() async -> Bool {
+        let hub = ModelChoice.hubDirectory
+        let right: Bool
+        do { right = try made.isRight(at: file, note: hub.appendingPathComponent(ModelChoice.note("right", of: made))) } catch {
+            HelperNews.addon(.refused, model: rule.model, why: error)
+            return false
+        }
+        if !right {
+            HelperNews.addon(.damaged, model: rule.model)
+            ModelChoice.trial(of: made).refuse()
+            let folder = ModelChoice.cacheFolderName(for: made.repo)
+            for path in [folder, ".metadata/\(folder)/\(made.revision ?? "").json"] {
+                try? FileManager.default.removeItem(at: hub.appendingPathComponent(path)) // dropped: `refuse` counts it either way
+            }
+        }
+        return right
+    }
+}
+
 public enum EngineState: Equatable, Sendable {
     case idle
     case downloading(Double)
@@ -276,6 +362,7 @@ extension ModelFailure {
         case _ where ModelFailure.isOffline(error): self = .offline
         default: self = .other
         }
+        FailureReason.keep(error, as: self)
     }
 }
 
@@ -430,6 +517,18 @@ public actor Engine: TextGenerator {
     private var drafterLoad: UUID?
     /// The model whose drafter is currently being downloaded to disk (`hello.models[].busy`).
     private var downloadingDrafterChoice: ModelChoice?
+    /// What the model in memory (or on its way there) was given with its add-on, stamped with the load it
+    /// belongs to. Nil without one.
+    private var loadedAddon: (load: UUID, rule: FixAddon)?
+    private struct AddonFetch {
+        let id: UUID
+        let choice: ModelChoice
+        let task: Task<Void, Never>
+    }
+    /// The add-on being fetched behind the model in use.
+    private var addonFetch: AddonFetch?
+    /// Fetches told to stop, for as long as they may still write.
+    private var endingAddonFetches: [AddonFetch] = []
     /// Background deferred shader warmup task, awaited on `unloadAndWait()`.
     private var warmupTask: Task<Void, Never>?
     /// How far the download under way has come, as shown.
@@ -438,11 +537,14 @@ public actor Engine: TextGenerator {
     public private(set) var isHeld: Bool = false
     /// True while `setPlace` is draining the previous folder so concurrent loads can't slip in.
     private var switchingPlace: Bool = false
-    /// Models currently writing files to disk (main model download or background drafter download).
+    /// Models currently writing files to disk (the model's own download, or its drafter's or add-on's
+    /// behind it).
     public var busyChoices: Set<ModelChoice> {
         var out: Set<ModelChoice> = []
         if let main = isDownloadingChoice { out.insert(main) }
         if let dr = downloadingDrafterChoice { out.insert(dr) }
+        if let fetch = addonFetch { out.insert(fetch.choice) }
+        out.formUnion(endingAddonFetches.map(\.choice))
         return out
     }
     /// Which load ID completed full speculative + lookup shader warmup, and whether warmup was
@@ -605,7 +707,8 @@ public actor Engine: TextGenerator {
             context.model.parameters().flattened().reduce(0) { $0 + $1.1.nbytes }
         }
         guard isLoaded(id: id), !lightMode else { return }
-        let budget = min(weightBytes + 256 * 1024 * 1024, capBytes)
+        let addonBytes = addon(ofLoad: id) == nil ? 0 : Int(preferredChoice.addonFile?.bytes ?? 0)
+        let budget = min(weightBytes + addonBytes + 256 * 1024 * 1024, capBytes)
         guard budget > 0 else { return }
         let policy = WiredSumPolicy(cap: capBytes)
         let ticket = policy.ticket(size: budget, kind: .active)
@@ -910,6 +1013,9 @@ public actor Engine: TextGenerator {
                     container = try await LLMModelFactory.shared.loadContainer(
                         from: downloader, using: LanguageModelTokenizerLoader(),
                         configuration: configuration, progressHandler: progressHandler)
+                    if self.configurationOverride == nil, let addon = choice.addon {
+                        await self.add(addon, to: container, load: id)
+                    }
                 }
             } catch {
                 concurrentDrafterTask?.cancel()
@@ -1016,11 +1122,130 @@ public actor Engine: TextGenerator {
         if let drafterConfiguration, self.drafter == nil {
             loadDrafter(drafterConfiguration, for: choice, load: id)
         }
+        fetchAddon(for: choice)
         if shadersWarmedLoad != id {
             needsShaderWarmup = true
             scheduleDeferredWarmupIfNeeded()
         }
-        Self.log.notice("loaded \(choice.rawValue, privacy: .public) drafter=\(self.drafter != nil) warmed=\(self.shadersWarmedLoad == id)")
+        Self.log.notice("loaded \(choice.rawValue, privacy: .public) drafter=\(self.drafter != nil) addon=\(self.addon(ofLoad: id) != nil) warmed=\(self.shadersWarmedLoad == id)")
+    }
+
+    // MARK: The add-on
+
+    /// The add-on the model loaded as `id` has with it in memory.
+    private func addon(ofLoad id: UUID) -> FixAddon? {
+        loadedAddon.flatMap { $0.load == id ? $0.rule : nil }
+    }
+
+    /// Gives a model that was just read its add-on. One that doesn't fit, or can't be read, only means
+    /// going on without: Fix then talks to the model as it always did (`fixProtocol()`).
+    private func add(_ addon: LocalAddon, to container: ModelContainer, load id: UUID) async {
+        guard await addon.isRight() else { return Self.log.error("add-on left out: not the file it should be") }
+        let trial = ModelChoice.trial(of: addon.made)
+        guard trial.begin() else {
+            HelperNews.addon(trial.isGivenUp ? .givenUp : .leftOut, model: addon.rule.model)
+            return Self.log.error("add-on left out: a load with it never finished")
+        }
+        defer { trial.end() }
+        do {
+            try await container.perform { context in
+                guard let model = context.model as? Qwen35Model else { throw AddonMismatch(description: "not for this model") }
+                try model.takeAddon(try loadArrays(url: addon.file))
+            }
+            guard isCurrentLoad(id) else { return }
+            loadedAddon = (id, addon.rule)
+            HelperNews.addon(.inUse, model: addon.rule.model)
+        } catch {
+            HelperNews.addon(.refused, model: addon.rule.model, why: error)
+            Self.log.error("add-on left out: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// The model as a request wants it: with its add-on, or as it is. Nil when it has none to give.
+    private static func view(_ context: ModelContext, addon: Bool) -> ModelContext? {
+        guard addon else { return context }
+        guard let model = (context.model as? Qwen35Model)?.withAddon.model else { return nil }
+        var context = context
+        context.model = model
+        return context
+    }
+
+    /// How Fix talks to the model in use, with the push that goes with what is really in memory: a model
+    /// whose add-on is here is loaded first, because until then nobody knows whether it takes it.
+    /// Without one there's nothing to find out, and nothing to wait for.
+    public func fixProtocol() async throws -> FixProtocol {
+        let choice = preferredChoice
+        if case .loaded(let loaded, _, let id) = residency, loaded == choice {
+            return choice.fixProtocol.with(loaded: addon(ofLoad: id))
+        }
+        guard configurationOverride == nil, choice.addon != nil else { return choice.fixProtocol }
+        beginActivity()
+        defer { endActivity() }
+        _ = try await load(choice)
+        guard case .loaded(let loaded, _, let id) = residency, loaded == choice else { throw CancellationError() }
+        return choice.fixProtocol.with(loaded: addon(ofLoad: id))
+    }
+
+    /// Fetches the model's add-on behind it, once there is a model to work with. Quietly: nobody waits
+    /// for it, whatever goes wrong only means going on as before, and the next load tries again from
+    /// where this one stopped. The model in memory stays as it is; the next load has them both.
+    private func fetchAddon(for choice: ModelChoice) {
+        guard addonFetch == nil, configurationOverride == nil, standIns == nil, choice.addon == nil,
+              let made = choice.addonFile, let revision = made.revision, made.fits == choice.pinnedRevision,
+              !ModelChoice.trial(of: made).isGivenUp
+        else { return }
+        let id = UUID(), before = endingAddonFetches.filter { $0.choice == choice }
+        let task = Task(priority: .utility) {
+            do {
+                // One of the same file that was told to stop gets to its end first.
+                for fetch in before { await fetch.task.value }
+                try Task.checkCancellation()
+                HelperNews.addon(.coming, model: choice.rawValue)
+                // Nothing here is worth filling somebody's disk for.
+                let place = ModelPlace.chosen, folder = place?.folder ?? ModelChoice.usualHubDirectory
+                let have = ModelFiles.onDisk(
+                    in: folder, repoFolderName: ModelChoice.cacheFolderName(for: made.repo), revision: revision)?.have ?? 0
+                let remaining = max(0, made.bytes - have)
+                if let place {
+                    try place.checkRoom(bytes: remaining, largest: made.bytes, spare: 500_000_000, free: place.freeBytes())
+                    try await DriveDownload.fetch(repo: made.repo, revision: revision, to: place) { _ in }
+                } else {
+                    if let free = ModelPlace.freeBytes(at: folder), free < remaining + 1_000_000_000 {
+                        let format = { (bytes: Int64) in ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+                        throw EngineError.notEnoughDisk(needed: format(remaining + 1_000_000_000), free: format(free))
+                    }
+                    try await UsualDownload.fetch(repo: made.repo, revision: revision, hub: folder, ours: true) { _ in }
+                }
+                // It was checked against what's listed online. Whether that's the very file Iris was tested
+                // with is asked now, while nobody waits; a load asks too, should this stop before the end.
+                guard let came = choice.addon else { throw CurlDownload.Failure.wrongSize }
+                guard await came.isRight() else { throw AddonMismatch(description: "not the file it should be") }
+                Self.log.notice("add-on for \(choice.rawValue, privacy: .public) is here; the next load has it")
+                HelperNews.addon(.here, model: choice.rawValue)
+            } catch is AddonMismatch {
+                // `isRight` has told it.
+                Self.log.notice("the add-on for \(choice.rawValue, privacy: .public) isn't the file it should be")
+            } catch {
+                HelperNews.addon(.notHere, model: choice.rawValue, why: error)
+                Self.log.notice("no add-on for \(choice.rawValue, privacy: .public) yet: \(String(describing: type(of: error)), privacy: .public)")
+            }
+            self.addonFetchEnded(id)
+        }
+        addonFetch = AddonFetch(id: id, choice: choice, task: task)
+        // Said again, with the model now busy (a folder isn't moved while something writes in it).
+        setState(state, for: stateChoice)
+    }
+
+    private func addonFetchEnded(_ id: UUID) {
+        // A newer one may be running by now.
+        if addonFetch?.id == id { addonFetch = nil }
+        endingAddonFetches.removeAll { $0.id == id }
+        setState(state, for: stateChoice)
+    }
+
+    /// Returns once no fetch that was told to stop writes this model's files any more.
+    public func doneWriting(for choice: ModelChoice) async {
+        for fetch in endingAddonFetches where fetch.choice == choice { await fetch.task.value }
     }
 
     /// Waits for the load already under way (`id`) for a second caller. The task is held only
@@ -1171,7 +1396,7 @@ public actor Engine: TextGenerator {
             }
         }
         let warmed = await Self.runShaderWarmup(
-            container: container!, choice: choice, loadID: id,
+            container: container!, choice: choice, addon: addon(ofLoad: id), loadID: id,
             store: prefixCacheEnabled ? prefixes : nil,
             drafter: activeDrafter, blockSize: Self.mtpBlockSize)
         if warmed {
@@ -1183,7 +1408,7 @@ public actor Engine: TextGenerator {
     }
 
     private static func runShaderWarmup(
-        container: ModelContainer, choice: ModelChoice, loadID: UUID,
+        container: ModelContainer, choice: ModelChoice, addon: FixAddon?, loadID: UUID,
         store: PrefixStore?, drafter: (any MTPDrafterModel)?, blockSize: Int
     ) async -> Bool {
         nonisolated(unsafe) let activeDrafter = drafter
@@ -1192,11 +1417,14 @@ public actor Engine: TextGenerator {
         let useEditFix = choice.fixProtocol != .plain
         let turns: [PromptTurn] = Prompts.fixTurns(
             for: "hello world", editFix: useEditFix, markedChunks: nil)
-        let fixCacheKey = Rewriter.cacheKey(for: turns, mode: .fix, translating: false, editFix: useEditFix)
+        let withAddon = choice.fixProtocol.with(loaded: addon).addon(for: .editFix)
+        let fixCacheKey = Rewriter.cacheKey(
+            for: turns, mode: .fix, translating: false, editFix: useEditFix, addon: withAddon)
         let scopedFixKey = "\(choice.rawValue):\(loadID.uuidString):\(fixCacheKey)"
         do {
-            return try await container.perform { context in
-                (context.model as? Gemma4)?.prepareFusedProjections()
+            return try await container.perform { loaded in
+                (loaded.model as? Gemma4)?.prepareFusedProjections()
+                guard let context = Self.view(loaded, addon: withAddon != nil) else { return false }
                 let messages = Self.messages(turns)
                 let prepared = try await context.processor.prepare(
                     input: Self.input(messages))
@@ -1410,6 +1638,12 @@ public actor Engine: TextGenerator {
         drafterLoad = nil
         drafter = nil
         downloadingDrafterChoice = nil
+        loadedAddon = nil
+        if let fetch = addonFetch {
+            fetch.task.cancel()
+            endingAddonFetches.append(fetch)
+            addonFetch = nil
+        }
         warmupTask?.cancel()
         warmupTask = nil
         shadersWarmedLoad = nil
@@ -1435,6 +1669,7 @@ public actor Engine: TextGenerator {
         CurlDownload.terminateAll()
         _ = try? await inFlightLoad?.value
         await inFlightDrafter?.value
+        for fetch in endingAddonFetches { await fetch.task.value }
         await inFlightWarmup?.value
         // Wait for any running generation or prewarm holding a local ModelContainer / mmap'd file
         // to observe the unload bump and unwind.
@@ -1484,12 +1719,15 @@ public actor Engine: TextGenerator {
                     case .loaded(let loadedChoice, let liveContainer, let id) = residency,
                     liveContainer === container
                 else { return }
+                if let wanted = FixAddon.named(in: cacheKey), addon(ofLoad: id) != wanted { return }
                 loadedID = id
                 scopedKey = "\(loadedChoice.rawValue):\(id.uuidString):\(cacheKey)"
             }
             let store = prefixes
-            try await container!.perform { context in
-                guard !Task.isCancelled else { return }
+            try await container!.perform { loaded in
+                guard !Task.isCancelled,
+                    let context = Self.view(loaded, addon: FixAddon.named(in: cacheKey) != nil)
+                else { return }
                 _ = try await Self.prefixEntry(
                     for: Self.messages(turns), key: scopedKey, loadID: loadedID,
                     store: store, context: context)
@@ -1546,8 +1784,9 @@ public actor Engine: TextGenerator {
         let turns = request.turns
         let temperature = request.temperature
         let maxTokens = request.maxTokens
-        let cacheKey = request.cacheKey
         let hints = request.hints
+        // A name that says otherwise than the request would find the prompt as other weights read it.
+        let cacheKey = FixAddon.named(in: request.cacheKey) == hints.addon ? request.cacheKey : nil
         let modeKind = hints.modeKind
         let logitBiases = hints.logitBiases
         let sectionTokenId = hints.sectionTokenId
@@ -1601,6 +1840,9 @@ public actor Engine: TextGenerator {
                 throw CancellationError()
             }
         }
+        // And between the push a request was made with and the weights it was made for: the model may
+        // have been loaded anew since, without its add-on, or be another one with its own.
+        if let wanted = hints.addon, addon(ofLoad: loadedID) != wanted { throw CancellationError() }
 
         let store = prefixes
         let isLightMode = lightMode
@@ -1625,7 +1867,8 @@ public actor Engine: TextGenerator {
         let unloadsAtStart = unloads.count
         let stats: GenerationStats = try await {
             nonisolated(unsafe) let drafter = activeDrafter
-            return try await container!.perform { context in
+            return try await container!.perform { loaded in
+            guard let context = Self.view(loaded, addon: hints.addon != nil) else { throw CancellationError() }
             try Task.checkCancellation()
             let messages = Self.messages(turns)
             let started = Date()
@@ -1652,7 +1895,7 @@ public actor Engine: TextGenerator {
                     }
                     // Retry / Attempt-2 fast path: reuse the exact trimmed full-prompt KV from the
                     // previous attempt so only the final 1 prompt token is prefilled (-50% to -90% TTFT).
-                    if let lastPrompt = store.lastPrompt(matching: fullTokens) {
+                    if let lastPrompt = store.lastPrompt(matching: fullTokens, addon: hints.addon != nil) {
                         cache = lastPrompt.cache.map { $0.copy(preservingCapacity: true) }
                         input = LMInput(tokens: MLXArray([Int32(fullTokens.last!)]))
                         stats.reusedTokens = lastPrompt.tokens.count
@@ -1661,7 +1904,7 @@ public actor Engine: TextGenerator {
                         input = LMInput(tokens: MLXArray(fullTokens[entry.tokens.count...].map(Int32.init)))
                         stats.reusedTokens = entry.tokens.count
                     }
-                } else if let lastPrompt = store.lastPrompt(matching: fullTokens) {
+                } else if let lastPrompt = store.lastPrompt(matching: fullTokens, addon: hints.addon != nil) {
                     cache = lastPrompt.cache.map { $0.copy(preservingCapacity: true) }
                     input = LMInput(tokens: MLXArray([Int32(fullTokens.last!)]))
                     stats.reusedTokens = lastPrompt.tokens.count
@@ -1771,7 +2014,7 @@ public actor Engine: TextGenerator {
                             tokens: Array(fullTokens.dropLast()),
                             suffixCount: 0,
                             cache: liveCache),
-                        ifGeneration: storeGeneration)
+                        addon: hints.addon != nil, ifGeneration: storeGeneration)
                 }
             }
 
@@ -2054,7 +2297,9 @@ final class PrefixStore: @unchecked Sendable {
     private var capacity: Int
     private var entries: [String: Entry] = [:]
     private var order: [String] = []
-    private var lastPromptEntry: Entry?
+    /// The last prompt, and whether it was read with the model's add-on: the same words read by other
+    /// weights are no start for these.
+    private var lastPromptEntry: (entry: Entry, addon: Bool)?
     private var templateBoundaries: [TemplateBoundaryKey: TemplateBoundary] = [:]
     private var generation: UInt64 = 0
     private let lock = NSLock()
@@ -2082,16 +2327,16 @@ final class PrefixStore: @unchecked Sendable {
         }
     }
 
-    func storeLastPrompt(_ entry: Entry, ifGeneration expected: UInt64) {
+    func storeLastPrompt(_ entry: Entry, addon: Bool = false, ifGeneration expected: UInt64) {
         lock.withLock {
             guard generation == expected else { return }
-            lastPromptEntry = entry
+            lastPromptEntry = (entry, addon)
         }
     }
 
-    func lastPrompt(matching fullTokens: [Int]) -> Entry? {
+    func lastPrompt(matching fullTokens: [Int], addon: Bool = false) -> Entry? {
         lock.withLock {
-            guard let entry = lastPromptEntry,
+            guard let (entry, readWithAddon) = lastPromptEntry, readWithAddon == addon,
                 fullTokens.count == entry.tokens.count + 1,
                 fullTokens.starts(with: entry.tokens)
             else { return nil }

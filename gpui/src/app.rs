@@ -172,6 +172,8 @@ pub fn run() {
         reopen_default_window(cx);
     });
     app.run(move |cx: &mut App| {
+        // First of all, so that whatever goes wrong from here on is kept.
+        crate::record::open(cx);
         let _ = settings_signal(cx);
         SETTINGS.with(|s| *s.borrow_mut() = Settings::load());
         tell_keys();
@@ -288,6 +290,7 @@ pub fn run() {
         cx.on_app_quit(|_| async {
             crate::store::flush_saves();
             crate::brain::stop();
+            crate::record::close();
         })
         .detach();
         if std::env::var("IRIS_OPEN_SETTINGS").is_ok() {
@@ -421,6 +424,11 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
         Some("settings") => {
             let page = words.next().and_then(crate::settings::Page::from_slug).unwrap_or(crate::settings::Page::General);
             crate::open_settings(page, cx);
+            "ok".into()
+        }
+        // `report`: the sheet a report is written on.
+        Some("report") => {
+            crate::live_settings::report(cx);
             "ok".into()
         }
         Some("setup") => {

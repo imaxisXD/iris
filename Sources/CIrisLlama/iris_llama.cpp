@@ -157,8 +157,11 @@ std::mutex  g_log_mu;
 iris_log_fn g_log_fn   = nullptr;
 void *      g_log_user = nullptr;
 int32_t     g_log_min  = IRIS_LOG_WARN;
+// What this thread has to say right now is only worth a line from here on.
+thread_local int32_t t_log_min = IRIS_LOG_DEBUG;
 
 void emit_log(int32_t level, const char * msg) {
+    if (level < t_log_min) { return; }
     iris_log_fn fn;
     void *      user;
     int32_t     min;
@@ -274,6 +277,8 @@ struct iris_model {
     int32_t             n_vocab    = 0;
     bool                vocab_only = false;
     bool                using_gpu  = false;
+    llama_adapter_lora * addon     = nullptr;   // freed by llama.cpp with the model
+    bool                had_session = false;
     iris_model_info     info{};
 };
 
@@ -298,6 +303,10 @@ struct iris_session {
 
     int32_t n_past = 0;
     bool    dirty  = false;
+
+    bool                       addon_on      = false;   // asked for: iris_session_use_addon
+    bool                       addon_applied = false;   // what the context was last given (`decode`)
+    std::vector<bool>          slot_addon;              // per prefix slot (0 unused): read with it
 
     std::atomic<bool>          shutdown{false};
     std::atomic<iris_cancel *> active{nullptr};
@@ -1471,9 +1480,22 @@ void free_retired_samplers(iris_session * s) {
     s->backend_retired.clear();
 }
 
+iris_status broken(iris_session * s, const char * fn, const char * what);
+
 // The one place llama_decode is called. Any failure leaves the session DIRTY (processed ubatches
 // stay in memory, and an aborted hybrid sequence can't be trimmed back: research §1).
 iris_status decode(iris_session * s, const char * fn) {
+    if (s->addon_on != s->addon_applied) {
+        // Here and not where it's asked for: a change that is taken back before anything was read
+        // costs nothing, and llama.cpp never sees two without a decode between them (it tells an old
+        // plan from a new one by where the list of add-ons lies in memory).
+        llama_adapter_lora * one[1] = {s->model->addon};
+        float scale[1] = {1.0f};
+        if (llama_set_adapters_lora(s->ctx, one, s->addon_on ? 1 : 0, scale) != 0) {
+            return broken(s, fn, "llama.cpp couldn't switch the add-on");
+        }
+        s->addon_applied = s->addon_on;
+    }
     const int32_t r = llama_decode(s->ctx, s->batch);
     if (r == 0) {
         free_retired_samplers(s);   // the context's graph is a new one, with the picker it has now
@@ -2295,6 +2317,39 @@ void iris_model_get_info(const iris_model * m, iris_model_info * out) {
     *out = m->info;
 }
 
+iris_status iris_model_load_addon(iris_model * m, const char * path) {
+    static const char * fn = "iris_model_load_addon";
+    if (!m || !m->model || m->vocab_only || !path || !*path) {
+        set_error("%s: a loaded model and a path are required", fn);
+        return IRIS_E_INVALID;
+    }
+    if (m->addon || m->had_session) {
+        set_error("%s: the model has an add-on or a session already", fn);
+        return IRIS_E_STATE;
+    }
+    try {
+        clear_error();
+        // On a processor whose weights are stored another way for speed, llama.cpp warns for each of an
+        // add-on's hundreds of matrices that it goes in plain memory: true, meant, and a page of log.
+        struct Quiet {
+            Quiet() { t_log_min = IRIS_LOG_ERROR; }
+            ~Quiet() { t_log_min = IRIS_LOG_DEBUG; }
+        } quiet;
+        m->addon = llama_adapter_lora_init(m->model, path);
+        if (!m->addon) {
+            set_error("%s: llama.cpp couldn't read the add-on, or it's for another model", fn);
+            return IRIS_E_LOAD;
+        }
+        return IRIS_OK;
+    } catch (const std::bad_alloc &) {
+        return nomem(fn);
+    } catch (...) {
+        return internal(fn);
+    }
+}
+
+bool iris_model_has_addon(const iris_model * m) { return m && m->addon; }
+
 void iris_model_free(iris_model * m) {
     if (!m) { return; }
     try {
@@ -2373,6 +2428,7 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
     const iris_status st = session_guard(nullptr, fn, [&]() -> iris_status {
         clear_error();
         s = new iris_session();
+        m->had_session    = true;
         s->model          = m;
         s->vocab          = m->vocab;
         s->n_vocab        = m->n_vocab;
@@ -2380,6 +2436,7 @@ iris_status iris_session_new(iris_model * m, const iris_session_params * p, iris
         s->n_ubatch       = p->n_ubatch;
         s->n_outputs_max  = p->n_outputs_max;
         s->n_prefix_slots = p->n_prefix_slots;
+        s->slot_addon.assign((size_t) p->n_prefix_slots + 1, false);
         s->keep_logits    = p->keep_logits;
 
         const CpuTopology topo = detect_cpu_topology();
@@ -2618,6 +2675,21 @@ iris_status iris_session_clear(iris_session * s) {
     });
 }
 
+iris_status iris_session_use_addon(iris_session * s, bool on) {
+    static const char * fn = "iris_session_use_addon";
+    if (!s) { set_error("%s: no session", fn); return IRIS_E_INVALID; }
+    if (on && !s->model->addon) { set_error("%s: the model has no add-on", fn); return IRIS_E_STATE; }
+    if (on == s->addon_on) { return IRIS_OK; }
+    return session_guard(s, fn, [&]() -> iris_status {
+        clear_error();
+        s->addon_on = on;
+        clear_active_seq(s);
+        return IRIS_OK;
+    });
+}
+
+bool iris_session_uses_addon(const iris_session * s) { return s && s->addon_on; }
+
 iris_status iris_session_trim(iris_session * s, int32_t n_keep) {
     static const char * fn = "iris_session_trim";
     if (!s || n_keep < 0) { set_error("%s: invalid arguments", fn); return IRIS_E_INVALID; }
@@ -2673,6 +2745,7 @@ iris_status iris_session_slot_save(iris_session * s, int32_t slot) {
             set_error("%s: llama.cpp couldn't copy the prefix into slot %d", fn, slot);
             return IRIS_E_STATE;
         }
+        s->slot_addon[(size_t) slot] = s->addon_on;
         return IRIS_OK;
     });
 }
@@ -2688,6 +2761,10 @@ iris_status iris_session_slot_load(iris_session * s, int32_t slot, int32_t n_pas
         clear_active_seq(s);
         if (!s->mem) {
             set_error("%s: session has no memory", fn);
+            return IRIS_E_STATE;
+        }
+        if (s->slot_addon[(size_t) slot] != s->addon_on) {
+            set_error("%s: slot %d was read %s the add-on", fn, slot, s->addon_on ? "without" : "with");
             return IRIS_E_STATE;
         }
         const llama_seq_id src = (llama_seq_id) slot;
@@ -2960,6 +3037,7 @@ iris_status iris_session_prepare(iris_session * s, const iris_session_params * h
         while (helpers.sessions.size() < want && !stop_requested(s, cancel)) {
             iris_session * h = nullptr;
             if (iris_session_new(s->model, helper, &h) != IRIS_OK) { break; }
+            h->addon_on = s->addon_on;
             helpers.sessions.push_back(h);
         }
         for (iris_session * h : helpers.sessions) {
@@ -3418,6 +3496,9 @@ void iris_model_get_info(const iris_model *, iris_model_info * out) {
 
 void iris_model_free(iris_model *) {}
 
+iris_status iris_model_load_addon(iris_model *, const char *) { return unavailable("iris_model_load_addon"); }
+bool        iris_model_has_addon(const iris_model *) { return false; }
+
 int32_t iris_tokenize(const iris_model *, const char *, int32_t, bool, bool, iris_token *, int32_t) {
     unavailable("iris_tokenize");
     return INT32_MIN;
@@ -3440,6 +3521,8 @@ void        iris_session_free(iris_session *) {}
 int32_t     iris_session_n_past(const iris_session *) { return -1; }
 bool        iris_session_is_dirty(const iris_session *) { return true; }
 iris_status iris_session_clear(iris_session *) { return unavailable("iris_session_clear"); }
+iris_status iris_session_use_addon(iris_session *, bool) { return unavailable("iris_session_use_addon"); }
+bool        iris_session_uses_addon(const iris_session *) { return false; }
 iris_status iris_session_trim(iris_session *, int32_t) { return unavailable("iris_session_trim"); }
 int32_t     iris_session_prefix_slots(const iris_session *) { return 0; }
 iris_status iris_session_slot_save(iris_session *, int32_t) { return unavailable("iris_session_slot_save"); }

@@ -691,10 +691,16 @@ fn still_starting(cx: &mut App) {
     say(Some(State::Bad { lead: "one moment".into(), sentence: "Iris is still starting. Try again in a moment.".into(), refused_pick: false }), cx);
 }
 
+/// The folder picked won't do: says why.
+fn refuse(r: Refusal, cx: &mut App) {
+    crate::record::say(r.line());
+    say(Some(State::Bad { lead: r.lead().into(), sentence: r.sentence(), refused_pick: true }), cx);
+}
+
 fn picked(pick: &Path, win: AnyWindowHandle, cx: &mut App) {
     let Some((current, usual)) = folders(cx) else { return still_starting(cx) };
     match place::target_for(pick, &usual, current.as_deref(), &RealDisks) {
-        Err(refusal) => say(Some(State::Bad { lead: refusal.lead().into(), sentence: refusal.sentence(), refused_pick: true }), cx),
+        Err(refusal) => refuse(refusal, cx),
         Ok(Pick::Same) => say(None, cx),
         Ok(Pick::Usual) if setting().is_none() => say(None, cx),
         Ok(Pick::Usual) => go(None, usual, win, cx),
@@ -717,6 +723,8 @@ fn planned_download_needs(
         .or_else(|| models.first());
     let Some(m) = target else { return (0, 0) };
     let largest = m.largest_file_bytes;
+    // An add-on only comes where there's room to spare: it's neither asked for nor counted as here.
+    let wanted = m.download_bytes.saturating_sub(m.addon_bytes);
     if !m.files.is_empty() {
         let mut have = 0u64;
         let mut need_largest = 0u64;
@@ -727,7 +735,7 @@ fn planned_download_needs(
                 need_largest = need_largest.max(*bytes);
             }
         }
-        let need_bytes = m.download_bytes.saturating_sub(have);
+        let need_bytes = wanted.saturating_sub(have);
         return if need_bytes == 0 {
             (0, 0)
         } else {
@@ -737,10 +745,10 @@ fn planned_download_needs(
     // Helper had no per-file manifest yet (e.g. Mac cache before first download): still count
     // files already sitting in `to` under this model's paths so reusing an existing drive works.
     let mut have = 0u64;
-    for rel in &m.moved_paths {
+    for rel in m.moved_paths.iter().filter(|p| !m.addon_paths.contains(p)) {
         have = have.saturating_add(dir_or_file_bytes(&to.join(rel), 0));
     }
-    let need_bytes = m.download_bytes.saturating_sub(have);
+    let need_bytes = wanted.saturating_sub(have);
     if need_bytes == 0 || (m.model_bytes > 0 && have >= m.model_bytes) {
         (need_bytes, if need_bytes == 0 { 0 } else { need_bytes.min(largest) })
     } else {
@@ -832,7 +840,7 @@ fn go(target: Option<Target>, to: PathBuf, win: AnyWindowHandle, cx: &mut App) {
         None => RealDisks.volume_of(&usual),
     };
     let Some(to_volume) = to_volume else {
-        return say(Some(State::Bad { lead: Refusal::NotThere.lead().into(), sentence: Refusal::NotThere.sentence(), refused_pick: true }), cx);
+        return refuse(Refusal::NotThere, cx);
     };
     let to_label = match &target {
         Some(t) => place::label(&t.folder, &t.volume),
@@ -844,7 +852,7 @@ fn go(target: Option<Target>, to: PathBuf, win: AnyWindowHandle, cx: &mut App) {
     let Some(from) = current.or_else(|| setting().is_none().then(|| usual.clone())) else {
         let drive = away(cx).unwrap_or_else(|| "that drive".into());
         if let Err(r) = place::check(&check_target, dl_needs.0, dl_needs.1, &RealDisks) {
-            return say(Some(State::Bad { lead: r.lead().into(), sentence: r.sentence(), refused_pick: true }), cx);
+            return refuse(r, cx);
         }
         let request = crate::confirm::Request {
             title: "Download the model again?".into(),
@@ -878,7 +886,7 @@ fn go(target: Option<Target>, to: PathBuf, win: AnyWindowHandle, cx: &mut App) {
     let has_files = plan.has_files(&RealFs);
     let (bytes, largest) = if has_files { plan.needs(&RealFs) } else { dl_needs };
     if let Err(r) = place::check(&check_target, bytes, largest, &RealDisks) {
-        return say(Some(State::Bad { lead: r.lead().into(), sentence: r.sentence(), refused_pick: true }), cx);
+        return refuse(r, cx);
     }
     // Nothing of Iris's there yet (setup, before the download): just use the folder.
     if !has_files {
@@ -971,9 +979,12 @@ fn run_move(plan: Plan, to_label: String, cx: &mut App) {
         cx.notify();
     });
     cx.refresh_windows();
+    // Started here, not on the thread that moves it: whether Iris goes on answering is watched from here.
+    let job = crate::record::Job::start(crate::record::Doing::MoveModel);
     std::thread::spawn(move || {
         let files = FILES.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = model_move::run(&plan, &journal(), &RealFs, &LiveHost);
+        job.end(outcome.line());
         drop(files);
         on_main(move |cx| {
             let note = match &outcome {
@@ -1220,6 +1231,18 @@ mod tests {
         let models = vec![best.clone(), fast.clone()];
         assert_eq!(super::planned_download_needs(&models, Some("best"), Some("fast"), &dir), (4_770_000_000, 4_570_000_000));
         assert_eq!(super::planned_download_needs(&models, None, Some("fast"), &dir), (1_080_000_000, 1_080_000_000));
+
+        // An add-on only comes where there's room to spare: no folder is too small for want of it, and
+        // one that's already there doesn't stand in for part of the model.
+        let with_addon = crate::brain::ModelInfo {
+            download_bytes: 1_250_000_000,
+            addon_bytes: 170_000_000,
+            addon_paths: vec!["fast-fix.gguf".into()],
+            moved_paths: vec!["fast.gguf".into(), "fast-fix.gguf".into()],
+            ..fast.clone()
+        };
+        std::fs::write(dir.join("fast-fix.gguf"), [0u8; 4096]).unwrap();
+        assert_eq!(super::planned_download_needs(&[with_addon], Some("fast"), None, &dir), (1_080_000_000, 1_080_000_000));
 
         // If the destination already holds the model, remaining bytes drop to zero.
         let small = crate::brain::ModelInfo {

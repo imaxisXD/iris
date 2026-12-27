@@ -60,6 +60,12 @@ package final class FusedQuantizedLinearProjectionCache {
 
     package init() {}
 
+    /// Iris: uses a projection that was joined elsewhere, its parts already views of it.
+    package func adopt(_ joined: QuantizedLinear) {
+        fused = joined
+        state = .ready
+    }
+
     package var isPrepared: Bool {
         state == .ready && fused != nil
     }

@@ -13,6 +13,7 @@
 //! behind, release, failed, no-checkout, no-remote; up-to-date when unset), as the Swift app's
 //! check on the test display is always up to date.
 
+use crate::record::{UpdateStep, UpdateWhy};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -456,6 +457,10 @@ pub fn start(cx: &mut App) {
         let _ = cx.update(|cx| {
             crate::live::news(&format!("updates: {status:?}"));
             let from_feed = outcome.is_some();
+            // The feed has written its own.
+            if matches!(status, Status::Failed(_)) && !from_feed {
+                not_updated(UpdateStep::Looking, UpdateWhy::NoDownload, None);
+            }
             if let Some(out) = outcome {
                 crate::update_watch::apply_outcome(out, false, cx);
             } else if !matches!(status, Status::Failed(_) | Status::NoCheckout | Status::NoRemote) {
@@ -711,7 +716,8 @@ pub fn install(cx: &mut App) {
                 let _ = child.wait();
             });
         }
-        Err(_) => {
+        Err(e) => {
+            not_updated(UpdateStep::Installing, UpdateWhy::HelperBlocked, e.raw_os_error());
             crate::live::news("updates: the update couldn't start");
             st.update(cx, |s, cx| {
                 s.phase = Phase::Answered(Status::Failed("Couldn't start the update. Iris is unchanged.".into()), Instant::now());
@@ -740,6 +746,7 @@ pub fn install(cx: &mut App) {
                 let _ = std::fs::remove_file(&status_file);
                 let tail = read_log_tail(&log, log_offset);
                 let msg = classify_update_failure(code, &tail);
+                not_updated(UpdateStep::Installing, UpdateWhy::Installer, Some(code));
                 let _ = cx.update(|cx| {
                     st.update(cx, |s, cx| {
                         if matches!(s.phase, Phase::Updating(t) if t == began) {
@@ -753,6 +760,11 @@ pub fn install(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// For a copy built from a checkout, which does not go through `update_install`.
+fn not_updated(step: UpdateStep, why: UpdateWhy, number: Option<i32>) {
+    crate::record::say(crate::record::Line::UpdateFailed { to: None, step, why, number, free_gb: None });
 }
 
 fn read_log_tail(path: &std::path::Path, offset: u64) -> String {
@@ -806,6 +818,7 @@ pub fn install_release(tag: String, url: String, cx: &mut App) {
         return crate::live::news("updates: a release would have been installed");
     }
     let Some(ver) = crate::update_policy::SemVer::parse(&tag) else {
+        not_updated(UpdateStep::Looking, UpdateWhy::NotWhole, None);
         let st = state(cx);
         st.update(cx, |s, cx| {
             s.phase = Phase::Answered(

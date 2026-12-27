@@ -518,13 +518,12 @@ fn update_nav_dot(scale: f32) -> riso::Img {
 
 /// Report a bug, at the rail's foot under a short pen line (`ReportBugRow`): live, the rail's
 /// hover wash comes in under it and its words darken (`DS.easeOut`), squeezed to 0.99 while
-/// held; it opens a new GitHub issue with this copy's versions filled in.
+/// held; it opens the sheet a report is written on (`report_sheet`).
 fn report_bug(v: &Values, scale: f32) -> Div {
     let l = crate::interact::get();
     let lively = l.as_ref().is_some_and(|l| !rail_keeps_still(l, v));
-    let w = 10.0 + 24.0 + 10.0 + mono_w("Report a bug", 12.5, 0.0) + 4.0 + 22.0 * 0.8 + 8.0;
+    let w = 10.0 + 24.0 + 10.0 + mono_w("Report a bug", 12.5, 0.0) + 8.0;
     let face = move |hover: f32| {
-        let arrow = arrow_turned(22.0 * 0.8, 12.0 * 0.8, 2.3 * 0.9, 31, -35.0, scale);
         // Its icon walks off the row and back on: out of sight past the row's edge.
         let icon = sized(24.0, ROW_H).overflow_hidden().child(at(rail_icon(REPORT_BUG, Icon::Bug, lively, scale), 0.0, (ROW_H - 24.0) / 2.0));
         let mut f = sized(w, ROW_H);
@@ -533,15 +532,15 @@ fn report_bug(v: &Values, scale: f32) -> Div {
         }
         f.child(at(row().h(z(ROW_H)).pl(z(10.0)).pr(z(8.0)).gap(z(10.0)).items_center()
             .child(icon)
-            .child(row().gap(z(4.0)).items_center().child(t("Report a bug", body(), crate::interact::mix(hue::I11, hue::I12, hover))).child(arrow)), 0.0, 0.0))
+            .child(t("Report a bug", body(), crate::interact::mix(hue::I11, hue::I12, hover))), 0.0, 0.0))
             .into_any_element()
     };
     let button = match l {
         Some(l) if l.view.is_some() => crate::interact::pressable(&l, REPORT_BUG, w, ROW_H, 0.99,
-            Some(crate::interact::act(|_, _| crate::controls::open_url(&crate::pages::about::problem_report_url()))), face)
+            Some(crate::interact::act(|_, cx| crate::live_settings::report(cx))), face)
             .hover_listener_mode(WHATEVER_KEYS)
-            .role(Role::Link).aria_label("Report a bug").into_any_element(),
-        _ => div().flex_none().id("settings-report-bug").role(Role::Link).aria_label("Report a bug").child(face(0.0)).into_any_element(),
+            .role(Role::Button).aria_label("Report a bug").into_any_element(),
+        _ => div().flex_none().id("settings-report-bug").role(Role::Button).aria_label("Report a bug").child(face(0.0)).into_any_element(),
     };
     column().w(z(ROW_W)).gap(z(10.0))
         .child(div().flex_none().pl(z(10.0)).child(pen_rule(777, 150.0, over(hue::I12, 0.3, ink::PAPER), 1.0)))

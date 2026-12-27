@@ -199,6 +199,8 @@ pub struct SlipView {
     pub last_applied_px: std::rc::Rc<std::cell::Cell<(i32, i32)>>,
     /// Why the model couldn't be got, in the engine's words, when it couldn't.
     pub problem: Option<String>,
+    /// Report this has a row.
+    keeps_stopping: bool,
     /// Setup's progress: complete (the full rows), else which step (the header's line).
     pub setup_complete: bool,
     pub setup_line: Option<String>,
@@ -353,6 +355,7 @@ impl SlipView {
             #[cfg(windows)]
             last_applied_px: std::rc::Rc::new(std::cell::Cell::new((0, 0))),
             problem: None,
+            keeps_stopping: false,
             setup_complete: true,
             setup_line: None,
             setup_garden: None,
@@ -479,9 +482,11 @@ impl SlipView {
         let chosen_on_disk = crate::live_setup::chosen_on_disk(cx);
         let away = crate::live_place::away(cx);
         let b = brain.read(cx);
+        let problem_is_stopping = away.is_none() && b.engine.keeps_stopping();
         let (engine, problem) = with_away(project_brain_engine(&b.engine, chosen.as_deref(), chosen_on_disk), away);
         self.engine = engine;
         self.problem = problem;
+        self.keeps_stopping = problem_is_stopping;
         // Loading dims its row; Downloading exposes "Stop download" as a live command (parity with Settings › Model).
         self.busy = if matches!(self.engine, Engine::Loading) { vec!["model"] } else { vec![] };
     }
@@ -500,6 +505,18 @@ impl SlipView {
             crate::updater::Phase::Idle => self.known_watch_status(),
             _ => None,
         }
+    }
+
+    /// The rows as they stand, for drawing them and for the arrow keys.
+    fn rows(&self, listener_blocked: bool) -> Vec<Vec<slip::Command>> {
+        let rows = slip::rows_for_engine_with_listener(
+            crate::hotkey::any_conflict(),
+            listener_blocked,
+            self.setup_complete,
+            self.engine,
+            self.update_posture.slip_command.as_deref(),
+        );
+        slip::with_report(rows, self.keeps_stopping)
     }
 
     fn shown(&self) -> Slip {
@@ -527,13 +544,7 @@ impl SlipView {
             .or(listener_line);
         Slip {
             engine: self.engine,
-            groups: slip::rows_for_engine_with_listener(
-                crate::hotkey::any_conflict(),
-                listener_blocked,
-                self.setup_complete,
-                self.engine,
-                self.update_posture.slip_command.as_deref(),
-            ),
+            groups: self.rows(listener_blocked),
             highlighted: self.highlighted,
             busy: self.busy.clone(),
             setup_line: self.setup_line.clone(),
@@ -675,6 +686,10 @@ impl SlipView {
                 })
                 .detach();
             }
+            "report" | "page-report" => {
+                crate::live_settings::report(cx);
+                leave_when_there(window, cx, crate::live_settings::on_its_way);
+            }
             "shortcut" => {
                 crate::open_settings(crate::settings::Page::Shortcuts, cx);
                 leave_when_there(window, cx, crate::live_settings::on_its_way);
@@ -757,13 +772,7 @@ impl SlipView {
         let listener_blocked = self.setup_complete
             && !crate::hotkey::tap_listener_ready()
             && crate::app::with_settings(|s| slip::listener_blocked_line(s.open_shortcut, s.quick_fix_shortcut).is_some());
-        let ids: Vec<&'static str> = slip::rows_for_engine_with_listener(
-            crate::hotkey::any_conflict(),
-            listener_blocked,
-            self.setup_complete,
-            self.engine,
-            self.update_posture.slip_command.as_deref(),
-        )
+        let ids: Vec<&'static str> = self.rows(listener_blocked)
         .into_iter()
         .flatten()
         .map(|c| c.id)
@@ -1602,9 +1611,7 @@ mod tests {
                 kind: "other".into(),
                 sentence: "Couldn't get the model ready. Try again in a moment.".into(),
                 can_retry: true,
-                needed: String::new(),
-                free: String::new(),
-                drive: String::new(),
+                ..Default::default()
             },
         };
         // A failure on Fast must not bleed into the menu bar slip once Best is chosen.
@@ -1657,6 +1664,7 @@ mod tests {
         assert!(pf.warning);
         // This build can't replace itself, and nothing says there's one it can install: only the download.
         assert_eq!((pf.button, pf.other), (Some("Download"), None));
+        assert_eq!(crate::page::buttons(&pf), [("page-action", "Download"), ("page-report", "Report this")]);
         // The Iris it was offering has been taken back while the page is open: not "Looking…" for good.
         let gone = update_page(&Phase::Idle, &Verdict::UpToDate, &InstallPhase::Idle, false);
         assert_eq!((gone.outcome, gone.button), (Outcome::UpToDate, None));
@@ -1668,7 +1676,7 @@ mod tests {
         let pb = update_page(&offered, &Verdict::Unknown, &blocked, false);
         assert_eq!((pb.button, pb.other), (Some("Download"), Some("Try again")));
         // Return presses the main one; Tab goes from it to the other and round again.
-        assert_eq!(crate::page::buttons(&pb), [("page-action", "Download"), ("page-other", "Try again")]);
+        assert_eq!(crate::page::buttons(&pb), [("page-action", "Download"), ("page-other", "Try again"), ("page-report", "Report this")]);
         assert_eq!(crate::page::main_button(&pb), Some("Download"));
         let next = |on, back| crate::interact::next_button(&["Download", "Try again"], on, Some("Download"), back);
         assert_eq!(next(None, false), Some("Try again"));

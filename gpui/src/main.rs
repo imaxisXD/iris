@@ -10,11 +10,14 @@ mod app;
 mod app_access;
 mod appicon;
 mod brain;
+mod brain_record;
 #[cfg(feature = "tooling")]
 mod components;
+mod computer;
 mod confirm;
 mod flow;
 mod garden;
+mod helper_exit;
 mod host_level;
 mod hotkey;
 mod keycap;
@@ -59,6 +62,11 @@ mod parts;
 mod pen;
 mod raster;
 mod reasons;
+mod record;
+#[cfg(test)]
+mod record_check;
+mod report;
+mod report_sheet;
 mod rich;
 mod riso;
 mod rig;

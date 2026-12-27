@@ -107,11 +107,14 @@ func encode(_ failure: ModelFailure) -> [String: Any] {
     case .notDownloaded: kind = "notDownloaded"
     case .other: kind = "other"
     }
-    return ["kind": kind, "sentence": failure.sentence, "canRetry": failure.canRetry].merging(extra) { a, _ in a }
+    return ["kind": kind, "sentence": failure.sentence, "canRetry": failure.canRetry]
+        .merging(FailureReason.kept(for: failure).fields) { a, _ in a }
+        .merging(extra) { a, _ in a }
 }
 
-func encode(_ note: ProblemNote) -> [String: Any] {
+func encode(_ note: ProblemNote, _ reason: FailureReason) -> [String: Any] {
     ["note": note.note, "lead": note.lead, "detail": note.detail, "canRetry": note.canRetry, "circled": note.circled]
+        .merging(reason.fields) { a, _ in a }
 }
 
 func encode(_ segment: WordDiff.Segment) -> [String] {
@@ -170,9 +173,9 @@ final class HoldState: @unchecked Sendable {
 /// reader thread, without waiting on `actor Brain` or any `DispatchSemaphore`.
 let checks = RunningChecks()
 
-/// Tells the app that check `id` didn't finish, and why.
-func sayFailed(_ id: Int, _ note: ProblemNote, checkFailed: Bool = true, stopped: Bool = false) {
-    var line: [String: Any] = ["event": "failed", "id": id, "problem": encode(note), "checkFailed": checkFailed]
+/// Tells the app that check `id` didn't finish, and why: in words for the reader, and for its record.
+func sayFailed(_ id: Int, _ note: ProblemNote, _ reason: FailureReason, checkFailed: Bool = true, stopped: Bool = false) {
+    var line: [String: Any] = ["event": "failed", "id": id, "problem": encode(note, reason), "checkFailed": checkFailed]
     if stopped { line["stopped"] = true }
     Out.shared.send(line)
 }
@@ -180,7 +183,7 @@ func sayFailed(_ id: Int, _ note: ProblemNote, checkFailed: Bool = true, stopped
 /// Check `id` gave way to a newer one, or read ahead while one ran. The app didn't cancel it, so
 /// somebody still waits (Quick Fix when the panel opens, the panel when Quick Fix is pressed).
 func sayStopped(_ id: Int) {
-    sayFailed(id, engine.problem(CancellationError(), draft: ""), stopped: true)
+    sayFailed(id, engine.problem(CancellationError(), draft: ""), FailureReason(.unknown), stopped: true)
 }
 
 /// Check `id` can't be done while the model's folder is held (`hold`).
@@ -190,7 +193,7 @@ func sayHeld(_ id: Int) {
         lead: "moving the model",
         detail: "Iris is moving its model right now. Try again once it finishes.",
         canRetry: true
-    ))
+    ), FailureReason(.moving))
 }
 
 /// Serializes `hello` snapshots independently from `Brain` so filesystem model scans in
@@ -217,6 +220,8 @@ actor ModelsReporter {
                 "id": info.id,
                 "downloadSize": info.downloadSize,
                 "downloadBytes": info.downloadBytes,
+                "addonBytes": info.addonBytes,
+                "addonPaths": info.addonPaths,
                 "modelBytes": info.modelBytes,
                 "downloaded": info.downloaded,
                 "busy": info.busy,
@@ -275,7 +280,7 @@ func startCheck(_ req: [String: Any]) {
     let genPriority: GenerationPriority = background ? .background : .foreground
     let gaveWay = checks.start(id: id, readAhead: background) { check in Task(priority: priority) {
         // Whatever happened below, a check that nobody took off `checks` has its ending said.
-        defer { if checks.end(check) { sayFailed(id, engine.problem(CancellationError(), draft: text)) } }
+        defer { if checks.end(check) { sayFailed(id, engine.problem(CancellationError(), draft: text), FailureReason(.unknown)) } }
         do {
             if Task.isCancelled { return }
             // Not read ahead now, which isn't a failure: whoever turns to that tone meanwhile asks again.
@@ -283,7 +288,8 @@ func startCheck(_ req: [String: Any]) {
                 if checks.end(check) { sayStopped(id) }
                 return
             }
-            let fixProto = await engine.fixProtocol()
+            // Only Fix has a protocol, and asking may wait for the model to load.
+            let fixProto = m.isFix ? try await engine.fixProtocol() : .plain
             let caps = await engine.capabilities()
             let lightMode = await engine.isLightMode()
             if Task.isCancelled { return }
@@ -337,7 +343,7 @@ func startCheck(_ req: [String: Any]) {
             guard checks.end(check) else { return }
             log("check \(id): \(error)")
             // Whether the check itself failed (another try can help) or getting the model did.
-            sayFailed(id, engine.problem(error, draft: text), checkFailed: error is RewriteError || error is CancellationError)
+            sayFailed(id, engine.problem(error, draft: text), FailureReason(error), checkFailed: error is RewriteError || error is CancellationError)
         }
     } }
     if let gaveWay { sayStopped(gaveWay) }
@@ -432,7 +438,8 @@ actor Brain {
             let glossary = req["glossary"] as? [String] ?? []
             let styleRules = req["styleRules"] as? [String] ?? []
             Task {
-                let fixProto = await engine.fixProtocol()
+                // dropped: only read ahead; the check that follows says why
+                guard let fixProto = m.isFix ? try? await engine.fixProtocol() : .plain else { return }
                 let rw = Rewriter(generator: engine.generator,
                                   glossary: glossary,
                                   styleRules: styleRules,
@@ -482,6 +489,7 @@ do {
 }
 #endif
 let brain = Brain()
+HelperNews.listen { Out.shared.send($0) }
 Task {
     await engine.observe { state in
         Out.shared.send(encode(state))
@@ -496,7 +504,8 @@ Task {
 let processLine: (String) -> Void = { line in
     guard let data = line.data(using: .utf8),
           let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-        log("not JSON: \(line.prefix(80))")
+        // Never what it says: a damaged check still holds somebody's message.
+        log("not JSON: \(line.utf8.count) bytes")
         return
     }
     let op = req["op"] as? String ?? ""
@@ -516,7 +525,8 @@ let processLine: (String) -> Void = { line in
         let glossary = req["glossary"] as? [String] ?? []
         let styleRules = req["styleRules"] as? [String] ?? []
         Task {
-            let fixProto = await engine.fixProtocol()
+            // dropped: only read ahead; the check that follows says why
+            guard let fixProto = m.isFix ? try? await engine.fixProtocol() : .plain else { return }
             let rw = Rewriter(generator: engine.generator,
                               glossary: glossary,
                               styleRules: styleRules,

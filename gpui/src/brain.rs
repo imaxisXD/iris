@@ -57,7 +57,9 @@ use gpui::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::helper_exit::{Ended, Untold};
 use crate::model::{Answer, Seg, Verdict};
+use crate::record::{self, CheckWhy, Line, ModelWhy, Part};
 
 /// The model's state, as the engine reports it (`EngineState`), explicitly scoped to the
 /// model it describes so a failure, load, or download never bleeds onto another choice.
@@ -71,6 +73,12 @@ pub enum Engine {
 }
 
 impl Engine {
+    /// The model stopped again and again and isn't started any more: reopening Iris is all that's
+    /// left, and **Report this** stands beside it.
+    pub fn keeps_stopping(&self) -> bool {
+        matches!(self, Engine::Failed { failure, .. } if failure.why == ModelWhy::KeepsStopping)
+    }
+
     /// True if this engine state describes `chosen` (`Ready` always requires an exact model
     /// match; other non-idle states match exact model or unscoped legacy events with an empty id).
     pub fn applies_to(&self, chosen: Option<&str>) -> bool {
@@ -137,7 +145,7 @@ impl LoadClock {
 }
 
 /// Why getting the model failed (`ModelFailure`), in the engine's words.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelFailure {
     pub kind: String,
     pub sentence: String,
@@ -147,10 +155,14 @@ pub struct ModelFailure {
     pub free: String,
     /// The chosen drive it's about ("Samsung T7"); empty for this Mac's own.
     pub drive: String,
+    /// The same for the record, which keeps none of the words above.
+    pub why: ModelWhy,
+    pub number: Option<i32>,
+    pub part: Option<Part>,
 }
 
 /// What a check that failed says (`ProblemNote`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Problem {
     pub note: String,
     pub lead: String,
@@ -159,6 +171,9 @@ pub struct Problem {
     pub circled: bool,
     /// The check itself failed (rather than getting the model).
     pub check_failed: bool,
+    /// The same for the record, which keeps none of the words above.
+    pub why: CheckWhy,
+    pub number: Option<i32>,
 }
 
 /// A tone as the rewriter takes it (`Mode`).
@@ -183,8 +198,13 @@ impl Mode {
 pub struct ModelInfo {
     pub id: String,
     pub download_size: String,
-    /// Total bytes put on disk (including any background drafter) and freed on Delete.
+    /// Total bytes put on disk (including any background drafter or add-on) and freed on Delete.
     pub download_bytes: u64,
+    /// The part of that which only comes where there's room to spare (the add-on), so no folder is
+    /// too small for want of it.
+    pub addon_bytes: u64,
+    /// Which of `moved_paths` are the add-on's.
+    pub addon_paths: Vec<String>,
     /// Primary download bytes (what progress `fraction` 0..1 scales against).
     pub model_bytes: u64,
     pub downloaded: bool,
@@ -220,6 +240,11 @@ pub enum Event {
 pub trait BrainTransport: Send + Sync {
     fn send(&self, line: &str) -> bool;
     fn close(&self);
+    /// How the helper ended, once its pipe has closed by itself. None when nobody can say: it's
+    /// still going, or `close` ended it. Not for the main thread: it may wait up to a second.
+    fn ended(&self) -> Option<Ended> {
+        None
+    }
 }
 
 /// Child-process JSON-lines stdio transport (`iris-brain` stdin + process lifecycle).
@@ -259,6 +284,24 @@ impl BrainTransport for StdioBrainTransport {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    // The pipe closes a moment before Windows has the exit code. The lock is let go between looks,
+    // so `close` never waits for this.
+    fn ended(&self) -> Option<Ended> {
+        for _ in 0..100 {
+            {
+                let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                let child = slot.as_mut()?;
+                match child.try_wait() {
+                    Ok(Some(status)) => return Some(Ended { pid: child.id(), code: status.code()? as u32 }),
+                    Ok(None) => {}
+                    Err(_) => return None, // dropped: `HelperStopped` is written without its number
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
     }
 }
 
@@ -327,6 +370,7 @@ impl Brain {
         if self.load.hear(&engine, Instant::now()) {
             self.tell_when_late(cx);
         }
+        crate::brain_record::model(&self.engine, &engine, &self.backend);
         self.engine = engine;
         cx.notify();
     }
@@ -373,6 +417,8 @@ thread_local! {
     static DELIVERING: RefCell<Option<(i64, bool)>> = const { RefCell::new(None) };
     /// When the brain may be started again after it stops (`RespawnPolicy`).
     static RESPAWN: RefCell<RespawnPolicy> = const { RefCell::new(RespawnPolicy::new()) };
+    /// A crash of the helper the next one has yet to hear about.
+    static UNTOLD: RefCell<Untold> = const { RefCell::new(Untold::new()) };
     /// Which start of the brain is the running one (1, 2, 3…), so news that an earlier one has
     /// gone never takes the newer one down.
     static LAUNCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -530,7 +576,7 @@ impl RespawnPolicy {
 
 /// What a check hears when the brain isn't there. `keeps_stopping`: it won't be started again
 /// until Iris is reopened, so Try again isn't offered.
-fn gone_problem(keeps_stopping: bool) -> Problem {
+pub(crate) fn gone_problem(keeps_stopping: bool) -> Problem {
     if keeps_stopping {
         return Problem {
             note: "i keep stopping. quit and reopen me".into(),
@@ -539,6 +585,8 @@ fn gone_problem(keeps_stopping: bool) -> Problem {
             can_retry: false,
             circled: false,
             check_failed: true,
+            why: CheckWhy::Model(ModelWhy::KeepsStopping),
+            number: None,
         };
     }
     Problem {
@@ -548,6 +596,8 @@ fn gone_problem(keeps_stopping: bool) -> Problem {
         can_retry: true,
         circled: false,
         check_failed: true,
+        why: CheckWhy::HelperStopped,
+        number: None,
     }
 }
 
@@ -560,6 +610,8 @@ pub fn away_problem(drive: &str) -> Problem {
         can_retry: false,
         circled: false,
         check_failed: true,
+        why: CheckWhy::DriveAway,
+        number: None,
     }
 }
 
@@ -568,14 +620,13 @@ fn brain_gone_problem() -> Problem {
 }
 
 /// The model's state once the brain keeps stopping: the slip and Settings say so, and what to do.
-fn keeps_stopping_failure() -> ModelFailure {
+pub(crate) fn keeps_stopping_failure() -> ModelFailure {
     ModelFailure {
         kind: "stopped".into(),
         sentence: "Iris keeps stopping. Quit and reopen Iris.".into(),
         can_retry: false,
-        needed: String::new(),
-        free: String::new(),
-        drive: String::new(),
+        why: ModelWhy::KeepsStopping,
+        ..Default::default()
     }
 }
 
@@ -624,6 +675,12 @@ struct WireModelFailure {
     free: Option<String>,
     #[serde(default)]
     drive: Option<String>,
+    #[serde(default)]
+    why: Option<String>,
+    #[serde(default)]
+    number: Option<i32>,
+    #[serde(default)]
+    part: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -634,6 +691,10 @@ struct WireModelInfo {
     download_size: Option<String>,
     #[serde(default, rename = "downloadBytes")]
     download_bytes: Option<u64>,
+    #[serde(default, rename = "addonBytes")]
+    addon_bytes: Option<u64>,
+    #[serde(default, rename = "addonPaths")]
+    addon_paths: Vec<String>,
     #[serde(default, rename = "modelBytes")]
     model_bytes: Option<u64>,
     #[serde(default)]
@@ -704,6 +765,10 @@ struct WireProblem {
     can_retry: Option<bool>,
     #[serde(default)]
     circled: Option<bool>,
+    #[serde(default)]
+    why: Option<String>,
+    #[serde(default)]
+    number: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -894,6 +959,28 @@ enum WireEvent {
         #[serde(default)]
         stopped: Option<bool>,
     },
+    /// What became of a model's extra file, for the record alone.
+    #[serde(rename = "addon")]
+    Addon {
+        #[serde(default)]
+        what: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        why: Option<String>,
+        #[serde(default)]
+        number: Option<i32>,
+    },
+    /// What Iris made of the graphics card, for the record alone.
+    #[serde(rename = "card")]
+    Card {
+        #[serde(default)]
+        what: String,
+        #[serde(default)]
+        days: u32,
+        #[serde(default)]
+        times: u32,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -911,6 +998,19 @@ enum NewsEvent {
         place: FolderNews,
     },
     Held(bool),
+    /// What the helper did by itself, for the record: in line with the rest, so the record has it in the
+    /// order it happened.
+    Addon {
+        what: String,
+        model: String,
+        why: Option<String>,
+        number: Option<i32>,
+    },
+    Card {
+        what: String,
+        days: u32,
+        times: u32,
+    },
     Hashed {
         id: i64,
         sha256: Option<String>,
@@ -930,7 +1030,8 @@ enum NewsEvent {
         problem: Problem,
         stopped: bool,
     },
-    Gone,
+    /// Its pipe closed. On Windows, how it ended, if that could be read.
+    Gone(Option<Ended>),
 }
 
 /// Applies a `partial_delta` `(offset, text)` onto `buf` at a valid UTF-8 char boundary,
@@ -991,6 +1092,9 @@ fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &
                     Engine::Failed {
                         model,
                         failure: ModelFailure {
+                            why: ModelWhy::from_code(f.why.as_deref().or(f.kind.as_deref()).unwrap_or("")),
+                            number: f.number,
+                            part: f.part.as_deref().and_then(Part::read),
                             kind: f.kind.unwrap_or_else(|| "other".into()),
                             sentence: f.sentence.unwrap_or_default(),
                             can_retry: f.can_retry.unwrap_or(true),
@@ -1011,6 +1115,8 @@ fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &
                     id: m.id.unwrap_or_default(),
                     download_size: m.download_size.unwrap_or_default(),
                     download_bytes: m.download_bytes.unwrap_or(0),
+                    addon_bytes: m.addon_bytes.unwrap_or(0),
+                    addon_paths: m.addon_paths,
                     model_bytes: m.model_bytes.unwrap_or(0),
                     downloaded: m.downloaded.unwrap_or(false),
                     busy: m.busy.unwrap_or(false),
@@ -1096,10 +1202,14 @@ fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &
                 can_retry,
                 circled: problem.circled.unwrap_or(false),
                 check_failed: check_failed.unwrap_or(false),
+                why: CheckWhy::from_code(problem.why.as_deref().unwrap_or("")),
+                number: problem.number,
             };
             push_news_coalesced(queue, NewsEvent::Failed { id, problem: p, stopped: stopped.unwrap_or(false) });
         }
         WireEvent::Held { on } => queue.push(NewsEvent::Held(on.unwrap_or(true))),
+        WireEvent::Addon { what, model, why, number } => queue.push(NewsEvent::Addon { what, model, why, number }),
+        WireEvent::Card { what, days, times } => queue.push(NewsEvent::Card { what, days, times }),
         WireEvent::Hashed { id, sha256 } => queue.push(NewsEvent::Hashed { id, sha256 }),
         WireEvent::Unknown => {}
     }
@@ -1131,7 +1241,7 @@ pub fn start(cx: &mut App) {
     crate::stay_awake::watch(&brain, cx);
     RESPAWN.with(|p| *p.borrow_mut() = RespawnPolicy::new());
     if !launch(&brain, false, cx) {
-        after_stop(&brain, cx);
+        after_stop(None, &brain, cx);
     }
 }
 
@@ -1142,6 +1252,7 @@ pub fn start(cx: &mut App) {
 fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
     let Some(path) = path() else {
         eprintln!("brain: not found (build it with gpui/brain/build.sh)");
+        record::say(Line::HelperNotStarted { error: None });
         return false;
     };
     let mut cmd = Command::new(&path);
@@ -1155,6 +1266,7 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
         eprintln!("brain: it stopped twice; starting it without the graphics card");
         cmd.env("IRIS_LLAMA_GPU", "off");
     }
+    UNTOLD.with(|u| u.borrow().tell(&mut cmd));
     // Windows: no console window for the brain (or the llama.cpp server it starts), and its log
     // in a file (brain.log beside the settings), since a windowed app has no stderr to share.
     // A brain started again adds to the log: what the one before it said as it stopped is the
@@ -1180,14 +1292,19 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
         Ok(c) => c,
         Err(e) => {
             eprintln!("brain: can't start {}: {e}", path.display());
+            record::say(Line::HelperNotStarted { error: e.raw_os_error() });
             return false;
         }
     };
+    record::say(Line::HelperStarted { card_off: cfg!(windows) && RESPAWN.with(|p| p.borrow().on_processor()) });
+    UNTOLD.with(|u| u.borrow_mut().told());
     #[cfg(windows)]
     windows_job::hold(&child);
     let stdout = child.stdout.take().unwrap();
     let stdin = child.stdin.take();
     let transport: Arc<dyn BrainTransport> = Arc::new(StdioBrainTransport::new(stdin, child));
+    // Weak: the reader must not keep the pipe to the helper open.
+    let ending = Arc::downgrade(&transport);
     TRANSPORT.with(|t| *t.borrow_mut() = Some(transport));
     let generation = LAUNCHED.with(|g| {
         g.set(g.get() + 1);
@@ -1226,12 +1343,18 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
                             drop(q);
                             signal_reader.notify();
                         }
-                        Err(_) => eprintln!("brain: not JSON: {trimmed}"),
+                        // How much, never what: it can hold somebody's text.
+                        Err(_) => {
+                            eprintln!("brain: not JSON: {} bytes", trimmed.len());
+                            record::say(Line::HelperGarbled { bytes: trimmed.len() as u32 });
+                        }
                     }
                 }
             }
         }
-        queue_reader.lock().unwrap_or_else(|e| e.into_inner()).push(NewsEvent::Gone);
+        // Read here, before `stopped` ends whatever is left of it. Only Windows' codes are known.
+        let ended = if cfg!(windows) { ending.upgrade().and_then(|t| t.ended()) } else { None };
+        queue_reader.lock().unwrap_or_else(|e| e.into_inner()).push(NewsEvent::Gone(ended));
         signal_reader.notify();
     });
     // Event-driven wakeup on the main thread: 0ms polling delay and zero idle wakeups.
@@ -1245,6 +1368,7 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
             };
             if !news.is_empty() {
                 let mut gone = false;
+                let mut ended = None;
                 let mut stale = false;
                 let _ = cx.update(|cx| {
                     if LAUNCHED.with(|g| g.get()) != generation {
@@ -1252,10 +1376,13 @@ fn launch(brain: &Entity<Brain>, again: bool, cx: &mut App) -> bool {
                         return;
                     }
                     for ev in news {
+                        if let NewsEvent::Gone(how) = &ev {
+                            ended = *how;
+                        }
                         gone |= handle_news(ev, &brain_for_pump, cx);
                     }
                     if gone {
-                        stopped(generation, &brain_for_pump, cx);
+                        stopped(generation, ended, &brain_for_pump, cx);
                     }
                 });
                 if gone || stale {
@@ -1285,19 +1412,25 @@ fn release() {
 }
 
 /// The brain started as number `generation` has gone: it crashed, was ended, or Iris stopped it.
-fn stopped(generation: u64, brain: &Entity<Brain>, cx: &mut App) {
+fn stopped(generation: u64, ended: Option<Ended>, brain: &Entity<Brain>, cx: &mut App) {
     // An earlier one's news, arriving after a newer one started: the newer one stays.
     if LAUNCHED.with(|g| g.get()) != generation {
         return;
     }
-    eprintln!("brain: gone");
+    match ended {
+        Some(e) => eprintln!("brain: gone, exit code {:#010X} (process {})", e.code, e.pid),
+        None => eprintln!("brain: gone"),
+    }
     release();
-    after_stop(brain, cx);
+    let next = after_stop(ended, brain, cx);
+    // Where in the engine it ended isn't known.
+    crate::brain_record::helper_stopped(next, RESPAWN.with(|p| p.borrow().on_processor()), ended.map(|e| e.code), None);
 }
 
 /// The brain isn't running (it went, or couldn't be started again): everything waiting on it
-/// hears so at once, and `RespawnPolicy` says whether and when it's started again.
-fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
+/// hears so at once, and `RespawnPolicy` says whether and when it's started again. `ended`: how it
+/// went, when Windows says.
+fn after_stop(ended: Option<Ended>, brain: &Entity<Brain>, cx: &mut App) -> RespawnDecision {
     PREWARM_PENDING.with(|p| p.set(false));
     READY_MODEL.with(|m| *m.borrow_mut() = None);
     WARMED_KEYS.with(|w| w.borrow_mut().clear());
@@ -1307,6 +1440,7 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
     // The chosen drive was pulled with the model in use: that takes the helper with it, and
     // isn't Iris "stopping". Asked of the drive itself, now, not of the last time it was looked at.
     let drive_gone = crate::live_place::drive_gone_now(cx);
+    UNTOLD.with(|u| u.borrow_mut().hear(ended, drive_gone.is_some()));
     let decision = RESPAWN.with(|p| {
         let mut p = p.borrow_mut();
         if drive_gone.is_some() { p.stopped_for_drive() } else { p.crashed(Instant::now()) }
@@ -1321,17 +1455,18 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
         // (`state`) when it loads, which is also what fills the prompt in ahead again. If a
         // download was interrupted by a crash, tell the user instead of silently resetting.
         let engine = match decision {
+            // told: brain_record::model, on every new state
             RespawnDecision::Tripped => Engine::Failed { model: String::new(), failure: keeps_stopping_failure() },
             _ if drive_gone.is_some() => Engine::Idle,
+            // told: brain_record::model, on every new state
             _ if downloading_model.is_some() => Engine::Failed {
                 model: downloading_model.unwrap_or_default(),
                 failure: ModelFailure {
                     kind: "other".into(),
                     sentence: "Iris stopped while downloading. Try again; it picks up where it stopped.".into(),
-                    needed: String::new(),
-                    free: String::new(),
-                    drive: String::new(),
                     can_retry: true,
+                    why: ModelWhy::HelperStopped,
+                    ..Default::default()
                 },
             },
             _ => Engine::Idle,
@@ -1339,14 +1474,16 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
         b.set_engine(engine, cx);
     });
     // Fail any in-flight checks so panels don't spin forever and Quick Fix doesn't wedge.
-    let pending: Vec<OnEvent> = CHECKS.with(|c| c.borrow_mut().drain().map(|(_, cb)| cb).collect());
+    let pending: Vec<(i64, OnEvent)> = CHECKS.with(|c| c.borrow_mut().drain().collect());
     let problem = match &drive_gone {
         Some(drive) => away_problem(drive),
         None => brain_gone_problem(),
     };
     fail_waiters(cx);
-    for mut cb in pending {
-        cb(Event::Failed(problem.clone()), cx);
+    for (id, mut cb) in pending {
+        let event = Event::Failed(problem.clone());
+        crate::brain_record::heard(id, &event);
+        cb(event, cx);
     }
     match decision {
         RespawnDecision::RetryAfter(delay) => {
@@ -1356,6 +1493,7 @@ fn after_stop(brain: &Entity<Brain>, cx: &mut App) {
         RespawnDecision::Tripped => eprintln!("brain: it keeps stopping; not starting it again until Iris is reopened"),
         RespawnDecision::Stopping => {}
     }
+    decision
 }
 
 /// Starts the brain again once `delay` has passed, unless by then Iris is quitting, a later stop
@@ -1372,7 +1510,7 @@ fn respawn_after(delay: Duration, brain: &Entity<Brain>, cx: &mut App) {
             // Couldn't be started: no news will ever come from it, so it counts as another stop
             // here, and the waits and the limit hold for this too.
             if !launch(&brain, true, cx) {
-                after_stop(&brain, cx);
+                after_stop(None, &brain, cx);
             }
         });
     })
@@ -1491,6 +1629,8 @@ fn handle_news(ev: NewsEvent, brain: &Entity<Brain>, cx: &mut App) -> bool {
             crate::live_place::heard_hello(cx);
         }
         NewsEvent::Held(on) => heard_held(on, brain, cx),
+        NewsEvent::Addon { what, model, why, number } => crate::brain_record::addon(&what, &model, why.as_deref(), number),
+        NewsEvent::Card { what, days, times } => crate::brain_record::card(&what, days, times),
         NewsEvent::Hashed { id, sha256 } => {
             if let Some(done) = HASHES.with(|h| h.borrow_mut().remove(&id)) {
                 done(sha256, cx);
@@ -1507,7 +1647,7 @@ fn handle_news(ev: NewsEvent, brain: &Entity<Brain>, cx: &mut App) -> bool {
             deliver(id, if stopped { Event::Stopped(problem) } else { Event::Failed(problem) }, cx);
         }
         // Its reader thread's last word (the pipe closed): `stopped` takes it from there.
-        NewsEvent::Gone => return true,
+        NewsEvent::Gone(_) => return true,
     }
     false
 }
@@ -1519,6 +1659,7 @@ pub fn waiting(id: i64) -> bool {
 
 /// Hands check `id`'s news to whoever asked (nobody, once it's finished or cancelled).
 pub fn deliver(id: i64, event: Event, cx: &mut App) {
+    crate::brain_record::heard(id, &event);
     let last = !matches!(event, Event::Partial(_) | Event::PartialPatch(_));
     let cb = CHECKS.with(|c| c.borrow_mut().remove(&id));
     if let Some(mut cb) = cb {
@@ -1658,10 +1799,9 @@ fn report_send_failed(detail: &'static str) {
                             ModelFailure {
                                 kind: "other".into(),
                                 sentence: detail.into(),
-                                needed: String::new(),
-                                free: String::new(),
-                                drive: String::new(),
                                 can_retry: true,
+                                why: ModelWhy::HelperStopped,
+                                ..Default::default()
                             }
                         };
                         if let Some(brain) = get(cx) {
@@ -1936,6 +2076,9 @@ fn check_inner(text: &str, mode: &Mode, retry: bool, background: bool, on: impl 
         *n
     });
     CHECKS.with(|c| c.borrow_mut().insert(id, Box::new(on)));
+    if !background {
+        crate::brain_record::began(id, text, mode);
+    }
     if crate::mock::on() {
         crate::mock::answer_later(id, text, mode);
         return id;
@@ -2002,6 +2145,7 @@ fn check_inner(text: &str, mode: &Mode, retry: bool, background: bool, on: impl 
 
 /// Stops a check; its callback hears nothing more.
 pub fn cancel(id: i64) {
+    crate::brain_record::cancelled(id);
     CHECKS.with(|c| c.borrow_mut().remove(&id));
     PENDING_REPLAY.with(|p| p.borrow_mut().remove(&id));
     DELIVERING.with(|d| {
@@ -2725,6 +2869,54 @@ mod tests {
         let def = Capabilities::os_defaults(false);
         assert!(def.recommended_prewarm_slots >= 1);
         assert!(def.recommended_partial_interval_ms >= 16);
+    }
+
+    /// A real program that ends: its code is read once its pipe has closed, and not after `close`.
+    #[test]
+    fn how_a_helper_ended_is_read_after_its_pipe_closes() {
+        use super::StdioBrainTransport;
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        let start = |program: &str, args: &[&str]| {
+            let mut child = Command::new(program)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (stdin, stdout, pid) = (child.stdin.take(), child.stdout.take().unwrap(), child.id());
+            (StdioBrainTransport::new(stdin, child), stdout, pid)
+        };
+        let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+        let (transport, mut pipe, pid) = start(shell, &[flag, "exit 5"]);
+        pipe.read_to_end(&mut Vec::new()).unwrap();
+        let ended = transport.ended().expect("it has ended");
+        assert_eq!((ended.pid, ended.code), (pid, 5));
+        assert_eq!(transport.ended(), Some(ended), "asking doesn't use it up");
+        transport.close();
+
+        // Iris ended it itself: there's nothing to read.
+        let (transport, _pipe, _) = start(shell, &[flag, if cfg!(windows) { "pause" } else { "read x" }]);
+        transport.close();
+        assert_eq!(transport.ended(), None);
+    }
+
+    /// Still there though its pipe closed: `close` doesn't wait for whoever is reading the code.
+    #[cfg(unix)]
+    #[test]
+    fn closing_does_not_wait_for_the_exit_code() {
+        use super::StdioBrainTransport;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sleep").arg("30").stdin(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take();
+        let transport = std::sync::Arc::new(StdioBrainTransport::new(stdin, child));
+        let reader = transport.clone();
+        let ended = std::thread::spawn(move || reader.ended());
+        std::thread::sleep(Duration::from_millis(60));
+        let asked = Instant::now();
+        transport.close();
+        assert!(asked.elapsed() < Duration::from_millis(500), "{:?}", asked.elapsed());
+        assert_eq!(ended.join().unwrap(), None);
     }
 
     #[test]

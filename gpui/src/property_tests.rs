@@ -236,7 +236,7 @@ fn prop_panel_footer_priority_and_single_tone_tab_rule() {
                 a.lost_lines = rng.bool().then(|| crate::model::LostLines { lines: vec!["- one".into()], of: 1 });
                 Phase::Done(a)
             }
-            _ => Phase::Failed(Failure { note: "ran out of time".into(), can_retry: rng.bool() }),
+            _ => Phase::Failed(Failure { note: "ran out of time".into(), can_retry: rng.bool(), report: rng.bool() }),
         };
         let p = Panel {
             original: "hi".into(),

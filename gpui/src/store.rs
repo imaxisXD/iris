@@ -5,6 +5,7 @@
 //! shortcuts and the excluded apps keep the Swift app's JSON shapes (`Mode`, `KeyCombo`,
 //! `AppRef`), so the brain (the Swift helper) reads them as they are.
 
+use crate::record::{self, Line, SettingsWhy};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -401,7 +402,13 @@ impl Settings {
     /// aside as `.unreadable`, and the defaults used).
     pub fn load() -> Settings {
         let path = file();
-        let Ok(bytes) = std::fs::read(&path) else {
+        let read = std::fs::read(&path);
+        if let Err(e) = &read
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            record::say(Line::Settings { why: SettingsWhy::NotRead, error: e.raw_os_error() });
+        }
+        let Ok(bytes) = read else {
             // The first start of this Iris where the Swift app was: its settings come along.
             if is_installed_iris() && std::env::var("IRIS_HOME").is_err()
                 && let Some(s) = from_swift_app()
@@ -423,6 +430,7 @@ impl Settings {
             }
             Err(e) => {
                 eprintln!("settings: can't read {}: {e}; using the defaults", path.display());
+                record::say(Line::Settings { why: SettingsWhy::Damaged, error: None });
                 let _ = std::fs::rename(&path, path.with_extension("unreadable"));
                 Self::fresh_defaults()
             }
@@ -444,6 +452,7 @@ impl Settings {
             return whole;
         };
         let mut kept = serde_json::Map::new();
+        let mut lost = 0;
         for (key, value) in file {
             let mut trial = kept.clone();
             trial.insert(key.clone(), value.clone());
@@ -451,8 +460,10 @@ impl Settings {
                 kept.insert(key, value);
             } else {
                 eprintln!("settings: can't read {key}; using its default");
+                lost += 1;
             }
         }
+        record::say(Line::Settings { why: SettingsWhy::SomeNotUnderstood(lost), error: None });
         serde_json::from_value(serde_json::Value::Object(kept))
     }
 
@@ -480,7 +491,12 @@ impl Settings {
     }
 }
 
+/// One that fails is in the record, whoever asked for it.
 fn write_atomic(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+    write_beside(path, bytes).inspect_err(|e| record::say(Line::Settings { why: SettingsWhy::NotSaved, error: e.raw_os_error() }))
+}
+
+fn write_beside(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

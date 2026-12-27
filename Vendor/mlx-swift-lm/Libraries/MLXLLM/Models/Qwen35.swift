@@ -196,6 +196,10 @@ final class Qwen35GatedDeltaNet: Module {
     @ModuleInfo(key: "in_proj_b") var inProjB: Linear
     @ModuleInfo(key: "in_proj_a") var inProjA: Linear
 
+    /// Iris: the projections in and out with an add-on, in the model that has one (`Qwen35Addon.swift`).
+    @ModuleInfo(key: "addon_in") var addonIn: ThinAddition?
+    @ModuleInfo(key: "addon_out") var addonOut: ThinAddition?
+
     // Inference-only physical projection. The four registered modules remain
     // as views so checkpoint, adapter, and parameter paths do not change.
     private let fusedInputProjection = FusedQuantizedLinearProjectionCache()
@@ -288,6 +292,10 @@ final class Qwen35GatedDeltaNet: Module {
 
     var hasFusedInputProjection: Bool { fusedInputProjection.isPrepared }
 
+    /// Iris: reads its input through `joined`, the four projections already in one place
+    /// (`Qwen35Addon.swift`).
+    func useJoined(_ joined: QuantizedLinear) { fusedInputProjection.adopt(joined) }
+
     /// The fused projection as compile state for a trace that runs this
     /// layer. It is not a registered child (the checkpoint topology stays the
     /// four projections), so a trace would otherwise read its arrays as tape
@@ -340,7 +348,7 @@ final class Qwen35GatedDeltaNet: Module {
             )
         }
 
-        let projected = fusedInProj(inputs)
+        let projected = addonIn.map { $0(inputs) } ?? fusedInProj(inputs)
         let qkvEnd = keyDim * 2 + valueDim
         let zEnd = qkvEnd + valueDim
         let bEnd = zEnd + numVHeads
@@ -533,9 +541,10 @@ final class Qwen35GatedDeltaNet: Module {
                 qkv: qkv, qNormed: qNormed, kNormed: kNormed, v: v, a: a, b: b)
             : nil
 
-        let gated = norm(out, gate: z)
+        let gated = norm(out, gate: z).reshaped(B, S, -1)
         return (
-            outProj(gated.reshaped(B, S, -1)), newConvState, newRecState, checkpoint, replayInputs
+            addonOut.map { $0(gated) } ?? outProj(gated), newConvState, newRecState, checkpoint,
+            replayInputs
         )
     }
 
@@ -587,6 +596,10 @@ final class Qwen35Attention: Module {
     @ModuleInfo(key: "k_proj") var kProj: Linear
     @ModuleInfo(key: "v_proj") var vProj: Linear
     @ModuleInfo(key: "o_proj") var oProj: Linear
+
+    /// Iris: the projections in and out with an add-on, in the model that has one (`Qwen35Addon.swift`).
+    @ModuleInfo(key: "addon_in") var addonIn: ThinAddition?
+    @ModuleInfo(key: "addon_out") var addonOut: ThinAddition?
 
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
@@ -652,13 +665,23 @@ final class Qwen35Attention: Module {
         let B = x.dim(0)
         let L = x.dim(1)
 
-        let qProjOutput = qProj(x)
+        let qProjOutput: MLXArray
+        var keys: MLXArray
+        var values: MLXArray
+        if let addonIn {
+            let all = addonIn(x), headDim = qNorm.weight.dim(0)
+            let qEnd = attentionHeads * headDim * 2, kEnd = qEnd + kvHeads * headDim
+            qProjOutput = all[0..., 0..., ..<qEnd]
+            keys = all[0..., 0..., qEnd ..< kEnd]
+            values = all[0..., 0..., kEnd...]
+        } else {
+            qProjOutput = qProj(x)
+            keys = kProj(x)
+            values = vProj(x)
+        }
         let qSplit = qProjOutput.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
         var queries = qSplit[0]
         let gate = qSplit[1].reshaped(B, L, -1)
-
-        var keys = kProj(x)
-        var values = vProj(x)
 
         queries = qNorm(queries).transposed(0, 2, 1, 3)
         keys = kNorm(keys.reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
@@ -673,7 +696,8 @@ final class Qwen35Attention: Module {
             attention
             .transposed(0, 2, 1, 3)
             .reshaped(attention.dim(0), attention.dim(2), -1)
-        return oProj(sigmoidMultiply(merged, gate))
+        let gated = sigmoidMultiply(merged, gate)
+        return addonOut.map { $0(gated) } ?? oProj(gated)
     }
 }
 
@@ -1468,8 +1492,16 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
     /// The text backbone's geometry.
     public var configuration: Qwen35TextConfiguration { languageModel.configuration }
 
-    public init(_ args: Qwen35Configuration) {
-        let textModel = Qwen35TextModel(args.textConfig)
+    /// Iris: this model with its add-on, once `takeAddon` made one (`Qwen35Addon.swift`). Kept here so
+    /// that letting go of the model lets go of both.
+    public let withAddon = AddonBox()
+
+    public convenience init(_ args: Qwen35Configuration) {
+        self.init(text: args.textConfig)
+    }
+
+    init(text: Qwen35TextConfiguration) {
+        let textModel = Qwen35TextModel(text)
         self.vocabularySize = textModel.vocabularySize
         self.kvHeads = textModel.kvHeads
         _languageModel.wrappedValue = textModel

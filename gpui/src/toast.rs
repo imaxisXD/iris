@@ -19,6 +19,7 @@ use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::parts::*;
 use crate::pen::{self, Pen};
+use crate::record::Told;
 use crate::riso::{self, Img as Pixels, Plate, Rgb8, Rng, col, hue, ink};
 
 /// `Toast.Kind`.
@@ -56,6 +57,9 @@ impl Fix {
 }
 
 /// `Message`: everything a message by your text says. The words are the Swift app's.
+///
+/// One that says something didn't work takes a `Told`: proof that the record has the reason, so a
+/// report about it says more than the message did.
 #[derive(Clone)]
 pub struct Message {
     /// Iris's word, lowercase and short ("replaced", "nothing to read").
@@ -123,8 +127,8 @@ impl Message {
     }
 
     /// The answer didn't get onto the clipboard: another app wouldn't let go of it.
-    pub fn not_copied() -> Message {
-        Self::problem("couldn't copy", "Another app is holding the clipboard. Try again in a moment.")
+    pub fn not_copied(told: Told) -> Message {
+        Self::problem("couldn't copy", "Another app is holding the clipboard. Try again in a moment.", told)
     }
 
     /// You put a word back after a replace, so Iris learned it.
@@ -138,12 +142,12 @@ impl Message {
     }
 
     /// Quick Fix finished after the box changed, so it pasted nothing.
-    pub fn left_alone() -> Message {
+    pub fn left_alone(_: Told) -> Message {
         Message { hold: 4.0, ..Self::new("left it alone", Some("Your text changed while Iris was checking, so it pasted nothing."), Kind::Neutral) }
     }
 
     /// The shortcut in an app Iris is turned off in: its name and icon when known.
-    pub fn turned_off(name: Option<&str>, icon: Option<Pixels>) -> Message {
+    pub fn turned_off(name: Option<&str>, icon: Option<Pixels>, _: Told) -> Message {
         let extra = Some("Turn it back on in Settings › Apps.".to_string());
         match name {
             Some(name) => Message { label: Some(name.into()), crossed: icon, extra,
@@ -160,7 +164,7 @@ impl Message {
     }
 
     /// The shortcut where there's no text box to read, for any trigger kind.
-    pub fn nothing_to_read_trigger(t: crate::store::Trigger) -> Message {
+    pub fn nothing_to_read_trigger(t: crate::store::Trigger, _: Told) -> Message {
         let detail = match t {
             crate::store::Trigger::Keys(_) => "Click in a text box or select text, then press",
             crate::store::Trigger::TapTwice(_) => "Click in a text box or select text, then tap twice",
@@ -174,12 +178,12 @@ impl Message {
     }
 
     /// The shortcut in a password field.
-    pub fn password() -> Message {
+    pub fn password(_: Told) -> Message {
         Self::new("password field", Some("Iris never reads those."), Kind::Neutral)
     }
 
     /// The shortcut in an app the Mac hasn't let Iris into (`app_access`).
-    pub fn not_allowed_here(name: Option<&str>) -> Message {
+    pub fn not_allowed_here(name: Option<&str>, _: Told) -> Message {
         Message {
             label: name.map(Into::into),
             extra: Some("Add it in System Settings, then press the keys again.".into()),
@@ -189,7 +193,7 @@ impl Message {
     }
 
     /// The Mac put its own question up about the app: it asks daily until it's set to Always.
-    pub fn mac_asking(name: Option<&str>) -> Message {
+    pub fn mac_asking(name: Option<&str>, _: Told) -> Message {
         Message {
             label: name.map(Into::into),
             extra: Some("Say yes, then press the keys again. It asks every day.".into()),
@@ -201,7 +205,7 @@ impl Message {
     }
 
     /// The Mac asked before and Iris still isn't in. It won't ask again now, so only the list helps.
-    pub fn asked_before(name: Option<&str>) -> Message {
+    pub fn asked_before(name: Option<&str>, _: Told) -> Message {
         Message {
             label: name.map(Into::into),
             extra: Some("Set it to Always in System Settings, then press the keys again.".into()),
@@ -211,7 +215,7 @@ impl Message {
     }
 
     /// A failed check or download, in the panel's words (`ProblemNote`): its lead and detail.
-    pub fn problem(lead: &str, detail: &str) -> Message {
+    pub fn problem(lead: &str, detail: &str, _: Told) -> Message {
         Self::new(lead, Some(detail), Kind::Warning)
     }
 }
@@ -220,6 +224,7 @@ impl Message {
 #[cfg(any(test, feature = "tooling"))]
 pub fn states() -> Vec<(&'static str, Message)> {
     let (app, icon) = turned_off_app();
+    let told = Told::already(); // told: pictures of messages, nothing happened
     vec![
         ("replaced", Message::replaced(true)),
         ("replaced-no-undo", Message::replaced(false)),
@@ -229,22 +234,22 @@ pub fn states() -> Vec<(&'static str, Message)> {
         ("copied", Message::copied()),
         ("kept", Message::kept("Northwind")),
         ("checking", Message::checking()),
-        ("turned-off-app", Message::turned_off(Some(app), icon)),
-        ("turned-off-unknown", Message::turned_off(None, None)),
-        ("left-alone", Message::left_alone()),
-        ("password", Message::password()),
+        ("turned-off-app", Message::turned_off(Some(app), icon, told)),
+        ("turned-off-unknown", Message::turned_off(None, None, told)),
+        ("left-alone", Message::left_alone(told)),
+        ("password", Message::password(told)),
         ("nothing-to-read", Message::nothing_to_read(&crate::keys::caps(crate::keys::open_default()).iter().map(String::as_str).collect::<Vec<_>>())),
-        ("empty", Message::problem("nothing to fix", "The box is empty. Type something, then try again.")),
-        ("too-long", Message::problem("that's a lot", "Iris checks about 1000 words at once. Select a part, then press the keys again.")),
-        ("no-model", Message::problem("i need my model first", crate::words::w("Open the menu bar flower and finish setup to download it."))),
-        ("no-disk", Message::problem("no room for my model", crate::words::w("The model needs 6.2 GB free, and this Mac has 3.1 GB. Free up some space."))),
-        ("offline", Message::problem("no internet", "The model downloads once and needs the internet for that. It picks up where it stopped.")),
-        ("unknown", Message::problem("couldn't fix", "Something got in the way and Iris left your text alone. Try again in a moment.")),
-        ("not-allowed-here", Message::not_allowed_here(Some("Notes"))),
-        ("not-allowed-here-unknown", Message::not_allowed_here(None)),
-        ("mac-asking", Message::mac_asking(Some("TextEdit"))),
-        ("asked-before", Message::asked_before(Some("TextEdit"))),
-        ("not-copied", Message::not_copied()),
+        ("empty", Message::problem("nothing to fix", "The box is empty. Type something, then try again.", told)),
+        ("too-long", Message::problem("that's a lot", "Iris checks about 1000 words at once. Select a part, then press the keys again.", told)),
+        ("no-model", Message::problem("i need my model first", crate::words::w("Open the menu bar flower and finish setup to download it."), told)),
+        ("no-disk", Message::problem("no room for my model", crate::words::w("The model needs 6.2 GB free, and this Mac has 3.1 GB. Free up some space."), told)),
+        ("offline", Message::problem("no internet", "The model downloads once and needs the internet for that. It picks up where it stopped.", told)),
+        ("unknown", Message::problem("couldn't fix", "Something got in the way and Iris left your text alone. Try again in a moment.", told)),
+        ("not-allowed-here", Message::not_allowed_here(Some("Notes"), told)),
+        ("not-allowed-here-unknown", Message::not_allowed_here(None, told)),
+        ("mac-asking", Message::mac_asking(Some("TextEdit"), told)),
+        ("asked-before", Message::asked_before(Some("TextEdit"), told)),
+        ("not-copied", Message::not_copied(told)),
     ]
 }
 

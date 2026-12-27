@@ -217,7 +217,8 @@ public struct Rewriter: Checker {
     public func prewarm(mode: Mode) async {
         let editFix = mode.isFix && fixProtocol.editConfig != nil
         let turns = Self.turns(for: "x", mode: mode, styleRules: styleRules, editFix: editFix)
-        await generator.prewarm(turns, cacheKey: Self.cacheKey(for: turns, mode: mode, editFix: editFix))
+        let addon = editFix ? fixProtocol.addon(for: .editFix) : nil
+        await generator.prewarm(turns, cacheKey: Self.cacheKey(for: turns, mode: mode, editFix: editFix, addon: addon))
     }
 
     static func turns(for body: String, mode: Mode, styleRules: [String] = [],
@@ -230,8 +231,10 @@ public struct Rewriter: Checker {
     /// Names the fixed part of the prompt: the mode (or `"translate"` when translating, `"fix-v2"`
     /// for Hybrid Edit-only Fix) plus a hash of every turn before the user's text, so editing a
     /// tone's instruction invalidates its cache, translations stay off verbatim Fix PLD, and
-    /// v0.7.0 / v0.8.0 Fix slots never collide.
-    public static func cacheKey(for turns: [PromptTurn], mode: Mode, translating: Bool = false, editFix: Bool = false) -> String {
+    /// v0.7.0 / v0.8.0 Fix slots never collide. `addon`: read with this add-on, which ends the
+    /// name (`FixAddon.named(in:)` reads it back).
+    public static func cacheKey(for turns: [PromptTurn], mode: Mode, translating: Bool = false, editFix: Bool = false,
+                                addon: FixAddon? = nil) -> String {
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         for turn in turns.dropLast() {
             for byte in (turn.role.rawValue + "\u{1}" + turn.content).utf8 {
@@ -246,7 +249,7 @@ public struct Rewriter: Checker {
         } else {
             prefix = mode.id
         }
-        return "\(prefix):\(String(hash, radix: 16))"
+        return "\(prefix):\(String(hash, radix: 16))\(addon?.mark ?? "")"
     }
 
     /// Time allowed for the first token once the model is loaded (covers prompt evaluation):
@@ -368,7 +371,8 @@ public struct Rewriter: Checker {
         let baseTurns = translating
             ? Prompts.translateTurns(for: body)
             : Self.turns(for: body, mode: mode, styleRules: styleRules, editFix: useEditFix)
-        let cacheKey = Self.cacheKey(for: baseTurns, mode: mode, translating: translating, editFix: useEditFix)
+        let addon = mode.isFix ? fixProtocol.addon(for: translating ? .translate : .editFix) : nil
+        let cacheKey = Self.cacheKey(for: baseTurns, mode: mode, translating: translating, editFix: useEditFix, addon: addon)
 
         try await readyTask.value
         let started = Date()
@@ -432,7 +436,8 @@ public struct Rewriter: Checker {
                         modeKind: .editFix,
                         logitBiases: biases,
                         sectionTokenId: marked ? editCfg.sectionTokenId : nil,
-                        stopOnFirstTokenId: suppressCheck ? nil : editCfg.checkTokenId
+                        stopOnFirstTokenId: suppressCheck ? nil : editCfg.checkTokenId,
+                        addon: addon
                     ),
                     priority: priority
                 )
@@ -509,7 +514,7 @@ public struct Rewriter: Checker {
                 temperature: baseTemperature,
                 maxTokens: maxTokens,
                 cacheKey: cacheKey,
-                hints: DecodeHints(modeKind: modeKind),
+                hints: DecodeHints(modeKind: modeKind, addon: addon),
                 priority: priority
             )
             let pipelineLock = NSLock()
@@ -657,7 +662,8 @@ public struct Rewriter: Checker {
                         modeKind: .editFix,
                         logitBiases: biases,
                         sectionTokenId: marked ? editCfg.sectionTokenId : nil,
-                        stopOnFirstTokenId: suppressCheck ? nil : editCfg.checkTokenId
+                        stopOnFirstTokenId: suppressCheck ? nil : editCfg.checkTokenId,
+                        addon: FixAddon.named(in: cacheKey)
                     ),
                     priority: priority
                 )

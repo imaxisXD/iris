@@ -8,6 +8,7 @@ body:
     attributes:
       value: |
         Use this form for broken behavior, crashes, regressions, or visual bugs.
+        **If Iris opens, Settings › Report a bug is quicker:** it fills in your version, your computer and what Iris did, and shows you all of it first.
         - **Feature requests or ideas** belong in [Discussions → Ideas](https://github.com/imaxisXD/iris/discussions/categories/ideas).
         - **Security or privacy issues** should be reported privately — see [SECURITY.md](https://github.com/imaxisXD/iris/blob/main/SECURITY.md).
 

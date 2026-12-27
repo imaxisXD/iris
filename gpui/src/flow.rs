@@ -11,6 +11,7 @@ use crate::brain::{self, Event, Mode};
 use crate::live::{self, OpeningView, news};
 use crate::model::Verdict;
 use crate::notes_live;
+use crate::record::{self, AppName, Doing, Job, LeftWhy, Line, Model, ModelWhy, Nothing, ReadWhy, Told};
 use crate::textbridge::{self, CaptureError, Captured};
 use crate::toast::Message;
 
@@ -57,12 +58,7 @@ pub fn open_panel(target: Option<i32>, cx: &mut App) {
     if said_away(cx) {
         return;
     }
-    if !crate::live_setup::chosen_on_disk(cx) {
-        let name = crate::live_setup::chosen_id(cx)
-            .map(|id| crate::model_compare::spec(&id).name)
-            .unwrap_or("This model");
-        let detail = crate::words::ws(format!("{name} isn't on this Mac yet. Open Settings › Model & memory to download it."));
-        notes_live::show(Message::problem("model not downloaded", &detail), None, None, cx);
+    if said_not_downloaded(cx) {
         return;
     }
     // Hard update active: re-check briefly (1.5 s) so a retracted flip clears immediately, then
@@ -124,12 +120,7 @@ pub fn quick_fix(target: Option<i32>, cx: &mut App) {
     if said_away(cx) {
         return;
     }
-    if !crate::live_setup::chosen_on_disk(cx) {
-        let name = crate::live_setup::chosen_id(cx)
-            .map(|id| crate::model_compare::spec(&id).name)
-            .unwrap_or("This model");
-        let detail = crate::words::ws(format!("{name} isn't on this Mac yet. Open Settings › Model & memory to download it."));
-        notes_live::show(Message::problem("model not downloaded", &detail), None, None, cx);
+    if said_not_downloaded(cx) {
         return;
     }
     // Quick Fix's default trigger (tap Control twice) can fire accidentally: show a compact,
@@ -213,7 +204,8 @@ fn fix_read(captured: Captured, panel_before: Option<gpui::WindowId>, pressed: I
                 let frame = c.field_frame;
                 show_with(c, frame, move |captured, cx| OpeningView::with_problem(captured, problem, cx), cx);
             } else {
-                notes_live::show(Message::problem(&problem.lead, &problem.detail), None, c.field_frame, cx);
+                let told = Told::already(); // told: brain::deliver
+                notes_live::show(Message::problem(&problem.lead, &problem.detail, told), None, c.field_frame, cx);
             }
         }
     });
@@ -266,7 +258,7 @@ fn finish_quick_fix(
                 notes_live::dismiss(cx);
                 return;
             }
-            notes_live::show(if landed { Message::copied() } else { Message::not_copied() }, None, frame, cx);
+            notes_live::show(landed.map_or_else(Message::not_copied, |()| Message::copied()), None, frame, cx);
         });
     } else if heavy || !c.can_replace || answer.translated {
         QUICK_FIXING.with(|q| q.set(false));
@@ -296,10 +288,10 @@ fn finish_quick_fix(
                     QUICK_FIXING.with(|q| q.set(false));
                     notes_live::dismiss(cx);
                     news("quick fix landing left alone (panel)");
-                } else if !still_there {
+                } else if let Err(why) = still_there {
                     QUICK_FIXING.with(|q| q.set(false));
                     news("quick fix landing left alone");
-                    notes_live::show(Message::left_alone(), None, c.field_frame, cx);
+                    notes_live::show(Message::left_alone(left_alone(why, &c)), None, c.field_frame, cx);
                 } else {
                     news("quick fix landing paste");
                     replace_and_say_then(c, text, keep, vec![], Said::Fixed(changed), cx, || {
@@ -312,13 +304,17 @@ fn finish_quick_fix(
     } else if pressed.elapsed().as_secs_f64() >= 4.0 {
         QUICK_FIXING.with(|q| q.set(false));
         news("quick fix landing left alone");
-        notes_live::show(Message::left_alone(), None, c.field_frame, cx);
+        notes_live::show(Message::left_alone(left_alone(LeftWhy::TooLate, &c)), None, c.field_frame, cx);
     } else {
         news("quick fix landing paste");
         replace_and_say_then(c, answer.text.clone(), answer.keep.clone(), vec![], Said::Fixed(changed), cx, || {
             QUICK_FIXING.with(|q| q.set(false));
         });
     }
+}
+
+fn left_alone(why: LeftWhy, c: &Captured) -> Told {
+    record::told(Line::LeftAlone { why, app: AppName::of(c.app_name.as_deref()) })
 }
 
 /// What a paste says once it lands.
@@ -360,7 +356,8 @@ fn replace_and_say_then(
             crate::learn_words::offer(kept, frame, true, cx);
             crate::update_watch::on_replace_finished(cx);
         } else {
-            notes_live::show(if went == crate::paste::Went::Copied { Message::copied() } else { Message::not_copied() }, None, None, cx);
+            let m = if let crate::paste::Went::Nowhere(told) = went { Message::not_copied(told) } else { Message::copied() };
+            notes_live::show(m, None, None, cx);
         }
     });
 }
@@ -402,15 +399,17 @@ fn capture_resolved(
     if CAPTURING.with(|c| c.replace(true)) {
         return;
     }
+    let job = Job::start(Doing::Read);
     // Setup's practice box, in Iris's own window: read directly.
     if let Some(captured) = crate::live_setup::own_capture(target, cx) {
         CAPTURING.with(|c| c.set(false));
+        read_done(job, &captured);
         return then(captured, cx);
     }
     let Some(pid) = pid else {
         CAPTURING.with(|c| c.set(false));
         QUICK_FIXING.with(|q| q.set(false));
-        explain(CaptureError::NothingToCheck, cx);
+        explain(CaptureError::NothingToCheck(Nothing::NoApp), None, job, cx);
         return;
     };
     // Refuse excluded apps (password managers, etc.) before touching their AX tree or clipboard,
@@ -423,7 +422,7 @@ fn capture_resolved(
         CAPTURING.with(|c| c.set(false));
         QUICK_FIXING.with(|q| q.set(false));
         let (app_name, bundle_id) = textbridge::app_info(pid);
-        show_excluded(pid, app_name.as_deref(), bundle_id.as_deref(), None, cx);
+        show_excluded(pid, app_name.as_deref(), bundle_id.as_deref(), None, job, cx);
         return;
     }
     let _ = bundle_id;
@@ -434,10 +433,18 @@ fn capture_resolved(
     cx.spawn(async move |cx| {
         let read = cx
             .background_executor()
-            .spawn(async move { textbridge::capture_checked(pid, explicit_target, &excluded) })
+            .spawn(async move {
+                let read = textbridge::capture_checked(pid, explicit_target, &excluded);
+                // Its name only when there was nothing to read: the place is what a report needs then.
+                #[cfg(target_os = "macos")]
+                let pid = textbridge::READ_IN.load(std::sync::atomic::Ordering::SeqCst);
+                let name = matches!(read, Err(CaptureError::NothingToCheck(_))).then(|| textbridge::app_info(pid).0).flatten();
+                (read, name)
+            })
             .await;
         let _ = cx.update(|cx| {
             CAPTURING.with(|c| c.set(false));
+            let (read, name) = read;
             match read {
                 Ok(mut captured) => {
                     // From Iris's own window (words selected in Settings): where it is, asked here
@@ -461,15 +468,17 @@ fn capture_resolved(
                             captured.app_name.as_deref(),
                             captured.bundle_id.as_deref(),
                             captured.field_frame,
+                            job,
                             cx,
                         );
                         return;
                     }
+                    read_done(job, &captured);
                     then(captured, cx)
                 }
                 Err(e) => {
                     QUICK_FIXING.with(|q| q.set(false));
-                    explain(e, cx)
+                    explain(e, name, job, cx)
                 }
             }
         });
@@ -477,10 +486,23 @@ fn capture_resolved(
     .detach();
 }
 
-fn show_excluded(pid: i32, app_name: Option<&str>, bundle_id: Option<&str>, frame: Option<[f64; 4]>, cx: &mut App) {
+fn read_done(job: Job, c: &Captured) {
+    let ms = job.ms();
+    job.end(Line::ReadDone { ms, by_copying: !c.own && !c.element_known() });
+}
+
+fn read_failed(job: Job, why: ReadWhy, app: Option<&str>) -> Told {
+    let ms = job.ms();
+    job.end(Line::ReadFailed { why, ms, app: AppName::of(app) })
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn show_excluded(pid: i32, app_name: Option<&str>, bundle_id: Option<&str>, frame: Option<[f64; 4]>, job: Job, cx: &mut App) {
     crate::host_level::set_host(pid);
+    // Never which app: it's one the person told Iris to stay out of.
+    let told = read_failed(job, ReadWhy::TurnedOff, None);
     let icon = excluded_icon(bundle_id);
-    notes_live::show(Message::turned_off(app_name, icon), Some("excluded"), frame, cx);
+    notes_live::show(Message::turned_off(app_name, icon, told), Some("excluded"), frame, cx);
 }
 
 /// Cached excluded-app toast icon (reused through `riso::PRINTS` instead of allocating a fresh
@@ -495,16 +517,18 @@ fn excluded_icon(bundle: Option<&str>) -> Option<crate::riso::Img> {
 thread_local!(static ASKED: std::cell::RefCell<Asked> = Default::default());
 
 /// A read that found nothing to check, said by the text (`captureOrExplain`).
-fn explain(e: CaptureError, cx: &mut App) {
+fn explain(e: CaptureError, name: Option<String>, job: Job, cx: &mut App) {
     match e {
         // Setup asks for the permission.
         CaptureError::NotTrusted => {
+            read_failed(job, ReadWhy::NotAllowed, None);
             news("needs Accessibility");
             crate::live_setup::show(cx);
         }
-        CaptureError::SecureField => notes_live::show(Message::password(), None, None, cx),
-        CaptureError::NothingToCheck => {
-            notes_live::show(Message::nothing_to_read_trigger(crate::app::with_settings(|s| s.open_shortcut)), None, None, cx)
+        CaptureError::SecureField => notes_live::show(Message::password(read_failed(job, ReadWhy::Password, None)), None, None, cx),
+        CaptureError::NothingToCheck(why) => {
+            let told = read_failed(job, ReadWhy::Nothing(why), name.as_deref());
+            notes_live::show(Message::nothing_to_read_trigger(crate::app::with_settings(|s| s.open_shortcut), told), None, None, cx)
         }
         // `app_access`: allowed, but not in this app.
         CaptureError::NotAllowedHere { pid, app_name, asking } => {
@@ -518,10 +542,11 @@ fn explain(e: CaptureError, cx: &mut App) {
                 Refusal::NotListed => "not allowed in this app",
             });
             let name = app_name.as_deref();
+            let told = read_failed(job, if asking.is_some() { ReadWhy::BeingAsked } else { ReadWhy::NotInThisApp }, name);
             match (asking, why) {
-                (Some(question), _) => return notes_live::show_under(Message::mac_asking(name), question, cx),
-                (None, Refusal::AskedBefore) => notes_live::show(Message::asked_before(name), None, None, cx),
-                (None, _) => notes_live::show(Message::not_allowed_here(name), None, None, cx),
+                (Some(question), _) => return notes_live::show_under(Message::mac_asking(name, told), question, cx),
+                (None, Refusal::AskedBefore) => notes_live::show(Message::asked_before(name, told), None, None, cx),
+                (None, _) => notes_live::show(Message::not_allowed_here(name, told), None, None, cx),
             }
             // A slow Mac puts its question up later than the read waits: say the right thing then.
             #[cfg(target_os = "macos")]
@@ -529,13 +554,13 @@ fn explain(e: CaptureError, cx: &mut App) {
                 let Some(question) = cx.background_executor().spawn(async { textbridge::mac_is_asking(2500) }).await else { return };
                 let _ = cx.update(|cx| {
                     ASKED.with_borrow_mut(|a| a.refused(&key, true));
-                    notes_live::show_under(Message::mac_asking(app_name.as_deref()), question, cx)
+                    notes_live::show_under(Message::mac_asking(app_name.as_deref(), told), question, cx)
                 });
             })
             .detach();
         }
         CaptureError::Excluded { pid, app_name, bundle_id } => {
-            show_excluded(pid, app_name.as_deref(), bundle_id.as_deref(), None, cx);
+            show_excluded(pid, app_name.as_deref(), bundle_id.as_deref(), None, job, cx);
         }
     }
 }
@@ -633,6 +658,23 @@ fn show_with(captured: Captured, frame: Option<[f64; 4]>, make: impl FnOnce(Capt
     });
 }
 
+/// The model isn't here yet: says so by the text. True when it said so.
+fn said_not_downloaded(cx: &mut App) -> bool {
+    if crate::live_setup::chosen_on_disk(cx) {
+        return false;
+    }
+    let id = crate::live_setup::chosen_id(cx);
+    let name = id.as_deref().map(|id| crate::model_compare::spec(id).name).unwrap_or("This model");
+    let detail = crate::words::ws(format!("{name} isn't on this Mac yet. Open Settings › Model & memory to download it."));
+    let told = not_ready(id.as_deref(), ModelWhy::NotDownloaded);
+    notes_live::show(Message::problem("model not downloaded", &detail, told), None, None, cx);
+    true
+}
+
+fn not_ready(id: Option<&str>, why: ModelWhy) -> Told {
+    record::told(Line::ModelFailed { model: Model::of(id.unwrap_or("")), why, number: None, part: None })
+}
+
 /// The chosen drive isn't connected: says so by the text (never "not downloaded", never setup)
 /// and looks for the drive again. True when it said so.
 fn said_away(cx: &mut App) -> bool {
@@ -644,7 +686,8 @@ fn said_away(cx: &mut App) -> bool {
     // Away as last seen: looked at again now, so a drive plugged back in works on this press.
     crate::live_place::look_now(cx);
     let Some(drive) = crate::live_place::away(cx) else { return false };
-    notes_live::show(Message::problem(crate::place::AWAY_LEAD, &crate::place::away_sentence(&drive)), None, None, cx);
+    let told = not_ready(crate::live_setup::chosen_id(cx).as_deref(), ModelWhy::Away);
+    notes_live::show(Message::problem(crate::place::AWAY_LEAD, &crate::place::away_sentence(&drive), told), None, None, cx);
     true
 }
 

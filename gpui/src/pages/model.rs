@@ -96,6 +96,8 @@ struct Look {
     /// Where the model is kept (`IRIS_PLACE_STATE=drive|moving|moved|away|no-room|cant-hold|
     /// not-allowed` draws the other states in a snapshot).
     place: crate::live_place::Shown,
+    /// Iris keeps stopping: Report this stands beside what's said about it.
+    keeps_stopping: bool,
 }
 
 impl Look {
@@ -126,6 +128,7 @@ impl Look {
                 None,
                 None,
             ),
+            Ok("stopped") => (Engine::Failed("Iris keeps stopping. Quit and reopen Iris.".into()), "best", three(true, true, false), None, None),
             Ok("not-downloaded") => (Engine::Resting, "fast", three(true, false, false), None, None),
             _ => (Engine::Resting, "best", three(true, true, false), None, None),
         };
@@ -133,7 +136,7 @@ impl Look {
         let place = std::env::var("IRIS_PLACE_STATE").ok().and_then(|n| crate::live_place::Shown::scene(&n))
             .or_else(|| crate::live_place::Shown::scene("usual"))
             .unwrap_or_else(crate::live_place::Shown::usual);
-        let mut look = Look { engine, loading_for: None, chosen: chosen.into(), offered, crossing, previewing, recommended: recommended.into(), garden_t: 1000.0, place };
+        let mut look = Look { engine, loading_for: None, chosen: chosen.into(), offered, crossing, previewing, recommended: recommended.into(), garden_t: 1000.0, place, keeps_stopping: std::env::var("IRIS_MODEL_STATE").as_deref() == Ok("stopped") };
         look.settle_away();
         look
     }
@@ -146,7 +149,7 @@ impl Look {
             m.on_disk = false;
         }
         if !matches!(self.engine, Engine::Ready | Engine::Loading) {
-            self.engine = Engine::Failed(crate::place::away_sentence(&drive));
+            self.engine = Engine::Failed(crate::place::away_sentence(&drive)); // told: nothing failed yet; a check that needs it is CheckFailed
         }
     }
 
@@ -194,10 +197,11 @@ impl Look {
             E::Downloading { model, fraction } if model.is_empty() || model == &chosen => Engine::Downloading(*fraction),
             E::Loading(model) if model.is_empty() || model == &chosen => Engine::Loading,
             E::Ready(loaded) if loaded == &chosen => Engine::Ready,
+            // told: brain_record::model
             E::Failed { model, failure } if model.is_empty() || model == &chosen => Engine::Failed(failure.sentence.clone()),
             _ => Engine::Resting,
         };
-        let mut look = Look { engine, loading_for: l.loading_for, chosen, offered, crossing: l.crossing.clone(), previewing: None, recommended, garden_t: l.garden_t, place: l.place.clone() };
+        let mut look = Look { engine, loading_for: l.loading_for, chosen, offered, crossing: l.crossing.clone(), previewing: None, recommended, garden_t: l.garden_t, place: l.place.clone(), keeps_stopping: l.engine.keeps_stopping() };
         look.settle_away();
         look
     }
@@ -286,6 +290,11 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         out.push(column().w(z(w)).gap(z(6.0)).mt(z(-14.0))
             .child(crate::slip::progress_track(f, w, s))
             .child(t(look.chosen_downloaded(f), caption(), hue::I10)));
+    } else if look.keeps_stopping && look.away().is_none() {
+        let (report, rw) = crate::controls::button(&crate::controls::Button::secondary("Report this").compact().id("model-report"), s, crate::interact::act(|_, cx| crate::live_settings::report(cx)));
+        out.push(row().w(z(w)).mt(z(-14.0)).gap(z(12.0)).items_center().justify_between()
+            .child(para_out(&look.detail(), caption(), hue::RED_TEXT, (w - rw - 12.0).max(120.0)))
+            .child(report));
     } else if let Engine::Failed(_) = look.engine {
         out.push(column().w(z(w)).mt(z(-14.0)).child(para_out(&look.detail(), caption(), hue::RED_TEXT, w)));
     } else if look.needs_download() {
@@ -943,7 +952,7 @@ mod tests {
         assert_eq!(look.engine, Engine::Resting);
         assert!(look.needs_download());
         assert_eq!(look.title(), "Not downloaded");
-        assert_eq!(look.action().as_deref(), Some(if crate::keys::is_mac() { "Download (1.1 GB)" } else { "Download (1.2 GB)" }));
+        assert_eq!(look.action().as_deref(), Some(if crate::keys::is_mac() { "Download (1.2 GB)" } else { "Download (1.4 GB)" }));
         assert!(look.detail().contains("Fast"));
         assert!(look.detail().contains("Download it here"));
     }
@@ -953,7 +962,7 @@ mod tests {
         let look = live_state(BrainEngine::Idle, "tiny", &[]);
         assert!(look.needs_download());
         assert_eq!(look.title(), "Not downloaded");
-        assert_eq!(look.action().as_deref(), Some(if crate::keys::is_mac() { "Download (444 MB)" } else { "Download (471 MB)" }));
+        assert_eq!(look.action().as_deref(), Some(if crate::keys::is_mac() { "Download (502 MB)" } else { "Download (518 MB)" }));
         assert!(!look.detail().contains("wakes up on your first check"));
     }
 
@@ -1032,9 +1041,7 @@ mod tests {
                 kind: "other".into(),
                 sentence: "Couldn't get the model ready. Try again in a moment.".into(),
                 can_retry: true,
-                needed: String::new(),
-                free: String::new(),
-                drive: String::new(),
+                ..Default::default()
             },
         }
     }
@@ -1054,7 +1061,7 @@ mod tests {
     fn failure_on_chosen_undownloaded_model_offers_download() {
         let look = live_state(other_failure("fast"), "fast", &["best"]);
         assert_eq!(look.title(), "Something's off");
-        assert_eq!(look.action().as_deref(), Some(if crate::keys::is_mac() { "Download (1.1 GB)" } else { "Download (1.2 GB)" }));
+        assert_eq!(look.action().as_deref(), Some(if crate::keys::is_mac() { "Download (1.2 GB)" } else { "Download (1.4 GB)" }));
         assert!(!look.on_disk("fast"));
     }
 
@@ -1071,15 +1078,13 @@ mod tests {
                     kind: "notDownloaded".into(),
                     sentence: "The model isn't on this Mac yet.".into(),
                     can_retry: false,
-                    needed: String::new(),
-                    free: String::new(),
-                    drive: String::new(),
+                    ..Default::default()
                 },
             },
             "fast",
             &["best", "fast"],
         );
         assert!(!missing.on_disk("fast"));
-        assert_eq!(missing.action().as_deref(), Some(if crate::keys::is_mac() { "Download (1.1 GB)" } else { "Download (1.2 GB)" }));
+        assert_eq!(missing.action().as_deref(), Some(if crate::keys::is_mac() { "Download (1.2 GB)" } else { "Download (1.4 GB)" }));
     }
 }

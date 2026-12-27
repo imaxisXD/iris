@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-use crate::update_install::{self, DownloadControl, HelperStart, Unfit};
+use crate::record::UpdateWhy;
+use crate::update_install::{self, DownloadControl, Halt, HelperStart, Unfit};
 
 // This copy's own installer on a release (`update_policy::release_asset` names the same file):
 // the native ARM build updates to ARM installers, every other Windows build to x64 ones.
@@ -70,7 +71,7 @@ fn windows_drive_label(path: &Path) -> Option<String> {
 
 /// Checks whether the drive holding Iris's install folder has enough free space to unpack an
 /// update, naming the drive when it isn't the staging drive (`%LOCALAPPDATA%`).
-fn check_install_drive_space(install_dir: &Path, staging_dir: &Path, free_install: Option<u64>, needed: u64) -> Result<(), String> {
+fn check_install_drive_space(install_dir: &Path, staging_dir: &Path, free_install: Option<u64>, needed: u64) -> Result<(), Halt> {
     let Some(free) = free_install else {
         return Ok(());
     };
@@ -82,9 +83,9 @@ fn check_install_drive_space(install_dir: &Path, staging_dir: &Path, free_instal
     if let Some(d) = install_drive
         && staging_drive.as_deref() != Some(d.as_str())
     {
-        return Err(format!("Not enough free space on drive {d} to install the update."));
+        return Err(Halt::new(UpdateWhy::NoRoom, format!("Not enough free space on drive {d} to install the update.")).with_free(Some(free)));
     }
-    Err(NO_SPACE.into())
+    Err(Halt::new(UpdateWhy::NoRoom, NO_SPACE).with_free(Some(free)))
 }
 
 /// The public keys built into this copy (hex, comma-separated, env override or committed defaults).
@@ -170,7 +171,8 @@ pub fn is_elevated() -> bool {
     }
 }
 
-fn download_small(url: &str, to: &Path) -> Result<(), String> {
+fn download_small(url: &str, to: &Path) -> Result<(), Halt> {
+    let offline = |number| Halt::new(UpdateWhy::NoDownload, OFFLINE).numbered(number);
     let out = update_install::curl_cmd()
         .args([
             "--location",
@@ -187,14 +189,14 @@ fn download_small(url: &str, to: &Path) -> Result<(), String> {
         .arg(to)
         .arg(url)
         .output()
-        .map_err(|_| OFFLINE.to_string())?;
+        .map_err(|e| offline(update_install::not_started(&e)))?;
     let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.status.success() && code == "200" {
         Ok(())
     } else if code == "404" || code == "410" {
-        Err(UNSIGNED.into())
+        Err(Halt::new(UpdateWhy::NotSigned, UNSIGNED).numbered(code.parse().ok()))
     } else {
-        Err(OFFLINE.into())
+        Err(offline(out.status.code().filter(|&c| c != 0).or(code.parse().ok())))
     }
 }
 
@@ -215,18 +217,19 @@ pub fn fetch(
     installed: &str,
     expected_version: Option<&str>,
     ctrl: Option<&DownloadControl>,
-) -> Result<(PathBuf, String), String> {
+) -> Result<(PathBuf, String), Halt> {
     if is_elevated() {
-        return Err("Iris is running as administrator, so it can't update itself here. Download the installer instead.".into());
+        return Err(Halt::new(UpdateWhy::AsAdministrator, "Iris is running as administrator, so it can't update itself here. Download the installer instead."));
     }
-    let base = setup_url.strip_suffix(SETUP).ok_or_else(|| BROKEN.to_string())?;
+    let base = setup_url.strip_suffix(SETUP).ok_or_else(|| Halt::new(UpdateWhy::NotWhole, BROKEN))?;
     let root = folder();
-    std::fs::create_dir_all(&root).map_err(|_| "Iris couldn't make room for the download.".to_string())?;
+    let no_folder = |e: std::io::Error| Halt::new(UpdateWhy::NoFolder, "Iris couldn't make room for the download.").numbered(e.raw_os_error());
+    std::fs::create_dir_all(&root).map_err(no_folder)?;
 
     // Download & verify manifest + signature first (tiny, before allocating space for the installer).
     let probe_dir = root.join(format!("probe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&probe_dir);
-    std::fs::create_dir_all(&probe_dir).map_err(|_| "Iris couldn't make room for the download.".to_string())?;
+    std::fs::create_dir_all(&probe_dir).map_err(no_folder)?;
     let (m_tmp, s_tmp) = (probe_dir.join(MANIFEST), probe_dir.join(SIGNATURE));
     let manifest_res = download_small(&format!("{base}{MANIFEST}"), &m_tmp)
         .and_then(|()| download_small(&format!("{base}{SIGNATURE}"), &s_tmp));
@@ -238,19 +241,19 @@ pub fn fetch(
     let _ = std::fs::remove_dir_all(&probe_dir);
 
     let Some((version, sha)) = verified(&m, &s) else {
-        return Err(UNSIGNED.into());
+        return Err(Halt::new(UpdateWhy::NotSigned, UNSIGNED));
     };
     if let Some(expected) = expected_version
         && crate::update_policy::SemVer::parse(&version) != crate::update_policy::SemVer::parse(expected)
     {
-        return Err(BROKEN.into());
+        return Err(Halt::new(UpdateWhy::NotWhole, BROKEN));
     }
     if !crate::update_policy::is_newer_strict(&version, installed) {
-        return Err("The download isn't newer than this Iris, so nothing changed.".to_string());
+        return Err(Halt::new(UpdateWhy::NotNewer, "The download isn't newer than this Iris, so nothing changed."));
     }
 
     let ver_dir = root.join(format!("v-{version}"));
-    std::fs::create_dir_all(&ver_dir).map_err(|_| "Iris couldn't make room for the download.".to_string())?;
+    std::fs::create_dir_all(&ver_dir).map_err(no_folder)?;
     let setup = ver_dir.join(SETUP);
     let manifest = ver_dir.join(MANIFEST);
     let sig = ver_dir.join(SIGNATURE);
@@ -286,7 +289,7 @@ pub fn fetch(
     }
     if sha256_of(&setup).as_deref() != Some(sha.as_str()) {
         let _ = std::fs::remove_file(&setup);
-        return Err(BROKEN.into());
+        return Err(Halt::new(UpdateWhy::NotWhole, BROKEN));
     }
     let _ = std::fs::write(&verified_marker, format!("{version}\n{sha}\n"));
     Ok((setup, version))
@@ -294,17 +297,18 @@ pub fn fetch(
 
 /// Re-verifies a staged Windows installer against its signed manifest right before launching.
 pub fn reverify_staged(setup: &Path, expected_version: &str, installed: &str) -> Result<(), Unfit> {
-    let broken = || Unfit::Bad(BROKEN.into());
+    let broken = || Unfit::Bad(Halt::new(UpdateWhy::NotWhole, BROKEN));
+    let unsigned = || Unfit::Bad(Halt::new(UpdateWhy::NotSigned, UNSIGNED));
     let dir = setup.parent().ok_or_else(broken)?;
     // A file a virus checker is holding can't be read just now; one that's gone or changed is no good.
-    let held = |file: &Path| file.exists().then(|| Unfit::CantUse(update_install::NOT_READY.into()));
+    let held = |file: &Path| file.exists().then(|| Unfit::CantUse(Halt::new(UpdateWhy::HelperNotReady, update_install::NOT_READY)));
     let read = |name: &str| {
         let file = dir.join(name);
-        std::fs::read(&file).map_err(|_| held(&file).unwrap_or(Unfit::Bad(UNSIGNED.into())))
+        std::fs::read(&file).map_err(|_| held(&file).unwrap_or_else(unsigned))
     };
     let (m, s) = (read(MANIFEST)?, read(SIGNATURE)?);
     let Some((version, sha)) = verified(&m, &s) else {
-        return Err(Unfit::Bad(UNSIGNED.into()));
+        return Err(unsigned());
     };
     if crate::update_policy::SemVer::parse(&version) != crate::update_policy::SemVer::parse(expected_version)
         || !crate::update_policy::is_newer_strict(&version, installed)
@@ -341,12 +345,12 @@ fn write_down(log: &Path, what: &str) {
 /// PowerShell, Iris does NOT quit into nothingness. How long it waits is `helper_start`'s rule.
 /// When it gives up, no launcher is left running: a late one would wait for Iris to close and
 /// install then, or run beside the one the next try starts.
-pub fn launch(setup: &Path, pid: u32, result_file: &Path) -> Result<Child, String> {
+pub fn launch(setup: &Path, pid: u32, result_file: &Path) -> Result<Child, Halt> {
     let dir = setup.parent().unwrap_or(Path::new("."));
     let log = folder().with_file_name("update.log");
     let not_ready = |e: std::io::Error| {
         write_down(&log, &format!("couldn't get the helper ready: {e}"));
-        update_install::NOT_READY.to_string()
+        Halt::new(UpdateWhy::HelperNotReady, update_install::NOT_READY).numbered(e.raw_os_error())
     };
     let app = std::env::current_exe().map_err(not_ready)?;
     let script = dir.join("install.ps1");
@@ -436,7 +440,7 @@ Start-Process -FilePath $appPath
         // Kept from starting by a company's rules, say: Windows' own words ("os error 1260") help nobody.
         .map_err(|e| {
             write_down(&log, &format!("the helper didn't start: {e}"));
-            update_install::BLOCKED.to_string()
+            Halt::new(UpdateWhy::HelperBlocked, update_install::BLOCKED).numbered(e.raw_os_error())
         })?;
 
     // Handshake: confirm PowerShell actually started the script before Iris quits.
@@ -450,11 +454,11 @@ Start-Process -FilePath $appPath
                 continue;
             }
             Some(HelperStart::Started) => return Ok(child),
-            Some(HelperStart::Blocked) => update_install::BLOCKED,
-            Some(HelperStart::TooSlow) => update_install::TOO_SLOW,
+            Some(HelperStart::Blocked) => Halt::new(UpdateWhy::HelperBlocked, update_install::BLOCKED).numbered(child.try_wait().ok().flatten().and_then(|s| s.code())),
+            Some(HelperStart::TooSlow) => Halt::new(UpdateWhy::HelperSlow, update_install::TOO_SLOW),
         };
         call_off(child);
-        return Err(gave_up.into());
+        return Err(gave_up);
     }
 }
 
@@ -478,7 +482,7 @@ mod tests {
             INSTALL_DRIVE_MIN_FREE,
         )
         .unwrap_err();
-        assert!(err.contains("drive D:"), "{err}");
+        assert!(err.words.contains("drive D:"), "{err:?}");
         assert!(check_install_drive_space(
             Path::new(r"D:\Iris"),
             Path::new(r"C:\Users\me\AppData\Local\Iris\update\v-0.9.0"),

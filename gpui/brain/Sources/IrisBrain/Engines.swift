@@ -22,9 +22,13 @@ struct ModelInfo {
     let id: String
     let downloadSize: String
     let downloadBytes: Int64
+    /// The part of that which only comes where there's room to spare: its add-on.
+    let addonBytes: Int64
+    /// Which of `movedPaths` are its.
+    let addonPaths: [String]
     let modelBytes: Int64
     let downloaded: Bool
-    /// True while this model (or its drafter) is currently being written to disk.
+    /// True while this model (or its drafter, or its add-on) is currently being written to disk.
     let busy: Bool
     /// What the app copies to move this model to another folder, and what it removes from the old
     /// one after, both as paths inside the models folder (native separators).
@@ -46,7 +50,9 @@ enum BrainState {
 
 protocol BrainEngine: Sendable {
     var generator: any TextGenerator { get }
-    func fixProtocol() async -> FixProtocol
+    /// How Fix talks to the model in use, with the push that goes with what is really in memory. May
+    /// load the model to find out; throws what that throws.
+    func fixProtocol() async throws -> FixProtocol
     /// The model chosen in Settings (or the one Iris starts on).
     func chosen() async -> String
     /// Chooses the model with this id; false (and nothing happens) for an id this engine
@@ -190,7 +196,7 @@ struct MLXBrainEngine: BrainEngine {
 
     var generator: any TextGenerator { Engine.shared }
 
-    func fixProtocol() async -> FixProtocol { await Engine.shared.preferredChoice.fixProtocol }
+    func fixProtocol() async throws -> FixProtocol { try await Engine.shared.fixProtocol() }
 
     func chosen() async -> String { await Engine.shared.preferredChoice.rawValue }
 
@@ -262,7 +268,7 @@ struct MLXBrainEngine: BrainEngine {
     func unload() async { await Engine.shared.unloadAndWait() }
 
     // `ModelDialogs.delete`: the chosen model is let go of first, then its folders (models--,
-    // .metadata, and .locks for both the model and its drafter) are removed.
+    // .metadata, and .locks for the model, its drafter and its add-on) are removed.
     func delete(_ id: String) async {
         guard !(await Engine.shared.isHeld) else { return }
         guard let choice = ModelChoice(rawValue: id) else { return }
@@ -270,6 +276,7 @@ struct MLXBrainEngine: BrainEngine {
             await Engine.shared.unloadAndWait()
         } else {
             await Engine.shared.clearFailure(for: choice)
+            await Engine.shared.doneWriting(for: choice)
         }
         let hub = ModelPlace.chosen?.folder ?? ModelChoice.usualHubDirectory
         for rel in choice.ownPaths {
@@ -284,7 +291,9 @@ struct MLXBrainEngine: BrainEngine {
         let downloading = await Engine.shared.isDownloadingChoice
         let busy = await Engine.shared.busyChoices
         return ModelChoice.offered.map {
-            ModelInfo(id: $0.rawValue, downloadSize: $0.downloadSize, downloadBytes: $0.downloadBytes,
+            ModelInfo(id: $0.rawValue, downloadSize: $0.downloadSize, downloadBytes: $0.totalDownloadBytes,
+                      addonBytes: $0.totalDownloadBytes - $0.downloadBytes,
+                      addonPaths: $0.addonPaths.map { ModelPlace.nativeRelativePath($0) },
                       modelBytes: $0.modelBytes, downloaded: downloading != $0 && $0.isDownloaded,
                       busy: busy.contains($0),
                       movedPaths: $0.movedPaths.map { ModelPlace.nativeRelativePath($0) },
@@ -325,7 +334,7 @@ struct LlamaBrainEngine: BrainEngine {
 
     var generator: any TextGenerator { LlamaGenerator() }
 
-    func fixProtocol() async -> FixProtocol { await LlamaEngine.shared.preferredModel.fixProtocol }
+    func fixProtocol() async throws -> FixProtocol { try await LlamaEngine.shared.fixProtocol() }
 
     func chosen() async -> String { await LlamaEngine.shared.preferredModel.rawValue }
 
@@ -383,13 +392,15 @@ struct LlamaBrainEngine: BrainEngine {
 
     func models() async -> [ModelInfo] {
         let downloading = await LlamaEngine.shared.isDownloadingModel
+        let busy = await LlamaEngine.shared.busyModels
         return LlamaModel.allCases.map {
-            // On Windows there is no separate drafter: the single GGUF file is both the total
-            // download size and what download progress `fraction` scales against (whereas
-            // `LlamaModel.modelBytes` is llama-server's RAM working set).
-            ModelInfo(id: $0.rawValue, downloadSize: $0.downloadSize, downloadBytes: $0.downloadBytes,
+            // The model's one GGUF file is what download progress `fraction` scales against (whereas
+            // `LlamaModel.modelBytes` is llama-server's RAM working set); an add-on follows it.
+            ModelInfo(id: $0.rawValue, downloadSize: $0.downloadSize, downloadBytes: $0.totalDownloadBytes,
+                      addonBytes: $0.totalDownloadBytes - $0.downloadBytes,
+                      addonPaths: $0.addonPaths.map { ModelPlace.nativeRelativePath($0) },
                       modelBytes: $0.downloadBytes, downloaded: downloading != $0 && $0.isDownloaded,
-                      busy: downloading == $0,
+                      busy: busy.contains($0),
                       movedPaths: $0.movedPaths.map { ModelPlace.nativeRelativePath($0) },
                       ownPaths: $0.ownPaths.map { ModelPlace.nativeRelativePath($0) },
                       largestFileBytes: $0.downloadBytes,
