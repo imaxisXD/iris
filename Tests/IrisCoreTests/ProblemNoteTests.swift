@@ -6,7 +6,7 @@ import Testing
     /// The bug: the same failure read "came back empty. one more go?" in the panel and
     /// "Iris came back with nothing." by your text. One source now.
     @Test func everyCheckFailureSaysWhatToDoNext() {
-        let all: [RewriteError] = [.emptyInput, .tooLong(limit: 6000), .offTask, .timedOut, .emptyOutput, .lostProtectedText]
+        let all: [RewriteError] = [.emptyInput, .tooLong(limit: 6000), .offTask, .timedOut, .emptyOutput, .lostProtectedText, .incomplete]
         for error in all {
             let note = ProblemNote(error)
             #expect(!note.lead.isEmpty && note.lead == note.lead.lowercased())
@@ -36,13 +36,13 @@ import Testing
 
     /// The lead and the detail never say the same thing twice ("no internet. No internet.").
     @Test func theDetailNeverRepeatsTheLead() {
-        let notes = [RewriteError.emptyInput, .tooLong(limit: 6000), .offTask, .timedOut, .emptyOutput, .lostProtectedText].map(ProblemNote.init)
+        let notes = [RewriteError.emptyInput, .tooLong(limit: 6000), .offTask, .timedOut, .emptyOutput, .lostProtectedText, .incomplete].map(ProblemNote.init)
             + [ModelFailure.noRoom(needed: "6.2 GB", free: "3.1 GB"), .offline, .notDownloaded, .other].map(ProblemNote.init)
         for note in notes { #expect(!note.detail.lowercased().hasPrefix(note.lead)) }
     }
 
     @Test func theLongestDetailStaysShortEnoughToRead() {
-        let longest = ([RewriteError.emptyInput, .tooLong(limit: 6000), .offTask, .timedOut, .emptyOutput, .lostProtectedText]
+        let longest = ([RewriteError.emptyInput, .tooLong(limit: 6000), .offTask, .timedOut, .emptyOutput, .lostProtectedText, .incomplete]
             .map { ProblemNote($0).detail } + [ProblemNote(ModelFailure.noRoom(needed: "6.2 GB", free: "3.1 GB")).detail])
             .map(\.count).max() ?? 0
         #expect(longest <= 100)

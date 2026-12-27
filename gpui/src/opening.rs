@@ -70,10 +70,11 @@ pub fn panel_state() -> Panel {
         app_name: Some("Slack".into()),
         app_bundle: Some("com.tinyspeck.slackmacgap".into()),
         can_replace: true,
-        copied: false,
+        copied: crate::model::Copied::No,
         retry_note: None,
         skipped: vec![],
         picked: None,
+        keys: Default::default(),
     }
 }
 

@@ -93,8 +93,18 @@ public enum CurlDownload {
             run.stop()
         }
         for run in runs {
-            if run.process.isRunning {
-                run.process.waitUntilExit()
+            // Never `waitUntilExit` (see `ended`).
+            while run.process.isRunning { Thread.sleep(forTimeInterval: 0.01) }
+        }
+    }
+
+    /// Waits until `p` has ended, also in a cancelled task (`Task.sleep` would throw at once).
+    /// Not `waitUntilExit`: called on another thread than the one that started `p`, it can sleep
+    /// for ever once `p` has ended, and the download with it.
+    private static func ended(_ p: Process) async {
+        while p.isRunning {
+            await withCheckedContinuation { go in
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(20)) { go.resume() }
             }
         }
     }
@@ -238,8 +248,7 @@ public enum CurlDownload {
     // curl with stdin=/dev/null and fd 3 closed, and starts a subshell blocked in builtin `read`
     // on fd 3. The moment this process closes the pipe write-end (on cancel, exit, crash, or
     // SIGKILL), `read` returns EOF and the subshell kills curl with SIGTERM then SIGKILL.
-    // Waiting on curl before exiting guarantees `p.waitUntilExit()` never returns while curl is
-    // still alive.
+    // Waiting on curl before exiting guarantees the wrapper is never gone while curl is still alive.
     private static let posixWatchdogScript = """
     exec 3<&0
     "$@" </dev/null 3<&- &
@@ -255,9 +264,24 @@ public enum CurlDownload {
     exit "$rc"
     """
 
+    /// How curl's exit says a try broke off, for the ones worth trying again.
+    static func broke(status: Int32, stderr: String) -> DownloadRetries.Break? {
+        switch status {
+        case 5, 6, 7: return .noConnection // proxy or host not found, refused
+        case 28: return .silent
+        case 16, 18, 35, 52, 55, 56, 92: return .cut // closed, reset, or TLS or HTTP/2 broke
+        case 22: // "The requested URL returned error: 503"
+            let code = stderr.components(separatedBy: "error: ").last.flatMap { Int($0.prefix(3)) } ?? 0
+            return code == 408 || code == 429 || (500 ..< 600).contains(code) ? .cut : nil
+        default: return nil
+        }
+    }
+
     /// Fetches `url` into `file`.part and leaves it there, whole: the caller checks it and gives
-    /// it its name. `progress` hears the bytes on disk so far.
+    /// it its name. `progress` hears the bytes on disk so far. A download that breaks off carries
+    /// on by itself for as long as `DownloadRetries` says; `pause` waits those seconds.
     public static func fetch(_ url: URL, toPartOf file: URL, bytes: Int64, curl: URL? = binary,
+                             pause: @Sendable (Int) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0) * 1_000_000_000) },
                              progress: @escaping @Sendable (Int64) -> Void) async throws -> URL {
         let part = file.appendingPathExtension("part")
         guard let curl else { throw Failure.noCurl }
@@ -272,13 +296,14 @@ public enum CurlDownload {
             if have > bytes { try? fm.removeItem(at: part) }
         }
 
-        // Up to 2 attempts: if attempt 0 tried to resume (`-C -`) and got curl 33 (HTTP range
-        // error) or HTTP 416, remove the stale `.part` and restart cleanly from byte 0.
-        for attempt in 0..<2 {
+        // The trying again is ours, not curl's `--retry`: up to 8.16 that cuts the file back to
+        // where its run began first, and it never tries again after a closed line.
+        var retries = DownloadRetries(have: size(of: part) ?? 0)
+        var resuming = true
+        var startedOver = false
+        while true {
             try Task.checkCancellation()
-            // `-C -` from the first byte too: a fresh download that breaks off then carries on
-            // where it was when curl tries again, instead of starting over.
-            let resuming = attempt == 0
+            // `-C -` from the first byte too: it carries on from whatever is there.
             let result = try await runOnce(url: url, part: part, curl: curl, resume: resuming, progress: progress)
             if result.status == 0 {
                 // An empty file gets no .part from curl.
@@ -289,16 +314,26 @@ public enum CurlDownload {
                 }
                 return part
             }
+            // The server won't send just the rest (curl 33, or HTTP 416): all of it again, once.
             let isRangeError = resuming && (result.status == 33 || (result.status == 22 && result.stderr.contains("416")))
-            if isRangeError {
+            if isRangeError, !startedOver {
                 try? fm.removeItem(at: part)
+                startedOver = true
+                resuming = false
+                continue
+            }
+            resuming = true
+            // It broke after the last byte: whole, and nothing left to ask for.
+            if bytes > 0, size(of: part) == bytes { return part }
+            if let end = broke(status: result.status, stderr: result.stderr),
+               let seconds = retries.wait(after: end, have: size(of: part) ?? 0) {
+                try await pause(seconds)
                 continue
             }
             // curl's own codes for no connection: 6 (host), 7 (connect), 28 (timed out), 35 (TLS), 56 (receive).
             if [6, 7, 28, 35, 56].contains(result.status) { throw URLError(.notConnectedToInternet) }
             throw Failure.stopped(result.status, String(result.stderr.prefix(200)))
         }
-        throw Failure.wrongSize
     }
 
     private static func runOnce(
@@ -314,7 +349,6 @@ public enum CurlDownload {
             "--connect-timeout", "15",
             "--speed-limit", "1000",
             "--speed-time", "30",
-            "--retry", "5", "--retry-delay", "2",
         ]
         if resume {
             curlArgs += ["-C", "-"]
@@ -391,10 +425,9 @@ public enum CurlDownload {
             }
         } catch {
             activeRun.stop()
-            p.waitUntilExit()
+            await ended(p)
             throw error
         }
-        p.waitUntilExit()
         // Closed before reading: Windows may not share a file still open for writing.
         try? errors.close()
         errorsOpen = false

@@ -26,7 +26,9 @@ pub struct SettingsView {
     focus: FocusHandle,
     fields: [Entity<TextField>; 5],
     /// The recorders' keyboard: where keys go while one listens.
-    keys: [FocusHandle; 2],
+    keys: [FocusHandle; 3],
+    /// The key a recorder just had may still be down: the page waits for the next one.
+    not_ours: bool,
     /// Active periodic wakeup task (strictly `None` on quiet pages / unfocused windows).
     tick_task: Option<Task<()>>,
     tick_interval_ms: u64,
@@ -72,12 +74,16 @@ impl SettingsView {
         for f in &fields {
             cx.observe(f, |_, _, cx| cx.notify()).detach();
         }
-        let keys: [FocusHandle; 2] = std::array::from_fn(|_| cx.focus_handle());
+        let keys: [FocusHandle; 3] = std::array::from_fn(|_| cx.focus_handle());
         // Clicking away (or the window going to the back) ends the listening, or the shortcuts
         // would stay let go of until someone came back.
         for (i, k) in keys.iter().enumerate() {
             cx.on_blur(k, window, move |_, _, cx| {
-                crate::pages::shortcuts::stop(Some(i as i64 + 1));
+                use crate::pages::shortcuts::{PANEL_KEYBOARD, Slot, recording_slot, stop};
+                let slot = if i == PANEL_KEYBOARD { recording_slot().filter(|s| matches!(s, Slot::Panel(_))) } else { Some(Slot::Everywhere(i as i64 + 1)) };
+                if slot.is_some() {
+                    stop(slot);
+                }
                 cx.notify();
             }).detach();
         }
@@ -119,6 +125,7 @@ impl SettingsView {
             focus: cx.focus_handle(),
             fields,
             keys,
+            not_ours: false,
             tick_task: None,
             tick_interval_ms: 0,
             about_wake_task: None,
@@ -313,11 +320,12 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
             demo_gesture,
             open_shortcut: s.open_shortcut,
             quick_fix: s.quick_fix_shortcut,
+            panel_keys: crate::panel_keys::Keymap::of(&s.panel_keys, [Some(s.open_shortcut), s.quick_fix_shortcut]),
             recording,
             bench,
             tones: tone_rows,
             style_rules: s.style_rules.clone(),
-            glossary: s.glossary.clone(),
+            glossary: s.glossary.as_slice().into(),
             excluded: s.excluded_apps.iter().map(|a| (a.bundle_id.clone(), a.name.clone())).collect(),
             per_app: tones.per_app,
             model,
@@ -331,6 +339,7 @@ fn values(anim: &Anim, reduce_motion: bool, page: Page, garden_t: f64, cx: &App)
             auto_check_updates: s.auto_check_updates,
             install_phase: Some(crate::update_install::phase_on_page(cx)),
             last_install_error: crate::update_watch::last_install_error(cx),
+            last_checked: crate::update_watch::last_answered(cx),
             has_pending_update: crate::update_watch::posture(cx).show_settings_dot,
             garden_t,
         }
@@ -343,13 +352,13 @@ impl Render for SettingsView {
         OPEN_PAGE.with(|p| p.set(Some(self.page)));
         crate::riso::let_go_of_last_frame(window);
         crate::pages::about::let_go(window);
-        // A page turned to starts at rest: nothing on it replays.
+        // A page turned to starts at rest: nothing on it replays. The rail beside it carries on.
         if self.shown != self.page {
             // A recorder on the page left stops listening (Swift's `onDisappear`), and any open
             // dropdown closes so it never lingers on the next page.
             crate::pages::shortcuts::stop(None);
             crate::menu_panel::close_now(window, cx);
-            self.anim.borrow_mut().reset();
+            self.anim.borrow_mut().turn_page(settings::on_the_rail);
             crate::pages::about::reset();
             crate::pages::journal::reset();
             self.scroll = ScrollHandle::new();
@@ -368,6 +377,14 @@ impl Render for SettingsView {
             }
             self.shown = self.page;
         }
+        // A recorder holds the keyboard for as long as it listens, and the page has it back afterwards. The
+        // slip is gone by then, and its next key would reach nobody; a shortcut's card would take Return or
+        // the space bar for a click on it, and start again.
+        if crate::pages::shortcuts::recording_slot().is_none() && self.keys.iter().any(|k| k.is_focused(window)) {
+            window.focus(&self.focus, cx);
+            self.not_ours = true;
+        }
+        self.reduce_motion = crate::live_slip::reduce_motion();
         let light = crate::app::with_settings(|s| s.light_mode_active());
         let model_working = crate::brain::get(cx).is_some_and(|b| b.read(cx).engine.is_working());
         let updating = matches!(crate::updater::phase(cx), crate::updater::Phase::Updating(_))
@@ -426,6 +443,12 @@ impl Render for SettingsView {
                     }
                 }
             }
+            // Nothing moves under the sheet. On it, only the line in the empty key blinks.
+            Page::Shortcuts if self.values.changes_a_panel_key() => {
+                if !self.reduce_motion && active_win && self.values.recording.as_ref().is_some_and(|r| r.blinks()) {
+                    tick_ms = Some(crate::text_field::BLINK_MS);
+                }
+            }
             Page::Shortcuts if !driven && self.values.bench.flower_active() => {
                 if !self.reduce_motion && !light {
                     want_raf = true;
@@ -443,6 +466,9 @@ impl Render for SettingsView {
                     tick_ms = Some(crate::garden::frame_interval(light).as_millis() as u64);
                 } else if !driven && !self.reduce_motion && !light && crate::pages::updates::is_animating(&crate::updater::phase(cx)) {
                     want_raf = true;
+                } else if !driven && self.values.last_checked.is_some() {
+                    // "Last checked 12 minutes ago" keeps up, beside another app's window too.
+                    tick_ms = Some(60_000);
                 }
             }
             Page::About if crate::pages::journal::is_moving() => {
@@ -481,6 +507,11 @@ impl Render for SettingsView {
         let scroll_step = (viewport.1 - settings::TITLE_BAR).max(160.0);
         div().size_full().track_focus(&self.focus)
             .on_key_down(cx.listener(move |v, e: &KeyDownEvent, window, cx| {
+                v.not_ours &= crate::hotkey::still_held(e);
+                if v.not_ours {
+                    cx.stop_propagation();
+                    return;
+                }
                 let k = &e.keystroke;
                 let cmd = if cfg!(target_os = "macos") { k.modifiers.platform } else { k.modifiers.control };
                 if cmd && !k.modifiers.alt && !crate::pages::shortcuts::is_recording() {
@@ -498,36 +529,32 @@ impl Render for SettingsView {
                         _ => {}
                     }
                 }
+                // Try Bench's mini panel answers to its own key and Escape, also when it was opened by "Try" or
+                // the shortcut and nothing is being typed in.
+                let does = crate::hotkey::pressed(e).and_then(|k| v.values.panel_keys.find(k)).map(|(a, _)| a);
                 let typing = v.fields.iter().any(|f| f.read(cx).focus_handle().is_focused(window))
-                    || v.keys.iter().any(|k| k.is_focused(window));
-                if typing
-                    || crate::menu_panel::is_up(window)
-                    || crate::confirm::is_up(window)
-                    || k.modifiers.platform
+                    || crate::pages::shortcuts::is_recording();
+                if typing || crate::menu_panel::is_up(window) || crate::confirm::is_up(window) {
+                    return;
+                }
+                if v.page == Page::Shortcuts && v.values.bench.panel_open {
+                    use crate::panel_keys::Action;
+                    if matches!(does, Some(Action::Replace | Action::Close)) {
+                        if does == Some(Action::Replace) {
+                            crate::pages::shortcuts::replace_bench(Some(&v.fields[4].clone()), cx);
+                        } else {
+                            crate::pages::shortcuts::dismiss_bench();
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                if k.modifiers.platform
                     || k.modifiers.control
                     || k.modifiers.alt
                 {
                     return;
-                }
-                // Try Bench's mini panel shows `Replace ↵` even when opened via "Try" or global
-                // hotkey without focusing `bench_input`: honor Return and Escape here too.
-                if v.page == Page::Shortcuts && v.values.bench.panel_open {
-                    let bench_field = v.fields[4].clone();
-                    match k.key.as_str() {
-                        "enter" | "return" => {
-                            crate::pages::shortcuts::replace_bench(Some(&bench_field), cx);
-                            cx.notify();
-                            cx.stop_propagation();
-                            return;
-                        }
-                        "escape" => {
-                            crate::pages::shortcuts::dismiss_bench();
-                            cx.notify();
-                            cx.stop_propagation();
-                            return;
-                        }
-                        _ => {}
-                    }
                 }
                 // About's journal: ← → turn its pages, Esc closes it.
                 if v.page == Page::About {
@@ -547,6 +574,7 @@ impl Render for SettingsView {
             .child(crate::menu_panel::layer(window, cx))
             .child(crate::confirm::layer(window, cx))
             .child(sync_scroll)
+            .child(interact::pointer_exit())
             .children(trace)
     }
 }
@@ -689,14 +717,15 @@ pub fn notify(cx: &mut App) {
 pub fn bench_command(arg: &str, cx: &mut App) -> bool {
     let Some(h) = WINDOW.with(|w| *w.borrow()) else { return false };
     h.update(cx, |v, window, cx| {
+        use crate::pages::shortcuts::Slot;
         let bench_field = v.fields[4].clone();
         match arg {
             "open" => crate::pages::shortcuts::trigger_bench(crate::hotkey::Action::Open, Some(&bench_field), cx),
             "quick" => crate::pages::shortcuts::trigger_bench(crate::hotkey::Action::QuickFix, Some(&bench_field), cx),
             "replace" => crate::pages::shortcuts::replace_bench(Some(&bench_field), cx),
             "reset" => crate::pages::shortcuts::reset_bench(Some(&bench_field), cx),
-            "listen-open" => crate::pages::shortcuts::start_for_test(1, &v.keys[0], window, cx),
-            "listen-quick" => crate::pages::shortcuts::start_for_test(2, &v.keys[1], window, cx),
+            "listen-open" => crate::pages::shortcuts::start(Slot::Everywhere(1), &v.keys[0], window, cx),
+            "listen-quick" => crate::pages::shortcuts::start(Slot::Everywhere(2), &v.keys[1], window, cx),
             "stop-listen" => crate::pages::shortcuts::stop(None),
             "tap-twice" => {
                 crate::pages::shortcuts::save_trigger(1, Some(crate::store::Trigger::TapTwice(crate::keys::easy_tap_twice())));
@@ -734,5 +763,165 @@ mod tests {
         assert_eq!(settings_garden_t(false, false, true, false, 2.5), 1000.0);
         assert!((settings_garden_t(false, false, true, true, 2.5) - 1002.501).abs() < 1e-6);
         assert!((settings_garden_t(false, false, false, false, 1.25) - 1001.251).abs() < 1e-6);
+    }
+}
+
+/// Settings' own window in GPUI's test app, with a pointer to move down its rail (needs the
+/// `tooling` feature's test support).
+#[cfg(all(test, feature = "tooling"))]
+mod rail_tests {
+    use super::SettingsView;
+    use crate::interact::Anim;
+    use crate::live_slip::REDUCE_MOTION_IN_TEST;
+    use crate::settings::{MIN_HEIGHT, MIN_WIDTH, PAGES, Page, RAIL, TITLE_BAR, row_id};
+    use gpui::{Modifiers, MouseButton, MouseExitEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const NONE: Modifiers = Modifiers { control: false, alt: false, shift: false, platform: false, function: false };
+    const WASH: &str = "rail-wash";
+
+    /// The window open on `page`, free to move whatever this computer is set to.
+    fn window(page: Page, cx: &mut TestAppContext) -> (Rc<RefCell<Anim>>, &mut VisualTestContext) {
+        REDUCE_MOTION_IN_TEST.set(Some(false));
+        go_easy(false);
+        let (view, cx) = cx.add_window_view(|window, cx| SettingsView::new(page, window, cx));
+        (view.read_with(cx, |v, _| v.anim.clone()), cx)
+    }
+
+    fn go_easy(on: bool) {
+        crate::app::set_for_tests(|s| s.light_mode = Some(on));
+    }
+
+    fn middle(anim: &Rc<RefCell<Anim>>, p: Page) -> Point<Pixels> {
+        anim.borrow().bounds[&row_id(p)].center()
+    }
+
+    /// From the first row's top to the last one's foot, there's always one row pointed at and never
+    /// two, or the wash would set off for home between them.
+    #[gpui::test]
+    fn down_the_rail_theres_always_a_row_pointed_at(cx: &mut TestAppContext) {
+        let (anim, cx) = window(Page::Words, cx);
+        let row = |p: Page| anim.borrow().bounds[&row_id(p)];
+        let (top, foot) = (row(Page::General).top(), row(Page::About).bottom());
+        let mut seen = vec![];
+        let mut y = top;
+        while y < foot {
+            cx.simulate_mouse_move(point(px(RAIL / 2.0), y), None, NONE);
+            let on: Vec<Page> = PAGES.into_iter().filter(|p| anim.borrow().is_on(&row_id(*p))).collect();
+            assert_eq!(on.len(), 1, "{on:?} at {y:?}");
+            if seen.last() != Some(&on[0]) {
+                seen.push(on[0]);
+            }
+            y += px(0.5);
+        }
+        assert_eq!(seen, PAGES);
+        // Off to the side, none is.
+        cx.simulate_mouse_move(point(px(RAIL + 20.0), foot), None, NONE);
+        assert!(PAGES.into_iter().all(|p| !anim.borrow().is_on(&row_id(p))));
+    }
+
+    /// The wash sets off from the current page's row for the one pointed at, and for home again when
+    /// the pointer's gone. The page turned under it stays with it.
+    #[gpui::test]
+    fn the_wash_goes_to_the_row_pointed_at_and_home(cx: &mut TestAppContext) {
+        let (anim, cx) = window(Page::Privacy, cx);
+        let first = anim.borrow().bounds[&row_id(Page::General)].top();
+        let place = |p: Page| f32::from(anim.borrow().bounds[&row_id(p)].top() - first);
+        let (home, away) = (place(Page::Privacy), place(Page::Shortcuts));
+        assert!(cx.debug_bounds(WASH).is_none(), "in, with nothing pointed at");
+        cx.simulate_mouse_move(middle(&anim, Page::Shortcuts), None, NONE);
+        assert_eq!(anim.borrow().journey(WASH), Some((home, away)));
+        assert!(anim.borrow().is_playing(&row_id(Page::Shortcuts)));
+        // However far it has got, it's somewhere between the two (or a touch past, where it lands).
+        let y = f32::from(cx.debug_bounds(WASH).expect("out").top() - first);
+        assert!((away - 10.0..=home).contains(&y), "at {y}, between {home} and {away}");
+        // Clicked: the page turns, and the row's still pointed at, its icon still playing.
+        cx.simulate_click(middle(&anim, Page::Shortcuts), NONE);
+        assert!(anim.borrow().is_on(&row_id(Page::Shortcuts)) && anim.borrow().is_playing(&row_id(Page::Shortcuts)));
+        cx.simulate_mouse_move(middle(&anim, Page::Tones), None, NONE);
+        cx.simulate_mouse_move(point(px(RAIL + 20.0), px(0.0)), None, NONE);
+        assert_eq!(anim.borrow().journey(WASH).map(|(_, to)| to), Some(away), "home is the page turned to");
+    }
+
+    /// With Go easy on, or Reduce Motion (turned on with the window open, too), a row pointed at lights
+    /// up where it is.
+    #[gpui::test]
+    fn nothing_stirs_when_its_to_keep_still(cx: &mut TestAppContext) {
+        let (anim, cx) = window(Page::Words, cx);
+        let id = row_id(Page::Privacy);
+        let quiets: [(&str, fn(bool)); 2] = [("Go easy", go_easy), ("Reduce Motion", |on| REDUCE_MOTION_IN_TEST.set(Some(on)))];
+        for (which, set) in quiets {
+            for quiet in [true, false] {
+                set(quiet);
+                cx.simulate_mouse_move(middle(&anim, Page::Privacy), None, NONE);
+                assert!(anim.borrow().is_on(&id));
+                assert_eq!(anim.borrow().is_playing(&id), !quiet, "{which} {quiet}");
+                assert_eq!(cx.debug_bounds(WASH).is_some(), !quiet, "{which} {quiet}");
+                cx.simulate_mouse_move(point(px(RAIL + 20.0), px(0.0)), None, NONE);
+            }
+        }
+    }
+
+    /// However short the window's made, the whole rail is in it, Report a bug too.
+    #[gpui::test]
+    fn the_whole_rail_is_always_in_sight(cx: &mut TestAppContext) {
+        let (anim, cx) = window(Page::Words, cx);
+        for h in (MIN_HEIGHT as u32..=700).rev().step_by(2) {
+            cx.simulate_resize(size(px(MIN_WIDTH), px(h as f32)));
+            let foot = anim.borrow().bounds["report-bug"].bottom();
+            assert!(foot <= px(h as f32 - 8.0), "its foot is at {foot:?} of {h}");
+            assert!(anim.borrow().bounds[&row_id(Page::General)].top() >= px(TITLE_BAR + 8.0));
+        }
+    }
+
+    /// Straight from a row out of the window: it isn't pointed at, and is again when the pointer's
+    /// back. Nor if the last thing they did there was press a key.
+    #[gpui::test]
+    fn a_row_left_by_the_windows_edge_is_left(cx: &mut TestAppContext) {
+        let (anim, cx) = window(Page::Words, cx);
+        let (id, at) = (row_id(Page::Privacy), middle(&anim, Page::Privacy));
+        let on = || anim.borrow().is_on(&id);
+        for key in [None, Some("down")] {
+            cx.simulate_mouse_move(at, None, NONE);
+            assert!(on(), "there, {key:?}");
+            if let Some(key) = key {
+                cx.simulate_keystrokes(key);
+            }
+            cx.simulate_event(MouseExitEvent { position: point(px(-9.0), at.y), pressed_button: None, modifiers: NONE });
+            assert!(!on(), "gone, {key:?}");
+        }
+    }
+
+    /// Nothing moves from the keyboard: a key that scrolls the page leaves the row pointed at.
+    #[gpui::test]
+    fn a_key_isnt_the_pointer_leaving(cx: &mut TestAppContext) {
+        let (anim, cx) = window(Page::Words, cx);
+        cx.simulate_mouse_move(middle(&anim, Page::Privacy), None, NONE);
+        cx.simulate_keystrokes("down down");
+        assert!(anim.borrow().is_on(&row_id(Page::Privacy)));
+    }
+
+    /// A hand that moves as it clicks hasn't left the row, or its icon would play again. One that
+    /// takes the button off the row has, before it lets go.
+    #[gpui::test]
+    fn an_unsteady_click_is_one_visit(cx: &mut TestAppContext) {
+        let (anim, cx) = window(Page::Words, cx);
+        let (id, at) = (row_id(Page::Privacy), middle(&anim, Page::Privacy));
+        let (near, away) = (at + point(px(3.0), px(1.0)), at + point(px(RAIL), px(0.0)));
+        let left = MouseButton::Left;
+        let on = || anim.borrow().is_on(&id);
+        cx.simulate_mouse_move(at, None, NONE);
+        cx.simulate_mouse_down(at, left, NONE);
+        cx.simulate_mouse_move(near, left, NONE);
+        assert!(on(), "held");
+        cx.simulate_mouse_up(near, left, NONE);
+        assert!(on(), "let go");
+        cx.simulate_mouse_down(near, left, NONE);
+        cx.simulate_mouse_move(at, left, NONE);
+        cx.simulate_mouse_move(away, left, NONE);
+        assert!(!on(), "dragged off it");
+        cx.simulate_mouse_up(away, left, NONE);
+        assert!(!on(), "let go off it");
     }
 }

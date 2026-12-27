@@ -139,7 +139,7 @@ pub fn layer<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> AnyElement
     let rise = if leaving.is_none() && !reduce { 16.0 * (1.0 - k) } else { 0.0 };
     let settled = leaving.is_none() && now.duration_since(since).as_secs_f32() >= ENTER * slow;
     let l = Live { anim: anim.clone(), view: Some(cx.entity().downgrade().into()), now, reduce_motion: reduce, mouse: Some(window.mouse_position()), scale: window.scale_factor() };
-    anim.borrow_mut().moving = false;
+    anim.borrow_mut().begin_frame(window, cx);
     let card = live::with(l.clone(), || card(&req, window.scale_factor()));
     if !settled || anim.borrow().moving {
         window.request_animation_frame();

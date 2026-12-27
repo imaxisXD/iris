@@ -21,7 +21,7 @@ use windows::core::{BSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, STILL_ACTIVE, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
@@ -40,7 +40,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_INSERT, VK_LWIN,
-    VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+    VK_MENU, VK_RETURN, VK_SPACE, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic, SendMessageTimeoutW,
@@ -1012,13 +1012,51 @@ fn html_format() -> u32 {
     *FMT.get_or_init(|| format("HTML Format"))
 }
 
+/// How often the words are put on the clipboard before Iris says it couldn't.
+const CLIPBOARD_TRIES: usize = 5;
+
 /// `put_on_clipboard`, with the answer's formatted form beside its plain text.
+///
+/// Emptying the clipboard first asks the app that last filled it, and Windows waits about 5 seconds for one
+/// that has stopped answering. Any app that looks at the clipboard in that time closes it under Iris when it's
+/// done looking, and then the words don't go on: the clipboard stayed empty. By the next try it belongs to
+/// nobody, so there's nothing left to wait for. Unless the person has copied something else by then: that's
+/// newer, and stays.
 pub fn put_rich_on_clipboard(text: &str, rich: Option<&crate::rich::Rich>, transient: bool) -> Option<isize> {
+    let mut emptied = false;
+    for again in 0..CLIPBOARD_TRIES {
+        if again > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        match write_clipboard(text, rich, transient, &mut emptied) {
+            Wrote::Done(count) => return Some(count),
+            Wrote::NotNow => {}
+            Wrote::SomethingNewer => return None,
+        }
+    }
+    None
+}
+
+enum Wrote {
+    Done(isize),
+    /// Another try may do it.
+    NotNow,
+    /// The person has copied something since the first try.
+    SomethingNewer,
+}
+
+/// `emptied`: whether what was there before is gone, also when the words didn't get on.
+fn write_clipboard(text: &str, rich: Option<&crate::rich::Rich>, transient: bool, emptied: &mut bool) -> Wrote {
     if !open_clipboard() {
-        return None;
+        return Wrote::NotNow;
+    }
+    // Looked at once it's Iris's: an app in the middle of a copy has finished it by then.
+    if *emptied && !clipboard_is_empty() {
+        let _ = unsafe { CloseClipboard() };
+        return Wrote::SomethingNewer;
     }
     let wrote = unsafe {
-        let _ = EmptyClipboard();
+        *emptied |= EmptyClipboard().is_ok();
         // Normalize existing CRLF/CR first so `\r\n` never becomes `\r\r\n`.
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
         let wide: Vec<u16> = normalized.encode_utf16().chain([0]).collect();
@@ -1035,11 +1073,15 @@ pub fn put_rich_on_clipboard(text: &str, rich: Option<&crate::rich::Rich>, trans
         let _ = CloseClipboard();
         ok
     };
-    wrote.then(clipboard_count)
+    if wrote { Wrote::Done(clipboard_count()) } else { Wrote::NotNow }
 }
 
 pub fn clipboard_count() -> isize {
     unsafe { GetClipboardSequenceNumber() as isize }
+}
+
+pub fn clipboard_is_empty() -> bool {
+    unsafe { CountClipboardFormats() == 0 }
 }
 
 pub fn clipboard_string() -> Option<String> {
@@ -1100,9 +1142,15 @@ fn wait_for_keys_up() -> bool {
     false
 }
 
-/// Whether Esc or Enter is held down: the keys that put the panel away.
-pub fn closing_key_down() -> bool {
-    [VK_ESCAPE, VK_RETURN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0)
+/// Whether a key that puts the panel away is held down: Esc, Enter, or the `button`'s own when someone has
+/// picked another.
+pub fn closing_key_down(button: Option<u16>) -> bool {
+    [VK_ESCAPE.0, VK_RETURN.0].into_iter().chain(button).any(|k| unsafe { GetAsyncKeyState(k as i32) } as u16 & 0x8000 != 0)
+}
+
+/// Whether a key that presses a button is held down: Enter, Esc or Space.
+pub fn pressing_key_down() -> bool {
+    closing_key_down(None) || unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) } as u16 & 0x8000 != 0
 }
 
 fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {

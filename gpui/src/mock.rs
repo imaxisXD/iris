@@ -13,7 +13,9 @@
 //! - one letter: the check fails as the model's does on it ("just one letter? give me a
 //!   sentence", no Try again), and a draft with "take too long" in it runs out of time ("ran
 //!   out of time. one more go?", with Try again), so a failed check can be driven too;
-//! - any tone: the fixed text with the tone's name in front, so every tone has something to paste.
+//! - any tone: the fixed text with the tone's name in front, so every tone has something to paste;
+//! - "lose most of my list" in a list: every tone of Iris's own but Fix and Shorter answers with the last line alone,
+//!   and says most of the list is missing.
 //!
 //! The brain is never started (`brain::start`): its entity is seeded as a Mac that has finished
 //! setup (the five built-in tones, a model on disk), and each check (`brain::check`) is answered
@@ -50,6 +52,7 @@ const SPACES: (&str, &str) = ("Sam ,thanks", "Sam, thanks");
 /// Fix: `names.rs` puts it back, as it does in the model's own answers.
 const NAME: (&str, &str) = ("Abhijyan", "Abhijeet");
 pub const REWRITE_CUE: &str = "rewrite all of this";
+pub const LOSES_LIST_CUE: &str = "lose most of my list";
 pub const TIMEOUT_CUE: &str = "take too long";
 const REWRITTEN: &str = "Here is a completely different sentence that says the same thing in other words.";
 /// Drafts in another language the stand-in can "translate", so a translated answer reads as one.
@@ -310,10 +313,16 @@ pub fn answer(text: &str, mode: &Mode, translated: bool) -> (Answer, usize) {
         let keep = if text.contains(OWN.0) { vec![(OWN.0.into(), OWN.1.into())] } else { vec![] };
         return (Answer::with(true, fixed, segments, Some(verdict), false, keep), changed);
     }
+    let loses_list = !is_fix && mode.id != "concise" && !mode.id.starts_with("custom-") && text.to_lowercase().contains(LOSES_LIST_CUE);
+    if loses_list {
+        fixed = fixed.trim_end().lines().last().unwrap_or_default().into();
+    }
     let toned = if is_fix { fixed } else { format!("{}: {fixed}", mode.label) };
     let segments = crate::model::one_mark_each(crate::model::diff(text, &toned));
     let changed = changed_words(&segments);
-    (Answer::with(is_fix, toned, segments, None, translated, vec![]), changed)
+    let mut answer = Answer::with(is_fix, toned, segments, None, translated, vec![]);
+    answer.lost_lines = loses_list.then(|| crate::model::LostLines::all_of(text));
+    (answer, changed)
 }
 
 /// `FixGuard.evaluate`'s verdict: nothing changed, a real proofread, or a rewrite (more than
@@ -459,6 +468,26 @@ mod tests {
         assert_eq!(a.text, "The order will arrive by tomorrow, please tell the customer.");
         assert!(a.translated);
         assert_eq!(a.verdict, None);
+    }
+
+    #[test]
+    fn a_tone_can_lose_a_list() {
+        let list = "please lose most of my list\n- one\n- two\n- three\n- four\n- five\ncall me";
+        for mode in &tones() {
+            let (a, _) = answer(list, mode, false);
+            let loses = mode.id != "fix" && mode.id != "concise";
+            assert_eq!((a.lost_lines.is_some(), a.text.contains("three")), (loses, !loses), "{}", mode.id);
+        }
+        assert!(answer(FIXABLE, &tones()[1], false).0.lost_lines.is_none());
+        let own = Mode { id: "custom-1".into(), label: "Summary".into(), instruction: String::new() };
+        assert!(answer(list, &own, false).0.lost_lines.is_none(), "a tone of someone's own may be asked to cut");
+        // journeys.py's LONG_LIST and LIST_LOST: one mark to click for the whole list.
+        let long = "please lose most of my list\n- 4 brake pads\n- 2 oil filters\n- wiper blades\n- 1 fan belt\n- spark plugs x8\n- coolant 5l\ncall me if anything is missing";
+        let (a, _) = answer(long, &tones()[1], false);
+        assert_eq!(a.text, "Professional: call me if anything is missing");
+        assert_eq!(answer(long, &tones()[0], false).0.text, long);
+        let marks: Vec<_> = a.changes().iter().map(|c| crate::marks::spoken(c, crate::model::One::Change, None)).collect();
+        assert!(marks.len() == 1 && marks[0].contains("brake pads"), "{marks:?}");
     }
 
     #[test]

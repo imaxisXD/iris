@@ -14,7 +14,7 @@ use crate::hotkey::{GestureDetector, GestureOutcome, HOLD_DURATION, TAP_MAX_GAP,
 use crate::keys::{self, Os, Problem};
 use crate::learn_words;
 use crate::live_slip;
-use crate::model::{self, Action, Answer, Failure, Note, Panel, Phase, Seg, Verdict as DiffVerdict};
+use crate::model::{self, Action, Answer, Copied, Failure, NOT_COPIED, Note, Panel, Phase, Seg, Verdict as DiffVerdict};
 use crate::opening::{self, Room, Script};
 use crate::page;
 use crate::panel;
@@ -224,14 +224,18 @@ fn prop_panel_footer_priority_and_single_tone_tab_rule() {
         let tones: Vec<String> = (0..tone_count).map(|i| if i == 0 { "Fix".into() } else { format!("T{i}") }).collect();
         let selected = rng.usize(0..tone_count);
         let can_replace = rng.bool();
-        let copied = rng.bool();
+        let copied = [Copied::No, Copied::Going, Copied::Yes, Copied::Failed][rng.usize(0..4)];
         let retry_note = rng.bool().then(|| "same answer".to_string());
         let phase = match rng.usize(0..6) {
             0 => Phase::Preparing,
             1 => Phase::Generating("hi".into()),
             2 => Phase::Done(Answer::fix("hi", "hi", Some(DiffVerdict::Unchanged), false)),
             3 => Phase::Done(Answer::fix("hi", "hello", Some(DiffVerdict::Heavy), rng.bool())),
-            4 => Phase::Done(Answer::tone("hi", "Hello!", rng.bool())),
+            4 => {
+                let mut a = Answer::tone("hi", "Hello!", rng.bool());
+                a.lost_lines = rng.bool().then(|| crate::model::LostLines { lines: vec!["- one".into()], of: 1 });
+                Phase::Done(a)
+            }
             _ => Phase::Failed(Failure { note: "ran out of time".into(), can_retry: rng.bool() }),
         };
         let p = Panel {
@@ -247,15 +251,22 @@ fn prop_panel_footer_priority_and_single_tone_tab_rule() {
             retry_note: retry_note.clone(),
             skipped: vec![],
             picked: None,
+            keys: Default::default(),
         };
         let f = p.footer();
 
         // Nothing undone: no count to read aloud, and never the row for going through the fixes.
         assert!(f.left.is_none() && !matches!(f.note, Note::Picked { .. }));
 
-        // Priority: Copied > Retry > LooksGood / Problem / Translated / BigRewrite / Keys
-        if copied {
-            assert_eq!(f.note, Note::Copied);
+        // Priority: Copied > ListMissing > Retry > LooksGood / Problem / Translated / BigRewrite / Keys
+        if copied != Copied::No {
+            assert_eq!(f.note, match copied {
+                Copied::Going => Note::Copying,
+                Copied::Failed => Note::Problem(NOT_COPIED.into()),
+                _ => Note::Copied,
+            });
+        } else if matches!(&phase, Phase::Done(a) if a.lost_lines.is_some()) {
+            assert_eq!(f.note, Note::ListMissing);
         } else if let Some(r) = retry_note {
             assert_eq!(f.note, Note::Retry(r));
         }
@@ -436,10 +447,11 @@ fn prop_opening_screen_place_arrival_and_panel_height() {
             app_name: None,
             app_bundle: None,
             can_replace: true,
-            copied: false,
+            copied: Copied::No,
             retry_note: None,
             skipped: vec![],
             picked: None,
+            keys: Default::default(),
         };
         let h = panel::body_height(&p);
         assert!(h >= prev_h - 1e-4, "body_height shrank during streaming: {h} < {prev_h}");

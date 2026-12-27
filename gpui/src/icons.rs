@@ -5,7 +5,8 @@
 use crate::riso::Img as Pixels;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
-use crate::riso::{self, Rgb8, ink, print_icon, str_seed};
+use crate::icon_moves::{Book, Bubble, Chip, Key, Ladybird, Nib, Padlock, Pose, Sliders, Sprout, Tiles};
+use crate::riso::{self, IconPlate, Rgb8, ink, print_icon, str_seed};
 
 /// A plate being drawn: grey on white, in the 80-point canvas (`CGContext` in Swift).
 pub struct Draw<'a> {
@@ -46,6 +47,42 @@ pub fn print(pixels: u32, seed: i64, plates: &[(Rgb8, i32, i32, Art)]) -> Vec<u8
     print_icon(pixels, seed, &list)
 }
 
+/// What an icon's three plates print: the crema shadow, the colour, and the espresso ink over them.
+pub trait Drawing {
+    fn shade(&self, d: &mut Draw);
+    fn colour(&self, d: &mut Draw);
+    fn ink(&self, d: &mut Draw);
+}
+
+impl Drawing for [Art; 3] {
+    fn shade(&self, d: &mut Draw) {
+        self[0](d)
+    }
+    fn colour(&self, d: &mut Draw) {
+        self[1](d)
+    }
+    fn ink(&self, d: &mut Draw) {
+        self[2](d)
+    }
+}
+
+/// Dots across an icon's print: shown at 22 points, a pixel a dot at 2×.
+pub const DOTS: u32 = 44;
+/// How many dots the shadow and the colour are nudged off the ink.
+pub const OFF_REGISTER: [(i32, i32); 2] = [(2, 2), (-1, -1)];
+
+impl dyn Drawing + '_ {
+    /// The plates to print it from, the shadow's and the colour's nudged `off` the ink's.
+    pub fn plates<R>(&self, off: [(i32, i32); 2], print: impl FnOnce(&[IconPlate]) -> R) -> R {
+        let [shade, colour] = off;
+        print(&[
+            (ink::CREMA, shade.0, shade.1, &|pm, t| self.shade(&mut Draw { pm, t, pen: 4.8 })),
+            (ink::PINK, colour.0, colour.1, &|pm, t| self.colour(&mut Draw { pm, t, pen: 4.8 })),
+            (ink::ESPRESSO, 0, 0, &|pm, t| self.ink(&mut Draw { pm, t, pen: 4.8 })),
+        ])
+    }
+}
+
 // MARK: - Shapes
 
 pub fn circle(x: f32, y: f32, r: f32) -> Path {
@@ -78,7 +115,7 @@ fn push_rounded(b: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
     b.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
     b.close();
 }
-fn poly(points: &[(f32, f32)], close: bool) -> Path {
+pub fn poly(points: &[(f32, f32)], close: bool) -> Path {
     let mut b = PathBuilder::new();
     for (i, p) in points.iter().enumerate() {
         if i == 0 { b.move_to(p.0, p.1) } else { b.line_to(p.0, p.1) }
@@ -136,106 +173,21 @@ impl Icon {
         }
     }
 
-    fn art(self) -> [Art; 3] {
+    /// The icon as it stands. The ones that move are drawn beside their moves (`icon_moves`).
+    pub fn drawing(self) -> Box<dyn Drawing> {
+        let still = |plates: [Art; 3]| -> Box<dyn Drawing> { Box::new(plates) };
         match self {
-            Icon::General => [
-                |d| for (y, x) in SLIDERS { d.fill(&circle(x + 2.0, y + 2.0, 8.0), 150) },
-                |d| for (y, x) in SLIDERS { d.fill(&circle(x, y, 8.0), 40) },
-                |d| {
-                    d.pen(4.4);
-                    for (y, x) in SLIDERS {
-                        d.stroke(&line(10.0, y, x - 8.0, y));
-                        d.stroke(&line(x + 8.0, y, 70.0, y));
-                        d.stroke(&circle(x, y, 8.0));
-                    }
-                },
-            ],
-            Icon::Shortcuts => [
-                |d| d.fill(&rounded(14.0, 18.0, 56.0, 52.0, 9.0), 150),
-                |d| d.fill(&rounded(18.0, 18.0, 44.0, 36.0, 6.0), 60),
-                |d| {
-                    d.pen(4.8);
-                    d.stroke(&rounded(12.0, 14.0, 56.0, 52.0, 9.0));
-                    d.pen(3.6);
-                    let (cx, cy, h, r) = (40.0, 37.0, 6.0, 5.0);
-                    d.stroke(&line(cx - h, cy - h, cx + h, cy - h));
-                    d.stroke(&line(cx - h, cy + h, cx + h, cy + h));
-                    d.stroke(&line(cx - h, cy - h, cx - h, cy + h));
-                    d.stroke(&line(cx + h, cy - h, cx + h, cy + h));
-                    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                        d.stroke(&circle(cx + dx * (h + r), cy + dy * (h + r), r));
-                    }
-                },
-            ],
-            Icon::Tones => [
-                |d| d.fill(&bubble(), 150),
-                |d| d.fill(&bubble(), 75),
-                |d| {
-                    d.pen(4.8);
-                    d.stroke(&rounded(10.0, 14.0, 60.0, 40.0, 12.0));
-                    d.stroke(&poly(&[(24.0, 54.0), (17.0, 68.0), (38.0, 54.0)], false));
-                    d.pen(4.2);
-                    let mut pts = vec![(20.0, 34.0)];
-                    let mut x = 20.0f32;
-                    while x <= 60.0 {
-                        pts.push((x, 34.0 + 6.0 * ((x - 20.0) / 40.0 * 2.0 * std::f32::consts::PI).sin()));
-                        x += 1.0;
-                    }
-                    d.stroke(&poly(&pts, false));
-                },
-            ],
-            Icon::Apps => [
-                |d| for (x, y) in TILES { d.fill(&rounded(x + 1.0, y + 1.0, 24.0, 24.0, 6.0), 150) },
-                |d| for (i, (x, y)) in TILES.iter().enumerate() { d.fill(&rounded(*x, *y, 24.0, 24.0, 6.0), if i == 1 { 25 } else { 180 }) },
-                |d| {
-                    d.pen(4.8);
-                    for (x, y) in TILES { d.stroke(&rounded(x, y, 24.0, 24.0, 6.0)) }
-                },
-            ],
-            Icon::Model => [
-                |d| d.fill(&rounded(21.0, 22.0, 40.0, 40.0, 6.0), 150),
-                |d| {
-                    d.fill(&rounded(20.0, 20.0, 40.0, 40.0, 6.0), 170);
-                    d.fill(&rounded(30.0, 30.0, 20.0, 20.0, 3.0), 20);
-                },
-                |d| {
-                    d.pen(4.8);
-                    d.stroke(&rounded(20.0, 20.0, 40.0, 40.0, 6.0));
-                    d.pen(3.6);
-                    d.stroke(&rounded(30.0, 30.0, 20.0, 20.0, 3.0));
-                    d.pen(4.0);
-                    for i in 0..3 {
-                        let c = 29.0 + i as f32 * 11.0;
-                        d.stroke(&line(c, 11.0, c, 19.0));
-                        d.stroke(&line(c, 61.0, c, 69.0));
-                        d.stroke(&line(11.0, c, 19.0, c));
-                        d.stroke(&line(61.0, c, 69.0, c));
-                    }
-                },
-            ],
-            Icon::Updates => [
-                |d| {
-                    d.fill(&ellipse(41.0, 67.5, 54.0, 11.0), 140);
-                    d.fill(&sprout_leaf((41.0 + 2.0, 34.0 + 2.0), (66.0 + 2.0, 14.0 + 2.0), 12.0), 150);
-                },
-                |d| {
-                    d.fill(&sprout_leaf((41.0, 34.0), (66.0, 14.0), 12.0), 40);
-                    d.fill(&sprout_leaf((39.0, 46.0), (13.0, 34.0), 10.0), 170);
-                },
-                |d| {
-                    d.pen(4.8);
-                    let mut b = PathBuilder::new();
-                    b.move_to(40.0, 66.0);
-                    b.cubic_to(36.0, 54.0, 44.0, 44.0, 41.0, 32.0);
-                    d.stroke(&b.finish().unwrap());
-                    d.stroke(&sprout_leaf((39.0, 46.0), (13.0, 34.0), 10.0));
-                    d.stroke(&sprout_leaf((41.0, 34.0), (66.0, 14.0), 12.0));
-                    d.stroke(&line(14.0, 67.0, 66.0, 66.0));
-                    d.pen(3.4);
-                    d.stroke(&line(41.0, 34.0, 58.0, 21.0));
-                },
-            ],
-            Icon::Tray => [
+            Icon::General => Box::new(Sliders::REST),
+            Icon::Shortcuts => Box::new(Key::REST),
+            Icon::Tones => Box::new(Bubble::REST),
+            Icon::Apps => Box::new(Tiles::REST),
+            Icon::Model => Box::new(Chip::REST),
+            Icon::Updates => Box::new(Sprout::REST),
+            Icon::Words => Box::new(Book::REST),
+            Icon::Privacy => Box::new(Padlock::REST),
+            Icon::About => Box::new(Nib::REST),
+            Icon::Bug => Box::new(Ladybird::REST),
+            Icon::Tray => still([
                 |d| d.fill(&rounded(12.0, 24.0, 60.0, 44.0, 4.0), 150),
                 |d| {
                     d.fill(&tray_body(), 185);
@@ -246,8 +198,8 @@ impl Icon {
                     d.stroke(&tray_body());
                     d.stroke(&tray_front());
                 },
-            ],
-            Icon::Wand => [
+            ]),
+            Icon::Wand => still([
                 |d| d.fill(&star_at(2.0), 150),
                 |d| d.fill(&star_at(0.0), 30),
                 |d| {
@@ -260,79 +212,8 @@ impl Icon {
                     d.stroke(&line(14.0, 36.0, 22.0, 38.0));
                     d.stroke(&line(62.0, 50.0, 66.0, 58.0));
                 },
-            ],
-            Icon::Words => [
-                |d| d.fill(&ellipse(42.0, 67.5, 60.0, 11.0), 140),
-                |d| {
-                    d.fill(&book_page(false), 60);
-                    d.fill(&book_page(true), 175);
-                },
-                |d| {
-                    d.pen(4.8);
-                    d.stroke(&book_page(false));
-                    d.stroke(&book_page(true));
-                    d.pen(3.6);
-                    for y in [36.0, 48.0] {
-                        d.stroke(&line(16.0, y, 33.0, y + 1.5));
-                        d.stroke(&line(64.0, y, 47.0, y + 1.5));
-                    }
-                },
-            ],
-            Icon::Privacy => [
-                |d| d.fill(&rounded(18.0, 37.0, 48.0, 36.0, 7.0), 150),
-                |d| d.fill(&rounded(16.0, 34.0, 48.0, 36.0, 7.0), 60),
-                |d| {
-                    d.pen(5.4);
-                    let mut b = PathBuilder::new();
-                    b.move_to(27.0, 34.0);
-                    b.line_to(27.0, 25.0);
-                    b.cubic_to(27.0, 8.0, 53.0, 8.0, 53.0, 25.0);
-                    b.line_to(53.0, 34.0);
-                    d.stroke(&b.finish().unwrap());
-                    d.pen(4.8);
-                    d.stroke(&rounded(16.0, 34.0, 48.0, 36.0, 7.0));
-                    d.fill(&circle(40.0, 49.0, 5.0), 0);
-                    d.pen(4.4);
-                    d.stroke(&line(40.0, 51.0, 40.0, 60.0));
-                },
-            ],
-            Icon::About => [
-                |d| d.fill(&nib(true, 2.0), 150),
-                |d| {
-                    d.fill(&nib(true, 0.0), 175);
-                    d.fill(&nib(false, 0.0), 45);
-                },
-                |d| {
-                    d.pen(4.8);
-                    d.stroke(&nib(true, 0.0));
-                    d.stroke(&line(26.0, 24.0, 54.0, 24.0));
-                    d.fill(&circle(40.0, 40.0, 4.5), 0);
-                    d.pen(3.4);
-                    d.stroke(&line(40.0, 44.0, 40.0, 70.0));
-                },
-            ],
-            Icon::Bug => [
-                |d| d.fill(&ellipse(40.0 + 2.0, 48.0 + 3.0, 42.0, 44.0), 150),
-                |d| d.fill(&ellipse(40.0, 48.0, 42.0, 44.0), 35),
-                |d| {
-                    d.pen(3.8);
-                    for (x1, y1, x2, y2) in [(22.0, 38.0, 11.0, 33.0), (20.0, 49.0, 9.0, 50.0), (22.0, 60.0, 12.0, 67.0)] {
-                        d.stroke(&line(x1, y1, x2, y2));
-                        d.stroke(&line(80.0 - x1, y1, 80.0 - x2, y2));
-                    }
-                    d.stroke(&line(35.0, 17.0, 29.0, 8.0));
-                    d.stroke(&line(45.0, 17.0, 51.0, 8.0));
-                    d.fill(&circle(40.0, 24.0, 9.0), 25);
-                    d.pen(4.8);
-                    d.stroke(&ellipse(40.0, 48.0, 42.0, 44.0));
-                    d.pen(3.6);
-                    d.stroke(&line(40.0, 30.0, 40.0, 69.0));
-                    for (x, y, r) in [(30.0, 41.0, 4.6), (50.0, 41.0, 4.6), (29.0, 57.0, 3.8), (51.0, 57.0, 3.8)] {
-                        d.fill(&circle(x, y, r), 25);
-                    }
-                },
-            ],
-            Icon::Clock => [
+            ]),
+            Icon::Clock => still([
                 |d| d.fill(&circle(41.0, 47.0, 25.0), 150),
                 |d| {
                     d.fill(&circle(40.0, 45.0, 24.0), 120);
@@ -351,8 +232,8 @@ impl Icon {
                     d.stroke(&line(40.0, 45.0, 51.0, 51.0));
                     d.fill(&circle(40.0, 45.0, 4.0), 0);
                 },
-            ],
-            Icon::Hand => [
+            ]),
+            Icon::Hand => still([
                 |d| for p in palm(0.0) { d.fill(&p.transform(Transform::from_translate(1.0, 2.0)).unwrap(), 150) },
                 |d| for p in palm(0.0) { d.fill(&p, 85) },
                 |d| {
@@ -361,8 +242,8 @@ impl Icon {
                     for p in palm(0.0) { d.stroke(&p) }
                     for p in palm(2.1) { d.fill(&p, 255) }
                 },
-            ],
-            Icon::PaperPlane => [
+            ]),
+            Icon::PaperPlane => still([
                 |d| d.fill(&ellipse(34.0, 70.0, 40.0, 8.0), 140),
                 |d| {
                     d.fill(&plane_outline(), 170);
@@ -376,31 +257,29 @@ impl Icon {
                     d.stroke(&line(8.0, 56.0, 18.0, 52.0));
                     d.stroke(&line(14.0, 64.0, 24.0, 60.0));
                 },
-            ],
+            ]),
         }
+    }
+
+    /// Where the noise of its print begins.
+    pub fn seed(self) -> i64 {
+        str_seed(self.raw(), 11)
     }
 
     /// Prints this icon at `pixels` square with custom crema/pink plate registration offsets.
     pub fn print_rgba(self, pixels: u32, crema: (i32, i32), pink: (i32, i32)) -> Vec<u8> {
-        let [shade, pink_art, inked] = self.art();
-        print(
-            pixels,
-            str_seed(self.raw(), 11),
-            &[(ink::CREMA, crema.0, crema.1, shade), (ink::PINK, pink.0, pink.1, pink_art), (ink::ESPRESSO, 0, 0, inked)],
-        )
+        self.drawing().plates([crema, pink], |plates| print_icon(pixels, self.seed(), plates))
     }
 
-    /// `RisoIcon.image()`: printed at 44 pixels (shown at 22 points, a pixel a dot at 2×).
     /// The icon `points` square, crisp (`RisoIconView`: the 44-pixel print, `.interpolation(.none)`).
     pub fn image_at(self, points: f32, scale: f32) -> Pixels {
-        riso::cached_crisp(format!("icon-{}", self.raw()), 44, || self.print_rgba(44, (2, 2), (-1, -1)), points, scale)
+        let [crema, pink] = OFF_REGISTER;
+        riso::cached_crisp(format!("icon-{}", self.raw()), DOTS, || self.print_rgba(DOTS, crema, pink), points, scale)
     }
 }
 
-const SLIDERS: [(f32, f32); 3] = [(20.0, 52.0), (40.0, 26.0), (60.0, 44.0)];
-const TILES: [(f32, f32); 4] = [(12.0, 12.0), (44.0, 12.0), (12.0, 44.0), (44.0, 44.0)];
-
-fn bubble() -> Path {
+/// A speech bubble and its tail.
+pub fn bubble() -> Path {
     let mut b = PathBuilder::new();
     push_rounded(&mut b, 10.0, 14.0, 60.0, 40.0, 12.0);
     b.move_to(24.0, 52.0);
@@ -409,7 +288,8 @@ fn bubble() -> Path {
     b.finish().unwrap()
 }
 
-fn sprout_leaf(base: (f32, f32), tip: (f32, f32), bulge: f32) -> Path {
+/// A leaf from `base` to `tip`, bulging so far each side.
+pub fn sprout_leaf(base: (f32, f32), tip: (f32, f32), bulge: f32) -> Path {
     let mid = ((base.0 + tip.0) / 2.0, (base.1 + tip.1) / 2.0);
     let (dx, dy) = (tip.0 - base.0, tip.1 - base.1);
     let len = dx.hypot(dy);
@@ -440,19 +320,8 @@ fn star_at(d: f32) -> Path {
     poly(&pts, true)
 }
 
-fn book_page(mirror: bool) -> Path {
-    let f = |x: f32| if mirror { 80.0 - x } else { x };
-    let mut b = PathBuilder::new();
-    b.move_to(40.0, 26.0);
-    b.quad_to(f(26.0), 15.0, f(9.0), 22.0);
-    b.line_to(f(9.0), 62.0);
-    b.quad_to(f(26.0), 55.0, 40.0, 66.0);
-    b.close();
-    b.finish().unwrap()
-}
-
 /// The pen nib's outline, or its left half; nudged by `d`.
-fn nib(whole: bool, d: f32) -> Path {
+pub fn nib(whole: bool, d: f32) -> Path {
     let mut b = PathBuilder::new();
     b.move_to(40.0 + d, 72.0 + d);
     b.cubic_to(32.0 + d, 58.0 + d, 20.0 + d, 44.0 + d, 22.0 + d, 30.0 + d);
@@ -512,4 +381,40 @@ pub fn sheet(scale: f32) -> gpui::Div {
         small = small.child(div().w(z(46.0)).flex().justify_center().child(printed(24.0, 24.0, &img)));
     }
     div().p(z(24.0)).bg(crate::riso::col(crate::riso::hue::I1)).flex().flex_col().gap(z(20.0)).child(big).child(small)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DOTS, Icon, OFF_REGISTER};
+    use sha2::{Digest, Sha256};
+
+    /// Every icon's print, dot for dot, as Iris has always drawn it. An icon that also moves is drawn
+    /// from the same shapes, so a change to a move that shifts the still icon shows here.
+    #[test]
+    fn the_still_icons_are_printed_as_ever() {
+        let printed: Vec<String> = Icon::ALL
+            .iter()
+            .map(|i| {
+                let sum = Sha256::digest(i.print_rgba(DOTS, OFF_REGISTER[0], OFF_REGISTER[1]));
+                format!("{} {}", i.raw(), sum[..8].iter().map(|b| format!("{b:02x}")).collect::<String>())
+            })
+            .collect();
+        assert_eq!(printed, [
+            "general 21a8af75e24e2a29",
+            "shortcuts 262edc319248fe48",
+            "tones 3cfffa7851b8264a",
+            "words d22178c605787fdf",
+            "apps 3dc19b8aaa0abc96",
+            "model b6570a816821e35b",
+            "privacy b50cf33131d7ec44",
+            "updates a2bae2344159ce2c",
+            "about eac25df79604436a",
+            "clock 1d45aeba38c78ec7",
+            "hand b856617f6a6a8414",
+            "paperPlane 92604fca21e7e27f",
+            "tray 7c7ac0cdf1e3cb85",
+            "bug b880fd04abc35519",
+            "wand af6bfc9151addc67",
+        ]);
+    }
 }

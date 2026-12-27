@@ -291,8 +291,9 @@ struct CurlDownloadTests {
         let task = Task {
             try await CurlDownload.fetch(URL(string: "https://example.invalid/slow.gguf")!, toPartOf: file, bytes: 100, curl: fakeCurl) { _ in }
         }
-        // Wait until the child has recorded its PID.
-        for _ in 0..<40 {
+        // Wait until the child has recorded its PID. A new script's first start can take a while on a
+        // busy Mac, so this only gives up when it never comes.
+        for _ in 0..<1200 {
             if FileManager.default.fileExists(atPath: pidFile.path) { break }
             try await Task.sleep(nanoseconds: 25_000_000)
         }

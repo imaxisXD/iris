@@ -546,7 +546,7 @@ const UNFINISHED: &str = "The update didn't finish installing, so nothing change
 /// Windows wouldn't start the updater at all: trying again can't help, so these words end by sending
 /// people to the download (`sends_to_download`).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const BLOCKED: &str = "Windows blocked the update helper from starting. Download the installer instead.";
+pub const BLOCKED: &str = "Windows blocked the update. Download the installer instead.";
 /// Windows didn't get the updater going in time: another go may, and so does the download.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const TOO_SLOW: &str = "Windows took too long to start the update, so nothing changed. Try again or download it yourself.";
@@ -1052,12 +1052,30 @@ pub(crate) fn curl_cmd() -> Command {
     cmd
 }
 
-pub(crate) fn curl_content_length(url: &str, ctrl: Option<&DownloadControl>) -> Option<u64> {
-    if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
-        return None;
+/// What the server says it has.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Offered {
+    len: Option<u64>,
+    /// Its ETag: another one means the file isn't the one it was.
+    tag: Option<String>,
+}
+
+impl Offered {
+    /// From the answer to a `--head`, after any redirects: only the last answer is about the file.
+    fn read(head: &str) -> Self {
+        let last = head.rfind("HTTP/").map_or("", |at| &head[at..]);
+        let of = |name: &str| {
+            last.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
+        };
+        Self { len: of("content-length").and_then(|v| v.parse().ok()).filter(|&n| n > 0), tag: of("etag").filter(|t| !t.is_empty()) }
     }
+}
+
+/// Asks what's at `url` before fetching it. `None`: nobody answered at that address (or Cancel).
+/// A server that answers but won't say gives an empty `Offered`; the download goes ahead without.
+fn curl_offered(url: &str, ctrl: Option<&DownloadControl>) -> Option<Offered> {
     let mut child = curl_cmd()
-        .args(["--head", "--location", "--silent", "--max-time", "10", url])
+        .args(["--head", "--location", "--fail", "--silent", "--max-time", "15", "--write-out", "\nconnected %{time_connect}", url])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1066,163 +1084,265 @@ pub(crate) fn curl_content_length(url: &str, ctrl: Option<&DownloadControl>) -> 
     if let Some(c) = ctrl {
         c.child_pid.store(child.id(), Ordering::SeqCst);
     }
-    let out = loop {
+    let ended = loop {
         if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(c) = ctrl {
-                c.child_pid.store(0, Ordering::SeqCst);
-            }
-            return None;
+            break false;
         }
         match child.try_wait() {
-            Ok(Some(_)) => {
-                if let Some(c) = ctrl {
-                    c.child_pid.store(0, Ordering::SeqCst);
-                }
-                break child.wait_with_output().ok()?;
-            }
+            Ok(Some(_)) => break true,
             Ok(None) => std::thread::sleep(Duration::from_millis(40)),
-            Err(_) => {
-                if let Some(c) = ctrl {
-                    c.child_pid.store(0, Ordering::SeqCst);
-                }
-                return None;
-            }
+            Err(_) => break false,
         }
     };
-    if !out.status.success() {
+    if let Some(c) = ctrl {
+        c.child_pid.store(0, Ordering::SeqCst);
+    }
+    if !ended {
         return None;
     }
+    let out = child.wait_with_output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .rev()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok()).flatten()
-        })
-        .filter(|&n| n > 0)
+    if out.status.success() {
+        return Some(Offered::read(&text));
+    }
+    // "connected 0.000000" (or "0,000000"): it never got as far as a connection.
+    let connected = text.rsplit("connected ").next().is_some_and(|t| t.contains(|c: char| ('1'..='9').contains(&c)));
+    connected.then(Offered::default)
 }
 
-/// Resumable, cancellable `curl` download with free-disk pre-check and real byte progress polling.
+/// How one run of curl ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    Whole,
+    /// The connection stalled, dropped or never came, or the server is busy: worth another try.
+    Dropped,
+    /// The server won't carry on from the middle of this file.
+    FromTheStart,
+    NoSpace,
+    /// Asking again would get the same answer.
+    Refused,
+}
+
+fn how_it_ended(code: Option<i32>, stderr: &str) -> Ended {
+    // Exit 22, or 56 over HTTP/2 (the Mac's curl 8.7 from GitHub): the number is only in the words.
+    let answer = stderr.split("returned error: ").nth(1).and_then(|n| n.get(..3));
+    match (code, answer) {
+        (Some(0), _) => Ended::Whole,
+        (Some(33), _) | (_, Some("416")) => Ended::FromTheStart,
+        // The answers curl's own --retry calls passing.
+        (_, Some("408" | "429" | "500" | "502" | "503" | "504")) => Ended::Dropped,
+        (_, Some(_)) => Ended::Refused,
+        // Write error (commonly disk full).
+        (Some(23), _) => Ended::NoSpace,
+        // No such host, no connection, cut short, timed out, TLS broke off, empty answer, send and receive, HTTP/2.
+        (Some(6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92), _) => Ended::Dropped,
+        _ => Ended::Refused,
+    }
+}
+
+/// A download that was coming in and has gone quiet this long is dropped and carried on over a new
+/// connection. (A try's first byte gets curl's 25 s: some networks check a file first.)
+const QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+/// How long one download may take, tries and waits together.
+const LONGEST_DOWNLOAD: Duration = Duration::from_secs(45 * 60);
+/// A try got somewhere when the file is this much longer than it has ever been.
+const FURTHER: u64 = 10_000;
+
+/// How long Iris goes on without getting further, once it has tried twice.
+const PATIENCE: Duration = Duration::from_secs(75);
+
+/// The wait before the next try, after `idle` tries in a row that got nowhere, `stuck` since it last got
+/// further. `None`: give up. Once some of the file has come, the connection is known to work, so it gets
+/// more tries to come back.
+fn wait_before_next(idle: u32, came: bool, stuck: Duration, so_far: Duration) -> Option<Duration> {
+    let tries = if came { 5 } else { 3 };
+    let enough = idle >= tries || (idle >= 2 && stuck >= PATIENCE) || so_far >= LONGEST_DOWNLOAD;
+    (!enough).then(|| Duration::from_secs(1 << idle.saturating_sub(1)))
+}
+
+fn length_of(file: &Path) -> u64 {
+    std::fs::metadata(file).map_or(0, |m| m.len())
+}
+
+/// Waits before the next try, or until Cancel.
+fn pause(wait: Duration, cancelled: impl Fn() -> bool) {
+    let from = Instant::now();
+    while from.elapsed() < wait && !cancelled() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Runs curl once, adding to what's in `to` (`carry_on`) or writing it from the start.
+fn curl_once(url: &str, to: &Path, carry_on: bool, left: Duration, ctrl: Option<&DownloadControl>) -> Ended {
+    let mut cmd = curl_cmd();
+    cmd.args(["--location", "--fail", "--silent", "--show-error"]);
+    if carry_on {
+        cmd.args(["--continue-at", "-"]);
+    }
+    // Every flag here is in the curl.exe of Windows 10's oldest builds (7.55): one it didn't know would fail them all.
+    let child = cmd
+        .args(["--connect-timeout", "15", "--speed-limit", "1000", "--speed-time", "25", "--max-time"])
+        .arg(left.as_secs().max(1).to_string())
+        .arg("--output")
+        .arg(to)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+    let Ok(mut child) = child else { return Ended::Refused };
+    if let Some(c) = ctrl {
+        c.child_pid.store(child.id(), Ordering::SeqCst);
+    }
+    let mut len = length_of(to);
+    let mut grew: Option<Instant> = None;
+    let ended = loop {
+        let done = child.try_wait();
+        let now = length_of(to);
+        if now != len {
+            (len, grew) = (now, Some(Instant::now()));
+        }
+        if let Some(c) = ctrl {
+            // Never backwards, even when the server makes Iris start again.
+            c.downloaded.fetch_max(now, Ordering::SeqCst);
+        }
+        match done {
+            Ok(Some(status)) => {
+                let mut said = String::new();
+                if let Some(mut err) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = err.read_to_string(&mut said);
+                }
+                break how_it_ended(status.code(), &said);
+            }
+            Ok(None) => {}
+            Err(_) => break Ended::Refused,
+        }
+        let quiet = grew.is_some_and(|t| t.elapsed() >= QUIET);
+        if quiet || ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Ended::Dropped;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    };
+    if let Some(c) = ctrl {
+        c.child_pid.store(0, Ordering::SeqCst);
+    }
+    ended
+}
+
+/// Cancellable `curl` download with free-disk pre-check and real byte progress. One that stalls or drops
+/// carries on from where it stopped, in this go and in the next: curl's own `--retry` starts from byte 0
+/// again, so Iris does the retrying. Whether what came is good is not decided here but by the caller, on
+/// the whole file (`find_verified_mac_app`, `update_win::fetch`).
 pub(crate) fn curl_download_tracked(
     url: &str,
     to: &Path,
-    free_disk: Option<u64>,
+    mut free_disk: Option<u64>,
     ctrl: Option<&DownloadControl>,
     no_space_msg: &str,
 ) -> Result<(), String> {
     const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
     const CANCELLED: &str = "Update cancelled.";
-    if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
-        return Err(CANCELLED.into());
-    }
-    let expected_total = curl_content_length(url, ctrl);
-    if ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst)) {
-        return Err(CANCELLED.into());
-    }
-    if let (Some(c), Some(t)) = (ctrl, expected_total) {
-        c.total.store(t, Ordering::SeqCst);
-    }
-    if let Some(free) = free_disk {
-        let need = expected_total.map_or(250 * 1024 * 1024, |t| t.saturating_mul(3).max(250 * 1024 * 1024));
-        if free < need {
-            return Err(no_space_msg.into());
+    let cancelled = || ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst));
+    // Which file the part on disk is of, kept beside it for the next go.
+    let tag_file = to.with_extension("tag");
+    let started = Instant::now();
+    // The longest the file has been, once it's known what was left of an earlier go.
+    let mut longest: Option<u64> = None;
+    let (mut idle, mut came, mut can_carry_on, mut further) = (0, false, true, started);
+    let mut began_again = false;
+    loop {
+        if cancelled() {
+            return Err(CANCELLED.into());
         }
-    }
-
-    // Drop stale oversized partial files before attempting resume so HTTP 416 is avoided up front.
-    if let Some(expected) = expected_total
-        && let Ok(meta) = std::fs::metadata(to)
-        && meta.len() > expected
-    {
-        let _ = std::fs::remove_file(to);
-    }
-
-    // Resume on attempt 0 if a partial exists; if the server rejects the byte range (HTTP 416 / curl 33),
-    // unlink the stale partial and retry cleanly from byte 0 once.
-    'attempts: for attempt in 0..2u8 {
-        let mut cmd = curl_cmd();
-        cmd.args(["--location", "--fail", "--silent", "--show-error"]);
-        if attempt == 0 && to.exists() {
-            cmd.args(["--continue-at", "-"]);
+        // Asked before every try: GitHub's storage ignores `If-Range`, so only its tag tells whether the
+        // rest is still the rest of the same file.
+        let offered = curl_offered(url, ctrl);
+        if cancelled() {
+            return Err(CANCELLED.into());
         }
-        let mut child = cmd
-            .args([
-                "--speed-limit",
-                "1000",
-                "--speed-time",
-                "25",
-                "--retry",
-                "2",
-                "--max-time",
-                "900",
-                "--output",
-            ])
-            .arg(to)
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|_| OFFLINE.to_string())?;
-
-        if let Some(c) = ctrl {
-            c.child_pid.store(child.id(), Ordering::SeqCst);
-        }
-        loop {
+        if let Some(offered) = offered {
+            if let Some(free) = free_disk.take() {
+                let need = offered.len.map_or(250 * 1024 * 1024, |t| t.saturating_mul(3).max(250 * 1024 * 1024));
+                if free < need {
+                    return Err(no_space_msg.into());
+                }
+            }
+            let kept = std::fs::read_to_string(&tag_file).ok();
+            let another = matches!((&kept, &offered.tag), (Some(a), Some(b)) if a != b);
+            let start_over = another || offered.len.is_some_and(|len| length_of(to) > len);
+            if start_over {
+                let _ = std::fs::remove_file(to);
+                longest = None;
+            }
+            if let Some(tag) = offered.tag.filter(|t| kept.as_ref() != Some(t)) {
+                let _ = std::fs::write(&tag_file, tag);
+            }
+            let have = length_of(to);
+            let best = *longest.get_or_insert(have);
             if let Some(c) = ctrl {
-                if let Ok(m) = std::fs::metadata(to) {
-                    c.downloaded.store(m.len(), Ordering::SeqCst);
+                // A length that's only learned after a while mustn't pull the bar back from the 8% it stands at
+                // without one (`progress_fraction`).
+                let shown = c.downloaded.load(Ordering::SeqCst);
+                if let Some(len) = offered.len
+                    && (c.total.load(Ordering::SeqCst) > 0 || shown == 0 || shown * 12 >= len)
+                {
+                    c.total.store(len, Ordering::SeqCst);
+                    c.downloaded.fetch_min(len, Ordering::SeqCst);
                 }
-                if c.cancelled.load(Ordering::SeqCst) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    c.child_pid.store(0, Ordering::SeqCst);
-                    return Err(CANCELLED.into());
-                }
+                c.downloaded.fetch_max(have, Ordering::SeqCst);
             }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if let Some(c) = ctrl {
-                        c.child_pid.store(0, Ordering::SeqCst);
-                        if let Ok(m) = std::fs::metadata(to) {
-                            c.downloaded.store(m.len(), Ordering::SeqCst);
-                        }
-                    }
-                    if status.success() {
-                        return Ok(());
-                    }
-                    let mut stderr_text = String::new();
-                    if let Some(mut err) = child.stderr.take() {
-                        use std::io::Read;
-                        let _ = err.read_to_string(&mut stderr_text);
-                    }
-                    if attempt == 0 && to.exists() && is_range_resume_error(status.code(), &stderr_text) {
-                        let _ = std::fs::remove_file(to);
-                        if let Some(c) = ctrl {
-                            c.downloaded.store(0, Ordering::SeqCst);
-                        }
-                        continue 'attempts;
-                    }
-                    // curl exit 23 = write error (commonly disk full).
-                    return Err(if status.code() == Some(23) { no_space_msg.into() } else { OFFLINE.into() });
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(120)),
-                Err(_) => return Err(OFFLINE.into()),
+            // `start_over` again: Windows keeps a file that a virus checker is reading.
+            let carry_on = can_carry_on && have > 0 && !start_over;
+            let whole = |len: u64| offered.len.is_none_or(|all| all == len);
+            let ended = if carry_on && offered.len == Some(have) {
+                Ended::Whole
+            } else {
+                curl_once(url, to, carry_on, LONGEST_DOWNLOAD.saturating_sub(started.elapsed()), ctrl)
+            };
+            if cancelled() {
+                return Err(CANCELLED.into());
             }
+            match ended {
+                // One from the start has had its length checked by curl. One pieced together hasn't: curl
+                // also says it's done when the server has no more to send.
+                Ended::Whole if !carry_on || whole(length_of(to)) => return Ok(()),
+                Ended::Whole | Ended::FromTheStart if carry_on => {
+                    can_carry_on = false;
+                    let _ = std::fs::remove_file(to);
+                    // Measured from nothing again, so what comes now counts. Once: with a server that never
+                    // sends just the rest, a line that always breaks would look like getting further for ever.
+                    if !std::mem::replace(&mut began_again, true) {
+                        longest = Some(0);
+                    }
+                    continue;
+                }
+                Ended::NoSpace => return Err(no_space_msg.into()),
+                // What's there now came from the start, so the next try can ask for the rest of it.
+                Ended::Dropped => can_carry_on = true,
+                _ => return Err(OFFLINE.into()),
+            }
+            let now = length_of(to);
+            if now >= best + FURTHER {
+                (longest, idle, came, further) = (Some(now), 0, true, Instant::now());
+            } else {
+                idle += 1;
+            }
+        } else {
+            idle += 1;
         }
+        let Some(wait) = wait_before_next(idle, came, further.elapsed(), started.elapsed()) else {
+            return Err(OFFLINE.into());
+        };
+        pause(wait, cancelled);
     }
-    Err(OFFLINE.into())
 }
 
 // MARK: - Platform fetch, verify, and atomic handoff
-
-/// Returns `true` when `curl --continue-at -` failed because a stale partial file triggered an
-/// HTTP 416 Range Not Satisfiable (exit 22 with `416` in stderr) or curl range error (exit 33).
-pub(crate) fn is_range_resume_error(exit_code: Option<i32>, stderr: &str) -> bool {
-    exit_code == Some(33) || (exit_code == Some(22) && stderr.contains("416"))
-}
 
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
@@ -1699,11 +1819,221 @@ mod tests {
         assert!(!s.contains("rm -rf \"$previous\"\n    echo \"Installed"));
     }
 
+    /// One connection each: what's asked goes to `asked`, and `answer` writes to it.
+    fn server(answer: impl Fn(&str, Option<usize>, &mut std::net::TcpStream) + Send + 'static) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader};
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/Iris.zip", port.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for mut to in port.incoming().flatten() {
+                let head: Vec<String> = BufReader::new(&to).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let Some(method) = head.first().and_then(|l| l.split(' ').next()) else { continue };
+                let from = head.iter().find_map(|l| l.to_lowercase().strip_prefix("range: bytes=").and_then(|r| r.trim_end_matches('-').parse().ok()));
+                log.lock().unwrap().push(from.map_or(method.to_string(), |n: usize| format!("{method} {n}")));
+                answer(method, from, &mut to);
+            }
+        });
+        (url, asked)
+    }
+
+    fn head(status: &str, len: usize, tag: &str) -> Vec<u8> {
+        format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\nETag: \"{tag}\"\r\nConnection: close\r\n\r\n").into_bytes()
+    }
+
+    fn control() -> super::DownloadControl {
+        super::DownloadControl {
+            downloaded: Default::default(),
+            total: Default::default(),
+            #[cfg(windows)]
+            verifying: Default::default(),
+            child_pid: Default::default(),
+            cancelled: Default::default(),
+        }
+    }
+
+    fn fetch(url: &str, name: &str, before: Option<(&[u8], &str)>, ctrl: &super::DownloadControl) -> (Result<(), String>, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("iris-download-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Iris.zip");
+        if let Some((part, tag)) = before {
+            std::fs::write(&file, part).unwrap();
+            std::fs::write(dir.join("Iris.tag"), format!("\"{tag}\"")).unwrap();
+        }
+        let done = super::curl_download_tracked(url, &file, None, Some(ctrl), "no space");
+        let got = std::fs::read(&file).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        (done, got)
+    }
+
+    fn some_file(seed: usize) -> Vec<u8> {
+        (0..200_000).map(|i| (i * 7 + i / 256 + seed) as u8).collect()
+    }
+
+    /// A download that went quiet at 90% was fetched again from the first byte; one whose connection
+    /// closed wasn't tried again at all.
     #[test]
-    fn range_resume_error_identifies_http_416_and_curl_33() {
-        assert!(super::is_range_resume_error(Some(33), ""));
-        assert!(super::is_range_resume_error(Some(22), "curl: (22) The requested URL returned error: 416"));
-        assert!(!super::is_range_resume_error(Some(22), "curl: (22) The requested URL returned error: 404"));
-        assert!(!super::is_range_resume_error(Some(23), "write error"));
+    fn a_download_that_stops_carries_on_from_there() {
+        use std::io::Write;
+        for quiet in [false, true] {
+            let file = some_file(0);
+            let all = file.clone();
+            let (url, asked) = server(move |method, from, to| {
+                let from = from.unwrap_or(0);
+                let part = format!("206 Partial Content\r\nContent-Range: bytes {from}-{}/{}", all.len() - 1, all.len());
+                let _ = to.write_all(&head(if from > 0 { &part } else { "200 OK" }, all.len() - from, "a"));
+                if method == "HEAD" {
+                } else if from > 0 {
+                    let _ = to.write_all(&all[from..]);
+                } else {
+                    let _ = to.write_all(&all[..180_000]);
+                    if quiet {
+                        // Held open and silent for longer than the test: only Iris can end it.
+                        let held = to.try_clone().unwrap();
+                        std::thread::spawn(move || (std::thread::sleep(std::time::Duration::from_secs(20)), drop(held)));
+                    }
+                }
+            });
+            let ctrl = control();
+            let (done, got) = fetch(&url, if quiet { "quiet" } else { "closed" }, None, &ctrl);
+            assert_eq!((done, got == file), (Ok(()), true), "quiet: {quiet}");
+            // A curl that's stopped takes the few KB it hadn't written yet with it.
+            let asked = asked.lock().unwrap();
+            let from = asked.last().and_then(|l| l.strip_prefix("GET ")?.parse::<usize>().ok());
+            assert!(asked.len() == 4 && from.is_some_and(|n| (170_000..=180_000).contains(&n)), "quiet: {quiet}, {asked:?}");
+            assert_eq!(ctrl.downloaded.load(super::Ordering::SeqCst), 200_000);
+        }
+    }
+
+    /// Bytes of two files are never put together: not when the file changed since the last go, not when
+    /// the server sends all of it whatever it's asked for. One that's all here isn't fetched again.
+    #[test]
+    fn a_download_only_carries_on_with_the_same_file() {
+        use std::io::Write;
+        let (old, new) = (some_file(3), some_file(0));
+        for (name, part, tag, expect) in [
+            ("changed", &old[..150_000], "old", &["HEAD", "GET"][..]),
+            ("no-ranges", &new[..150_000], "a", &["HEAD", "GET 150000", "HEAD", "GET"]),
+            ("too-long", &[old.as_slice(), &old].concat(), "a", &["HEAD", "GET"]),
+            ("all-here", &new[..], "a", &["HEAD"]),
+        ] {
+            let all = new.clone();
+            let (url, asked) = server(move |method, _, to| {
+                let _ = to.write_all(&head("200 OK", all.len(), "a"));
+                if method == "GET" {
+                    let _ = to.write_all(&all);
+                }
+            });
+            let (done, got) = fetch(&url, name, Some((part, tag)), &control());
+            assert_eq!((done, got == new), (Ok(()), true), "{name}");
+            assert_eq!(*asked.lock().unwrap(), expect, "{name}");
+        }
+    }
+
+    /// The server wouldn't carry on with what was left of an earlier go, so Iris began again. Coming in
+    /// well on a line that keeps breaking, it was still given up: it hadn't got as far as that earlier go.
+    #[test]
+    fn beginning_again_counts_from_nothing() {
+        use std::io::Write;
+        let file = some_file(0);
+        let all = file.clone();
+        let (url, asked) = server(move |method, from, to| {
+            // GitHub's storage says this of a part it can't make sense of.
+            if from == Some(150_000) {
+                let _ = to.write_all(&head("416 Range Not Satisfiable", 0, "a"));
+                return;
+            }
+            let from = from.unwrap_or(0);
+            let part = format!("206 Partial Content\r\nContent-Range: bytes {from}-{}/{}", all.len() - 1, all.len());
+            let _ = to.write_all(&head(if from > 0 { &part } else { "200 OK" }, all.len() - from, "a"));
+            if method == "GET" {
+                let _ = to.write_all(&all[from..all.len().min(from + 45_000)]);
+            }
+        });
+        let (done, got) = fetch(&url, "again", Some((&file[..150_000], "a")), &control());
+        assert_eq!((done, got == file), (Ok(()), true), "{:?}", asked.lock().unwrap());
+    }
+
+    /// The other way round: a server that never sends just the rest, on a line that always breaks at the
+    /// same place, gets nowhere, however much of it comes each time. That's given up, not tried for 45 minutes.
+    #[test]
+    fn beginning_again_and_again_is_given_up() {
+        use std::io::Write;
+        let ctrl = control();
+        let (all, stop) = (some_file(0), ctrl.cancelled.clone());
+        let begun = std::sync::atomic::AtomicUsize::new(0);
+        let (url, asked) = server(move |method, from, to| {
+            if from.is_some() {
+                let _ = to.write_all(&head("416 Range Not Satisfiable", 0, "a"));
+                return;
+            }
+            let _ = to.write_all(&head("200 OK", all.len(), "a"));
+            if method == "GET" {
+                let _ = to.write_all(&all[..60_000]);
+                // Enough: it would go on.
+                stop.store(begun.fetch_add(1, super::Ordering::SeqCst) >= 12, super::Ordering::SeqCst);
+            }
+        });
+        let said = fetch(&url, "for-ever", None, &ctrl).0.unwrap_err();
+        assert!(said.starts_with("Couldn't reach GitHub"), "{said} {:?}", asked.lock().unwrap());
+    }
+
+    #[test]
+    fn cancel_is_heard_between_two_tries() {
+        let ctrl = control();
+        let stop = ctrl.cancelled.clone();
+        // Nobody's at this address: refused at once, so nearly all the time is waiting.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            stop.store(true, super::Ordering::SeqCst);
+        });
+        assert_eq!(fetch("http://127.0.0.1:1/Iris.zip", "cancel", None, &ctrl).0, Err("Update cancelled.".into()));
+        // Pressed during the longest wait: it doesn't sit it out.
+        let from = super::Instant::now();
+        super::pause(std::time::Duration::from_secs(60), || from.elapsed().as_millis() > 200);
+        assert!(from.elapsed().as_secs() < 30, "{:?}", from.elapsed());
+    }
+
+    #[test]
+    fn only_a_lost_connection_or_a_busy_server_is_tried_again() {
+        use super::{Ended, how_it_ended, wait_before_next};
+        let said = |code: u16| format!("curl: (22) The requested URL returned error: {code}");
+        for (code, stderr, expect) in [
+            (Some(0), String::new(), Ended::Whole),
+            (Some(6), String::new(), Ended::Dropped),
+            (Some(18), String::new(), Ended::Dropped),
+            (Some(28), String::new(), Ended::Dropped),
+            (Some(22), said(503), Ended::Dropped),
+            (Some(22), said(404), Ended::Refused),
+            (Some(22), said(416), Ended::FromTheStart),
+            (Some(56), said(404), Ended::Refused),
+            (Some(56), said(416), Ended::FromTheStart),
+            (Some(56), said(503), Ended::Dropped),
+            (Some(56), "curl: (56) Recv failure: Connection reset by peer".into(), Ended::Dropped),
+            (Some(33), String::new(), Ended::FromTheStart),
+            (Some(23), String::new(), Ended::NoSpace),
+            (Some(60), String::new(), Ended::Refused),
+            (Some(2), String::new(), Ended::Refused),
+            (None, String::new(), Ended::Refused),
+        ] {
+            assert_eq!(how_it_ended(code, &stderr), expect, "{code:?} {stderr}");
+        }
+        let s = std::time::Duration::from_secs;
+        let waits = |came, each| (0..).map_while(|idle| wait_before_next(idle, came, s(each * idle as u64), s(0))).map(|w| w.as_secs()).collect::<Vec<_>>();
+        assert_eq!((waits(false, 0), waits(true, 0)), (vec![1, 1, 2], vec![1, 1, 2, 4, 8]), "said no at once");
+        assert_eq!((waits(false, 41), waits(true, 26)), (vec![1, 1], vec![1, 1, 2]), "not a word for a while each time");
+        assert_eq!(wait_before_next(1, true, s(600), s(600)), Some(s(1)), "never after a single try");
+        assert_eq!(wait_before_next(0, true, s(0), super::LONGEST_DOWNLOAD), None, "however well it's going");
+    }
+
+    /// GitHub sends people on to its storage: only the last answer is about the file.
+    #[test]
+    fn what_the_server_has_is_read_from_its_last_answer() {
+        let moved = "HTTP/2 302 \r\ncontent-length: 7\r\netag: \"hop\"\r\n\r\n";
+        let offered = |s: &str| (super::Offered::read(s).len, super::Offered::read(s).tag);
+        assert_eq!(offered(&format!("{moved}HTTP/2 200 \r\nETag: \"0x8D\"\r\nContent-Length: 22018184\r\n\r\n")), (Some(22_018_184), Some("\"0x8D\"".into())));
+        assert_eq!(offered(&format!("{moved}HTTP/2 200 \r\n\r\n")), (None, None));
     }
 }

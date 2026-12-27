@@ -9,10 +9,14 @@
 //! outlines (`parts::martian_line`). What is turned (the Report a bug arrow, the words up
 //! the rule) is printed whole, turned.
 
-use gpui::{App, ClickEvent, Div, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, Window, WindowControlArea, div};
+use std::rc::Rc;
+
+use gpui::{App, ClickEvent, Div, HoverListenerMode, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, Window, WindowControlArea, div};
 use tiny_skia::{FillRule, PathBuilder, Rect, Transform};
 
+use crate::icon_moves;
 use crate::icons::Icon;
+use crate::interact::Live;
 use crate::letters::{self, Ghost};
 use crate::parts::*;
 use crate::pen;
@@ -66,7 +70,7 @@ impl Page {
     #[cfg(feature = "tooling")]
     pub fn snapshot_height(self) -> f32 {
         let general = if crate::keys::is_mac() { 1798.0 } else { 1715.0 };
-        [general, 1304.0, 1111.0, 729.0, 829.0, 1252.0, 627.0, 1630.0, 1350.0][self.index()]
+        [general, 1380.0, 1111.0, 729.0, 829.0, 1252.0, 627.0, 1630.0, 1350.0][self.index()]
     }
     fn icon(self) -> Icon {
         [Icon::General, Icon::Shortcuts, Icon::Tones, Icon::Words, Icon::Apps, Icon::Model, Icon::Privacy, Icon::Updates, Icon::About][self.index()]
@@ -77,10 +81,10 @@ impl Page {
     }
     fn running_head(self) -> [String; 3] {
         let n = format!("{:02} of {:02}", self.index() + 1, PAGES.len());
-        let [a, b] = [["When and where Iris shows up", "Changes save right away"], ["The keys that call Iris", "They work in any app"],
+        let [a, b] = [["When and where Iris shows up", "Changes save right away"], ["The keys that call Iris", "And the keys in its panel"],
                       ["How each rewrite sounds", "Names and links stay as written"], ["Names and terms to keep", "Iris never changes them"],
                       ["Where Iris reads text", "Turn it off in any app"], [crate::words::w("What runs on this Mac"), "Downloaded once"],
-                      ["What Iris can see", "Your text stays here"], ["New versions and what changed", "Checked quietly on GitHub"],
+                      ["What Iris can see", "Your text stays here"], ["New versions and what changed", "Straight from GitHub"],
                       ["Who made Iris and why", "Free and open source"]][self.index()];
         [n, a.into(), b.into()]
     }
@@ -106,7 +110,7 @@ pub struct Values {
     /// Each change can be undone on its own; it needs `show_changes`, since a mark is what's clicked.
     pub undo_one: bool,
     pub panel_when_clean: bool,
-    /// Remember checked answers: 0 = Off, 1 = While open, 2 = Recent.
+    /// Remember checked answers: 0 = Off, 1 = While open, 2 = Recent ones.
     pub answer_cache: usize,
     pub notes: [bool; 5],
     pub open_at_login: bool,
@@ -130,12 +134,13 @@ pub struct Values {
     /// Shortcuts: Open Iris, Quick Fix (none: off), the active scrap recorder, and Try Bench stage.
     pub open_shortcut: crate::store::Trigger,
     pub quick_fix: Option<crate::store::Trigger>,
+    pub panel_keys: crate::panel_keys::Keymap,
     pub recording: Option<crate::pages::shortcuts::Recording>,
     pub bench: crate::pages::shortcuts::BenchState,
     /// Every tone in order, hidden ones included, with the key that picks it in the panel.
     pub tones: Vec<ToneRow>,
     pub style_rules: Vec<String>,
-    pub glossary: Vec<String>,
+    pub glossary: Rc<[String]>,
     /// The apps Iris is off in (bundle ID, name), and the apps with a tone of their own
     /// (bundle ID, tone ID).
     pub excluded: Vec<(String, String)>,
@@ -159,6 +164,8 @@ pub struct Values {
     pub install_phase: Option<crate::update_install::InstallPhase>,
     /// Last install failure recovered after relaunch (shown with manual Download fallback).
     pub last_install_error: Option<String>,
+    /// How many seconds ago GitHub last answered whether there's a new Iris.
+    pub last_checked: Option<u64>,
     /// Whether an update is waiting (shows a subtle printed riso dot on the Updates nav row).
     pub has_pending_update: bool,
     /// Shared animation clock (`1000.0` when held still) for live gardens in Settings (Model & Updates).
@@ -179,8 +186,8 @@ pub struct ToneRow {
 /// The fields Settings types into.
 #[derive(Clone, Debug)]
 pub struct Fields {
-    /// The two recorders' keyboard (Open Iris, Quick Fix).
-    pub keys: [gpui::FocusHandle; 2],
+    /// The recorders' keyboard (Open Iris, Quick Fix, the panel's keys).
+    pub keys: [gpui::FocusHandle; 3],
     /// Try Bench's interactive practice box on Settings › Shortcuts.
     pub bench: crate::text_field::Field,
     pub word: crate::text_field::Field,
@@ -210,6 +217,13 @@ pub fn tone_rows(s: &crate::store::Settings) -> Vec<ToneRow> {
     tone_rows_from(&crate::tones::ToneList::from_settings(s))
 }
 
+impl Values {
+    /// Whether one of the panel's keys is waiting for a new one (Shortcuts › In the panel).
+    pub fn changes_a_panel_key(&self) -> bool {
+        self.recording.as_ref().is_some_and(|r| matches!(r.slot, crate::pages::shortcuts::Slot::Panel(_)))
+    }
+}
+
 impl Default for Values {
     fn default() -> Self {
         let s = crate::store::Settings::default();
@@ -222,13 +236,14 @@ impl Default for Values {
             // The snapshots draw the installed Iris's shortcuts.
             open_shortcut: crate::store::Trigger::Keys(crate::keys::open_default()),
             quick_fix: Some(qf),
+            panel_keys: Default::default(),
             recording: None,
             bench: crate::pages::shortcuts::BenchState::default(),
-            tones: tone_rows(&s), style_rules: vec![], glossary: vec![],
+            tones: tone_rows(&s), style_rules: vec![], glossary: Rc::default(),
             excluded: s.excluded_apps.iter().map(|a| (a.bundle_id.clone(), a.name.clone())).collect(), per_app: vec![],
             model: None, idle_minutes: 30, load_at_launch: true, light_mode: false, fields: None, update_check: None,
             update_progress: None, update_staged: false,
-            auto_check_updates: true, install_phase: None, last_install_error: None, has_pending_update: false,
+            auto_check_updates: true, install_phase: None, last_install_error: None, last_checked: Some(12 * 60), has_pending_update: false,
             garden_t: 1000.0,
         }
     }
@@ -309,7 +324,18 @@ pub fn window(page: Page, v: &Values, height: f32, cx: &Ctx) -> Div {
             // The paper's tooth, under everything: wells and washes print over it, flat.
             .child(at(grain, 0.0, 0.0))
             .child(at(body, 0.0, 0.0))
+            .children(sheet(v, WIDTH, height, cx))
     })
+}
+
+/// The sheet over the page while a key is being changed on it (`in_the_panel`'s slip lies above).
+fn sheet(v: &Values, w: f32, h: f32, cx: &Ctx) -> Option<Div> {
+    let l = crate::interact::get().unwrap_or_else(|| crate::interact::Live::still_at(cx.scale));
+    let away = crate::interact::act(|window, _| {
+        crate::pages::shortcuts::stop(None);
+        window.refresh();
+    });
+    crate::veil::over(&l, "settings-sheet", v.changes_a_panel_key(), w, h, cx.scale, away).map(|sheet| at(sheet, 0.0, 0.0))
 }
 
 /// The Settings window live: a paper title band the window drags by, then the rail and the
@@ -359,51 +385,52 @@ pub fn window_live(
         .child(riso::grain_layer(cx.scale, 0.22))
         .child(at(drag, 0.0, 0.0))
         .child(at(body, 0.0, TITLE_BAR))
+        .children(sheet(v, win_w, win_h, cx))
 }
 
 // MARK: - The rail
 
+/// A row of the rail.
+const ROW_W: f32 = RAIL - 20.0;
+const ROW_H: f32 = 32.0;
+/// From a page's row to the next. The gap is the row's own, so there's nothing to point at between two.
+const ROW_PITCH: f32 = ROW_H + 1.0;
+const REPORT_BUG: &str = "report-bug";
+/// The least height the rail holds its logo in, with everything under it.
+const LOGO_FITS: f32 = 447.0;
+/// GPUI takes the pointer for gone at any key, and it's back at its next move: a key that scrolls
+/// the page would send the wash home and out again.
+const WHATEVER_KEYS: HoverListenerMode = HoverListenerMode::InputModalityIndependent;
+
+/// What a page's row goes by in the window (`interact`).
+pub fn row_id(p: Page) -> String {
+    format!("rail-{}", p.slug())
+}
+
+/// Whether `id` is on the rail, which stays as the page beside it turns (`Anim::turn_page`).
+pub fn on_the_rail(id: &str) -> bool {
+    id == REPORT_BUG || id.starts_with("rail-")
+}
+
+/// Whether the rail keeps still: a row's wash fades in where it is and its icon doesn't stir.
+fn rail_keeps_still(l: &Live, v: &Values) -> bool {
+    l.reduce_motion || v.light_mode
+}
+
 fn rail(current: Page, height: f32, v: &Values, turn: Option<&Turn>, rail_scroll: Option<&gpui::ScrollHandle>, cx: &Ctx) -> gpui::AnyElement {
-    let (logo, _, _) = letters::iris_logo(26.0, cx.scale);
-    let compact = turn.is_some() && height < 474.0;
-    let (logo_top, logo_bot, foot_bot) = if compact { (18.0, 12.0, 14.0) } else { (40.0, 18.0, 26.0) };
-    let mut r = column().w(z(RAIL)).min_h(z(height)).px(z(10.0)).gap(z(1.0))
-        .child(div().flex_none().pl(z(8.0)).pt(z(logo_top)).pb(z(logo_bot)).child(logo));
-    let l = crate::interact::get();
-    for p in PAGES {
-        let here = p == current;
-        // The page to go to: a new Iris is waiting, or a shortcut isn't reaching Iris.
-        let shortcut_trouble = p == Page::Shortcuts && crate::pages::shortcuts::needs_a_look(v);
-        let show_dot = shortcut_trouble || (p == Page::Updates && v.has_pending_update);
-        let w = RAIL - 20.0;
-        // `RailRow`: the current page two steps of wash, the one under the pointer one, fading
-        // in place (`penWash`); its words darken; squeezed to 0.99 while held.
-        let face = move |hover: f32| {
-            let mut item = sized(w, 32.0);
-            if here || hover > 0.001 {
-                item = item.child(at(crate::controls::wash(p.title().len() as i64 * 5 + 1, w, 32.0, hover, here), 0.0, 0.0));
-            }
-            let mut label_row = row().w(z(w)).h(z(32.0)).px(z(10.0)).gap(z(10.0)).items_center()
-                .child(printed(24.0, 24.0, &p.icon().image_at(24.0, cx.scale)))
-                .child(t(p.title(), body(), if here { hue::I12 } else { crate::interact::mix(hue::I11, hue::I12, hover) }));
-            if show_dot {
-                label_row = label_row.child(grow()).child(printed(8.0, 8.0, &update_nav_dot(cx.scale)));
-            }
-            item.child(at(label_row, 0.0, 0.0))
-                .into_any_element()
-        };
-        let item = match (&l, turn) {
-            (Some(l), Some(tn)) if l.view.is_some() => crate::interact::pressable(l, &format!("rail-{}", p.slug()), w, 32.0, 0.99,
-                Some(crate::interact::act(|_, _| {})), face).on_click((tn.press)(p)),
-            (_, Some(tn)) => div().flex_none().id(gpui::SharedString::from(format!("settings-rail-{}", p.slug()))).child(face(0.0)).on_click((tn.press)(p)),
-            _ => div().flex_none().id(gpui::SharedString::from(format!("settings-rail-{}", p.slug()))).child(face(0.0)),
-        };
-        let spoken = if shortcut_trouble { format!("{}, needs a look", p.title()) } else { p.title().to_string() };
-        r = r.child(item.role(Role::Tab).aria_label(spoken).aria_selected(here));
+    // A short window has everything closer together, and the shortest does without the logo: the
+    // pages and Report a bug are what people come for. A snapshot draws the page whole.
+    let room = if turn.is_some() { height } else { f32::INFINITY };
+    let (top, logo_bot, foot_bot) = if room < 474.0 { (18.0, 12.0, 14.0) } else { (40.0, 18.0, 26.0) };
+    let mut r = column().w(z(RAIL)).min_h(z(height)).px(z(10.0)).pt(z(top)).gap(z(1.0));
+    if room >= LOGO_FITS {
+        let (logo, _, _) = letters::iris_logo(26.0, cx.scale);
+        r = r.child(div().flex_none().pl(z(8.0)).pb(z(logo_bot)).child(logo));
     }
-    let col_el = r.child(grow().min_h(z(12.0))).child(div().flex_none().pb(z(foot_bot)).child(report_bug(cx.scale)));
+    let r = r.child(rail_rows(current, v, turn, cx));
+    let col_el = r.child(grow().min_h(z(11.0))).child(div().flex_none().pb(z(foot_bot)).child(report_bug(v, cx.scale)));
     if turn.is_some() {
-        // Live: allow the rail to scroll on very short windows so Report a bug is never clipped.
+        // On a screen too small for even the smallest window, it scrolls.
         let mut s = div().id("settings-rail-scroll").flex_none().w(z(RAIL)).h(z(height)).overflow_y_scroll().child(col_el);
         if let Some(h) = rail_scroll {
             s = s.track_scroll(h);
@@ -411,6 +438,66 @@ fn rail(current: Page, height: f32, v: &Values, turn: Option<&Turn>, rail_scroll
         s.into_any_element()
     } else {
         col_el.h(z(height)).into_any_element()
+    }
+}
+
+/// The pages' rows, and under them the one wash that goes to whichever is pointed at: out from the
+/// current page's row, on to the next, and home again after (`Live::roam`).
+fn rail_rows(current: Page, v: &Values, turn: Option<&Turn>, cx: &Ctx) -> Div {
+    let mut rows = column().relative().w(z(ROW_W));
+    let lively = crate::interact::get().filter(|l| !rail_keeps_still(l, v));
+    if let Some(l) = &lively {
+        // Where the window has it: rows come to whole pixels, so at 125 % they aren't quite as far
+        // apart as they're drawn here.
+        let drawn = |p: Page| l.bounds(&row_id(p)).map(|b| f32::from(b.origin.y) / zoom());
+        let top = |p: Page| drawn(p).zip(drawn(PAGES[0])).map_or(p.index() as f32 * ROW_PITCH, |(y, first)| y - first);
+        let pointed_at = PAGES.into_iter().find(|p| l.is_hovered(&row_id(*p)));
+        if let Some(y) = l.roam("rail-wash", top(current), pointed_at.map(top), 0.42, 0.24) {
+            rows = rows.child(at(hand_fill(41, 0.5, ROW_W, ROW_H, col(hue::I3)), 0.0, y).debug_selector(|| "rail-wash".into()));
+        }
+    }
+    for p in PAGES {
+        rows = rows.child(rail_row(p, p == current, v, turn, lively.is_some(), cx));
+    }
+    rows
+}
+
+/// `RailRow`: the current page on two steps of wash, the one under the pointer on one (its own,
+/// fading in place, unless it's `lively`: then `rail_rows`' comes to it, and its icon plays); its
+/// words darken; squeezed to 0.99 while held.
+fn rail_row(p: Page, here: bool, v: &Values, turn: Option<&Turn>, lively: bool, cx: &Ctx) -> gpui::Stateful<Div> {
+    // The page to go to: a new Iris is waiting, or a shortcut isn't reaching Iris.
+    let shortcut_trouble = p == Page::Shortcuts && crate::pages::shortcuts::needs_a_look(v);
+    let show_dot = shortcut_trouble || (p == Page::Updates && v.has_pending_update);
+    let face = |hover: f32| {
+        let mut words = row().w(z(ROW_W)).h(z(ROW_H)).px(z(10.0)).gap(z(10.0)).items_center()
+            .child(rail_icon(&row_id(p), p.icon(), lively, cx.scale))
+            .child(t(p.title(), body(), if here { hue::I12 } else { crate::interact::mix(hue::I11, hue::I12, hover) }));
+        if show_dot {
+            words = words.child(grow()).child(printed(8.0, 8.0, &update_nav_dot(cx.scale)));
+        }
+        let own_wash = if lively { 0.0 } else { hover };
+        sized(ROW_W, ROW_H)
+            .child(at(crate::controls::wash(p.title().len() as i64 * 5 + 1, ROW_W, ROW_H, own_wash, here), 0.0, 0.0))
+            .child(at(words, 0.0, 0.0))
+            .into_any_element()
+    };
+    let still = |face: gpui::AnyElement| div().flex_none().h(z(ROW_PITCH)).id(gpui::SharedString::from(format!("settings-rail-{}", p.slug()))).child(face);
+    let item = match (crate::interact::get(), turn) {
+        (Some(l), Some(tn)) if l.view.is_some() => crate::interact::pressable(&l, &row_id(p), ROW_W, ROW_PITCH, 0.99,
+            Some(crate::interact::act(|_, _| {})), face).hover_listener_mode(WHATEVER_KEYS).on_click((tn.press)(p)),
+        (_, Some(tn)) => still(face(0.0)).on_click((tn.press)(p)),
+        _ => still(face(0.0)),
+    };
+    let spoken = if shortcut_trouble { format!("{}, needs a look", p.title()) } else { p.title().to_string() };
+    item.role(Role::Tab).aria_label(spoken).aria_selected(here)
+}
+
+/// The icon of the rail's row `id`, playing its move while the row's pointed at if it's `lively`.
+fn rail_icon(id: &str, icon: Icon, lively: bool, scale: f32) -> gpui::AnyElement {
+    match crate::interact::get() {
+        Some(l) => icon_moves::lively(&l, id, icon, lively && l.is_hovered(id), 24.0),
+        None => printed(24.0, 24.0, &icon.image_at(24.0, scale)),
     }
 }
 
@@ -432,27 +519,31 @@ fn update_nav_dot(scale: f32) -> riso::Img {
 /// Report a bug, at the rail's foot under a short pen line (`ReportBugRow`): live, the rail's
 /// hover wash comes in under it and its words darken (`DS.easeOut`), squeezed to 0.99 while
 /// held; it opens a new GitHub issue with this copy's versions filled in.
-fn report_bug(scale: f32) -> Div {
+fn report_bug(v: &Values, scale: f32) -> Div {
     let l = crate::interact::get();
+    let lively = l.as_ref().is_some_and(|l| !rail_keeps_still(l, v));
     let w = 10.0 + 24.0 + 10.0 + mono_w("Report a bug", 12.5, 0.0) + 4.0 + 22.0 * 0.8 + 8.0;
     let face = move |hover: f32| {
         let arrow = arrow_turned(22.0 * 0.8, 12.0 * 0.8, 2.3 * 0.9, 31, -35.0, scale);
-        let mut f = sized(w, 32.0);
+        // Its icon walks off the row and back on: out of sight past the row's edge.
+        let icon = sized(24.0, ROW_H).overflow_hidden().child(at(rail_icon(REPORT_BUG, Icon::Bug, lively, scale), 0.0, (ROW_H - 24.0) / 2.0));
+        let mut f = sized(w, ROW_H);
         if hover > 0.001 {
-            f = f.child(at(hand_fill(41, 0.5, w, 32.0, crate::interact::alpha(col(hue::I3), hover)), 0.0, 0.0));
+            f = f.child(at(hand_fill(41, 0.5, w, ROW_H, crate::interact::alpha(col(hue::I3), hover)), 0.0, 0.0));
         }
-        f.child(at(row().h(z(32.0)).pl(z(10.0)).pr(z(8.0)).gap(z(10.0)).items_center()
-            .child(printed(24.0, 24.0, &Icon::Bug.image_at(24.0, scale)))
+        f.child(at(row().h(z(ROW_H)).pl(z(10.0)).pr(z(8.0)).gap(z(10.0)).items_center()
+            .child(icon)
             .child(row().gap(z(4.0)).items_center().child(t("Report a bug", body(), crate::interact::mix(hue::I11, hue::I12, hover))).child(arrow)), 0.0, 0.0))
             .into_any_element()
     };
     let button = match l {
-        Some(l) if l.view.is_some() => crate::interact::pressable(&l, "report-bug", w, 32.0, 0.99,
+        Some(l) if l.view.is_some() => crate::interact::pressable(&l, REPORT_BUG, w, ROW_H, 0.99,
             Some(crate::interact::act(|_, _| crate::controls::open_url(&crate::pages::about::problem_report_url()))), face)
+            .hover_listener_mode(WHATEVER_KEYS)
             .role(Role::Link).aria_label("Report a bug").into_any_element(),
         _ => div().flex_none().id("settings-report-bug").role(Role::Link).aria_label("Report a bug").child(face(0.0)).into_any_element(),
     };
-    column().w(z(194.0)).gap(z(10.0))
+    column().w(z(ROW_W)).gap(z(10.0))
         .child(div().flex_none().pl(z(10.0)).child(pen_rule(777, 150.0, over(hue::I12, 0.3, ink::PAPER), 1.0)))
         .child(button)
 }
@@ -638,7 +729,7 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let s = cx.scale;
     let place = ["Above", "Below", "By the mouse"];
     let clean = ["Panel", "Message"];
-    let cache = ["Off", "While open", "Recent"];
+    let cache = ["Off", "While open", "Recent ones"];
     let labels: Vec<String> = v.modes.iter().map(|m| m.1.clone()).collect();
     let ids: Vec<String> = v.modes.iter().map(|m| m.0.clone()).collect();
     let starts_w = c::menu_fit_w(&labels, false, 170.0);
@@ -649,10 +740,13 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let setup = c::secondary("Open setup", false, 32.0, true, s, act(|_, cx| crate::live_setup::show(cx)));
     // Gutter: every row's words stop short of the page's widest control.
     let ctl_col = [ink_choice_w(&place), ink_choice_w(&clean), ink_choice_w(&cache), starts_w, setup.1, 50.0].into_iter().fold(0.0, f32::max);
-    let words_w = gutter(w, ctl_col).words_w;
+    let fits = gutter(w, ctl_col);
+    let words_w = fits.words_w;
+    // Under its words, on a narrow page, a choice starts where they do.
+    let side = if fits.folded { Side::Left } else { Side::Right };
     let panel = column().gap(z(12.0)).w(z(w))
         .child(gutter_row("Where it opens", Some("Next to your text box. It moves to the other side when there's no room."),
-            c::choice(&place, v.placement, "Where it opens", s, |i| change(move |s| s.placement = [Placement::AboveField, Placement::BelowField, Placement::NearPointer][i])),
+            c::choice(&place, v.placement, "Where it opens", side, s, |i| change(move |s| s.placement = [Placement::AboveField, Placement::BelowField, Placement::NearPointer][i])),
             ctl_col, w))
         .child(hairline(536, w))
         .child(gutter_row("Starts in", Some("Fix keeps your words and only corrects mistakes."), starts, ctl_col, w))
@@ -665,11 +759,11 @@ fn general(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
             c::toggle_if(v.undo_one, CHOOSE, s, v.show_changes, change(|s| s.undo_one = !s.undo_one)), ctl_col, w), if v.show_changes { 1.0 } else { 0.45 }))
         .child(hairline(545, w))
         .child(gutter_row("Nothing to fix", Some("Show the panel, or a small message that fades."),
-            c::choice(&clean, if v.panel_when_clean { 0 } else { 1 }, "Nothing to fix", s, |i| change(move |s| s.show_panel_when_clean = i == 0)),
+            c::choice(&clean, if v.panel_when_clean { 0 } else { 1 }, "Nothing to fix", side, s, |i| change(move |s| s.show_panel_when_clean = i == 0)),
             ctl_col, w))
         .child(hairline(549, w))
-        .child(gutter_row("Remember answers", Some("Instant when you switch back to a tone. In memory only; Try again asks fresh."),
-            c::choice(&cache, v.answer_cache, "Remember answers", s, |i| act(move |_, _| {
+        .child(gutter_row("Keep answers ready", Some("Go back to a tone and its answer is there at once. Never saved, and Try again still gets a new one."),
+            c::choice(&cache, v.answer_cache, "Keep answers ready", side, s, |i| act(move |_, _| {
                 let mode = [AnswerCache::Off, AnswerCache::WhileOpen, AnswerCache::Recent][i];
                 crate::app::change(move |s| s.answer_cache = mode);
                 if mode != AnswerCache::Recent {
@@ -790,7 +884,16 @@ fn undo_line() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIN_WIDTH, PAGE_MAX, RAIL, WIDTH, page_layout};
+    use super::{MIN_WIDTH, PAGE_MAX, Page, RAIL, WIDTH, page_layout};
+
+    /// The top of a page is printed whatever its switches say, so it can't say what one of them decides:
+    /// "Checked quietly on GitHub" stood over "Check for updates automatically" turned off.
+    #[test]
+    fn the_top_of_updates_never_says_iris_checks() {
+        for said in Page::Updates.running_head() {
+            assert!(!said.to_lowercase().contains("check"), "{said}");
+        }
+    }
 
     #[test]
     fn page_layout_shrinks_narrow_and_centers_wide_symmetrically() {

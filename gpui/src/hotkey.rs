@@ -1407,6 +1407,49 @@ pub fn take_pressed() -> Option<KeyCombo> {
     None
 }
 
+/// The key of a press inside Iris's own window, the way the panel and Settings' recorder both take it: by
+/// its place on the keyboard, so a key means the same whatever alphabet it types. With ⌘ held it goes by
+/// what it types then, as every app reads ⌘C: "Dvorak - QWERTY ⌘" has another keyboard under ⌘. A key
+/// that's there twice (the number pad's, its Enter) goes by its name too. None for one Iris has no name
+/// for. A press made up under test has no place, only a name.
+pub fn pressed(e: &gpui::KeyDownEvent) -> Option<KeyCombo> {
+    let k = &e.keystroke;
+    let modifiers = crate::pages::shortcuts::mods_from_gpui(k.modifiers);
+    #[cfg(target_os = "macos")]
+    if crate::takes_keys()
+        && !(k.modifiers.platform && crate::keys::panel_key_code(&k.key).is_some())
+        && let Some(key_code) = key_place()
+        && (key_code <= 50 || crate::keys::can_be_a_panel_key(key_code))
+    {
+        return Some(KeyCombo { key_code, modifiers });
+    }
+    Some(KeyCombo { key_code: crate::keys::panel_key_code(&k.key)?, modifiers })
+}
+
+/// The key macOS is telling Iris about right now.
+#[cfg(target_os = "macos")]
+fn key_now() -> Option<objc2::rc::Retained<objc2_app_kit::NSEvent>> {
+    use objc2_app_kit::{NSApplication, NSEventType};
+    let event = NSApplication::sharedApplication(objc2::MainThreadMarker::new()?).currentEvent()?;
+    (event.r#type() == NSEventType::KeyDown).then_some(event)
+}
+
+/// Where that key sits.
+#[cfg(target_os = "macos")]
+fn key_place() -> Option<u32> {
+    key_now().map(|event| event.keyCode() as u32)
+}
+
+/// Whether a press is a key that's still down from before. GPUI forgets that on a Mac for the keys that
+/// type nothing (the arrows, Esc, ⌫), so macOS is asked too.
+pub fn still_held(e: &gpui::KeyDownEvent) -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::takes_keys() && key_now().is_some_and(|event| event.isARepeat()) {
+        return true;
+    }
+    e.is_held
+}
+
 /// Stops the local scrap recorder monitor.
 pub fn stop_local_recorder() {
     #[cfg(target_os = "macos")]
@@ -1972,7 +2015,8 @@ mod win {
         }
     }
 
-    fn vk(k: KeyCombo) -> Option<u32> {
+    /// Its number to Windows.
+    pub fn vk(k: KeyCombo) -> Option<u32> {
         let name = crate::keys::key_name(k.key_code);
         let mut chars = name.chars();
         match (chars.next(), chars.next()) {
@@ -1983,6 +2027,10 @@ mod win {
                 "⇥" => Some(0x09),
                 "esc" => Some(0x1B),
                 "⌫" => Some(0x08),
+                "←" => Some(0x25),
+                "↑" => Some(0x26),
+                "→" => Some(0x27),
+                "↓" => Some(0x28),
                 f if f.starts_with('F') => f[1..].parse::<u32>().ok().filter(|n| (1..=24).contains(n)).map(|n| 0x6F + n),
                 _ => None,
             },
@@ -2230,6 +2278,14 @@ pub fn held_by(trigger: Trigger) -> Option<Holder> {
         let _ = combo;
         None
     }
+}
+
+/// A key's number to this computer, for asking whether it's held down.
+pub fn key_number(k: KeyCombo) -> Option<u16> {
+    #[cfg(windows)]
+    return win::vk(k).map(|n| n as u16);
+    #[cfg(not(windows))]
+    Some(k.key_code as u16)
 }
 
 #[cfg(windows)]

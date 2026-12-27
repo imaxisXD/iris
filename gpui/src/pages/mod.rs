@@ -2,7 +2,9 @@
 pub mod about;
 pub mod apps;
 pub mod glitter;
+pub mod in_the_panel;
 pub mod journal;
+pub mod key_slip;
 pub mod model;
 pub mod notes;
 pub mod privacy;

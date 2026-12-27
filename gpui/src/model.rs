@@ -803,6 +803,16 @@ pub enum Verdict {
     Unchanged,
 }
 
+/// Lines of the writer's list that a tone's answer left out: more than half of them
+/// (`MissingList` in the engine).
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct LostLines {
+    /// As the writer has them, bullets and all.
+    pub lines: Vec<String>,
+    /// How many lines of the list there was anything to look for in.
+    pub of: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Answer {
     pub fix: bool,
@@ -811,6 +821,8 @@ pub struct Answer {
     /// Fix's verdict on how much changed; none for a tone.
     pub verdict: Option<Verdict>,
     pub translated: bool,
+    /// What this tone's answer left out of the writer's list, if that's most of it.
+    pub lost_lines: Option<LostLines>,
     /// Words Iris changed that the writer might put back (`reasons::could_be_meant`): (from, to).
     pub keep: Vec<(String, String)>,
     /// What changed (`changes`) and why (`Panel::reasons`), each kept once it's been worked out: the
@@ -843,7 +855,7 @@ impl Answer {
     /// An answer from its parts, wherever it came from. Anything worked out from them later on is
     /// set up here, so only this knows about it.
     pub fn with(fix: bool, text: String, segments: Vec<Seg>, verdict: Option<Verdict>, translated: bool, keep: Vec<(String, String)>) -> Answer {
-        Answer { fix, text, segments, verdict, translated, keep, changes: Default::default(), whys: Default::default() }
+        Answer { fix, text, segments, verdict, translated, lost_lines: None, keep, changes: Default::default(), whys: Default::default() }
     }
     pub fn fix(from: &str, to: &str, verdict: Option<Verdict>, translated: bool) -> Answer {
         let segments = one_mark_each(diff(from, to));
@@ -920,12 +932,12 @@ impl One {
         match self { One::Fix => "fixes", One::Change => "changes" }
     }
     /// What Space or a click does to one that's on, and the short way to say it.
-    pub fn undo(self) -> [&'static str; 2] {
-        match self { One::Fix => ["Undo this fix", "Undo"], One::Change => ["Undo this change", "Undo"] }
+    pub fn undo(self) -> &'static [&'static str; 2] {
+        match self { One::Fix => &["Undo this fix", "Undo"], One::Change => &["Undo this change", "Undo"] }
     }
     /// The same, for one that's off.
-    pub fn again(self) -> [&'static str; 2] {
-        match self { One::Fix => ["Redo this fix", "Redo"], One::Change => ["Redo this change", "Redo"] }
+    pub fn again(self) -> &'static [&'static str; 2] {
+        match self { One::Fix => &["Redo this fix", "Redo"], One::Change => &["Redo this change", "Redo"] }
     }
 }
 
@@ -971,12 +983,15 @@ pub struct Panel {
     pub app_name: Option<String>,
     pub app_bundle: Option<String>,
     pub can_replace: bool,
-    pub copied: bool,
+    /// How the last Copy went, said at the bottom left.
+    pub copied: Copied,
     pub retry_note: Option<String>,
     /// The fixes turned off, by what they are (`Skip`), for as long as the panel is open.
     pub skipped: Vec<Skip>,
     /// The fix the keyboard is on (↓ ↑), by its place in `changes`.
     pub picked: Option<usize>,
+    /// Which key does what: the panel's hints and its keyboard both go by this.
+    pub keys: crate::panel_keys::Keymap,
 }
 
 /// A fix (or a tone's change) the writer turned off: where it is in their text, their words and
@@ -1019,15 +1034,47 @@ fn next_word(original: &str, at: usize) -> usize {
 
 // MARK: - The footer's rules (`PanelFooter`)
 
+/// How a Copy went. Iris said "copied" the moment the key was pressed, also when nothing had been.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Copied {
+    #[default]
+    No,
+    /// It's taking longer than a blink: an app that has stopped answering still has the clipboard, and
+    /// Windows waits about 5 seconds for it.
+    Going,
+    Yes,
+    /// It isn't on the clipboard. The answer is still in the panel, to copy again.
+    Failed,
+}
+
+impl Copied {
+    /// What the panel says once a Copy is over: `landed` on the clipboard or not, and whether the panel
+    /// still shows the words that were copied. "copied" is never said about words that have changed since.
+    pub fn ended(landed: bool, same_words: bool) -> Self {
+        match (landed, same_words) {
+            (true, true) => Self::Yes,
+            (true, false) => Self::No,
+            (false, _) => Self::Failed,
+        }
+    }
+}
+
+/// The note when the answer didn't get onto the clipboard.
+pub const NOT_COPIED: &str = "couldn't copy. one more go?";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Note {
     Copied,
+    /// Still putting the answer on the clipboard: another app is holding it up (`Copied::Going`).
+    Copying,
     Retry(String),
     LooksGood,
     /// A failed check, in the red pen where "looks good" sits (`ProblemNote.note`).
     Problem(String),
     Translated,
     BigRewrite,
+    /// A tone left most of the writer's list out. The answer stays as it came: they decide.
+    ListMissing,
     /// The keys at hand. `fixes`: ↓ goes to the first fix (or a tone's change), to turn it off, or
     /// back on once they're all off (`Footer::left`).
     Keys { next_tone: bool, try_again: bool, fixes: bool },
@@ -1126,7 +1173,7 @@ impl Panel {
         let changes = self.changes();
         let c = changes.get(i)?;
         // What "copied" and "came out the same" were about has changed.
-        self.copied = false;
+        self.copied = Copied::No;
         self.retry_note = None;
         if let Some(at) = self.skipped.iter().position(|s| s.is(c, self.selected, &self.original)) {
             self.skipped.remove(at);
@@ -1167,6 +1214,16 @@ impl Panel {
             .collect()
     }
 
+    /// Whether most of the writer's list is missing from what Replace would paste. Turning the
+    /// change that took it out off brings it back, and then there's nothing to say.
+    fn list_missing(&self) -> bool {
+        let Some(lost) = self.answer().and_then(|a| a.lost_lines.as_ref()) else { return false };
+        let Some(text) = self.text() else { return false };
+        // The whole line: "- 5" isn't back because "- 50" is there.
+        let back = |line: &String| text.match_indices(line.as_str()).any(|(at, _)| !text[at + line.len()..].starts_with(char::is_alphanumeric));
+        lost.lines.iter().filter(|line| !back(line)).count() * 2 > lost.of
+    }
+
     pub fn footer(&self) -> Footer {
         let fix = self.fix_selected();
         let changes = self.changes();
@@ -1200,8 +1257,15 @@ impl Panel {
         } else {
             self.tones.iter().filter(|t| !t.trim().is_empty()).count().max(1)
         };
-        let note = if self.copied {
-            Note::Copied
+        let note = if self.copied != Copied::No {
+            match self.copied {
+                Copied::Going => Note::Copying,
+                Copied::Failed => Note::Problem(NOT_COPIED.into()),
+                _ => Note::Copied,
+            }
+        } else if picked.is_none() && self.list_missing() {
+            // Also when another go came out the same: it's still missing, and Replace is right there.
+            Note::ListMissing
         } else if let Some(r) = &self.retry_note {
             Note::Retry(r.clone())
         } else if clean {
@@ -1224,7 +1288,7 @@ impl Panel {
         } else {
             Note::None
         };
-        let next_tone = matches!(note, Note::Problem(_)) && tones > 1;
+        let next_tone = matches!(note, Note::Problem(_)) && self.copied == Copied::No && tones > 1;
         let left = (on < changes.len()).then_some((on, changes.len()));
         Footer { note, left, app, action, next_tone }
     }
@@ -1236,6 +1300,17 @@ impl Panel {
 pub const SLACK: (&str, &str) = ("Slack", "com.tinyspeck.slackmacgap");
 #[cfg(any(test, feature = "tooling"))]
 pub const LONG: (&str, &str) = ("T3 Code (Nightly) Preview Edition", "com.t3tools.t3code");
+
+#[cfg(any(test, feature = "tooling"))]
+pub const LIST: &str = "Parts for tuesday\n- 4 brake pads\n- 2 oil filters\n- wiper blades\n- 1 fan belt\n- spark plugs x8\n- coolant 5l\ncall me if anything is missing";
+
+impl LostLines {
+    /// Every "- " line of `draft` gone, as the engine says it.
+    pub fn all_of(draft: &str) -> LostLines {
+        let lines: Vec<String> = draft.lines().filter(|l| l.starts_with("- ")).map(Into::into).collect();
+        LostLines { of: lines.len(), lines }
+    }
+}
 
 #[cfg(any(test, feature = "tooling"))]
 pub struct State {
@@ -1265,10 +1340,11 @@ pub fn states() -> Vec<State> {
         app_name: Some(SLACK.0.into()),
         app_bundle: Some(SLACK.1.into()),
         can_replace: true,
-        copied: false,
+        copied: Copied::No,
         retry_note: None,
         skipped: vec![],
         picked: None,
+        keys: Default::default(),
     };
     let s = |caption: &str, panel: Panel| State { caption: caption.into(), panel };
     let long = |mut p: Panel| {
@@ -1287,6 +1363,11 @@ pub fn states() -> Vec<State> {
     };
     let undone = |off: &[usize], picked: Option<usize>| turned_off(base(original, minor()), off, picked);
     let friendly_done = || Phase::Done(Answer::tone(original, friendly, false));
+    let list_lost = || {
+        let mut a = Answer::tone(LIST, "Please give me a call if anything is missing.", false);
+        a.lost_lines = Some(LostLines::all_of(LIST));
+        Phase::Done(a)
+    };
 
     vec![
         s("Fix · checking", base(original, Phase::Generating("hey, I".into()))),
@@ -1299,8 +1380,8 @@ pub fn states() -> Vec<State> {
         s("Fix · translated · long app name",
           long(base(hinglish, Phase::Done(Answer::fix(hinglish, english, None, true))))),
         s("Fix · nothing to fix", base(clean, fix(clean, clean, Some(Verdict::Unchanged)))),
-        s("Fix · after ⌘R, came out the same", Panel { retry_note: Some("Came out the same".into()), ..base(original, minor()) }),
-        s("Fix · can only copy · copied", Panel { can_replace: false, copied: true, ..base(original, minor()) }),
+        s("Fix · tried again, came out the same", Panel { retry_note: Some("Came out the same".into()), ..base(original, minor()) }),
+        s("Fix · can only copy · copied", Panel { can_replace: false, copied: Copied::Yes, ..base(original, minor()) }),
         s("Fix · failed, can try again", base(original, Phase::Failed(TIMED_OUT))),
         s("Fix · waking up", base(original, Phase::Preparing)),
         s("Fix · the model isn't on this Mac", base(original, Phase::Failed(NOT_DOWNLOADED))),
@@ -1311,7 +1392,7 @@ pub fn states() -> Vec<State> {
         s(&format!("{tone} · done · can only copy"), Panel { can_replace: false, ..toned(base(original, friendly_done())) }),
         s(&format!("{tone} · translated · Slack"),
           toned(base(hinglish, Phase::Done(Answer::tone(hinglish, english, true))))),
-        s(&format!("{tone} · after ⌘R, came out the same"),
+        s(&format!("{tone} · tried again, came out the same"),
           Panel { retry_note: Some("Came out the same".into()), ..toned(base(original, friendly_done())) }),
         s(&format!("{tone} · failed, can try again"), toned(base(original, Phase::Failed(TIMED_OUT)))),
         // Every other way a check fails (`ProblemNote`), each in the red pen at the bottom left.
@@ -1333,6 +1414,10 @@ pub fn states() -> Vec<State> {
         // The same on a tone.
         s(&format!("{tone} · the keyboard on a change · long app name"), turned_off(long(toned(base(original, friendly_done()))), &[], Some(1))),
         s(&format!("{tone} · one change turned off"), turned_off(toned(base(original, friendly_done())), &[1], None)),
+        s("Fix · copying, held up by another app", Panel { copied: Copied::Going, ..base(original, minor()) }),
+        s("Fix · can only copy · couldn't copy", Panel { can_replace: false, copied: Copied::Failed, ..base(original, minor()) }),
+        s(&format!("{tone} · most of the list missing"), toned(base(LIST, list_lost()))),
+        s(&format!("{tone} · most of the list missing · long app name"), long(toned(base(LIST, list_lost())))),
     ]
 }
 
@@ -1365,7 +1450,7 @@ mod tests {
     #[test]
     fn every_state_shows_what_the_swift_check_expects() {
         let mut s = states();
-        assert_eq!(s.len(), 38);
+        assert_eq!(s.len(), 42);
         let f = s[8].panel.footer();
         assert_eq!((f.note, f.action), (Note::LooksGood, Action::Done));
         assert_eq!(f.app, Some(AppLabel::NothingToChange("Slack".into())));
@@ -1379,6 +1464,76 @@ mod tests {
         (0..undone.changes().len()).for_each(|i| { undone.toggle(i); });
         assert!(matches!(undone.footer(), Footer { note: Note::Keys { fixes: true, .. }, action: Action::Done, .. }));
         assert_eq!(s[4].panel.footer().action, Action::Copy);
+    }
+
+    /// The words go by what Replace would paste: they stay while the list is out of it, and go once
+    /// it's back, since a warning that isn't true is worse than none.
+    #[test]
+    fn a_missing_list_is_said_until_its_back() {
+        let mut p = states().into_iter().map(|s| s.panel).find(|p| p.footer().note == Note::ListMissing).unwrap();
+        assert_eq!(p.footer().action, Action::Replace);
+        assert_eq!(p.text().unwrap(), "Please give me a call if anything is missing.", "the answer is left as it came");
+        p.retry_note = Some("Came out the same".into());
+        assert_eq!(p.footer().note, Note::ListMissing, "another go didn't bring it back");
+        p.copied = Copied::Yes;
+        assert_eq!(p.footer().note, Note::Copied);
+        (p.copied, p.retry_note) = (Copied::No, None);
+
+        let (mut back, mut still) = (0, 0);
+        for i in 0..p.changes().len() {
+            let mut one = p.clone();
+            one.toggle(i);
+            let has_list = one.text().unwrap().contains("spark plugs");
+            assert_eq!(one.footer().note == Note::ListMissing, !has_list, "{:?}", one.text());
+            if has_list { back += 1 } else { still += 1 }
+            one.picked = Some(i);
+            assert!(matches!(one.footer().note, Note::Picked { .. }), "the keyboard's change has the row");
+        }
+        assert!(back > 0 && still > 0, "both ways are tried: {back}, {still}");
+
+        // Every change off: the writer's own text, and nothing to say about it.
+        (0..p.changes().len()).for_each(|i| { p.toggle(i); });
+        assert!(matches!(p.footer(), Footer { note: Note::Keys { .. }, action: Action::Done, .. }));
+    }
+
+    /// `from` answered with `to`, every "- " line of it gone.
+    fn lost(from: &str, to: &str) -> Phase {
+        let mut a = Answer::tone(from, to, false);
+        a.lost_lines = Some(LostLines::all_of(from));
+        Phase::Done(a)
+    }
+
+    /// It goes by the list, not by how much text there is: putting the greeting back isn't putting
+    /// the list back.
+    #[test]
+    fn only_the_list_coming_back_clears_the_warning() {
+        let before: String = (1..=12).map(|i| format!("Something about day {i} that nobody asked for\n")).collect();
+        let list = "- brake pads\n- oil filters\n- wiper blades\n- fan belts\n- spark plugs\n- coolant\n- door seals\n- wheel nuts";
+        let original = format!("{before}Here is what we need:\n{list}\nPlease call me if anything is missing.");
+        let warned = |p: &Panel| p.footer().note == Note::ListMissing;
+        let base = states().into_iter().map(|s| s.panel).find(warned).unwrap();
+        let phase = lost(&original, "Here is what we need:\nPlease call me if anything is missing.");
+        let p = Panel { original, phase, ..base };
+        assert!(warned(&p) && p.changes().len() == 2, "{:?}", p.changes());
+        for (i, has_list) in [(0, false), (1, true)] {
+            let mut one = p.clone();
+            one.toggle(i);
+            assert_eq!((one.text().unwrap().contains(list), warned(&one)), (has_list, !has_list), "change {i}");
+        }
+    }
+
+    /// A change turned off on Fix has nothing to do with a tone's answer, which is short of the
+    /// list here, but not of lines.
+    #[test]
+    fn a_change_turned_off_on_fix_doesnt_clear_a_tones_warning() {
+        let original = "teh parts:\n- brake pads\n- oil filters\n- wiper blades\n- fan belts\n- spark plugs".to_string();
+        let base = states().into_iter().map(|s| s.panel).find(|p| p.footer().note == Note::ListMissing).unwrap();
+        let mut p = Panel { original: original.clone(), phase: Phase::Done(Answer::fix(&original, &original.replace("teh", "the"), None, false)), ..base };
+        let tone = std::mem::replace(&mut p.selected, 0);
+        p.toggle(0);
+        p.selected = tone;
+        p.phase = lost(&original, "The parts\n\n---\n\nThank you.");
+        assert!(!p.skipped.is_empty() && p.footer().note == Note::ListMissing);
     }
 
     #[test]
@@ -1731,11 +1886,25 @@ mod tests {
         assert_eq!(p.toggle(9), None);
     }
 
+    /// "copied" was said the moment the key was pressed, also with nothing on the clipboard.
+    #[test]
+    fn the_footer_says_copied_only_once_it_is() {
+        let mut p = panel("i recieve teh box", "I receive the box");
+        for (copied, note) in [(Copied::Going, Note::Copying), (Copied::Yes, Note::Copied), (Copied::Failed, Note::Problem(NOT_COPIED.into()))] {
+            p.copied = copied;
+            let f = p.footer();
+            // The button stays what it was: the answer is still there to replace with, or to copy again.
+            assert_eq!((f.note, f.action, f.next_tone), (note, Action::Replace, false), "{copied:?}");
+        }
+        // However it ends, "copying…" goes: with another tone picked meanwhile nothing is said.
+        assert_eq!([Copied::ended(true, true), Copied::ended(true, false), Copied::ended(false, true), Copied::ended(false, false)], [Copied::Yes, Copied::No, Copied::Failed, Copied::Failed]);
+    }
+
     #[test]
     fn the_footer_follows_the_fixes_left_on() {
         let mut p = panel("i recieve teh box", "I receive the box");
         assert_eq!(p.footer().note, Note::Keys { next_tone: true, try_again: true, fixes: true });
-        p.copied = true;
+        p.copied = Copied::Yes;
         p.retry_note = Some("Came out the same".into());
         assert_eq!(p.toggle(1), Some(true));
         let f = p.footer();

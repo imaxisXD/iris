@@ -934,6 +934,80 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         PrefixSnapshotStore.removeAll(model: "best", modelsDirectory: temporaryDirectory())
     }
 
+    /// A long draft on a PC short of memory leaves the session with fewer slots: the file saved with
+    /// more is still good for Qwen on the processor, and must not be deleted for it.
+    @Test func aStateFromAnotherSlotCountIsKeptWhereSlotsDontMatter() {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = Self.store(dir)
+        let blob = Data(repeating: 6, count: 4096)
+        var withFourSlots = Self.metadata(nCtx: 2048)
+        withFourSlots.nSeqMax = 5
+        store.save(key: "friendly:1", metadata: withFourSlots, blob: blob)
+        store.flush()
+        #expect(store.load(key: "friendly:1", expected: Self.metadata(nCtx: 2048), anySlotCount: true) == blob)
+        store.flush()
+        #expect(Self.files(store).count == 1)
+        // Anywhere else it is refused and deleted, as it always was.
+        #expect(store.load(key: "friendly:1", expected: Self.metadata(nCtx: 2048)) == nil)
+        #expect(Self.files(store).isEmpty)
+    }
+
+    @Test func prepareClearsWhatAnUnfinishedWriteLeft() throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = Self.store(dir)
+        let blob = Data(repeating: 6, count: 4096)
+        store.save(key: "whole", metadata: Self.metadata(), blob: blob)
+        store.flush()
+        for name in [".dat.nosync1a2b.tmp.Xy12Zw", "whole.irs.tmp"] {
+            try Data(repeating: 1, count: 100).write(to: store.directory.appendingPathComponent(name))
+        }
+        store.prepare()
+        store.flush()
+        #expect(Self.files(store) == [PrefixSnapshotStore.fileName("whole", nCtx: 6144)])
+        #expect(store.load(key: "whole", expected: Self.metadata()) == blob)
+    }
+
+    /// A full disk on Windows: the write fails and leaves what it had written.
+    @Test func aSaveThatFailsLeavesNothingBehind() throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = Self.store(dir)
+        let blob = Data(repeating: 6, count: 4096)
+        store.save(key: "whole", metadata: Self.metadata(), blob: blob)
+        store.flush()
+        store.queue.suspend()
+        store.save(key: "no room", metadata: Self.metadata(), blob: blob)
+        // A folder where the file belongs: the rename can't work, whatever the system.
+        let place = store.directory.appendingPathComponent(PrefixSnapshotStore.fileName("no room", nCtx: 6144))
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+        try blob.write(to: place.appendingPathComponent("in the way"))
+        try blob.write(to: store.directory.appendingPathComponent(".dat.nosync1a2b.tmp.Xy12Zw"))
+        store.queue.resume()
+        store.flush()
+        #expect(Self.files(store) == [PrefixSnapshotStore.fileName("whole", nCtx: 6144)])
+        #expect(store.load(key: "whole", expected: Self.metadata()) == blob)
+    }
+
+    /// Six tones stepped through while the disk doesn't answer: only `maxWaiting` states stay in
+    /// memory, nobody waits, and saving works again as soon as the disk does.
+    @Test func aStuckDiskHoldsFewStatesAndRecovers() {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = Self.store(dir)
+        store.queue.suspend()
+        for i in 0 ..< 6 { store.save(key: "tone:\(i)", metadata: Self.metadata(), blob: Data(repeating: 1, count: 64)) }
+        store.queue.resume()
+        store.flush()
+        #expect(Set(Self.files(store)) == Set((0 ..< PrefixSnapshotStore.maxWaiting).map {
+            PrefixSnapshotStore.fileName("tone:\($0)", nCtx: 6144)
+        }))
+        store.save(key: "tone:5", metadata: Self.metadata(), blob: Data(repeating: 1, count: 64))
+        store.flush()
+        #expect(Self.files(store).count == PrefixSnapshotStore.maxWaiting + 1)
+    }
+
     @Test func aWriteQueuedBeforeDrainLandsBeforeItReturns() async throws {
         let dir = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1376,6 +1450,12 @@ struct EndToEndTests {
         let (afterCancel, _) = try await Self.collect(runtime.stream(
             turns: turns, temperature: 0, maxTokens: 24, cacheKey: key, logitBiases: [], sectionTokenId: nil))
         #expect(afterCancel == first)
+        // Stepping on doesn't lose the tone's prompt: on the processor it is saved during its first answer.
+        if model.family == .qwen35, !runtime.usingGPU {
+            runtime.store.flush()
+            let kept = (try? FileManager.default.contentsOfDirectory(atPath: runtime.store.directory.path)) ?? []
+            #expect(kept.contains(PrefixSnapshotStore.fileName("friendly:e2e", nCtx: UInt32(LlamaContextPlan.initialDynamicContextTokens))))
+        }
         let sinceCancel = Date().timeIntervalSince(cancelledAt)
         print("e2e: next answer \(Int(sinceCancel * 1000)) ms after cancelling a 400-token one")
 

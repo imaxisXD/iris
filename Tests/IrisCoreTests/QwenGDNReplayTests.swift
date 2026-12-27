@@ -117,6 +117,123 @@ import MLXNN
         }
     }
 
+    /// A Qwen 3.5 with random weights and Fast's 16×128 state heads: every other layer full attention.
+    private func randomModel(layers: Int) throws -> Qwen35TextModel {
+        MLXRandom.seed(7)
+        let configJSON = """
+        {
+          "model_type": "qwen3_5_text",
+          "hidden_size": 256,
+          "num_hidden_layers": \(layers),
+          "intermediate_size": 512,
+          "num_attention_heads": 4,
+          "num_key_value_heads": 2,
+          "head_dim": 64,
+          "linear_num_key_heads": 16,
+          "linear_num_value_heads": 16,
+          "linear_key_head_dim": 128,
+          "linear_value_head_dim": 128,
+          "linear_conv_kernel_dim": 4,
+          "vocab_size": 512,
+          "full_attention_interval": 2,
+          "tie_word_embeddings": false
+        }
+        """
+        let model = Qwen35TextModel(
+            try JSONDecoder().decode(Qwen35TextConfiguration.self, from: Data(configJSON.utf8)))
+        eval(model.parameters())
+        return model
+    }
+
+    private func prompt(_ count: Int) -> LMInput {
+        LMInput(tokens: MLXArray((0 ..< count).map { Int32(($0 * 37 + 11) % 512) }))
+    }
+
+    /// The most memory a long prompt takes while it's read, over what's held before and what the
+    /// layers keep of it.
+    ///
+    /// The prompt waits for slow work on the GPU first, so nothing is done before everything that
+    /// is handed over without waiting has been. Otherwise the peak hangs on how quick the GPU is
+    /// at that moment.
+    private func readingPeak(layers: Int, tokens: Int) throws -> Int {
+        let model = try randomModel(layers: layers)
+        let cache = try model.newCache(parameters: nil)
+        var slow = MLXArray.ones([1 << 24])
+        for _ in 0 ..< 400 { slow = sin(slow) }  // each in the memory of the one before
+        asyncEval(slow)
+        let late = LMInput(tokens: prompt(tokens).text.tokens + (slow[0] * 0).asType(.int32))
+        MLX.Memory.clearCache()
+        let held = MLX.Memory.activeMemory
+        MLX.Memory.peakMemory = 0
+        guard case .logits(let output) = try model.prepare(
+            late, cache: cache, state: nil, prefill: .init())
+        else { throw CancellationError() }
+        eval(output.logits)
+        eval(cache)
+        let kept = cache.flatMap { $0.innerState() }.reduce(0) { $0 + $1.nbytes }
+        return withExtendedLifetime(slow) { MLX.Memory.peakMemory - held - kept }
+    }
+
+    /// Reading a long prompt takes working memory for the two runs of two layers under way, however
+    /// many the model has. (Layers were handed to the GPU without waiting before, and ~15 of Fast's
+    /// 24 piled up: 1 GB for a moment, for a 2,000-character check. That takes 20 layers here to 9
+    /// times what one run takes.)
+    ///
+    /// One run is measured on a model that is just that: two layers, with nothing to overlap. Four
+    /// layers read as one run or as two, by how quickly the second was handed over.
+    @Test func longPromptIsReadAFewLayersAtATime() throws {
+        // A Mac that never ran this builds its GPU programs in the first reading, for a second or
+        // two. The slow work is over by then, and the reading comes out too low.
+        _ = try readingPeak(layers: 2, tokens: 500)
+        // The middle of five: other tests' memory comes and goes meanwhile.
+        func middle(layers: Int) throws -> Int {
+            try (0 ..< 5).map { _ in try readingPeak(layers: layers, tokens: 500) }.sorted()[2]
+        }
+        let run = try middle(layers: 2)
+        let twenty = try middle(layers: 20)
+        #expect(
+            Double(twenty) < 2.5 * Double(run),  // between two runs and three
+            "20 layers took \(twenty >> 20) MB, one run of two \(run >> 20) MB")
+    }
+
+    /// Reading in runs changes when the work is done, never what comes out: the caches it leaves
+    /// are the ones a single pass leaves, bit for bit, for one stretch and for a prompt read in
+    /// several, with and without something read before.
+    @Test func readingInRunsLeavesTheSameCaches() throws {
+        let model = try randomModel(layers: 7)
+        for (before, count, step) in [(0, 65, 512), (0, 300, 512), (90, 200, 512), (40, 300, 128)] {
+            let paced = try model.newCache(parameters: nil)
+            let whole = try model.newCache(parameters: nil)
+            if before > 0 {
+                let start = prompt(before).text.tokens.expandedDimensions(axis: 0)
+                for cache in [paced, whole] { _ = model(start, cache: cache); eval(cache) }
+            }
+            final class Ends: @unchecked Sendable { var all: [Int] = [] }
+            let ends = Ends()
+            _ = try model.prepare(
+                prompt(count), cache: paced, state: nil,
+                prefill: .init(stepSize: step, progress: { done, _ in ends.all.append(done) }))
+            eval(paced)
+            let tokens = prompt(count).text.tokens.expandedDimensions(axis: 0)
+            var from = 0
+            for end in ends.all {
+                _ = model(tokens[0..., from ..< end], cache: whole)
+                eval(whole)
+                from = end
+            }
+            #expect(from == count)
+            for (i, (a, b)) in zip(paced, whole).enumerated() {
+                #expect(a.offset == b.offset)
+                #expect(a.state.count == b.state.count)
+                for (x, y) in zip(a.state, b.state) {
+                    #expect(
+                        arrayEqual(x, y).item(Bool.self),
+                        "before=\(before) count=\(count) step=\(step): layer \(i) differs")
+                }
+            }
+        }
+    }
+
     /// Builds a tiny synthetic 2-layer Qwen35TextModel (1 GDN layer with Tiny/Fast's exact
     /// 16×128 head layout + 1 full-attention layer) and proves PromptLookupTokenIterator with
     /// GDN-only replay rewind matches greedy TokenIterator token-for-token across:

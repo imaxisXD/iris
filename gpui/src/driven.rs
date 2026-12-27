@@ -13,7 +13,7 @@
 //!     select-box <pid>   everything in that app's text box selected
 //!     box-app <bundle id> <name>   the practice box counts as this app (it stays out of the Dock, so
 //!                        macOS names it as no app a person uses, and the panel never named one)
-//!     key <name>         a key in the open panel (tab, shift-tab, escape, return, cmd-r, 1…5)
+//!     key <name>         a key in the open panel (tab, shift-tab, escape, return, r, 1…5; `panel_keys::named`)
 //!     slip               the menu bar flower clicked: the slip hangs from a stand-in flower
 //!     settings <page>    Settings asked for at a page
 //!     engine <state>     the model's state as the slip and panel hear it (idle, loading, ready;
@@ -424,15 +424,13 @@ fn watch(cx: &mut App) {
         loop {
             cx.background_executor().timer(Duration::from_millis(100)).await;
             tick += 1;
-            let _ = cx.update(|cx| {
+            let new_window = cx.update(|cx| {
                 if tick % 5 == 0 && screen_frame(screen_name().unwrap_or("")).is_none() {
                     quit_now(3, "its screen went away");
                 }
                 tripwires();
                 let ids: Vec<WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
-                if ids.iter().any(|id| !primed.contains(id)) {
-                    prime_accessibility();
-                }
+                let new_window = ids.iter().any(|id| !primed.contains(id));
                 primed = ids;
                 panel_settling(&mut settle, cx);
                 for h in windows::<SettingsView>(cx) {
@@ -448,7 +446,14 @@ fn watch(cx: &mut App) {
                         say("ready Iris Settings");
                     }
                 }
+                new_window
             });
+            #[cfg(target_os = "macos")]
+            if new_window && let Some(mtm) = objc2::MainThreadMarker::new() {
+                prime_accessibility(mtm);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = new_window;
         }
     })
     .detach();
@@ -492,32 +497,27 @@ fn panel_settling(s: &mut Settle, cx: &mut App) {
     }
 }
 
-/// Asks this app's windows for their accessibility trees, as a screen reader would, from a
-/// thread of its own (the main thread answers). GPUI builds a window's tree only once something
-/// asks, and answers that first question with an empty window (it draws a frame to fill it in):
-/// a native window has its tree from the start, and the run reads it the moment Iris says a
-/// window is ready, so Iris asks first.
-fn prime_accessibility() {
-    #[cfg(target_os = "macos")]
-    std::thread::spawn(|| unsafe {
-        use accessibility_sys::*;
-        use core_foundation::array::CFArray;
-        use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
-        use core_foundation::string::CFString;
-        let app = AXUIElementCreateApplication(std::process::id() as i32);
-        AXUIElementSetMessagingTimeout(app, 2.0);
-        let ask = |e: AXUIElementRef, attr: &str| -> Option<CFArray<CFTypeRef>> {
-            let mut v: CFTypeRef = std::ptr::null();
-            let name = CFString::new(attr);
-            (AXUIElementCopyAttributeValue(e, name.as_concrete_TypeRef(), &mut v) == kAXErrorSuccess && !v.is_null())
-                .then(|| CFArray::wrap_under_create_rule(v as _))
-        };
-        if let Some(windows) = ask(app, "AXWindows") {
-            for w in windows.iter() {
-                let _ = ask(*w as AXUIElementRef, "AXChildren");
+/// Asks this app's windows for their accessibility trees, as a screen reader would. GPUI builds
+/// a window's tree only once something asks, and answers that first question with an empty window
+/// (it draws a frame to fill it in): a native window has its tree from the start, and the run reads
+/// it the moment Iris says a window is ready, so Iris asks first.
+///
+/// Each window's view is asked here, on the main thread, and never through `AXUIElement`: macOS
+/// answers an app's questions about itself on whichever thread asked, and AccessKit keeps the tree
+/// in a `RefCell` the main thread holds while a frame updates it. Asked from a thread of its own,
+/// one of the two found it taken and Iris aborted. Here a frame and a question can't overlap: each
+/// runs to its end before the main thread goes on.
+#[cfg(target_os = "macos")]
+fn prime_accessibility(mtm: objc2::MainThreadMarker) {
+    use objc2::msg_send;
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::AnyObject;
+    autoreleasepool(|_| {
+        for window in objc2_app_kit::NSApplication::sharedApplication(mtm).windows().iter() {
+            if let Some(view) = window.contentView() {
+                let _: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, accessibilityChildren] };
             }
         }
-        CFRelease(app as CFTypeRef);
     });
 }
 

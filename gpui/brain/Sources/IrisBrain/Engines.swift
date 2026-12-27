@@ -70,6 +70,8 @@ protocol BrainEngine: Sendable {
     func backendKind() async -> String
     /// Whether idle speculative next-tone prefetch is fast enough on this hardware/mode.
     func supportsFastPrefetch() async -> Bool
+    /// Whether another tone may be read ahead right now.
+    func readsAhead() async -> Bool
     /// Full runtime capability snapshot emitted in `hello` so UI/transport avoid hardcoded OS checks.
     func capabilities() async -> BackendCapabilities
     /// Multiplier for Rewriter's per-attempt timeouts (higher on CPU-only inference).
@@ -87,6 +89,10 @@ protocol BrainEngine: Sendable {
     var stopsBeforeExit: Bool { get }
     /// Whether a draft is mostly another language.
     func looksForeign(_ text: String) async -> Bool
+}
+
+extension BrainEngine {
+    func readsAhead() async -> Bool { true }
 }
 
 /// Plug-and-play registry of compiled-in inference backends. Future backends (`coreml-ane`,
@@ -220,6 +226,8 @@ struct MLXBrainEngine: BrainEngine {
     func backendKind() async -> String { "mlx" }
 
     func supportsFastPrefetch() async -> Bool { !lightModeBox.get() }
+
+    func readsAhead() async -> Bool { await Engine.shared.readsAhead }
 
     func capabilities() async -> BackendCapabilities {
         let light = lightModeBox.get()

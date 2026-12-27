@@ -171,11 +171,16 @@ pub fn hand_line(seed: i64, wobble: f32, x: f32, mid_y: f32, length: f32) -> Pen
     let f2 = 0.06 + rng.f() * 0.04;
     let mut d = x + rng.f() * 2.0;
     let end = x + length - rng.f() * 2.0;
-    let mut points = Vec::with_capacity((((end - d) / 6.0).max(0.0) as usize) + 2);
+    let at = |d: f32| [d, mid_y + wobble * ((d * f1 + p1).sin() * 0.6 + (d * f2 + p2).sin() * 0.4)];
+    let mut points = Vec::with_capacity((((end - d) / 6.0).max(0.0) as usize) + 3);
     while d <= end {
-        let offset = wobble * ((d * f1 + p1).sin() * 0.6 + (d * f2 + p2).sin() * 0.4);
-        points.push([d, mid_y + offset]);
+        points.push(at(d));
         d += 6.0;
+    }
+    // The last step to the end, or the line stops up to 6 points short of what it was asked to rule off,
+    // and everything at the right edge of the page looks as if it stuck out.
+    if points.last().is_some_and(|p| end - p[0] > 0.5) {
+        points.push(at(end));
     }
     Pen::catmull_rom(&points, false)
 }
@@ -461,6 +466,23 @@ pub fn pen_stroke(points: &[[f32; 2]], w: f32, h: f32, width: f32, start_taper: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings' rules stopped up to 8 points short, so the switches and choices at the page's right edge
+    /// looked as if they stuck out past it.
+    #[test]
+    fn a_rule_reaches_both_ends_of_what_it_rules_off() {
+        for seed in 0..200 {
+            for length in [40.0, 64.0, 612.5, 1112.0] {
+                let p = hand_line(seed, 0.5, 2.0, 1.5, length);
+                let xs: Vec<f32> = p.0.iter().filter_map(|c| match c {
+                    Cmd::M(a) | Cmd::L(a) | Cmd::Q(_, a) | Cmd::C(_, _, a) => Some(a[0]),
+                    _ => None,
+                }).collect();
+                let (from, to) = (xs[0], xs[xs.len() - 1]);
+                assert!((2.0..=4.0).contains(&from) && (length - 0.5..=length + 2.0).contains(&to), "seed {seed}, {length}: {from} to {to}");
+            }
+        }
+    }
 
     #[test]
     fn hand_arrow_barbs_align_to_arrival_tangent_across_all_curls_and_sizes() {

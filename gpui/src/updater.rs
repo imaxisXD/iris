@@ -458,6 +458,8 @@ pub fn start(cx: &mut App) {
             let from_feed = outcome.is_some();
             if let Some(out) = outcome {
                 crate::update_watch::apply_outcome(out, false, cx);
+            } else if !matches!(status, Status::Failed(_) | Status::NoCheckout | Status::NoRemote) {
+                crate::update_watch::answered(cx);
             }
             st.update(cx, |s, cx| {
                 s.phase = Phase::Answered(status, Instant::now());

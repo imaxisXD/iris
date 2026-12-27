@@ -48,6 +48,11 @@ public struct ProblemNote: Equatable, Sendable {
         case .offTask:
             self.init(note: "couldn't make sense of this. one more go?", lead: "couldn't make sense of it",
                       detail: "Iris couldn't read this as a message and left your text alone. Try again.", canRetry: true)
+        case .incomplete:
+            // Short enough for the narrowest panel, where the end would be the part that matters.
+            self.init(note: "didn't finish. select a part?", lead: "didn't finish",
+                      detail: "Some of it was missing, so Iris left your text alone. Select a part, then press the keys again.",
+                      canRetry: false)
         case .timedOut:
             self.init(note: "ran out of time. one more go?", lead: "ran out of time",
                       detail: "Iris stopped and left your text alone. Try again.", canRetry: true)

@@ -13,6 +13,8 @@ use gpui::{AnyElement, Bounds, BoxShadow, Div, HighlightStyle, InteractiveElemen
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::model::{Action, AppLabel, Note, One, Panel, Phase, Seg, TONES};
+use crate::panel_keys::{About, Action as Does, Keymap};
+use crate::store::KeyCombo;
 use crate::parts::*;
 use crate::riso::{self, Img, Plate, Rgb8, col, hue, ink, over};
 
@@ -243,7 +245,7 @@ pub fn panel_with_body_h(p: &Panel, look: &Look, body_h_override: Option<(f32, b
     let (shown_labels, tab_gap) = fit_tones(&raw_labels, tw);
     let shown_refs: Vec<&str> = shown_labels.iter().map(String::as_str).collect();
     let selected = p.selected.min(shown_refs.len().saturating_sub(1));
-    let marker = tone_marker_live_gap(&l, "panel-tones", &shown_refs, selected, tab_gap, scale);
+    let marker = tone_marker_live_gap(&l, "panel-tones", &shown_refs, selected, tab_gap, Side::Left, scale);
     let mut tabs = div().id("tones").role(Role::TabList).aria_label("Tone")
         .relative().w(z(tw)).flex().flex_row().gap(z(tab_gap)).child(marker);
     let label_curve = if l.reduce_motion { crate::interact::Curve::FAST } else { crate::interact::Curve::Ease(0.21) };
@@ -787,6 +789,16 @@ fn shows_marks(a: &crate::model::Answer) -> bool {
 /// so there has to be a way to have it back.
 pub fn undoable(p: &Panel) -> bool {
     !p.skipped.is_empty() || crate::app::with_settings(|s| s.undo_one)
+}
+
+/// What a key would do just now, and which tone for a number. Space with no fix picked, and a number past
+/// the last tone, would do nothing: they're only somebody writing (`panel_keys::Typing`).
+pub fn does(p: &Panel, k: KeyCombo) -> Option<(Does, Option<usize>)> {
+    p.keys.find(k).filter(|(action, tone)| match action {
+        Does::UndoFix => p.picked.is_some(),
+        Does::JumpToTone => tone.is_some_and(|t| t < p.tones.len()),
+        _ => true,
+    })
 }
 
 /// `resultText`: the diff inline, Iris's words marked, removed words struck, as borrowed runs. A
@@ -2093,15 +2105,32 @@ fn cut_name(s: &str, ts: Ts, room: f32) -> String {
 }
 
 /// The bottom row's rules (`Panel::footer`), less the hint to pick a fix when none is marked:
-/// there'd be nothing to see it on.
+/// there'd be nothing to see it on. Nor when nothing on the keyboard could undo the one picked: the
+/// hint says that's what it's for.
 fn foot(p: &Panel) -> crate::model::Footer {
     let mut f = p.footer();
     if let Note::Keys { fixes, .. } = &mut f.note {
         *fixes &= p.answer().is_some_and(shows_marks);
         *fixes &= undoable(p);
+        *fixes &= p.keys.key(Does::UndoFix).is_some();
     }
     f
 }
+
+/// How long an answer takes before the panel says how to stop it: most are there sooner.
+const STOP_AFTER: f32 = 1.2;
+
+/// Esc's hint beside the button while Iris works, if the waking note still has room for its words: how
+/// wide the hint is, and the room the note has.
+pub(crate) fn beside_working(button_w: f32) -> (Option<f32>, f32) {
+    const NOTE_LEAST: f32 = 250.0;
+    let room = (text_w() - button_w - 24.0).max(0.0);
+    let stop = key_hint_w(&crate::keys::key("esc"), STOP);
+    let left = room - stop - 12.0;
+    if left >= NOTE_LEAST { (Some(stop), left) } else { (None, room) }
+}
+
+const STOP: &str = "Cancel";
 
 pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
     let scale = look.scale;
@@ -2114,51 +2143,74 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
     // The button, fixed: the shared kit's `TactileButton`, pressing which does `look.act`.
     use crate::controls::{self, Button};
     let act = look.act.clone().unwrap_or_else(|| crate::interact::act(|_, _| {}));
-    let try_again = |keys: bool| {
-        let mut b = Button::secondary("Try again").id("panel-action");
-        if keys {
-            b = b.key_chip(&crate::keys::command_chip("R"));
-        }
-        controls::button(&b, scale, act.clone())
-    };
-    let mut button: Option<(gpui::AnyElement, f32)> = match f.action {
-        Action::TryAgain => Some(try_again(true)),
-        Action::None => None,
-        a => {
-            let title = match a {
-                Action::Checking => "Checking…",
-                Action::Writing => "Writing…",
-                Action::Done => "Done",
-                Action::Copy => "Copy",
-                _ => "Replace",
-            };
-            let mut b = Button::primary(title).loading(working).reserve("Checking…").enabled(answered).id("panel-action");
-            if answered {
-                b = b.key_chip(&crate::keys::key("↵"));
+    let keys = &p.keys;
+    let its_key = if matches!(f.action, Action::TryAgain) { Does::TryAgain } else { Does::Replace };
+    let build = |with_key: bool| {
+        let b = match f.action {
+            Action::None => return None,
+            Action::TryAgain => Button::secondary("Try again"),
+            a => {
+                let title = match a {
+                    Action::Checking => "Checking…",
+                    Action::Writing => "Writing…",
+                    Action::Done => "Done",
+                    Action::Copy => "Copy",
+                    _ => "Replace",
+                };
+                Button::primary(title).loading(working).reserve("Checking…").enabled(answered)
             }
-            Some(controls::button(&b, scale, act.clone()))
+        };
+        let mut b = b.id("panel-action");
+        let chip = keys.chip(its_key);
+        if with_key && !chip.is_empty() && (answered || its_key == Does::TryAgain) {
+            b = b.key_chip(&chip);
         }
+        Some(controls::button(&b, scale, act.clone()))
     };
+    let mut button: Option<(gpui::AnyElement, f32)> = build(true);
 
-    // Tab's hint at the right when a failed check offers no Try again.
-    let hint_w = key_hint_w(&crate::keys::key("⇥"), "Next tone");
-    let mut hint = f.next_tone && button.is_none();
+    // The next tone's hint at the right when a failed check offers no Try again.
+    let one = p.answer().map_or(One::Fix, crate::model::Answer::one);
+    let plain = About { one, again: false };
+    let tone_hint = key_and_words(keys, Does::NextTone, plain, Some(0));
+    let hint_w = tone_hint.as_ref().map_or(0.0, |(key, label)| key_hint_w(key, label));
+    let mut hint = f.next_tone && button.is_none() && tone_hint.is_some();
     let right_of = |button: &Option<(gpui::AnyElement, f32)>, hint: bool| {
         button.as_ref().map_or(0.0, |(_, w)| *w) + if hint { hint_w } else { 0.0 }
     };
+    let badge_words = match &f.note {
+        Note::Translated => Some("Translated, check it reads right"),
+        Note::BigRewrite => Some("Big rewrite, read it first"),
+        Note::ListMissing => Some(LIST_MISSING),
+        _ => None,
+    };
     // A failed check's note is what says what went wrong, so it keeps its words: when it can't
-    // fit whole, the hint gives way first (Tab still works), then Try again's keys (they still
-    // work, and VoiceOver still says them).
-    if let Note::Problem(words) = &f.note {
-        let need = problem_note_w(words);
-        if hint && need > tw - right_of(&button, hint) - 20.0 {
-            hint = false;
-        }
-        if matches!(f.action, Action::TryAgain) && need > tw - right_of(&button, hint) - 20.0 {
-            button = Some(try_again(false));
-        }
+    // fit whole, the hint gives way first (its key still works), then the button's key (it still
+    // works, and VoiceOver still says it).
+    let short = |a: Does, again: bool| key_and_words(keys, a, About { one, again }, Some(1)).map_or(0.0, |(key, label)| key_hint_w(&key, label));
+    let need = match &f.note {
+        Note::Problem(words) => problem_note_w(words),
+        // The row is measured for the keys Iris comes with. A longer one somebody chose goes from the
+        // button before it costs the row a warning, or how to undo a fix.
+        Note::Keys { fixes: true, .. } => short(Does::NextFix, none_on(f.left)),
+        Note::Picked { off, .. } => short(Does::UndoFix, *off),
+        Note::Copied => done_note_w("copied", 20.0),
+        Note::Copying => brush_w(COPYING, 20.0),
+        Note::LooksGood => looks_good_w(),
+        Note::Retry(_) => LEAST_RETRY,
+        _ => badge_words.map_or(0.0, |words| badge_w(words) + BESIDE_BADGE_GAP + short(Does::TryAgain, false)),
+    };
+    let problem = matches!(f.note, Note::Problem(_));
+    // Never cut, so they'd push the button off the paper.
+    let whole = matches!(f.note, Note::Copied | Note::Copying | Note::LooksGood | Note::Retry(_));
+    if problem && hint && need > tw - right_of(&button, hint) - 20.0 {
+        hint = false;
+    }
+    if (whole || problem && its_key == Does::TryAgain || keys.is_chosen(its_key)) && need > tw - right_of(&button, hint) - 20.0 {
+        button = build(false);
     }
     let right_w = right_of(&button, hint);
+    let (stop_w, waking_w) = if working { beside_working(right_w) } else { (None, (tw - right_w - 24.0).max(0.0)) };
 
     // The app: "into" (or "nothing to change in") and its name on tape.
     let app = f.app.as_ref().map(|label| {
@@ -2171,32 +2223,25 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
 
     // The note, fixed unless it's a badge; constrained so long problem/retry notes never push
     // right-hand actions off the paper or crush the app tape into "…".
-    let badge_words = match &f.note {
-        Note::Translated => Some("Translated, check it reads right"),
-        Note::BigRewrite => Some("Big rewrite, read it first"),
-        _ => None,
-    };
     let mut note_tooltip: Option<String> = None;
-    let one = p.answer().map_or(One::Fix, crate::model::Answer::one);
     let fixed_note: Option<(Div, f32)> = match &f.note.clone() {
         Note::Copied => Some(done_note("copied", 20.0, scale)),
+        Note::Copying => Some(brush_note(COPYING, 20.0, hue::I11, scale)),
         Note::Waking => {
-            let max_w = (tw - right_w - 24.0).max(0.0);
             let still = match crate::interact::get() {
                 Some(l) if l.view.is_some() => l.reduce_motion || crate::app::with_settings(|s| s.light_mode_active()),
                 _ => look.preparing_elapsed.is_none(),
             };
-            let (e, w) = crate::loading_note::note(look.preparing_elapsed, still, look.late_from, max_w, scale);
+            let (e, w) = crate::loading_note::note(look.preparing_elapsed, still, look.late_from, waking_w, scale);
             (w > 0.0).then_some((e, w))
         }
         Note::None => {
             if let Some((frozen_t, exit_elapsed)) = look.waking_exit {
-                let max_w = (tw - right_w - 24.0).max(0.0);
                 let still = match crate::interact::get() {
                     Some(l) if l.view.is_some() => l.reduce_motion || crate::app::with_settings(|s| s.light_mode_active()),
                     _ => false,
                 };
-                crate::loading_note::exit_note(frozen_t, exit_elapsed, still, look.late_from, max_w, scale)
+                crate::loading_note::exit_note(frozen_t, exit_elapsed, still, look.late_from, waking_w, scale)
             } else {
                 None
             }
@@ -2208,7 +2253,7 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
                 None => String::new(),
             };
             let reserve_for_app = if app.is_some() && tw >= 440.0 { 112.0 } else { 0.0 };
-            let max_w = (tw - right_w - 20.0 - reserve_for_app).max(120.0);
+            let max_w = (tw - right_w - 20.0 - reserve_for_app).max(LEAST_RETRY);
             let (e, w, was_cut) = done_note_fit(&lower, 20.0, max_w, scale);
             if was_cut {
                 note_tooltip = Some(r.clone());
@@ -2226,7 +2271,7 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
         }
         Note::Keys { next_tone, try_again, fixes } => {
             let app_w = app.as_ref().map_or((0.0, 0.0), |(_, name, icon)| tape_sizes(name, *icon));
-            let hints = key_hints(*next_tone, *try_again, fixes.then_some(none_on(f.left)), app_w, tw - right_w - 20.0);
+            let hints = key_hints(keys, *next_tone, *try_again, fixes.then_some(none_on(f.left)), app_w, tw - right_w - 20.0);
             let w = hints_w(&hints);
             let r = hints.iter().fold(div().flex().flex_row().flex_none().gap(z(12.0)), |r, (key, label)| r.child(key_hint(key, label, scale)));
             (w > 0.0).then_some((r, w))
@@ -2235,19 +2280,21 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
             const GAP: f32 = 14.0;
             let (mut r, mut w) = (div().flex().flex_row().flex_none().items_center().gap(z(GAP)), 0.0);
             let avail = (tw - right_w - 20.0).max(0.0);
-            let labels = if *off { one.again() } else { one.undo() };
-            let key = crate::keys::key("space");
-            let label_ws = labels.map(|l| key_hint_w(&key, l));
-            // Why the keyboard's fix was made, when it fits whole beside what Space does.
+            let key = keys.chip(Does::UndoFix);
+            let labels = if key.is_empty() { &[] } else { Does::UndoFix.hint(About { one, again: *off }) };
+            let label_ws: Vec<f32> = labels.iter().map(|l| key_hint_w(&key, l)).collect();
+            // Why the keyboard's fix was made, when it fits whole beside what the key to undo it does
+            // (by itself when that has no key).
             let reason = why.as_ref().and_then(|why| {
                 let ww = brush_w(why, WHY);
-                label_ws.iter().position(|label| ww + GAP + label <= avail).map(|label| (why, ww, label))
+                let label = label_ws.iter().position(|label| ww + GAP + label <= avail);
+                (label.is_some() || label_ws.is_empty() && ww <= avail).then_some((why, ww, label))
             });
-            if let Some((why, ww, _)) = reason {
+            if let Some((why, ww, label)) = reason {
                 r = r.child(div().flex_none().relative().top(z(-brush_raise(WHY))).child(styled(brush(WHY), hue::I12).child(why.clone())));
-                w += ww + GAP;
+                w += ww + if label.is_some() { GAP } else { 0.0 };
             }
-            if let Some(i) = reason.map(|(_, _, label)| label).or_else(|| label_ws.iter().position(|w| *w <= avail)) {
+            if let Some(i) = reason.map_or_else(|| label_ws.iter().position(|w| *w <= avail), |(_, _, label)| label) {
                 r = r.child(key_hint(&key, labels[i], scale));
                 w += label_ws[i];
             }
@@ -2260,9 +2307,10 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
     let beside_badge = badge_words.map_or(vec![], |words| {
         let tape = app.as_ref().map_or(0.0, |(_, name, icon)| tape_sizes(name, *icon).0);
         badge_hints(
+            keys,
             p.tones.iter().filter(|t| !t.trim().is_empty()).count() != 1,
             tape,
-            matches!(f.note, Note::BigRewrite),
+            matches!(f.note, Note::BigRewrite | Note::ListMissing),
             tw - right_w - badge_w(words) - BESIDE_BADGE_GAP * 2.0,
         )
     });
@@ -2338,7 +2386,7 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
             div().id("note-exit").child(e)
         } else {
             let late = look.preparing_elapsed.zip(look.late_from).is_some_and(|(t, l)| t >= l);
-            let words = if late && f.note == Note::Waking { crate::loading_note::voiceover(true).into() } else { note_words(&f.note, f.left, one) };
+            let words = if late && f.note == Note::Waking { crate::loading_note::voiceover(true).into() } else { note_words(keys, &f.note, f.left, one) };
             div().id("note").role(Role::Label).aria_label(words).child(e)
         };
         if let Some(tip) = note_tooltip {
@@ -2361,10 +2409,10 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
     if beside_badge.is_empty() {
         r = r.child(div().flex_grow_1());
     } else {
-        let heard = keys_words(beside_badge.len() > 1, true);
-        let keys = div().id("badge-keys").role(Role::Label).aria_label(heard.join(", "))
+        let heard = keys_words(keys, beside_badge.len() > 1, true);
+        let hints = div().id("badge-keys").role(Role::Label).aria_label(heard.join(", "))
             .child(beside_badge.iter().fold(div().flex().flex_row().flex_none().gap(z(12.0)), |r, (key, label)| r.child(key_hint(key, label, scale))));
-        r = r.child(div().flex().flex_row().flex_grow_1().child(keys));
+        r = r.child(div().flex().flex_row().flex_grow_1().child(hints));
     }
     if let (Some((lead, name, has_icon)), Some(w)) = (app, app_given) {
         let fixed_part = tape_w(0.0, has_icon);
@@ -2393,20 +2441,23 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
         }
         r = r.child(el);
     }
-    if hint {
-        r = r.child(div().id("next-tone").role(Role::Label).aria_label("Tab for the next tone").child(key_hint(&crate::keys::key("⇥"), "Next tone", scale)));
+    if hint && let Some((key, label)) = tone_hint {
+        let heard = keys.heard(Does::NextTone, plain).unwrap_or_default();
+        r = r.child(div().id("next-tone").role(Role::Label).aria_label(heard).child(key_hint(&key, label, scale)));
+    }
+    if stop_w.is_some() {
+        let shown = match crate::interact::get() {
+            Some(l) if l.view.is_some() && !crate::driven::on() => l.busy_for(STOP_AFTER),
+            _ => 1.0,
+        };
+        r = r.child(div().id("stop").role(Role::Label).aria_label("Escape to cancel").opacity(shown).child(key_hint(&crate::keys::key("esc"), STOP, scale)));
     }
     if let Some((b, _)) = button {
-        let (title, keys) = match f.action {
-            Action::TryAgain => ("Try again", if crate::keys::is_mac() { "Command+R" } else { "Control+R" }),
-            Action::Checking => ("Checking…", ""),
-            Action::Writing => ("Writing…", ""),
-            Action::Done => ("Done", "Return"),
-            Action::Copy => ("Copy", "Return"),
-            _ => ("Replace", "Return"),
+        let heard = match f.action {
+            Action::Checking | Action::Writing => String::new(),
+            _ => keys.shortcut(its_key),
         };
-        let _ = title;
-        r = r.child(div().id("action").aria_keyshortcuts(keys).child(b));
+        r = r.child(div().id("action").aria_keyshortcuts(heard).child(b));
     }
     r
 }
@@ -2498,60 +2549,80 @@ fn tape_sizes(name: &str, has_icon: bool) -> (f32, f32) {
     (nat, tape_w(28.0, has_icon).min(nat))
 }
 
+/// A key and the words beside it, `words` of `Does::hint`'s (0 the fullest). None when it isn't said, or
+/// has no key.
+fn key_and_words(keys: &Keymap, a: Does, about: About, words: Option<usize>) -> Option<(String, &'static str)> {
+    let label = *a.hint(about).get(words?)?;
+    let key = keys.chip(a);
+    (!key.is_empty()).then_some((key, label))
+}
+
 /// The keys' hints that fit in `avail` points, beside a tape with the app's name: `app` is how long
 /// it is, and the shortest it can be cut to and still be read.
 ///
 /// ↓ is always told while there's something to undo: the marks say they can be clicked once they're
 /// pointed at, and nothing else on the panel says there's a key. It used to wait for the whole name
 /// and two longer hints to have their room, so beside most apps nobody ever saw it. So the others
-/// are said in fewer words first, then ↓ is, then the name is cut, and ⌘R goes before Tab.
+/// are said in fewer words first, then ↓ is, then the name is cut, and Try again goes before the next
+/// tone. Last of all, beside a long key somebody chose for ↓, one of the others is said without it.
 /// `fixes`: there are some to go to, and whether every one is off, so ↓ is the way to have one back.
-fn key_hints(next_tone: bool, try_again: bool, fixes: Option<bool>, app: (f32, f32), avail: f32) -> Vec<(String, &'static str)> {
+fn key_hints(keys: &Keymap, next_tone: bool, try_again: bool, fixes: Option<bool>, app: (f32, f32), avail: f32) -> Vec<(String, &'static str)> {
     // The tape has more air round it than two hints have between them.
     let [whole, least] = [app.0, app.1].map(|w| if w > 0.0 { w + 24.0 } else { 0.0 });
     let cut = whole.min(CUT_TAPE + 24.0);
-    let says: &[(&str, &str, &str, f32)] = if fixes.is_some() {
+    const FULL: Option<usize> = Some(0);
+    const SHORT: Option<usize> = Some(1);
+    // How each is said: the next tone, another go, the next fix, and the app's room.
+    let says: &[(Option<usize>, Option<usize>, Option<usize>, f32)] = if fixes.is_some() {
         &[
-            ("Next tone", "Try again", "Undo one", whole),
-            ("Tone", "Try again", "Undo one", whole),
-            ("Tone", "Retry", "Undo one", whole),
-            ("Tone", "Retry", "Undo", whole),
-            ("Tone", "Retry", "Undo one", cut),
-            ("Tone", "Retry", "Undo", cut),
-            ("Tone", "", "Undo one", cut),
-            ("Tone", "", "Undo", cut),
-            ("Tone", "", "Undo one", least),
-            ("Tone", "", "Undo", least),
-            ("Tone", "", "Undo one", 0.0),
-            ("", "", "Undo one", 0.0),
-            ("", "", "Undo", 0.0),
+            (FULL, FULL, FULL, whole),
+            (SHORT, FULL, FULL, whole),
+            (SHORT, SHORT, FULL, whole),
+            (SHORT, SHORT, SHORT, whole),
+            (SHORT, SHORT, FULL, cut),
+            (SHORT, SHORT, SHORT, cut),
+            (SHORT, None, FULL, cut),
+            (SHORT, None, SHORT, cut),
+            (SHORT, None, FULL, least),
+            (SHORT, None, SHORT, least),
+            (SHORT, None, FULL, 0.0),
+            (None, None, FULL, 0.0),
+            (None, None, SHORT, 0.0),
+            (SHORT, None, None, 0.0),
+            (None, SHORT, None, 0.0),
         ]
     } else {
-        &[("Next tone", "Try again", "", 0.0), ("Next tone", "", "", 0.0)]
+        &[(FULL, FULL, None, 0.0), (FULL, None, None, 0.0), (SHORT, None, None, 0.0), (None, SHORT, None, 0.0)]
     };
-    let redo = |down| match down { "Undo one" if fixes == Some(true) => "Redo one", "Undo" if fixes == Some(true) => "Redo", _ => down };
+    let about = About { one: One::Fix, again: fixes == Some(true) };
     says.iter().find_map(|&(tab, again, down, app)| {
         let hints: Vec<(String, &'static str)> = [
-            (next_tone, crate::keys::key("⇥"), tab),
-            (try_again, crate::keys::command_chip("R"), again),
-            (fixes.is_some(), crate::keys::key("↓"), redo(down)),
-        ].into_iter().filter(|(on, _, label)| *on && !label.is_empty()).map(|(_, key, label)| (key, label)).collect();
+            (next_tone, Does::NextTone, tab),
+            (try_again, Does::TryAgain, again),
+            (fixes.is_some(), Does::NextFix, down),
+        ].into_iter().filter(|(on, ..)| *on).filter_map(|(_, a, words)| key_and_words(keys, a, about, words)).collect();
         (hints_w(&hints) + app <= avail).then_some(hints)
     }).unwrap_or_default()
 }
 
+/// Under a tone's answer that left most of the writer's list out.
+const LIST_MISSING: &str = "Most of your list is missing";
+
 /// The keys beside "read it first" and "check it reads right" that fit in `room` points with the
 /// app's tape, `tape` long whole. Another go comes before another tone here: it's what someone wants
-/// when the answer isn't what they meant. For it alone a long name is cut, as it is for ⌘R elsewhere,
-/// to `LEAST_BESIDE_BADGE` at the shortest. `always`: a big rewrite says it even where that leaves
-/// no name (a narrow panel). "Check it reads right" has it only where the name stays whole: its words
-/// are longer, and which app the translation goes to is worth more there.
-fn badge_hints(next_tone: bool, tape: f32, always: bool, room: f32) -> Vec<(String, &'static str)> {
+/// when the answer isn't what they meant. For it alone a long name is cut, as it is for Try again
+/// elsewhere, to `LEAST_BESIDE_BADGE` at the shortest. `always`: a big rewrite says it even where that
+/// leaves no name (a narrow panel). "Check it reads right" has it only where the name stays whole: its
+/// words are longer, and which app the translation goes to is worth more there.
+fn badge_hints(keys: &Keymap, next_tone: bool, tape: f32, always: bool, room: f32) -> Vec<(String, &'static str)> {
     let [whole, cut] = [tape, tape.min(LEAST_BESIDE_BADGE)].map(|w| if w > 0.0 { w + BESIDE_BADGE_GAP } else { 0.0 });
-    [("Try again", "Next tone", whole), ("Retry", "Tone", whole), ("Try again", "", whole), ("Retry", "", whole), ("Try again", "", cut), ("Retry", "", cut), ("Try again", "", 0.0), ("Retry", "", 0.0)]
+    const FULL: Option<usize> = Some(0);
+    const SHORT: Option<usize> = Some(1);
+    let about = About { one: One::Fix, again: false };
+    [(FULL, FULL, whole), (SHORT, SHORT, whole), (FULL, None, whole), (SHORT, None, whole), (FULL, None, cut), (SHORT, None, cut), (FULL, None, 0.0), (SHORT, None, 0.0)]
         .into_iter().filter(|(_, _, left)| always || *left == whole).find_map(|(again, tab, tape)| {
-        let hints: Vec<(String, &'static str)> = [(true, crate::keys::command_chip("R"), again), (next_tone, crate::keys::key("⇥"), tab)]
-            .into_iter().filter(|(on, _, label)| *on && !label.is_empty()).map(|(_, key, label)| (key, label)).collect();
+        let hints: Vec<(String, &'static str)> = [(true, Does::TryAgain, again), (next_tone, Does::NextTone, tab)]
+            .into_iter().filter(|(on, ..)| *on).filter_map(|(_, a, words)| key_and_words(keys, a, about, words)).collect();
         (hints_w(&hints) + tape <= room).then_some(hints)
     }).unwrap_or_default()
 }
@@ -2560,10 +2631,13 @@ fn badge_hints(next_tone: bool, tape: f32, always: bool, room: f32) -> Vec<(Stri
 /// It's all the room Windows has there, where the keys say Ctrl and Enter.
 const LEAST_BESIDE_BADGE: f32 = 91.7;
 
+/// The least room "came out the same" is cut to.
+const LEAST_RETRY: f32 = 120.0;
+
 /// The room between the parts of a row with keys beside a warning.
 const BESIDE_BADGE_GAP: f32 = 10.0;
 
-/// The shortest an app's name is cut to for ⌘R beside it, or for longer words: about ten letters.
+/// The shortest an app's name is cut to for Try again beside it, or for longer words: about ten letters.
 const CUT_TAPE: f32 = 110.0;
 
 /// How long a row of hints is.
@@ -2582,6 +2656,9 @@ fn grouped(n: usize) -> String {
     out
 }
 
+/// The note while the answer is still on its way to the clipboard.
+const COPYING: &str = "copying…";
+
 /// How many fixes (or a tone's changes) are still on, once one is off. Only read aloud: with the
 /// marks on the paper to see, a number there said nothing about what to do next.
 fn left_words(left: Option<(usize, usize)>, one: One) -> Option<String> {
@@ -2594,43 +2671,75 @@ fn none_on(left: Option<(usize, usize)>) -> bool {
 }
 
 /// What VoiceOver reads for the note at the bottom left.
-fn note_words(n: &Note, left: Option<(usize, usize)>, one: One) -> String {
+fn note_words(keys: &Keymap, n: &Note, left: Option<(usize, usize)>, one: One) -> String {
     let (left, all_off) = (left_words(left, one), none_on(left));
     match n {
         Note::Copied => "copied".into(),
+        Note::Copying => COPYING.into(),
         Note::Waking => crate::loading_note::voiceover(false).into(),
         Note::Retry(r) => r.clone(),
         Note::LooksGood => "Looks good, nothing to fix".into(),
         Note::Problem(words) => format!("{words}. Your text wasn't changed."),
         Note::Picked { off, why } => {
             let mut v: Vec<String> = left.into_iter().chain(why.clone()).collect();
-            v.push(format!("Space to {}", if *off { one.again() } else { one.undo() }[0].to_lowercase()));
+            v.extend(keys.heard(Does::UndoFix, About { one, again: *off }));
             v.join(", ")
         }
         Note::Keys { next_tone, try_again, fixes } => {
             let mut v: Vec<String> = left.into_iter().collect();
-            v.extend(keys_words(*next_tone, *try_again));
-            if *fixes { v.push(format!("Down arrow to {} one {}", if all_off { "redo" } else { "undo" }, one.word())); }
+            v.extend(keys_words(keys, *next_tone, *try_again));
+            if *fixes { v.extend(keys.heard(Does::NextFix, About { one, again: all_off })); }
             v.join(", ")
         }
         _ => String::new(),
     }
 }
 
-/// The Tab and ⌘R hints as VoiceOver reads them.
-fn keys_words(next_tone: bool, try_again: bool) -> Vec<String> {
-    let mut v: Vec<String> = vec![];
-    if next_tone { v.push("Tab for the next tone".into()); }
-    if try_again {
-        v.push(if crate::keys::is_mac() { "Command R to try again" } else { "Control R to try again" }.into());
-    }
-    v
+/// The hints for the next tone and another go as VoiceOver reads them.
+fn keys_words(keys: &Keymap, next_tone: bool, try_again: bool) -> Vec<String> {
+    let about = About { one: One::Fix, again: false };
+    [(next_tone, Does::NextTone), (try_again, Does::TryAgain)].into_iter().filter(|(on, _)| *on).filter_map(|(_, a)| keys.heard(a, about)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{LINE, LINE_GAP, body_height, body_swap_key};
     use crate::model::{Answer, One, Phase, Verdict};
+    use crate::panel_keys::Keymap;
+
+    /// The space bar with no fix picked, and a number past the last tone, are somebody writing: nothing in
+    /// the panel would come of them, and a letter right after waits (`panel_keys::Typing`).
+    #[test]
+    fn a_key_that_would_do_nothing_is_somebody_writing() {
+        use crate::panel_keys::{Action, Typing, named};
+        let k = |name: &str| named(name).unwrap();
+        let mut p = crate::opening::panel_state();
+        assert_eq!((p.picked, super::does(&p, k("space"))), (None, None));
+        let mut typing = Typing::default();
+        for (key, at) in [("space", 5.0), ("r", 5.3)] {
+            let does = super::does(&p, k(key)).map(|(a, _)| a);
+            assert!(!typing.lets(Some(k(key)), does, false, at, Some(1.0)), "{key}");
+        }
+        p.picked = Some(0);
+        assert_eq!(super::does(&p, k("space")), Some((Action::UndoFix, None)));
+        p.tones.truncate(3);
+        assert_eq!(super::does(&p, k("3")), Some((Action::JumpToTone, Some(2))));
+        assert_eq!(super::does(&p, k("4")), None);
+    }
+
+    /// How to stop an answer never costs the waking note its words: a narrow panel says only those.
+    #[test]
+    fn how_to_stop_gives_way_to_the_waking_note() {
+        let at = |w| {
+            super::set_width(w);
+            super::beside_working(133.0)
+        };
+        let (stop, note) = at(super::WIDTH);
+        assert!(stop.is_some_and(|stop| stop + note + 12.0 <= super::WIDTH - 32.0 - 133.0 - 24.0));
+        assert_eq!(at(440.0), (None, 251.0));
+        assert_eq!(at(super::MIN_WIDTH).0, None);
+        super::set_width(super::WIDTH);
+    }
 
     /// Settings › Show what changed off: nothing is marked, so there's no fix to point ↓ at.
     #[test]
@@ -2640,7 +2749,7 @@ mod tests {
         assert!(picks(&p) && super::step_fix(&p, true) == Some(Some(0)));
         crate::app::set_for_tests(|s| s.show_changes = false);
         assert!(!picks(&p) && super::step_fix(&p, true).is_none());
-        assert!(super::note_words(&super::foot(&p).note, None, One::Fix).contains("Tab"), "the other keys keep their hints");
+        assert!(super::note_words(&p.keys, &super::foot(&p).note, None, One::Fix).contains("Tab"), "the other keys keep their hints");
         crate::app::set_for_tests(|s| s.show_changes = true);
     }
 
@@ -2657,19 +2766,25 @@ mod tests {
                 // The other platform's wider key, taken off the room, since the keys here are this one's.
                 let ctrl = if crate::keys::is_mac() { ctrl } else { 0.0 };
                 let room = row - super::badge_w("Big rewrite, read it first") - ctrl;
-                let hints = super::badge_hints(true, tape, true, room);
+                let hints = super::badge_hints(&Keymap::default(), true, tape, true, room);
                 assert!(hints.iter().any(|(_, l)| matches!(*l, "Try again" | "Retry")), "“{app}”, {button}: {hints:?}");
                 let left = room - super::hints_w(&hints) - BESIDE_BADGE_GAP;
                 assert!(app.is_empty() || left >= tape.min(LEAST_BESIDE_BADGE), "“{app}”, {button}: only {left} for its name");
                 assert!(!matches!(app, "Slack" | "Notepad") || left >= tape, "“{app}” is whole, {button}: {left}");
+                // A list left out: the way out is the same key, and the app's name still says where it goes.
+                let room = row - super::badge_w(super::LIST_MISSING) - ctrl;
+                let hints = super::badge_hints(&Keymap::default(), true, tape, true, room);
+                assert!(hints.iter().any(|(_, l)| matches!(*l, "Try again" | "Retry")), "a list, “{app}”, {button}: {hints:?}");
+                let left = room - super::hints_w(&hints) - BESIDE_BADGE_GAP;
+                assert!(app.is_empty() || left >= tape.min(LEAST_BESIDE_BADGE), "a list, “{app}”, {button}: only {left} for its name");
                 // A translated answer keeps the app's name whole: its words are longer, and there's a key only in room to spare.
                 let room = row - super::badge_w("Translated, check it reads right") - ctrl;
-                let hints = super::badge_hints(true, tape, false, room);
+                let hints = super::badge_hints(&Keymap::default(), true, tape, false, room);
                 assert!(hints.is_empty() || app.is_empty() || room - super::hints_w(&hints) - BESIDE_BADGE_GAP >= tape, "“{app}” was cut for a key");
             }
         }
-        assert!(super::badge_hints(true, 80.0, true, 40.0).is_empty(), "no room: no keys, never a cut warning");
-        assert_eq!(super::badge_hints(false, 0.0, true, 400.0).len(), 1, "one tone: no key to the next");
+        assert!(super::badge_hints(&Keymap::default(), true, 80.0, true, 40.0).is_empty(), "no room: no keys, never a cut warning");
+        assert_eq!(super::badge_hints(&Keymap::default(), false, 0.0, true, 400.0).len(), 1, "one tone: no key to the next");
     }
 
     /// "T3 Co…tly)" said neither which app it was nor that its name was cut.
@@ -2710,7 +2825,7 @@ mod tests {
         assert!(marked(&p), "what changed still shows");
         assert!(!offers(&p));
         assert_eq!(super::step_fix(&p, true), None, "↓ scrolls a long answer, as it does with nothing marked");
-        assert!(super::note_words(&super::foot(&p).note, None, One::Fix).contains("Tab"), "the other keys keep their hints");
+        assert!(super::note_words(&p.keys, &super::foot(&p).note, None, One::Fix).contains("Tab"), "the other keys keep their hints");
         // Turned off with one undone: it stays undone, with a way to have it back.
         crate::app::set_for_tests(|s| s.undo_one = true);
         p.toggle(0);
@@ -2853,7 +2968,7 @@ mod tests {
         let replace = crate::controls::button(&crate::controls::Button::primary("Replace").reserve("Checking…").key_chip(&crate::keys::key("↵")), 2.0, crate::interact::act(|_, _| {})).1;
         let tape = |name: &str| super::tape_sizes(name, true);
         let says = |app: (f32, f32), panel: f32| -> Vec<&'static str> {
-            super::key_hints(true, true, Some(false), app, panel - 32.0 - replace - 20.0).into_iter().map(|(_, label)| label).collect()
+            super::key_hints(&Keymap::default(), true, true, Some(false), app, panel - 32.0 - replace - 20.0).into_iter().map(|(_, label)| label).collect()
         };
         for name in ["Mail", "Slack", "TextEdit", "Messages", "Google Chrome", "T3 Code (Nightly)", "Microsoft Outlook", "Visual Studio Code", "T3 Code (Nightly) Preview Edition"] {
             let here = says(tape(name), super::WIDTH);
@@ -2870,7 +2985,7 @@ mod tests {
             assert_eq!(says(tape("Microsoft Outlook"), 420.0), ["Tone", "Undo"]);
         }
         // Nothing to undo: the others keep their words, as they always had.
-        let rest: Vec<_> = super::key_hints(true, true, None, (400.0, 65.0), 260.0).into_iter().map(|(_, label)| label).collect();
+        let rest: Vec<_> = super::key_hints(&Keymap::default(), true, true, None, (400.0, 65.0), 260.0).into_iter().map(|(_, label)| label).collect();
         assert_eq!(rest, ["Next tone", "Try again"]);
     }
 
@@ -3138,10 +3253,10 @@ mod tests {
         assert_eq!(left(3, 4, One::Change), "3 of 4 changes");
         assert_eq!(left(0, 1, One::Fix), "just as you wrote it");
         let keys = Note::Keys { next_tone: true, try_again: false, fixes: true };
-        assert_eq!(super::note_words(&keys, Some((3, 4)), One::Fix), "3 of 4 fixes, Tab for the next tone, Down arrow to undo one fix");
-        assert_eq!(super::note_words(&keys, Some((0, 4)), One::Change), "just as you wrote it, Tab for the next tone, Down arrow to redo one change");
+        assert_eq!(super::note_words(&Keymap::default(), &keys, Some((3, 4)), One::Fix), "3 of 4 fixes, Tab for the next tone, Down arrow to undo one fix");
+        assert_eq!(super::note_words(&Keymap::default(), &keys, Some((0, 4)), One::Change), "just as you wrote it, Tab for the next tone, Down arrow to redo one change");
         let on = Note::Picked { off: true, why: Some("spelling".into()) };
-        assert_eq!(super::note_words(&on, Some((3, 4)), One::Fix), "3 of 4 fixes, spelling, Space to redo this fix");
+        assert_eq!(super::note_words(&Keymap::default(), &on, Some((3, 4)), One::Fix), "3 of 4 fixes, spelling, Space to redo this fix");
     }
 
     /// ↓ goes from fix to fix, and scrolls when the next one is out of sight.
@@ -3195,16 +3310,16 @@ mod tests {
         p.phase = Phase::Preparing;
         assert_eq!(p.footer().note, crate::model::Note::Waking);
         assert_eq!(super::spoken(&p), p.original);
-        assert_eq!(super::note_words(&crate::model::Note::Waking, None, One::Fix), crate::loading_note::voiceover(false));
+        assert_eq!(super::note_words(&Keymap::default(), &crate::model::Note::Waking, None, One::Fix), crate::loading_note::voiceover(false));
 
         // Copied and Retry retain priority over Waking.
         p.retry_note = Some("Came out the same".into());
         assert_eq!(p.footer().note, crate::model::Note::Retry("Came out the same".into()));
-        p.copied = true;
+        p.copied = crate::model::Copied::Yes;
         assert_eq!(p.footer().note, crate::model::Note::Copied);
 
         // Empty and 1-char drafts stay finite and non-negative in Preparing.
-        p.copied = false;
+        p.copied = crate::model::Copied::No;
         p.retry_note = None;
         for draft in ["", "J", "👩🏽‍💻 Đặng Thị Ngọc Hân نور الهدى 王秀英"] {
             p.original = draft.into();

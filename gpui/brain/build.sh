@@ -5,6 +5,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p .build
 ROOT="$(cd ../.. && pwd)"
+# The programs a first start builds early follow MLX, the models' code and their weights. A list
+# that's behind only makes first starts slower, so it stops a release and nothing else.
+"$ROOT/scripts/early-programs.py" fresh || [[ -z "${IRIS_RELEASE:-}" ]] || exit 1
 # A release names no folder on the Mac that built it (as the Swift app's build does).
 PREFIX_FLAGS=()
 if [[ -n "${IRIS_RELEASE:-}" ]]; then
@@ -20,4 +23,5 @@ xcodebuild -scheme IrisBrain -configuration Release -destination 'platform=macOS
   CLANG_COVERAGE_MAPPING=NO CLANG_ENABLE_CODE_COVERAGE=NO ${PREFIX_FLAGS[@]+"${PREFIX_FLAGS[@]}"} build > .build/build.log 2>&1 || {
     grep -E "error:" .build/build.log | head -20
     echo "Build failed. Full log: gpui/brain/.build/build.log"; exit 1; }
+cp early-programs.txt .build/xcode/Build/Products/Release/
 echo "✓ $(pwd)/.build/xcode/Build/Products/Release/iris-brain"

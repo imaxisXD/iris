@@ -163,5 +163,45 @@ import Testing
         #expect(fm.fileExists(atPath: activePartial.path))
         #expect(ModelFiles.complete(in: r, revision: "def"))
     }
-}
 
+    /// A file that broke off counts for the room the rest needs, never for a finished model, and
+    /// only when it's of the version that's wanted.
+    @Test func whatIsHereOfADownloadThatBrokeOff() throws {
+        let (hub, repo) = try hubRepo()
+        defer { try? FileManager.default.removeItem(at: hub) }
+        let weights = String(repeating: "a", count: 64), small = String(repeating: "b", count: 40)
+        #expect(ModelFiles.onDisk(in: hub, repoFolderName: "models--test--model", revision: "abc") == nil)
+        let list = hub.appendingPathComponent(".metadata/models--test--model")
+        try FileManager.default.createDirectory(at: list, withIntermediateDirectories: true)
+        try Data("""
+        {"entries":[{"path":"model.safetensors","type":"file","size":1000,"oid":"\(small)","lfs":{"oid":"\(weights)","size":1000}},
+         {"path":"config.json","type":"file","size":50,"oid":"\(small)"},
+         {"path":"README.md","type":"file","size":7000,"oid":"\(small)"}]}
+        """.utf8).write(to: list.appendingPathComponent("abc.json"))
+        func have() -> Int64? { ModelFiles.onDisk(in: hub, repoFolderName: "models--test--model", revision: "abc")?.have }
+        func put(_ path: String, _ bytes: Int) throws { try Data(repeating: 1, count: bytes).write(to: repo.appendingPathComponent(path)) }
+
+        #expect(have() == 0)
+        #expect(ModelFiles.onDisk(in: hub, repoFolderName: "models--test--model", revision: "abc")?.total == 1050)
+        try put("blobs/\(weights).incomplete", 900)
+        try put("blobs/\(String(repeating: "c", count: 64)).incomplete", 800) // another version's
+        #expect(have() == 900)
+        #expect(!ModelFiles.complete(in: repo, revision: "abc"))
+        try put("blobs/\(small)", 50)
+        #expect(have() == 950)
+        // Whole, linked and still beside its old partial: counted once.
+        try put("blobs/\(weights)", 1000)
+        try FileManager.default.createSymbolicLink(
+            atPath: repo.appendingPathComponent("snapshots/abc/model.safetensors").path, withDestinationPath: "../../blobs/\(weights)")
+        #expect(have() == 1050)
+    }
+
+    @Test func aFileListCannotNameAPath() {
+        let sha = String(repeating: "A", count: 64), git = String(repeating: "1", count: 40)
+        #expect(ModelFiles.blobName(oid: git, lfs: sha) == sha.lowercased())
+        #expect(ModelFiles.blobName(oid: git, lfs: nil) == git)
+        #expect(ModelFiles.blobName(oid: "../../../x", lfs: nil) == nil)
+        #expect(ModelFiles.blobName(oid: git, lfs: git) == nil)
+        #expect(ModelFiles.blobName(oid: nil, lfs: nil) == nil)
+    }
+}

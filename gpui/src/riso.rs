@@ -99,6 +99,12 @@ pub fn frame_image(w: u32, h: u32, rgba: Vec<u8>) -> Img {
     img
 }
 
+/// How many pictures were made for the frame being built (`frame_image`).
+#[cfg(test)]
+pub fn made_this_frame() -> usize {
+    FRAME_PICTURES.with(|f| f.borrow().get(&CURRENT_WINDOW.get()).map_or(0, |(made, _)| made.len()))
+}
+
 /// Same as `frame_image`, for callers that already produced straight-alpha BGRA.
 pub fn frame_image_bgra(w: u32, h: u32, bgra: Vec<u8>) -> Img {
     let img = image_bgra(w, h, bgra);
@@ -696,7 +702,7 @@ pub fn try_cached(key: String, plate: &Plate, make: impl FnOnce() -> Option<Vec<
 pub fn cached_crisp(key: String, src: u32, make: impl FnOnce() -> Vec<u8>, points: f32, scale: f32) -> Img {
     thread_local! { static RAW: RefCell<ByteLru<std::rc::Rc<Vec<u8>>>> = RefCell::new(ByteLru::new(RAW_MAX_BYTES)); }
     let n = ((points * scale).round() as u32).max(1);
-    let out_key = format!("crisp-{key}-{n}");
+    let out_key = format!("crisp-{key}-{n}@{scale}");
     if let Some(p) = cache_get(&out_key) {
         return p;
     }
@@ -709,48 +715,69 @@ pub fn cached_crisp(key: String, src: u32, make: impl FnOnce() -> Vec<u8>, point
         });
         v
     });
-    let bytes = (n as usize).saturating_mul(n as usize).saturating_mul(4);
-    // Windows at 100–150 %: fewer pixels than the print, and a nearest-pixel shrink drops whole
-    // rows and columns of its dots (Settings' ⌘ broke apart, the Tones squiggle went). Blended
-    // down instead, each screen pixel the dots it covers: the print as a Mac's 2× reads from
-    // arm's length. Windows only: the Mac draws exactly as it did.
-    if cfg!(windows) && n < src {
-        let p = image(n, n, blend_down(&raw, src, n));
-        cache_insert(out_key, p.clone(), bytes);
-        return p;
-    }
-    let mut out = vec![0u8; bytes];
-    for y in 0..n {
-        let sy = (((y as f32 + 0.5) * src as f32 / n as f32) as u32).min(src - 1);
-        for x in 0..n {
-            let sx = (((x as f32 + 0.5) * src as f32 / n as f32) as u32).min(src - 1);
-            let (si, di) = (((sy * src + sx) * 4) as usize, ((y * n + x) * 4) as usize);
-            out[di..di + 4].copy_from_slice(&raw[si..si + 4]);
-        }
-    }
-    let p = image(n, n, out);
-    cache_insert(out_key, p.clone(), bytes);
+    let p = image(n, n, on_screen(&raw, src, 0, n, scale).1);
+    cache_insert(out_key, p.clone(), (n * n * 4) as usize);
     p
 }
 
-/// A `src`-pixel RGBA print shrunk to `n` pixels by area: each pixel the average of the dots it
-/// covers (premultiplied, so the paper between dots stays see-through).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn blend_down(raw: &[u8], src: u32, n: u32) -> Vec<u8> {
-    let r = src as f32 / n as f32;
-    let span = |i: u32| -> Vec<(u32, f32)> {
-        let (a, b) = (i as f32 * r, (i + 1) as f32 * r);
-        (a.floor() as u32..(b.ceil() as u32).min(src)).map(|s| (s, (b.min(s as f32 + 1.0) - a.max(s as f32)).max(0.0))).collect()
+/// A square print as the screen shows it: `src` dots across `n` pixels, with `room` more dots all
+/// round for a part that swings out of the box. The pixels of room each side, and the RGBA.
+///
+/// Windows at 100–150 %, a Mac's screen that isn't Retina: fewer pixels than the print, and a
+/// nearest-pixel shrink drops whole rows and columns of its dots (Settings' ⌘ broke apart, the
+/// Tones squiggle went). Blended down instead, each screen pixel the dots it covers: the print as
+/// a Mac's 2× reads from arm's length. On a Mac's 2× even the smallest icons have pixels enough,
+/// and keep their dots crisp.
+pub fn on_screen(raw: &[u8], src: u32, room: u32, n: u32, scale: f32) -> (u32, Vec<u8>) {
+    let around = (room * n).div_ceil(src);
+    let coarse = cfg!(windows) || scale < 2.0;
+    let shrink = if coarse && n < src { blend_down } else { nearest };
+    (around, shrink(raw, src, room, n, around))
+}
+
+/// Each of the `n` pixels (and `around` more each side) takes the dot nearest it.
+fn nearest(raw: &[u8], src: u32, room: u32, n: u32, around: u32) -> Vec<u8> {
+    let (side, dots) = (n + 2 * around, (src + 2 * room) as i32);
+    let dot = |i: u32| {
+        let d = ((i as f32 - around as f32 + 0.5) * src as f32 / n as f32).floor() as i32 + room as i32;
+        (0..dots).contains(&d).then_some(d as usize)
     };
-    let mut out = vec![0u8; (n * n * 4) as usize];
-    let xs: Vec<Vec<(u32, f32)>> = (0..n).map(&span).collect();
-    for y in 0..n {
-        let ys = span(y);
-        for x in 0..n {
+    let across: Vec<Option<usize>> = (0..side).map(dot).collect();
+    let mut out = vec![0u8; (side * side * 4) as usize];
+    for (y, row) in out.chunks_exact_mut(side as usize * 4).enumerate() {
+        let Some(sy) = across[y] else { continue };
+        for (px, sx) in row.chunks_exact_mut(4).zip(&across) {
+            if let Some(sx) = sx {
+                let i = (sy * dots as usize + sx) * 4;
+                px.copy_from_slice(&raw[i..i + 4]);
+            }
+        }
+    }
+    out
+}
+
+/// `nearest`, shrunk by area: each pixel the average of the dots it covers (premultiplied, so the
+/// paper between dots stays see-through).
+fn blend_down(raw: &[u8], src: u32, room: u32, n: u32, around: u32) -> Vec<u8> {
+    let r = src as f32 / n as f32;
+    let (side, dots) = (n + 2 * around, src + 2 * room);
+    // Measured from the box's own corner, so the room round it changes nothing inside.
+    let span = |i: u32| -> Vec<(u32, f32)> {
+        let i = i as f32 - around as f32;
+        let (a, b) = (i * r, (i + 1.0) * r);
+        (a.floor() as i32..b.ceil() as i32)
+            .filter(|s| (-(room as i32)..(src + room) as i32).contains(s))
+            .map(|s| ((s + room as i32) as u32, (b.min(s as f32 + 1.0) - a.max(s as f32)).max(0.0)))
+            .collect()
+    };
+    let spans: Vec<Vec<(u32, f32)>> = (0..side).map(span).collect();
+    let mut out = vec![0u8; (side * side * 4) as usize];
+    for (y, ys) in spans.iter().enumerate() {
+        for (x, xs) in spans.iter().enumerate() {
             let mut acc = [0f32; 4];
-            for &(sx, wx) in &xs[x as usize] {
-                for &(sy, wy) in &ys {
-                    let i = ((sy * src + sx) * 4) as usize;
+            for &(sx, wx) in xs {
+                for &(sy, wy) in ys {
+                    let i = ((sy * dots + sx) * 4) as usize;
                     let a = raw[i + 3] as f32 / 255.0 * wx * wy;
                     for c in 0..3 {
                         acc[c] += raw[i + c] as f32 * a;
@@ -758,7 +785,7 @@ fn blend_down(raw: &[u8], src: u32, n: u32) -> Vec<u8> {
                     acc[3] += a;
                 }
             }
-            let o = ((y * n + x) * 4) as usize;
+            let o = (y * side as usize + x) * 4;
             let alpha = acc[3] / (r * r);
             if acc[3] > 0.0 {
                 for c in 0..3 {
@@ -864,41 +891,88 @@ pub fn grain_rgba(w: f32, h: f32, scale: f32, opacity: f32) -> Vec<u8> {
 /// A 4×4 Bayer screen: the threshold each dot of a plate is printed against.
 const BAYER: [[f64; 4]; 4] = [[0.0, 8.0, 2.0, 10.0], [12.0, 4.0, 14.0, 6.0], [3.0, 11.0, 1.0, 9.0], [15.0, 7.0, 13.0, 5.0]];
 
+/// A greyscale plate of an icon: its ink, how far off register it's nudged, and what draws it in
+/// the 80-point canvas.
+pub type IconPlate<'a> = (Rgb8, i32, i32, &'a dyn Fn(&mut Pixmap, Transform));
+
 /// `RisoArt.print`: greyscale plates printed one over another, each ordered-dithered in its own
 /// ink and nudged off register. Each plate draws in the 80-point canvas onto a white pixmap.
-pub fn print_icon(pixels: u32, seed: i64, plates: &[(Rgb8, i32, i32, &dyn Fn(&mut Pixmap, Transform))]) -> Vec<u8> {
-    let (w, h) = (pixels as i32, pixels as i32);
-    let mut out = vec![0u8; (w * h * 4) as usize];
+pub fn print_icon(pixels: u32, seed: i64, plates: &[IconPlate]) -> Vec<u8> {
     let mut rng = Rng::new(seed);
+    press(pixels, 0, plates, |_| speckle(&mut rng))
+}
+
+/// How far the hand's unevenness moves a dot's threshold.
+fn speckle(rng: &mut Rng) -> f64 {
+    (rng.next() - 0.5) * 0.35
+}
+
+/// Prints `plates` at `pixels` dots square, with `room` dots more all round. `noise` is asked for a
+/// dot's unevenness (by its place among all the plates' dots) only where there's any ink to decide.
+fn press(pixels: u32, room: u32, plates: &[IconPlate], mut noise: impl FnMut(usize) -> f64) -> Vec<u8> {
+    let side = (pixels + 2 * room) as i32;
+    let dots = (side * side) as usize;
+    let mut out = vec![0u8; dots * 4];
     let s = pixels as f32 / 80.0;
-    for (rgb, dx, dy, draw) in plates {
-        let mut pm = Pixmap::new(pixels, pixels).unwrap();
+    let canvas = Transform::from_scale(s, s).post_translate(room as f32, room as f32);
+    // The screen lies on the icon's own box, whatever room there is round it.
+    let screen = |i: i32| (i - room as i32).rem_euclid(4) as usize;
+    for (k, (rgb, dx, dy, draw)) in plates.iter().enumerate() {
+        let mut pm = Pixmap::new(side as u32, side as u32).unwrap();
         pm.fill(tiny_skia::Color::WHITE);
-        draw(&mut pm, Transform::from_scale(s, s));
+        draw(&mut pm, canvas);
         let data = pm.data();
-        for y in 0..h {
-            for x in 0..w {
+        for y in 0..side {
+            for x in 0..side {
                 let (sx, sy) = (x - dx, y - dy);
-                if sx < 0 || sy < 0 || sx >= w || sy >= h {
+                if sx < 0 || sy < 0 || sx >= side || sy >= side {
                     continue;
                 }
-                let gray = data[((sy * w + sx) * 4) as usize] as f64;
+                let gray = data[((sy * side + sx) * 4) as usize] as f64;
                 let dark = 1.0 - gray / 255.0;
                 if dark <= 0.02 {
                     continue;
                 }
-                let t = (BAYER[(y % 4) as usize][(x % 4) as usize] + 0.5) / 16.0 + (rng.next() - 0.5) * 0.35;
+                let dot = (y * side + x) as usize;
+                let t = (BAYER[screen(y)][screen(x)] + 0.5) / 16.0 + noise(k * dots + dot);
                 if dark > t {
-                    let o = ((y * w + x) * 4) as usize;
-                    out[o] = rgb.0;
-                    out[o + 1] = rgb.1;
-                    out[o + 2] = rgb.2;
-                    out[o + 3] = 255;
+                    out[dot * 4..dot * 4 + 4].copy_from_slice(&[rgb.0, rgb.1, rgb.2, 255]);
                 }
             }
         }
     }
     out
+}
+
+/// An icon's print, made to move. The still print deals its noise out dot by dot as it goes, so a
+/// shape that had moved would leave every dot after it with another's, and the whole print would
+/// crawl. Here each dot keeps the noise the still print dealt it (one with no ink then has its
+/// own): what doesn't move doesn't stir, and with nothing moved it's the still print, dot for dot.
+pub struct MovingPrint {
+    pixels: u32,
+    room: u32,
+    noise: Vec<f32>,
+}
+
+impl MovingPrint {
+    /// Learns the noise of `print_icon(pixels, seed, still)`, with `room` dots round it to move in.
+    pub fn new(pixels: u32, room: u32, seed: i64, still: &[IconPlate]) -> MovingPrint {
+        let side = (pixels + 2 * room) as usize;
+        let mut spare = Rng::new(!seed);
+        let mut noise: Vec<f32> = (0..still.len() * side * side).map(|_| speckle(&mut spare) as f32).collect();
+        let mut rng = Rng::new(seed);
+        press(pixels, room, still, |dot| {
+            let n = speckle(&mut rng);
+            noise[dot] = n as f32;
+            n
+        });
+        MovingPrint { pixels, room, noise }
+    }
+
+    /// The icon with its parts where `plates` draws them now, `pixels + 2 × room` dots square.
+    pub fn print(&self, plates: &[IconPlate]) -> Vec<u8> {
+        press(self.pixels, self.room, plates, |dot| self.noise[dot] as f64)
+    }
 }
 
 fn gray_paint(g: u8) -> Paint<'static> {
@@ -984,7 +1058,7 @@ pub fn intersect(a: &Mask, b: &Mask) -> Mask {
 
 #[cfg(test)]
 mod tests {
-    use super::{ByteLru, PrintLru, blend_down};
+    use super::{ByteLru, IconPlate, MovingPrint, PrintLru, nearest};
 
     /// Shrinking 44 to 24 keeps every dot's share: solid ink stays solid, the paper stays clear,
     /// and a checkerboard of dots comes out as that ink at half strength, not as holes or blots.
@@ -994,15 +1068,73 @@ mod tests {
         let px = |f: &dyn Fn(u32, u32) -> bool| -> Vec<u8> {
             (0..src * src).flat_map(|i| if f(i % src, i / src) { [0x58, 0x2A, 0x20, 255] } else { [0, 0, 0, 0] }).collect()
         };
-        let solid = blend_down(&px(&|_, _| true), src, n);
+        let blend_down = |raw: &[u8]| super::blend_down(raw, src, 0, n, 0);
+        let solid = blend_down(&px(&|_, _| true));
         assert!(solid.chunks(4).all(|p| p == [0x58, 0x2A, 0x20, 255]));
-        let clear = blend_down(&px(&|_, _| false), src, n);
+        let clear = blend_down(&px(&|_, _| false));
         assert!(clear.chunks(4).all(|p| p[3] == 0));
-        let checks = blend_down(&px(&|x, y| (x + y) % 2 == 0), src, n);
+        let checks = blend_down(&px(&|x, y| (x + y) % 2 == 0));
         for p in checks.chunks(4) {
             assert_eq!(&p[..3], &[0x58, 0x2A, 0x20]);
             assert!((100..=155).contains(&p[3]), "alpha {}", p[3]);
         }
+    }
+
+    /// On a screen that isn't Retina every dot of an icon counts for its share; on one that is, a Mac
+    /// keeps them crisp.
+    #[test]
+    fn a_coarse_screen_blends_the_dots_it_has_no_pixels_for() {
+        let icon = crate::icons::Icon::Shortcuts.print_rgba(44, (2, 2), (-1, -1));
+        let blended = |n| super::blend_down(&icon, 44, 0, n, 0);
+        assert!(super::on_screen(&icon, 44, 0, 24, 1.0).1 == blended(24));
+        assert!(super::on_screen(&icon, 44, 0, 48, 2.0).1 == nearest(&icon, 44, 0, 48, 0));
+        assert_eq!(super::on_screen(&icon, 44, 0, 30, 2.0).1 == blended(30), cfg!(windows));
+    }
+
+    /// An icon that moves is shown with room round it. Inside its own box it must be the still icon to
+    /// the pixel, at every size a screen shows it, or the icon would jump as its move begins.
+    #[test]
+    fn room_round_a_print_changes_nothing_inside_it() {
+        let (src, room) = (44u32, 11u32);
+        let still = crate::icons::Icon::Tones.print_rgba(src, (2, 2), (-1, -1));
+        let sheet = src + 2 * room;
+        let mut roomy = vec![0u8; (sheet * sheet * 4) as usize];
+        for (y, row) in still.chunks((src * 4) as usize).enumerate() {
+            let i = ((y as u32 + room) * sheet + room) as usize * 4;
+            roomy[i..i + row.len()].copy_from_slice(row);
+        }
+        // 24 points at 100, 125, 150, 175, 200, 250 and 300 %.
+        for n in [24u32, 30, 36, 42, 48, 60, 72] {
+            let around = (room * n).div_ceil(src);
+            for shown in [nearest, super::blend_down] {
+                let plain = shown(&still, src, 0, n, 0);
+                let within = shown(&roomy, src, room, n, around);
+                for (y, row) in plain.chunks((n * 4) as usize).enumerate() {
+                    let i = ((y as u32 + around) * (n + 2 * around) + around) as usize * 4;
+                    assert_eq!(&within[i..i + row.len()], row, "{n} pixels, row {y}");
+                }
+            }
+        }
+    }
+
+    /// Two shapes on a plate, the first to be printed moving: the other's dots stay where they are.
+    #[test]
+    fn what_stands_still_does_not_stir() {
+        let plate = |x: f32| move |pm: &mut tiny_skia::Pixmap, t: tiny_skia::Transform| {
+            let gray = super::gray_paint(120);
+            for p in [super::rounded(x, 4.0, 20.0, 20.0, 4.0), super::rounded(10.0, 44.0, 60.0, 30.0, 4.0)] {
+                pm.fill_path(&p, &gray, tiny_skia::FillRule::Winding, t, None);
+            }
+        };
+        let (still, along) = (plate(4.0), plate(31.0));
+        let plates = |draw| -> [IconPlate; 1] { [(super::ink::PINK, 0, 0, draw)] };
+        let press = MovingPrint::new(44, 0, 7, &plates(&still));
+        let (a, b) = (press.print(&plates(&still)), press.print(&plates(&along)));
+        assert_eq!(a, super::print_icon(44, 7, &plates(&still)));
+        let below = 20 * 44 * 4;
+        assert!(a[..below] != b[..below] && a[below..] == b[below..]);
+        // Printed afresh instead, it would have.
+        assert!(super::print_icon(44, 7, &plates(&along))[below..] != a[below..]);
     }
 
     #[test]

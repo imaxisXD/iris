@@ -164,6 +164,9 @@ pub struct SlipView {
     pub opened: Instant,
     pub engine: Engine,
     pub highlighted: Option<&'static str>,
+    /// The page's button Tab has gone to, by what it says (the same place holds another a moment
+    /// later): Return and Space press it. None: they press the main one.
+    on: Option<&'static str>,
     pub page: bool,
     pub busy: Vec<&'static str>,
     pub focus: FocusHandle,
@@ -329,6 +332,7 @@ impl SlipView {
             opened: Instant::now(),
             engine: Engine::Idle,
             highlighted: None,
+            on: None,
             page: false,
             busy: vec![],
             focus: cx.focus_handle(),
@@ -499,7 +503,7 @@ impl SlipView {
     }
 
     fn shown(&self) -> Slip {
-        let page = self.page.then(|| update_page(&self.update, &self.watch_verdict, &self.install_phase, self.update_staged));
+        let page = self.page.then(|| self.page_now());
         let updating = if self.install_phase.is_user_visible_progress() {
             self.install_phase.progress_fraction()
         } else if let crate::updater::Phase::Updating(since) = self.update {
@@ -541,12 +545,18 @@ impl SlipView {
         }
     }
 
+    /// The Updates page as it stands.
+    fn page_now(&self) -> Page {
+        update_page(&self.update, &self.watch_verdict, &self.install_phase, self.update_staged)
+    }
+
     /// A row (or Back) pressed: what the Swift slip does, with made-up answers.
     fn press(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         match id {
             "quit" => cx.quit(),
             "back" => {
                 self.page = false;
+                self.on = None;
                 self.anim.borrow_mut().reset();
                 self.scroll.set_offset(point(px(0.0), px(0.0)));
             }
@@ -565,7 +575,7 @@ impl SlipView {
             }
             // An update that didn't install: the button does what it says, Try again or Download.
             "page-action" | "page-other" if matches!(self.install_phase, crate::update_install::InstallPhase::Failed { .. }) => {
-                let page = update_page(&self.update, &self.watch_verdict, &self.install_phase, self.update_staged);
+                let page = self.page_now();
                 let pressed = if id == "page-action" { page.button } else { page.other };
                 let crate::update_install::InstallPhase::Failed { target, manual_url, .. } = &self.install_phase else { return };
                 match (pressed, self.effective_status()) {
@@ -616,7 +626,7 @@ impl SlipView {
                     }
                 }
             }
-            // With the brain: Free / Stop download unloads; Download model downloads; Load model now loads.
+            // With the brain: Free / Stop download unloads; Download model downloads; Wake Iris up loads.
             // The slip stays open and follows the model's state.
             // The drive is away: look for it again, and load if it's back; the header says what's off meanwhile.
             "model" if crate::live_place::away(cx).is_some() => {
@@ -632,7 +642,7 @@ impl SlipView {
                 Engine::Idle => crate::brain::load(false),
                 Engine::Loading => {}
             },
-            // Load model now keeps the slip open: the row dims, the header wakes up, then it's ready.
+            // Wake Iris up keeps the slip open: the row dims, the header wakes up, then it's ready.
             "model" if self.engine == Engine::Ready => self.engine = Engine::Idle,
             "model" => {
                 self.engine = Engine::Loading;
@@ -762,6 +772,7 @@ impl SlipView {
         match k.key.as_str() {
             "escape" if self.page => {
                 self.page = false;
+                self.on = None;
                 self.anim.borrow_mut().reset();
                 self.scroll.set_offset(point(px(0.0), px(0.0)));
             }
@@ -785,12 +796,24 @@ impl SlipView {
                     return;
                 }
             }
+            // Tab and the arrows go from button to button on the page, round and round.
+            "tab" | "left" | "right" if self.page => {
+                let page = self.page_now();
+                let titles: Vec<_> = crate::page::buttons(&page).into_iter().map(|(_, title)| title).collect();
+                let back = k.key == "left" || k.modifiers.shift;
+                let on = self.on.filter(|on| titles.contains(on));
+                self.on = crate::interact::next_button(&titles, on, crate::page::main_button(&page), back);
+            }
+            // Held down from the row that opened the page, it would go on to press what's on it.
+            "enter" | "space" if self.page && e.is_held => return,
             "enter" | "space" if self.page => {
-                let page = update_page(&self.update, &self.watch_verdict, &self.install_phase, self.update_staged);
-                if crate::page::has_action_button(&page) {
-                    self.press("page-action", window, cx);
-                } else {
-                    return;
+                let page = self.page_now();
+                let buttons = crate::page::buttons(&page);
+                let titles: Vec<_> = buttons.iter().map(|(_, title)| *title).collect();
+                let pressed = crate::interact::pressed_button(&titles, self.on, crate::page::main_button(&page));
+                self.on = self.on.filter(|on| titles.contains(on));
+                if let Some((id, _)) = buttons.into_iter().find(|(_, title)| Some(*title) == pressed) {
+                    self.press(id, window, cx);
                 }
             }
             "enter" | "space" if !self.page => {
@@ -847,7 +870,13 @@ impl Render for SlipView {
             let e = entity.clone();
             move |id: &'static str| -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App)> {
                 let e = e.clone();
-                Box::new(move |_, window, cx| e.update(cx, |v, cx| v.press(id, window, cx)))
+                Box::new(move |_, window, cx| {
+                    e.update(cx, |v, cx| {
+                        // The pointer has it now, not the keyboard.
+                        v.on = None;
+                        v.press(id, window, cx);
+                    })
+                })
             }
         };
         let acts = slip::Acts { hover: &hover, press: &press };
@@ -867,7 +896,9 @@ impl Render for SlipView {
         let tail = self.tail;
         // The Updates page's letter plays from the check's clocks.
         crate::page::set_phase(&self.update);
+        let on = self.on.filter(|_| self.page).filter(|on| crate::page::buttons(&self.page_now()).iter().any(|(_, title)| title == on));
         let anim = self.anim.clone();
+        anim.borrow_mut().keyed = on.map(crate::page::button_id);
         let reduce = self.reduce_motion;
         let body = crate::interact::build(&anim, reduce, window, cx, || {
             crate::parts::with_zoom(k, || slip::slip_live_with(&shown, t, Some(&acts), tail, scale))
@@ -981,7 +1012,8 @@ impl Render for SlipView {
         // The window's root fills the window; when bottom-tailed (above a Windows taskbar) and not
         // scrolling, align to the bottom so the slip sits glued to the taskbar from frame 1.
         let scrolls = self.needs_scroll.get() && max_h.is_some();
-        let mut root = div().relative().size_full().track_focus(&self.focus)
+        // Named, so a screen reader hears which of the page's buttons Tab has gone to.
+        let mut root = div().id("slip").role(Role::Group).aria_label("Iris").relative().size_full().track_focus(&self.focus)
             // The slip's keys are its own: handled once (see the panel's).
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
                 v.key(e, window, cx);
@@ -1114,9 +1146,19 @@ fn apply_physical_anchor_hwnd(raw: isize, scale: f32, anchor: PhysicalAnchor, ta
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test has Reduce Motion set to, whatever the computer it runs on has.
+    pub static REDUCE_MOTION_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether Reduce Motion is on (`IRIS_REDUCE_MOTION=1` says so for tests).
 /// Cached with a 1 s TTL so hot `render()` paths avoid per-frame env + ObjC/Win32 syscalls.
 pub fn reduce_motion() -> bool {
+    #[cfg(test)]
+    if let Some(on) = REDUCE_MOTION_IN_TEST.get() {
+        return on;
+    }
     if crate::textbridge::under_test() {
         if let Ok(v) = std::env::var("IRIS_REDUCE_MOTION") {
             return v == "1";
@@ -1379,7 +1421,7 @@ pub(crate) fn update_page(
         return Page {
             title: "Couldn't update".into(),
             lead: message.chars().take(120).collect(),
-            outcome: Outcome::Failed,
+            outcome: Outcome::NotInstalled,
             changes: vec![],
             button: Some(button),
             other,
@@ -1392,7 +1434,7 @@ pub(crate) fn update_page(
         let outcome = match status {
             Status::UpToDate => Outcome::UpToDate,
             Status::Behind(n, _) => Outcome::Changes(*n),
-            Status::NewRelease(..) | Status::RequiredRelease(..) => Outcome::Changes(1),
+            Status::NewRelease(..) | Status::RequiredRelease(..) => Outcome::NewIris,
             _ => Outcome::Failed,
         };
         let changes = if let Status::Behind(_, s) = status { s.clone() } else { vec![] };
@@ -1611,7 +1653,7 @@ mod tests {
         };
         let pf = update_page(&Phase::Idle, &Verdict::Unknown, &failed, false);
         assert_eq!(pf.title, "Couldn't update");
-        assert_eq!(pf.outcome, Outcome::Failed);
+        assert_eq!(pf.outcome, Outcome::NotInstalled);
         assert!(pf.warning);
         // This build can't replace itself, and nothing says there's one it can install: only the download.
         assert_eq!((pf.button, pf.other), (Some("Download"), None));
@@ -1625,12 +1667,24 @@ mod tests {
         let blocked = InstallPhase::Failed { target: "0.9.9".into(), message: crate::update_install::BLOCKED.into(), manual_url: String::new() };
         let pb = update_page(&offered, &Verdict::Unknown, &blocked, false);
         assert_eq!((pb.button, pb.other), (Some("Download"), Some("Try again")));
+        // Return presses the main one; Tab goes from it to the other and round again.
+        assert_eq!(crate::page::buttons(&pb), [("page-action", "Download"), ("page-other", "Try again")]);
+        assert_eq!(crate::page::main_button(&pb), Some("Download"));
+        let next = |on, back| crate::interact::next_button(&["Download", "Try again"], on, Some("Download"), back);
+        assert_eq!(next(None, false), Some("Try again"));
+        assert_eq!(next(Some("Try again"), false), Some("Download"));
+        assert_eq!(next(None, true), Some("Try again"));
+        assert_eq!(crate::interact::next_button::<&str>(&[], None, None, false), None);
 
         // WaitingSafeToQuit allows Cancel; Launching hides Cancel.
         let waiting = InstallPhase::WaitingSafeToQuit { target: "0.9.9".into(), reason: "Wait".into() };
         let pw = update_page(&Phase::Idle, &Verdict::Unknown, &waiting, false);
         assert_eq!(pw.button, Some("Cancel"));
         assert!(pw.progress.is_some());
+        // A second Return on the button that started it doesn't call it off: Tab goes to Cancel first.
+        assert_eq!(crate::page::main_button(&pw), None);
+        assert_eq!(crate::interact::pressed_button(&["Cancel"], Some("Try again"), None), None);
+        assert_eq!(crate::interact::next_button(&["Cancel"], None, None, false), Some("Cancel"));
 
         let launching = InstallPhase::Launching { target: "0.9.9".into() };
         let pl = update_page(&Phase::Idle, &Verdict::Unknown, &launching, false);
@@ -1662,5 +1716,7 @@ mod tests {
         crate::move_in::pretend("download-off");
         assert_eq!(p.button, Some("Move to Applications"));
         assert!(p.lead.starts_with("Move this one to Applications first."), "{}", p.lead);
+        // The letter had a pink "1" on it for every new Iris, however much was in it.
+        assert_eq!(p.outcome, crate::page::Outcome::NewIris);
     }
 }

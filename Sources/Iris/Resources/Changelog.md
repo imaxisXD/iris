@@ -12,6 +12,33 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.16.0 · Your keys, your way
+date: 2026-12-26
+
+## Pick the keys you press in the panel
+Settings › Shortcuts lists every key that works while the panel is open. Click one, press the key you'd rather use, and the panel shows it from then on. If that key already does something else, the two can swap. On a Mac whose number row needs Shift, as on a French keyboard, the number keys alone now pick a tone.
+
+## Press R to try again
+There's nothing to hold down anymore: one key asks Iris for another go. If you're still typing when the answer comes in, it waits for you to finish. And when an answer takes a while, the panel shows the key that cancels it.
+
+## Long messages get their ending
+Iris keeps going until a long answer is finished, in Chinese, Japanese and Korean too, and a corrected list keeps every line in its place. When it can't finish, it says so and leaves your text alone. And when a tone leaves out most of a list, the panel tells you before you press Replace.
+
+## A model download carries on where it stopped
+When your connection drops, Iris waits a moment and goes on by itself, for an update too. Stop it or quit, and the next time you download that model it carries on from what you already have. Plugged in and with the lid open, your computer stays awake meanwhile, so you can start one and walk away.
+
+## On a Mac, Iris is ready sooner
+You wait less the first time you use it, when you come back after a break and when you switch models. The first check after a break goes through the first time, without asking for one more go.
+
+- Quick Fix keeps working after you open the panel in the middle of one, and the panel still finishes after you press Quick Fix while it writes.
+- Copy says “copied” once your words are there, however slow another app is to let go of the clipboard, and in T3 Code's terminal it's Copy you get, as in every other terminal.
+- In Safari, Iris opens right away on words you select in a PDF or on a page you've just opened, and in any app it starts right away on a table with long gaps in it.
+- With the Fast or Tiny model, a PC without a graphics card starts sooner in every tone you've used before, and a Mac checks a long text in much less memory, which it gives back when it runs short.
+- Settings › Updates tells you when Iris last checked and, when Iris can't update itself, where to put the new one, and Tab and the arrow keys reach every button in the update window.
+- Point at a page in Settings and its little picture plays, then rests when you leave, unless “Go easy” is on under Model & memory.
+- In Settings, Change and Try look like the buttons they are, Restore shortcuts shows up once you've changed one, Words stays quick however many you keep there, and “Report a bug” stays in sight however small the window.
+- “Load model now” is now “Wake Iris up”, “Remember answers” is “Keep answers ready”, and “Use anyway” beside an update is “Fix my text”.
+
 # 0.15.2 · If at first
 date: 2026-12-26
 

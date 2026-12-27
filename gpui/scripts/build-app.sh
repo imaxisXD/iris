@@ -44,6 +44,7 @@ cp "$TARGET/release/iris" "$APP/Contents/MacOS/Iris"
 # The brain beside it, and MLX's Metal shaders where MLX looks: the bundle's Resources.
 cp "$BRAIN/iris-brain" "$APP/Contents/MacOS/iris-brain"
 for bundle in "$BRAIN"/*.bundle; do cp -R "$bundle" "$APP/Contents/Resources/"; done
+cp "$BRAIN/early-programs.txt" "$APP/Contents/Resources/"
 # Swift's back-deployment libraries the brain links (mlx-swift's use of Span) come with macOS
 # 26 but not macOS 15, which Iris supports: embedded, as the Swift app's build does.
 TOOLCHAIN_LIB="$(dirname "$(xcrun --find swiftc)")/../lib"

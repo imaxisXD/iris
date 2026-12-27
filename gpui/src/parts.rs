@@ -846,7 +846,7 @@ pub fn drop(alpha: f32) -> Rgba {
 
 /// `Keycap.split`: one cap per key, like a real keyboard.
 pub fn split_keys(combo: &str) -> Vec<String> {
-    // Windows writes "Ctrl+R" (`keys::command_chip`): one cap per word; trailing "++" is the `+` key.
+    // Windows writes "Ctrl+C" (`panel_keys::chip`): one cap per word; trailing "++" is the `+` key.
     if combo.len() > 1 && combo.contains('+') && !combo.contains(['⌘', '⌥', '⌃', '⇧']) {
         let mut out = Vec::new();
         let mut rest = combo;
@@ -893,10 +893,15 @@ pub fn keycaps_w(combo: &str) -> f32 {
 
 /// `KeyHint`: keycaps and what they do, in small caps.
 pub fn key_hint(key: &str, label: &str, scale: f32) -> Div {
+    key_hint_in(key, label, hue::I10, scale)
+}
+
+/// The same with its words in `c`: a hint that can be clicked darkens under the pointer.
+pub fn key_hint_in(key: &str, label: &str, c: Rgb8, scale: f32) -> Div {
     let caps = split_keys(key).into_iter().fold(div().flex().flex_row().gap(z(3.0)), |r, k| r.child(keycap(&k, scale)));
     div().flex().flex_row().flex_none().gap(z(6.0)).items_center().py(z(4.0))
         .child(caps)
-        .child(t(label.to_uppercase(), caption().tracked(0.4), hue::I10))
+        .child(t(label.to_uppercase(), caption().tracked(0.4), c))
 }
 
 pub fn key_hint_w(key: &str, label: &str) -> f32 {
@@ -1016,17 +1021,35 @@ pub fn tone_tab(label: &str, chosen: bool, hover: f32) -> Div {
 /// switching tones, matching SwiftUI's `ToneTabs` transition, and renders only the resting face
 /// once settled.
 pub fn tone_tab_blend(label: &str, chosen: f32, hover: f32) -> Div {
+    tone_tab_blend_at(label, chosen, hover, Side::Left)
+}
+
+/// Which side of its tab a label stands at. A tab is as wide as the wider of its two faces, so the
+/// narrower one leaves room beside it: at the page's right edge that room goes on the left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// How far into its tab a face `face_w` wide starts.
+fn from_left(label: &str, face_w: f32, side: Side) -> f32 {
+    if side == Side::Right { tab_w(label) - face_w } else { 0.0 }
+}
+
+pub fn tone_tab_blend_at(label: &str, chosen: f32, hover: f32, side: Side) -> Div {
     let tab_h = tab_height();
     let tab = sized(tab_w(label), tab_h);
+    let (brush_x, mono_x) = (from_left(label, brush_w(label, 23.0), side), from_left(label, tab_mono_w(label), side));
     let c = chosen.clamp(0.0, 1.0);
     let ink_ = if hover > 0.0 { crate::interact::mix(hue::I10, hue::I12, hover) } else { hue::I10 };
     if c >= 0.996 {
-        tab.child(at(t(label, brush(23.0), hue::I12), 0.0, tab_h - line_box(23.0, BRUSH_LINE)))
+        tab.child(at(t(label, brush(23.0), hue::I12), brush_x, tab_h - line_box(23.0, BRUSH_LINE)))
     } else if c <= 0.004 {
-        tab.child(at(t(label, body().tracked(-0.12), ink_), 0.0, tab_h - 4.0 - line_box(12.5, MONO_LINE)))
+        tab.child(at(t(label, body().tracked(-0.12), ink_), mono_x, tab_h - 4.0 - line_box(12.5, MONO_LINE)))
     } else {
-        tab.child(at(t(label, body().tracked(-0.12), ink_).opacity(1.0 - c), 0.0, tab_h - 4.0 - line_box(12.5, MONO_LINE)))
-            .child(at(t(label, brush(23.0), hue::I12).opacity(c), 0.0, tab_h - line_box(23.0, BRUSH_LINE)))
+        tab.child(at(t(label, body().tracked(-0.12), ink_).opacity(1.0 - c), mono_x, tab_h - 4.0 - line_box(12.5, MONO_LINE)))
+            .child(at(t(label, brush(23.0), hue::I12).opacity(c), brush_x, tab_h - line_box(23.0, BRUSH_LINE)))
     }
 }
 
@@ -1040,21 +1063,23 @@ fn tab_height() -> f32 {
 }
 
 fn tab_w(label: &str) -> f32 {
-    let mono = if label.is_ascii() {
-        mono_w(label, 12.5, -0.12)
-    } else {
-        measured_w(body(), label)
-    };
-    brush_w(label, 23.0).max(mono)
+    brush_w(label, 23.0).max(tab_mono_w(label))
+}
+
+fn tab_mono_w(label: &str) -> f32 {
+    if label.is_ascii() { mono_w(label, 12.5, -0.12) } else { measured_w(body(), label) }
 }
 
 /// Where the marker sits under tone `i` in the row (with `gap` between tabs): (x, y, width, height, picture).
-pub fn tone_marker_gap(labels: &[&str], i: usize, gap: f32, scale: f32) -> (f32, f32, f32, f32, Img) {
+pub fn tone_marker_gap(labels: &[&str], i: usize, gap: f32, side: Side, scale: f32) -> (f32, f32, f32, f32, Img) {
     let i = i.min(labels.len().saturating_sub(1));
     let label = labels.get(i).copied().unwrap_or("Fix");
-    let x: f32 = labels[..i].iter().map(|l| tab_w(l) + gap).sum();
     let bw = brush_w(label, 23.0);
-    let (w, h, seed, degrees) = ((bw + 9.0).max(16.0), 6.5, i as i64 + 3, -1.1);
+    let mut x: f32 = labels[..i].iter().map(|l| tab_w(l) + gap).sum();
+    x += from_left(label, bw, side);
+    // It runs a little past the word at both ends, but not past the page's right edge.
+    let past = if side == Side::Right && i + 1 == labels.len() { 0.0 } else { 5.0 };
+    let (w, h, seed, degrees) = ((bw + 4.0 + past).max(16.0), 6.5, i as i64 + 3, -1.1);
     let pad = marker_pad(w, degrees);
     let plate = Plate { w, h: h + 2.0 + 2.0 * pad, scale };
     let img = riso::cached(format!("marker-{seed}-{h}-{w}-{degrees}"), &plate, || marker_rgba(w, h, seed, degrees, scale).2);
@@ -1066,15 +1091,11 @@ pub fn tone_marker_gap(labels: &[&str], i: usize, gap: f32, scale: f32) -> (f32,
 /// in the travel direction (`210 ms`, `DS.Motion` ease-out) using a pure GPU `overflow_hidden`
 /// clip over the cached brush image (zero per-frame CPU rasterization). Under Reduce Motion it
 /// cross-fades in place (`150 ms`) with no wipe travel.
-pub fn tone_marker_live(l: &crate::interact::Live, id: &str, labels: &[&str], selected: usize, scale: f32) -> AnyElement {
-    tone_marker_live_gap(l, id, labels, selected, 18.0, scale)
-}
-
-pub fn tone_marker_live_gap(l: &crate::interact::Live, id: &str, labels: &[&str], selected: usize, gap: f32, scale: f32) -> AnyElement {
+pub fn tone_marker_live_gap(l: &crate::interact::Live, id: &str, labels: &[&str], selected: usize, gap: f32, side: Side, scale: f32) -> AnyElement {
     const BRUSH_IN: f32 = 0.21;
     const BRUSH_OUT: f32 = 0.105;
     const REDUCE_FADE: f32 = 0.15;
-    let (tx, ty, tw, th, to_img) = tone_marker_gap(labels, selected, gap, scale);
+    let (tx, ty, tw, th, to_img) = tone_marker_gap(labels, selected, gap, side, scale);
     if l.view.is_none() {
         return div().absolute().top(z(ty)).left(z(tx)).w(z(tw)).h(z(th)).child(printed_fill(&to_img)).into_any_element();
     }
@@ -1082,7 +1103,7 @@ pub fn tone_marker_live_gap(l: &crate::interact::Live, id: &str, labels: &[&str]
         let (from, to, elapsed) = l.flight_elapsed(id, selected, REDUCE_FADE);
         if from != to && elapsed < REDUCE_FADE {
             let a = ds_curve((elapsed / REDUCE_FADE).clamp(0.0, 1.0));
-            let (fx, fy, fw, fh, from_img) = tone_marker_gap(labels, from, gap, scale);
+            let (fx, fy, fw, fh, from_img) = tone_marker_gap(labels, from, gap, side, scale);
             return div().absolute().top_0().left_0().size_full()
                 .child(div().absolute().top(z(fy)).left(z(fx)).w(z(fw)).h(z(fh)).opacity(1.0 - a).child(printed_fill(&from_img)))
                 .child(div().absolute().top(z(ty)).left(z(tx)).w(z(tw)).h(z(th)).opacity(a).child(printed_fill(&to_img)))
@@ -1100,7 +1121,7 @@ pub fn tone_marker_live_gap(l: &crate::interact::Live, id: &str, labels: &[&str]
         let (clip_x, img_x) = if forward { (tx, 0.0) } else { (tx + tw - clip_w, -(tw - clip_w)) };
         let mut layer = div().absolute().top_0().left_0().size_full();
         if out_k < 0.996 {
-            let (fx, fy, fw, fh, from_img) = tone_marker_gap(labels, from, gap, scale);
+            let (fx, fy, fw, fh, from_img) = tone_marker_gap(labels, from, gap, side, scale);
             layer = layer.child(
                 div().absolute().top(z(fy)).left(z(fx)).w(z(fw)).h(z(fh))
                     .opacity(1.0 - out_k)
@@ -1133,8 +1154,12 @@ pub fn swift_spring(t: f32, duration: f32, bounce: f32) -> f32 {
 
 /// `DS.Motion`'s curve, `.timingCurve(0.23, 1, 0.32, 1)`: `x` of the way through, how far.
 pub fn ds_curve(x: f32) -> f32 {
+    timing_curve(x, [0.23, 1.0, 0.32, 1.0])
+}
+
+/// SwiftUI's `.timingCurve(x1, y1, x2, y2)` (CSS's `cubic-bezier`): `x` of the way through, how far.
+pub fn timing_curve(x: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
     let x = x.clamp(0.0, 1.0);
-    let (x1, y1, x2, y2) = (0.23f32, 1.0f32, 0.32f32, 1.0f32);
     let bez = |t: f32, a: f32, b: f32| 3.0 * (1.0 - t) * (1.0 - t) * t * a + 3.0 * (1.0 - t) * t * t * b + t * t * t;
     // Solve the curve's x for t by bisection, then read y.
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
@@ -1249,14 +1274,21 @@ pub fn done_note_fit(word: &str, size: f32, max_w: f32, scale: f32) -> (Div, f32
     (e, w, cut_)
 }
 
+const LOOKS_GOOD: f32 = 26.0;
+
+/// How wide `looks_good` is: its tick, a gap and the word.
+pub fn looks_good_w() -> f32 {
+    19.0 + 7.0 + brush_w("looks good", LOOKS_GOOD)
+}
+
 /// "looks good": a green pen tick, the one green in Iris, and the brush word over the marker.
 pub fn looks_good(scale: f32) -> (Div, f32) {
-    let size = 26.0;
+    let size = LOOKS_GOOD;
     let ww = brush_w("looks good", size);
     let (lead, _) = brush_box("looks good", size);
     let lh = line_box(size, BRUSH_LINE);
     let base = lh / 2.0 + brush_foot(size);
-    let w = 19.0 + 7.0 + ww;
+    let w = looks_good_w();
     let e = turned(format!("looks-good-{scale}"), w, lh, 10.0, note_lean(w), scale, move |s| {
         s.stroke(&pen::hand_tick(19.0, 15.0).translated(0.0, base - 15.0).skia().unwrap(), 2.4, hue::GREEN);
         let (mp, pad, rgba) = marker_rgba(ww + 8.0, 7.0, 8, -1.2, scale);
@@ -1266,20 +1298,25 @@ pub fn looks_good(scale: f32) -> (Div, f32) {
     (e, w)
 }
 
-/// The red pen's note in brush, a little off straight (`note_lean`).
+/// The red pen's note in brush.
 fn red_note(note: &str, size: f32, scale: f32) -> (Div, f32) {
+    brush_note(note, size, hue::RED_TEXT, scale)
+}
+
+/// Words in brush, a little off straight (`note_lean`).
+pub fn brush_note(note: &str, size: f32, ink: Rgb8, scale: f32) -> (Div, f32) {
     let w = brush_w(note, size);
     let lh = line_box(size, BRUSH_LINE);
     let base = lh / 2.0 + brush_foot(size);
     let n = note.to_string();
     if raster::has_all_glyphs(CAVEAT, note) {
         let (lead, _) = brush_box(note, size);
-        let e = turned(format!("red-{note}-{size}"), w, lh, 12.0, note_lean(w), scale, move |s| {
-            word_into(s, brush(size), &n, lead, base, hue::RED_TEXT);
+        let e = turned(format!("note-{note}-{size}-{ink:?}"), w, lh, 12.0, note_lean(w), scale, move |s| {
+            word_into(s, brush(size), &n, lead, base, ink);
         });
         (e, w)
     } else {
-        (sized(w, lh).child(at(t(n, brush(size), hue::RED_TEXT), 0.0, -brush_raise(size))), w)
+        (sized(w, lh).child(at(t(n, brush(size), ink), 0.0, -brush_raise(size))), w)
     }
 }
 
@@ -2304,16 +2341,35 @@ mod tests {
     #[test]
     fn tone_marker_handles_six_tones_and_clamps_bounds() {
         let six = ["Fix", "Professional", "Friendly", "Shorter", "Clearer", "Funny"];
-        let (x0, _, w0, _, _) = super::tone_marker_gap(&six, 0, 18.0, 2.0);
-        let (x5, _, w5, _, _) = super::tone_marker_gap(&six, 5, 18.0, 2.0);
+        let (x0, _, w0, _, _) = super::tone_marker_gap(&six, 0, 18.0, super::Side::Left, 2.0);
+        let (x5, _, w5, _, _) = super::tone_marker_gap(&six, 5, 18.0, super::Side::Left, 2.0);
         assert!(x5 > x0 && w0 > 0.0 && w5 > 0.0);
         // Out-of-range indices clamp to the last tone instead of panicking.
-        let (x_clamped, _, w_clamped, _, _) = super::tone_marker_gap(&six, 99, 18.0, 2.0);
+        let (x_clamped, _, w_clamped, _, _) = super::tone_marker_gap(&six, 99, 18.0, super::Side::Left, 2.0);
         assert_eq!(x_clamped, x5);
         assert_eq!(w_clamped, w5);
         // Empty label slice also never panics.
-        let (_, _, w_empty, _, _) = super::tone_marker_gap(&[], 0, 18.0, 2.0);
+        let (_, _, w_empty, _, _) = super::tone_marker_gap(&[], 0, 18.0, super::Side::Left, 2.0);
         assert!(w_empty > 0.0);
+    }
+
+    /// "By the mouse" stopped 12 points short of the switch under it and "Recent ones" ran 3 past it.
+    #[test]
+    fn a_choice_at_the_right_edge_ends_on_it_whichever_is_chosen() {
+        use super::{Side, brush_w, ink_choice_w, mono_w, tone_marker_gap};
+        for labels in [&["Above", "Below", "By the mouse"][..], &["Panel", "Message"], &["Off", "While open", "Recent ones"]] {
+            let (edge, last) = (ink_choice_w(labels), labels.len() - 1);
+            for i in 0..labels.len() {
+                let (x, _, w, _, _) = tone_marker_gap(labels, i, 18.0, Side::Right, 2.0);
+                assert!(x + w <= edge + 0.01, "{:?}: its brushstroke runs to {} of {edge}", labels[i], x + w);
+            }
+            let (x, _, w, _, _) = tone_marker_gap(labels, last, 18.0, Side::Right, 2.0);
+            assert!((x + w - edge).abs() < 0.01, "{:?} ends at {} of {edge}", labels[last], x + w);
+            // The room a word doesn't fill goes before it, never after.
+            let tab = brush_w(labels[last], 23.0).max(mono_w(labels[last], 12.5, -0.12));
+            assert_eq!(super::from_left(labels[last], mono_w(labels[last], 12.5, -0.12), Side::Right), tab - mono_w(labels[last], 12.5, -0.12));
+            assert_eq!(super::from_left(labels[last], 10.0, Side::Left), 0.0);
+        }
     }
 
     #[test]

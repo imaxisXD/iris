@@ -29,6 +29,10 @@ const PAD: f32 = 22.0;
 /// Compact actionable Update Card (`UpdateCardView`): distinct width (`428 pt` outer) from the
 /// centered Hard Update gate (`512 pt` outer), non-activating, clickable on macOS and Windows.
 pub const CARD_WIDTH: f32 = 396.0;
+/// The card's bottom row: the room at its sides and between its two groups of buttons.
+const CARD_ROW_LEFT: f32 = 6.0;
+const CARD_ROW_RIGHT: f32 = 14.0;
+const CARD_ROW_GAP: f32 = 8.0;
 const CARD_PAD: f32 = 16.0;
 const CARD_HOLD_SECS: f32 = 20.0;
 const CARD_FAILURE_HOLD_SECS: f32 = 45.0;
@@ -63,9 +67,85 @@ pub struct GateModel {
     /// Iris looks for updates by itself. With that off, only Check again finds out that this update isn't
     /// needed any more, so the window always has it.
     pub looks_by_itself: bool,
+    /// The button Tab has gone to.
+    pub on: Option<Press>,
+}
+
+/// One of the update window's buttons. Pressed with a click, or from the keyboard: Return presses the
+/// main one, and Tab goes to the others.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Press {
+    /// Update & reopen, Install & reopen or Try again: they all do the update.
+    Update,
+    Download,
+    Cancel,
+    CheckAgain,
+    UseAnyway,
+    Quit,
+}
+
+impl Press {
+    fn id(self) -> &'static str {
+        match self {
+            Press::Update => "gate-update",
+            Press::Download => "gate-download",
+            Press::Cancel => "gate-cancel",
+            Press::CheckAgain => "gate-check-again",
+            Press::UseAnyway => "gate-bypass",
+            Press::Quit => "gate-quit",
+        }
+    }
 }
 
 impl GateModel {
+    /// The bottom row's buttons as they stand, from the left: the ones at its left end, then the ones at
+    /// its right, the main one last. What's drawn and where Tab goes both come from here.
+    fn row(&self) -> (Vec<Press>, Vec<Press>) {
+        let mut left = vec![Press::Quit];
+        if self.install_phase.is_user_visible_progress() {
+            return (left, if self.install_phase.is_cancellable() { vec![Press::Cancel] } else { vec![] });
+        }
+        if !self.looks_by_itself && self.target.is_some() {
+            left.push(Press::CheckAgain);
+        }
+        if self.allow_bypass {
+            left.push(Press::UseAnyway);
+        }
+        let right = if self.can_install() {
+            match self.failure() {
+                Some(message) => {
+                    let way = |label| if label == "Download" { Press::Download } else { Press::Update };
+                    let (main, other) = update_install::ways_on(message);
+                    vec![way(other), way(main)]
+                }
+                None => vec![Press::Update],
+            }
+        } else if self.target.is_some() {
+            vec![Press::Download]
+        } else {
+            vec![Press::CheckAgain]
+        };
+        (left, right)
+    }
+
+    /// The main button, the one Return presses until Tab goes to another. None while it updates: a
+    /// second Return would call it off.
+    fn main(&self) -> Option<Press> {
+        if self.install_phase.is_user_visible_progress() { None } else { self.row().1.last().copied() }
+    }
+
+    /// Every button in the order Tab goes through them: from the main one along the row to Quit Iris,
+    /// so the other way on is one Tab away and quitting is the furthest.
+    fn order(&self) -> Vec<Press> {
+        let (left, right) = self.row();
+        right.into_iter().rev().chain(left.into_iter().rev()).collect()
+    }
+
+    /// The button after `on` (none: the keyboard is on the main one), or before it going `back`.
+    fn next(&self, on: Option<Press>, back: bool) -> Option<Press> {
+        interact::next_button(&self.order(), on, self.main(), back)
+    }
+
     pub fn from_live(cx: &App) -> Option<Self> {
         let verdict = crate::update_watch::verdict(cx);
         let posture = crate::update_watch::posture(cx);
@@ -89,6 +169,7 @@ impl GateModel {
             checking: crate::update_watch::state_checking(cx),
             check_note: None,
             looks_by_itself: crate::app::with_settings(|s| s.auto_check_updates),
+            on: None,
         })
     }
 
@@ -111,6 +192,7 @@ impl GateModel {
             checking: false,
             check_note: None,
             looks_by_itself: true,
+            on: None,
         };
         let failed = |message: &str| InstallPhase::Failed {
             target: "0.9.0".into(),
@@ -121,7 +203,20 @@ impl GateModel {
             "required" => base,
             "failed" => Self { staged: false, install_phase: failed(update_install::NOT_READY), ..base },
             "blocked" => Self { install_phase: failed(update_install::BLOCKED), ..base },
-            // The fullest its bottom row gets: it keeps failing, so Use anyway is there too.
+            // Tab has gone to the other way on, and Return with it.
+            "other-way" => Self { install_phase: failed(update_install::BLOCKED), on: Some(Press::Update), ..base },
+            // Somewhere it can't put a new Iris in its own place.
+            "by-hand" => Self {
+                can_replace: false,
+                allow_bypass: true,
+                bypass_reason: Some(BypassReason::ReadOnlyInstall),
+                staged: false,
+                install_phase: InstallPhase::Idle,
+                ..base
+            },
+            // Looking again, with the keyboard still on the button that asked.
+            "looking" => Self { looks_by_itself: false, checking: true, on: Some(Press::CheckAgain), ..base },
+            // The fullest its bottom row gets: it keeps failing, so `ANYWAY` is there too.
             "keeps-failing" => Self {
                 allow_bypass: true,
                 bypass_reason: Some(BypassReason::RepeatedInstallFailure),
@@ -197,59 +292,74 @@ impl GateModel {
         self.target.is_some() && self.can_replace && !self.app_translocated
     }
 
-    /// The main button, the one Return presses, is Download.
-    fn leads_to_download(&self) -> bool {
-        self.target.is_some() && (!self.can_install() || self.failure().is_some_and(|m| update_install::ways_on(m).0 == "Download"))
-    }
-
     fn recovery_note(&self) -> Option<String> {
-        let by_hand = if self.app_translocated {
-            Some("Move Iris into Applications so it can update itself, or download the new copy.")
-        } else if !self.can_replace && self.target.is_some() {
-            Some("Iris can't replace itself in this folder. Download the new copy and replace it.")
-        } else {
-            None
-        };
+        let by_hand = by_hand(self.app_translocated, self.can_replace, self.target.is_some());
         if let Some(note) = &self.check_note {
             return Some(by_hand.map_or_else(|| note.clone(), |by_hand| format!("{note} {by_hand}")));
         }
         if let Some(message) = self.failure().or(by_hand) {
             return Some(message.into());
         }
-        if self.bypass_reason == Some(BypassReason::Offline) {
-            return Some("You're offline right now. Connect to update, or keep using this copy for now.".into());
+        // Not once it's downloading: it's plainly connected again.
+        if self.bypass_reason == Some(BypassReason::Offline) && !self.install_phase.is_user_visible_progress() {
+            return Some("You're offline right now. Connect to update.".into());
         }
+        None
+    }
+
+    /// What `ANYWAY` does, whenever it's there.
+    fn anyway_note(&self) -> Option<&'static str> {
+        self.row().0.contains(&Press::UseAnyway).then_some(ANYWAY_NOTE)
+    }
+}
+
+/// Where the new Iris goes, when this copy can't put it there itself.
+pub(crate) fn by_hand(app_translocated: bool, can_replace: bool, there_is_one: bool) -> Option<&'static str> {
+    if app_translocated {
+        Some("Move Iris into Applications so it can update itself, or download the new copy.")
+    } else if !can_replace && there_is_one {
+        Some(crate::words::w("Iris can't update itself from this folder. Download the new one and put it in Applications, in place of this one. Your settings stay."))
+    } else {
         None
     }
 }
 
+/// The way on without the update, in the window and on the card over a Quick Fix. It says what people get:
+/// beside "Not now", "Use anyway" didn't say which of the two still fixes their text.
+pub(crate) const ANYWAY: &str = "Fix my text";
+/// The line that goes with it.
+const ANYWAY_NOTE: &str = "The Iris you have can still fix your text.";
+
 /// Check again found the same thing.
 const STILL_NEEDED: &str = "Iris just checked, and it still needs this update.";
 
-/// Actions wired into `gate_card` when live (none in headless snapshots).
-pub struct GateActs {
-    pub install: Act,
-    pub cancel: Act,
-    pub bypass: Act,
-    pub manual_download: Act,
-    pub check_again: Act,
-    pub quit: Act,
+/// The red ring that opens an update notice Iris needs you to see. "!", since it's telling: the "?" of
+/// Iris's other red notes stood beside "update needed" as if Iris were asking.
+fn notice_mark(size: f32, side: f32, seed: i64, scale: f32) -> Div {
+    let (w, h) = (brush_w("!", size), line_box(size, BRUSH_LINE));
+    sized(side, side)
+        .child(at(t("!", brush(size), hue::RED_TEXT), (side - w) / 2.0, (side - h) / 2.0))
+        .child(at(toast::brush_ring(ink::RED, seed, side, side, 1.0, scale), 0.0, 0.0))
 }
 
-/// Pure riso paper slip rendering of the Hard Update gate (shared by live window & snapshots).
-pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
+/// The card for a picture (`--scene update-gate-<state>`), with the ring where the keyboard is.
+#[cfg(feature = "tooling")]
+pub fn gate_picture(m: &GateModel, scale: f32) -> Div {
+    let still = interact::Live::still_at(scale);
+    still.anim.borrow_mut().keyed = m.on.map(|p| p.id().into());
+    interact::with(still, || gate_card(m, None, scale))
+}
+
+/// Pure riso paper slip rendering of the Hard Update gate (shared by live window & snapshots, which
+/// have no `press`).
+pub fn gate_card(m: &GateModel, press: Option<&dyn Fn(Press) -> Act>, scale: f32) -> Div {
     let inner = WIDTH - 44.0;
     let headline_ink = if m.is_unsafe || m.recalled { hue::RED_TEXT } else { hue::I12 };
 
-    // Header: warning mark (red brush ring "?" for unsafe/recalled; Updates riso sprout for required)
+    // Header: warning mark (red brush ring "!" for unsafe/recalled; Updates riso sprout for required)
     // + Caveat Brush title. No version numbers: people need to know an update is ready, not its number.
     let mark = if m.is_unsafe || m.recalled {
-        let q = brush(20.0);
-        let qh = line_box(20.0, BRUSH_LINE);
-        let qw = brush_w("?", 20.0);
-        sized(26.0, 26.0)
-            .child(at(t("?", q, hue::RED_TEXT), (26.0 - qw) / 2.0, (26.0 - qh) / 2.0))
-            .child(at(toast::brush_ring(ink::RED, 19, 26.0, 26.0, 1.0, scale), 0.0, 0.0))
+        notice_mark(20.0, 26.0, 19, scale)
     } else {
         sized(26.0, 26.0).child(printed(26.0, 26.0, &Icon::Updates.image_at(26.0, scale)))
     };
@@ -304,6 +414,9 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
         };
         content = content.child(styled(caption(), note_ink).w(z(inner)).whitespace_normal().child(note));
     }
+    if let Some(note) = m.anyway_note() {
+        content = content.child(styled(caption(), hue::I10).w(z(inner)).whitespace_normal().child(note));
+    }
 
     if m.install_phase.is_user_visible_progress() {
         let frac = m.install_phase.progress_fraction().unwrap_or(0.05);
@@ -314,57 +427,34 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
         content = content.child(prog);
     }
 
-    // Action row: Quit Iris (quiet ghost, always reachable) + optional Use anyway (when bypassable)
-    // on the left, primary verb-first action (Update & reopen / Install & reopen / Download / Cancel) on the right.
-    // After an update that didn't install, both ways on are there, the one its words send people to last.
-    let noop = || interact::act(|_, _| {});
-    let quit_act = acts.map_or_else(noop, |a| a.quit.clone());
-    let (quit_btn, _) = c::button(&Button::ghost("Quit Iris").compact().id("gate-quit"), scale, quit_act);
-
-    let check_again = || {
-        let act = acts.map_or_else(noop, |a| a.check_again.clone());
-        let btn = if m.checking {
-            Button::secondary("Checking…").loading(true).enabled(false).reserve("Check again").compact().id("gate-check-again")
+    // The bottom row (`GateModel::row`): Quit Iris, always reachable, and what else can be done instead
+    // at the left; what gets the new Iris at the right, the one its words send people to last.
+    let act = |p: Press| press.map_or_else(|| interact::act(|_, _| {}), |press| press(p));
+    let main = m.main();
+    let button = |p: Press| {
+        let b = match p {
+            Press::Quit => Button::ghost("Quit Iris"),
+            Press::UseAnyway => Button::secondary(ANYWAY),
+            Press::Cancel => Button::secondary("Cancel"),
+            Press::CheckAgain if m.checking => Button::secondary("Checking…").loading(true).enabled(false).reserve("Check again"),
+            Press::CheckAgain => Button::secondary("Check again"),
+            Press::Download if main == Some(p) => Button::primary("Download"),
+            Press::Download => Button::secondary("Download"),
+            Press::Update if m.failure().is_some() => if main == Some(p) { Button::primary("Try again") } else { Button::secondary("Try again") },
+            Press::Update => Button::primary(if m.staged { "Install & reopen" } else { "Update & reopen" }),
+        };
+        // The main one says Return presses it, until Tab goes to another. Looking again isn't the way on,
+        // only what's left to do, and doesn't say it.
+        let b = if main == Some(p) && p != Press::CheckAgain {
+            b.key_chip(crate::keys::key("↩")).key_waits(m.on.is_some_and(|on| on != p))
         } else {
-            Button::secondary("Check again").compact().id("gate-check-again")
+            b
         };
-        c::button(&btn, scale, act).0
+        c::button(&b.compact().id(p.id()), scale, act(p)).0
     };
-
-    let mut left_actions = row().gap(z(8.0)).items_center().child(quit_btn);
-    if !m.looks_by_itself && m.target.is_some() && !m.install_phase.is_user_visible_progress() {
-        left_actions = left_actions.child(check_again());
-    }
-    if m.allow_bypass && !m.install_phase.is_user_visible_progress() {
-        let bypass_act = acts.map_or_else(noop, |a| a.bypass.clone());
-        let (bypass_btn, _) = c::button(&Button::secondary("Use anyway").compact().id("gate-bypass"), scale, bypass_act);
-        left_actions = left_actions.child(bypass_btn);
-    }
-
-    let right_btn: Option<AnyElement> = if m.install_phase.is_user_visible_progress() {
-        m.install_phase.is_cancellable().then(|| {
-            let cancel_act = acts.map_or_else(noop, |a| a.cancel.clone());
-            c::button(&Button::secondary("Cancel").compact().id("gate-cancel"), scale, cancel_act).0
-        })
-    } else if m.can_install() && let Some(message) = m.failure() {
-        let way = |label: &'static str, main: bool| {
-            let button = if main { Button::primary(label).key_chip(crate::keys::key("↩")) } else { Button::secondary(label) };
-            let id = if label == "Download" { "gate-download" } else { "gate-update" };
-            let act = acts.map_or_else(noop, |a| if label == "Download" { a.manual_download.clone() } else { a.install.clone() });
-            c::button(&button.compact().id(id), scale, act).0
-        };
-        let (main, other) = update_install::ways_on(message);
-        Some(row().gap(z(8.0)).items_center().child(way(other, false)).child(way(main, true)).into_any_element())
-    } else if m.can_install() {
-        let label = if m.staged { "Install & reopen" } else { "Update & reopen" };
-        let act = acts.map_or_else(noop, |a| a.install.clone());
-        Some(c::button(&Button::primary(label).compact().key_chip(crate::keys::key("↩")).id("gate-update"), scale, act).0)
-    } else if m.target.is_some() {
-        let act = acts.map_or_else(noop, |a| a.manual_download.clone());
-        Some(c::button(&Button::primary("Download").compact().id("gate-download"), scale, act).0)
-    } else {
-        Some(check_again())
-    };
+    let (left, right) = m.row();
+    let left_actions = left.into_iter().fold(row().gap(z(8.0)).items_center(), |r, p| r.child(button(p)));
+    let right_actions = (!right.is_empty()).then(|| right.into_iter().fold(row().gap(z(8.0)).items_center(), |r, p| r.child(button(p))));
 
     let mut actions = row()
         .w(z(WIDTH))
@@ -375,8 +465,8 @@ pub fn gate_card(m: &GateModel, acts: Option<&GateActs>, scale: f32) -> Div {
         // Four of them (it keeps failing, on Windows' wider keys) take a second line.
         .flex_wrap()
         .child(left_actions.flex_none());
-    if let Some(rb) = right_btn {
-        actions = actions.child(div().flex_none().ml_auto().child(rb));
+    if let Some(right) = right_actions {
+        actions = actions.child(div().flex_none().ml_auto().child(right));
     }
 
     let sheet = column()
@@ -439,8 +529,21 @@ pub struct GateView {
     born: Instant,
     on_bypass: Option<Rc<dyn Fn(&mut App)>>,
     check_note: Option<String>,
+    /// The button Tab has gone to: Return and Space press it. None: Return presses the main one.
+    on: Option<Press>,
+    /// It's closing, as soon as the key that asked for it is up.
+    leaving: Option<Leaving>,
     _watch_policy: Subscription,
     _watch_install: Subscription,
+}
+
+/// What the window closes for.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaving {
+    /// Esc: only this window.
+    Away,
+    UseAnyway,
+    Quit,
 }
 
 impl Drop for GateView {
@@ -450,24 +553,79 @@ impl Drop for GateView {
 }
 
 impl GateView {
-    /// Return: what the main button does.
-    fn press_main(&mut self, cx: &mut Context<Self>) {
-        let Some(m) = GateModel::from_live(cx) else { return };
-        if m.leads_to_download() && !m.install_phase.is_user_visible_progress() {
-            let page = m.target.as_ref().map(update_policy::release_page_url).unwrap_or_else(|| crate::updater::RELEASES.into());
-            return c::open_url(&page);
+    /// Presses one of the window's buttons, from the pointer or the keyboard.
+    fn press(&mut self, p: Press, window: &mut Window, cx: &mut Context<Self>) {
+        match p {
+            _ if self.leaving.is_some() => {}
+            Press::Update => self.install(cx),
+            Press::Download => {
+                let target = crate::update_watch::verdict(cx).target().map(update_policy::release_page_url);
+                c::open_url(&target.unwrap_or_else(|| crate::updater::RELEASES.into()));
+            }
+            Press::Cancel => update_install::cancel(cx),
+            Press::CheckAgain if crate::update_watch::state_checking(cx) => {}
+            Press::CheckAgain => Self::look_again(&cx.entity(), cx),
+            Press::UseAnyway => self.leave(Leaving::UseAnyway, window, cx),
+            Press::Quit => self.leave(Leaving::Quit, window, cx),
         }
-        if m.target.is_none() {
-            return Self::look_again(&cx.entity(), cx);
+    }
+
+    /// Closes the window once the key that asked for it is up: the app underneath has the keyboard next,
+    /// and a Return still held would go on into the message there. Esc before that calls the rest off.
+    fn leave(&mut self, how: Leaving, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leaving.is_some() {
+            if how == Leaving::Away {
+                self.leaving = Some(how);
+            }
+            return;
         }
-        self.install(cx);
+        self.leaving = Some(how);
+        cx.spawn_in(window, async move |view, cx| {
+            while crate::textbridge::pressing_key_down() {
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+            }
+            let _ = view.update_in(cx, |v, window, cx| match v.leaving {
+                Some(Leaving::Quit) => cx.quit(),
+                how => {
+                    let asked_for = v.on_bypass.take().filter(|_| how == Some(Leaving::UseAnyway));
+                    window.remove_window();
+                    carry_on(asked_for, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The window's own keys. False: it doesn't use this one.
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let k = &e.keystroke;
+        let cmd = if crate::keys::is_mac() { k.modifiers.platform } else { k.modifiers.control };
+        let Some(m) = GateModel::from_live(cx) else { return false };
+        let order = m.order();
+        let (enter, space) = (interact::pressed_button(&order, self.on, m.main()), interact::pressed_button(&order, self.on, None));
+        self.on = self.on.filter(|p| order.contains(p));
+        match k.key.as_str() {
+            "escape" => self.leave(Leaving::Away, window, cx),
+            "tab" => self.on = m.next(self.on, k.modifiers.shift),
+            "left" => self.on = m.next(self.on, false),
+            "right" => self.on = m.next(self.on, true),
+            // Held down, it would open the download page over and over, or go on to press what comes next.
+            "enter" | "return" | "space" if e.is_held => {}
+            "enter" | "return" => if let Some(p) = enter { self.press(p, window, cx) },
+            "space" => if let Some(p) = space { self.press(p, window, cx) },
+            "q" if cmd => cx.quit(),
+            _ => return false,
+        }
+        cx.notify();
+        true
     }
 
     /// Check again: what it found, when the window is still needed, is said in it.
     fn look_again(view: &Entity<Self>, cx: &mut App) {
-        let view = view.clone();
+        // Never what keeps the window's view alive: closed meanwhile, it would go on counting as open.
+        let view = view.downgrade();
         crate::update_watch::check_background_then(5, true, false, cx, move |outcome, cx| {
-            view.update(cx, |v, cx| {
+            let _ = view.update(cx, |v, cx| {
                 v.check_note = if !outcome.online_reachable {
                     Some("Couldn't reach GitHub. Check your connection and try again.".into())
                 } else if matches!(outcome.verdict, Verdict::Recalled { .. }) {
@@ -508,13 +666,18 @@ impl Render for GateView {
         crate::riso::let_go_of_last_frame(window);
         let Some(mut model) = GateModel::from_live(cx) else {
             // Verdict cleared (e.g. retracted flip or user toggled auto-check off): close cleanly.
-            cx.spawn_in(window, async move |_, cx| {
-                let _ = cx.update(|window, _| window.remove_window());
-            })
-            .detach();
+            // Already closing, it does that itself, with what was asked for.
+            if self.leaving.is_none() {
+                cx.spawn_in(window, async move |_, cx| {
+                    let _ = cx.update(|window, _| window.remove_window());
+                })
+                .detach();
+            }
             return div().size_0().into_any_element();
         };
         model.check_note = self.check_note.clone();
+        model.on = self.on.filter(|p| model.order().contains(p));
+        self.anim.borrow_mut().keyed = model.on.map(|p| p.id().into());
 
         let reduce = crate::live_slip::reduce_motion();
         let slow = crate::parts::slow();
@@ -526,37 +689,21 @@ impl Render for GateView {
         }
 
         let entity = cx.entity();
-        let on_bypass = self.on_bypass.clone();
-        let manual_url = model.target.as_ref().map(update_policy::release_page_url).unwrap_or_else(|| crate::updater::RELEASES.into());
-        let acts = GateActs {
-            install: interact::act({
-                let e = entity.clone();
-                move |_, cx| e.update(cx, |v, cx| v.install(cx))
-            }),
-            cancel: interact::act(|_, cx| update_install::cancel(cx)),
-            bypass: interact::act(move |window, cx| {
-                window.remove_window();
-                if let Some(f) = on_bypass.clone() {
-                    // Let OS focus settle back onto the user's app before reading its text box.
-                    let delay = if cfg!(windows) { 150 } else { 120 };
-                    cx.spawn(async move |cx| {
-                        cx.background_executor().timer(std::time::Duration::from_millis(delay)).await;
-                        let _ = cx.update(|cx| f(cx));
-                    })
-                    .detach();
-                }
-            }),
-            manual_download: interact::act(move |_, _| c::open_url(&manual_url)),
-            check_again: interact::act({
-                let e = entity.clone();
-                move |_, cx| Self::look_again(&e, cx)
-            }),
-            quit: interact::act(|_, cx| cx.quit()),
+        let press = move |p: Press| {
+            let e = entity.clone();
+            interact::act(move |window, cx| {
+                e.update(cx, |v, cx| {
+                    // The pointer has it now, not the keyboard.
+                    v.on = None;
+                    v.press(p, window, cx);
+                })
+            })
         };
 
         let scale = window.scale_factor();
         let anim = self.anim.clone();
-        let card = interact::build(&anim, reduce, window, cx, || gate_card(&model, Some(&acts), scale));
+        let headline = model.headline();
+        let card = interact::build(&anim, reduce, window, cx, || gate_card(&model, Some(&press), scale));
 
         let fit = canvas(|_, _, _| (), move |b, _, window, _| {
             let want = size(b.size.width, b.size.height);
@@ -572,31 +719,40 @@ impl Render for GateView {
         .size_full();
 
         div()
+            // Named, so a screen reader hears which button Tab has gone to.
+            .id("update-gate")
+            .role(Role::Group)
+            .aria_label(headline)
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
-                let k = &e.keystroke;
-                let cmd = if crate::keys::is_mac() { k.modifiers.platform } else { k.modifiers.control };
-                match k.key.as_str() {
-                    "escape" => {
-                        window.remove_window();
-                        cx.stop_propagation();
-                    }
-                    "enter" | "return" => {
-                        v.press_main(cx);
-                        cx.stop_propagation();
-                    }
-                    "q" if cmd => {
-                        cx.quit();
-                        cx.stop_propagation();
-                    }
-                    _ => {}
+                if v.key(e, window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .opacity(alpha)
             .child(div().relative().top(px(rise)).p(px(PAD)).child(card).child(fit))
             .into_any_element()
     }
+}
+
+/// `ANYWAY`: what was asked for goes ahead, once the keyboard is back in the person's own app, before
+/// Iris reads its text box.
+fn carry_on(asked_for: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) {
+    let Some(f) = asked_for else { return };
+    let delay = if cfg!(windows) { 150 } else { 120 };
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_millis(delay)).await;
+        let _ = cx.update(|cx| f(cx));
+    })
+    .detach();
+}
+
+/// Presses a key in the update window for a test, where a real one would go to the person's own app.
+pub fn key(name: &str, cx: &mut App) -> bool {
+    let Some(h) = OPEN.with(|o| *o.borrow()) else { return false };
+    // The window alone: its view takes the key itself, and can't while it's held here.
+    AnyWindowHandle::from(h).update(cx, |_, window, cx| crate::text_field::key_into(window, name, cx)).unwrap_or(false)
 }
 
 /// Open, or on its way.
@@ -664,6 +820,8 @@ pub fn show(on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App) {
                 born: Instant::now(),
                 on_bypass,
                 check_note: None,
+                on: None,
+                leaving: None,
                 _watch_policy: cx.observe(&watch_st, |_, _, cx| cx.notify()),
                 _watch_install: cx.observe(&install_st, |v: &mut GateView, inst, cx| {
                     // An update started and failed since, from here or from Settings: that's the news now.
@@ -829,6 +987,29 @@ impl CardModel {
                 allow_bypass: false,
                 ..base
             },
+            "quickfix-anyway" => Self {
+                mode: CardMode::QuickFixBlocked,
+                headline: "update needed".into(),
+                body: "This version can paste the wrong text in some chat apps. Updating takes about a minute.".into(),
+                allow_bypass: true,
+                staged: false,
+                install_phase: InstallPhase::Idle,
+                ..base
+            },
+            // It has failed twice with the new Iris already here, and just now: these take a second line.
+            "quickfix-ready" => Self { allow_bypass: true, ..Self::sample("quickfix")? },
+            "quickfix-failed" => Self { mode: CardMode::QuickFixBlocked, allow_bypass: true, is_unsafe: false, ..Self::sample("failed")? },
+            // Somewhere it can't put a new Iris in its own place: its fullest, with `ANYWAY` there too.
+            "by-hand" => Self {
+                mode: CardMode::QuickFixBlocked,
+                headline: "update needed".into(),
+                body: "This version can paste the wrong text in some chat apps. Updating takes about a minute.".into(),
+                allow_bypass: true,
+                can_replace: false,
+                staged: false,
+                install_phase: InstallPhase::Idle,
+                ..base
+            },
             "downloading" => Self {
                 staged: false,
                 install_phase: InstallPhase::Downloading {
@@ -904,12 +1085,7 @@ pub fn update_card_view(m: &CardModel, acts: Option<&CardActs>, scale: f32) -> D
     let headline_ink = if is_red { hue::RED_TEXT } else { hue::I12 };
 
     let mark = if is_red {
-        let q = brush(18.0);
-        let qh = line_box(18.0, BRUSH_LINE);
-        let qw = brush_w("?", 18.0);
-        sized(22.0, 22.0)
-            .child(at(t("?", q, hue::RED_TEXT), (22.0 - qw) / 2.0, (22.0 - qh) / 2.0))
-            .child(at(toast::brush_ring(ink::RED, 23, 22.0, 22.0, 1.0, scale), 0.0, 0.0))
+        notice_mark(18.0, 22.0, 23, scale)
     } else {
         sized(22.0, 22.0).child(printed(22.0, 22.0, &Icon::Updates.image_at(22.0, scale)))
     };
@@ -942,6 +1118,13 @@ pub fn update_card_view(m: &CardModel, acts: Option<&CardActs>, scale: f32) -> D
         .gap(z(8.0))
         .child(head.id("update-card-title").role(Role::Heading).aria_label(m.headline.clone()))
         .child(styled(caption(), body_ink).w(z(inner)).whitespace_normal().child(body_text.to_string()));
+    if let Some(where_to) = by_hand(m.app_translocated, m.can_replace, m.target.is_some()).filter(|_| !is_failed && m.target.is_some()) {
+        content = content.child(styled(caption(), hue::I11).w(z(inner)).whitespace_normal().child(where_to));
+    }
+    // What `ANYWAY` does, whenever it's there.
+    if m.allow_bypass && !m.install_phase.is_user_visible_progress() {
+        content = content.child(styled(caption(), hue::I10).w(z(inner)).whitespace_normal().child(ANYWAY_NOTE));
+    }
 
     if m.install_phase.is_user_visible_progress() {
         let frac = m.install_phase.progress_fraction().unwrap_or(0.05);
@@ -954,14 +1137,16 @@ pub fn update_card_view(m: &CardModel, acts: Option<&CardActs>, scale: f32) -> D
 
     let noop = || interact::act(|_, _| {});
     let later_act = acts.map_or_else(noop, |a| a.later.clone());
-    let (later_btn, _) = c::button(&Button::ghost("Later").compact().id("card-later"), scale, later_act);
+    // Over a Quick Fix it stops, "Later" read as if the fix would come later too.
+    let put_away = if matches!(m.mode, CardMode::QuickFixBlocked) { "Not now" } else { "Later" };
+    let (later_btn, _) = c::button(&Button::ghost(put_away).compact().id("card-later"), scale, later_act);
 
     let mut left_actions = row().gap(z(6.0)).items_center();
     if !m.install_phase.is_user_visible_progress() {
         left_actions = left_actions.child(later_btn);
         if m.allow_bypass {
             let bypass_act = acts.map_or_else(noop, |a| a.bypass.clone());
-            let (b, _) = c::button(&Button::secondary("Use anyway").compact().id("card-bypass"), scale, bypass_act);
+            let (b, _) = c::button(&Button::secondary(ANYWAY).compact().id("card-bypass"), scale, bypass_act);
             left_actions = left_actions.child(b);
         }
     }
@@ -1006,13 +1191,16 @@ pub fn update_card_view(m: &CardModel, acts: Option<&CardActs>, scale: f32) -> D
 
     let actions = row()
         .w(z(CARD_WIDTH))
-        .px(z(14.0))
+        // "Not now" starts where the words above it do, which leaves room for the longest three.
+        .pl(z(CARD_ROW_LEFT))
+        .pr(z(CARD_ROW_RIGHT))
         .py(z(10.0))
-        .gap(z(8.0))
+        .gap(z(CARD_ROW_GAP))
         .items_center()
-        .child(left_actions)
-        .child(grow())
-        .child(right_actions);
+        // Four (it didn't install, over a Quick Fix) take a second line, as in the window.
+        .flex_wrap()
+        .child(left_actions.flex_none())
+        .child(div().flex_none().ml_auto().child(right_actions));
 
     let sheet = column()
         .w(z(CARD_WIDTH))
@@ -1145,14 +1333,7 @@ impl Render for UpdateCardView {
             }),
             bypass: interact::act(move |window, cx| {
                 window.remove_window();
-                if let Some(f) = on_bypass.clone() {
-                    let delay = if cfg!(windows) { 150 } else { 120 };
-                    cx.spawn(async move |cx| {
-                        cx.background_executor().timer(Duration::from_millis(delay)).await;
-                        let _ = cx.update(|cx| f(cx));
-                    })
-                    .detach();
-                }
+                carry_on(on_bypass.clone(), cx);
             }),
             manual_download: interact::act(move |_, _| c::open_url(&manual_url)),
             check_again: interact::act(|_, cx| crate::update_watch::check_background(5, true, false, cx)),
@@ -1342,19 +1523,63 @@ pub fn open_quick_fix_card(on_bypass: Option<Rc<dyn Fn(&mut App)>>, cx: &mut App
 
 #[cfg(all(test, feature = "tooling"))]
 mod tests {
-    use super::GateModel;
+    use super::{ANYWAY, Button, CARD_ROW_GAP, CARD_ROW_LEFT, CARD_ROW_RIGHT, CARD_WIDTH, GateModel, Press};
 
     /// Return does what the main button says: Download, once Windows has blocked the updater or this copy
     /// can't replace itself; the update otherwise.
     #[test]
     fn return_presses_the_main_button() {
         let window = |kind: &str| GateModel::sample(kind).unwrap();
-        assert!(window("blocked").leads_to_download());
+        assert_eq!(window("blocked").main(), Some(Press::Download));
         for kind in ["required", "unsafe", "failed", "keeps-failing", "unsafe-asks-failed"] {
-            assert!(!window(kind).leads_to_download(), "{kind}");
+            assert_eq!(window(kind).main(), Some(Press::Update), "{kind}");
         }
-        assert!(GateModel { can_replace: false, ..window("failed") }.leads_to_download());
-        assert!(!window("recalled").leads_to_download(), "nothing to download yet");
+        assert_eq!(GateModel { can_replace: false, ..window("failed") }.main(), Some(Press::Download));
+        assert_eq!(window("recalled").main(), Some(Press::CheckAgain), "nothing to download yet");
+        assert_eq!(window("downloading").main(), None, "a second Return doesn't call it off");
+    }
+
+    /// "Fix my text" is a letter longer than what it was called before, and pushed "Update & reopen"
+    /// against the card's edge.
+    #[test]
+    fn three_buttons_fit_the_cards_row() {
+        let w = |b: Button| b.compact().width();
+        for main in ["Update & reopen", "Download", "Check again"] {
+            let left = w(Button::ghost("Not now")) + 6.0 + w(Button::secondary(ANYWAY));
+            let row = CARD_ROW_LEFT + left + CARD_ROW_GAP + w(Button::primary(main)) + CARD_ROW_RIGHT;
+            assert!(row <= CARD_WIDTH, "{main}: {row}");
+        }
+    }
+
+    /// Only the main button answered the keyboard: with two ways on, the other needed the pointer. Every
+    /// button in the row is reached, each once, whichever way Tab goes, and none that isn't there.
+    #[test]
+    fn tab_reaches_every_button() {
+        for kind in ["required", "failed", "blocked", "looking", "keeps-failing", "unsafe-asks", "unsafe-asks-failed", "unsafe", "offline", "by-hand", "downloading", "recalled"] {
+            let m = GateModel::sample(kind).unwrap();
+            let (left, right) = m.row();
+            let drawn = left.len() + right.len();
+            for back in [false, true] {
+                let (mut on, mut seen) = (None, vec![]);
+                for _ in 0..drawn {
+                    on = m.next(on, back);
+                    seen.push(on.expect(kind));
+                }
+                assert!(left.iter().chain(&right).all(|p| seen.contains(p)), "{kind}: {seen:?}");
+            }
+            assert_eq!(m.next(m.next(None, false), true), m.main().or(Some(Press::Quit)), "{kind}: there and back");
+        }
+        let first = |kind: &str| GateModel::sample(kind).unwrap().next(None, false);
+        assert_eq!(first("failed"), Some(Press::Download), "the other way on is one Tab away");
+        assert_eq!(first("blocked"), Some(Press::Update));
+        assert_eq!(first("downloading"), Some(Press::Cancel));
+        // Return twice on Cancel: the update is off, and the second one doesn't start it again.
+        let press = |kind: &str, on| { let m = GateModel::sample(kind).unwrap(); crate::interact::pressed_button(&m.order(), on, m.main()) };
+        assert_eq!(press("downloading", Some(Press::Cancel)), Some(Press::Cancel));
+        assert_eq!(press("required", Some(Press::Cancel)), None);
+        assert_eq!(press("required", None), Some(Press::Update));
+        // The most urgent kind never offers it, by the keyboard either.
+        assert!(!GateModel::sample("unsafe").unwrap().order().contains(&Press::UseAnyway));
     }
 
     /// What went wrong is said, until Check again has something newer to say.
@@ -1364,9 +1589,13 @@ mod tests {
         assert_eq!(failed.recovery_note().as_deref(), Some(crate::update_install::NOT_READY));
         let asked = GateModel { check_note: Some(super::STILL_NEEDED.into()), ..failed };
         assert_eq!(asked.recovery_note().as_deref(), Some(super::STILL_NEEDED));
+        // Connected again and downloading, it no longer says to connect.
+        let offline = GateModel::sample("offline").unwrap();
+        assert!(offline.recovery_note().unwrap().contains("offline"));
+        assert_eq!(GateModel { install_phase: GateModel::sample("downloading").unwrap().install_phase, ..offline }.recovery_note(), None);
         // A copy that can't replace itself still says what to do about it.
         let stuck = GateModel { can_replace: false, ..asked };
         let note = stuck.recovery_note().unwrap();
-        assert!(note.starts_with(super::STILL_NEEDED) && note.ends_with("Download the new copy and replace it."), "{note}");
+        assert!(note.starts_with(super::STILL_NEEDED) && note.contains("put it in Applications"), "{note}");
     }
 }

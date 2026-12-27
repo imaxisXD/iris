@@ -39,7 +39,7 @@ use crate::parts::*;
 use crate::pen::{self, Pen};
 use crate::raster::Sheet;
 use crate::rig::{self, RigClock, curve};
-use crate::riso::{self, Img, Plate, Rgb8, col, hue, ink, over, str_seed};
+use crate::riso::{self, Img, Plate, Rgb8, col, hue, ink, over};
 use crate::setup_sky;
 use crate::setup_storyboard as sb;
 
@@ -4578,46 +4578,36 @@ fn trigger_line_struck(
     }
 }
 
-/// `[⇥ tab] tries each tone. Press [↩ return] to replace it.` — real labeled keycaps for both keys
-/// (never plain-text "Tab" beside a drawn Return cap).
+/// `[⇥ tab] tries each tone. Press [↩ return] to replace it.`, with whichever keys do that in the panel
+/// (never plain-text "Tab" beside a drawn Return cap). On two lines when they need it.
 fn tab_return_hint_line(w: f32, scale: f32) -> (Div, f32) {
-    use crate::keycap::{Face, labeled, labeled_w};
-    let (tab_sym, tab_word) = if crate::keys::is_mac() { (Some("⇥"), "tab") } else { (None, "Tab") };
-    let (ret_sym, ret_word) = if crate::keys::is_mac() { (Some("↩"), "return") } else { (None, "Enter") };
-    let tab_w = labeled_w(tab_word, tab_sym);
-    let ret_w = labeled_w(ret_word, ret_sym);
-    let mid = "tries each tone. Press";
-    let end = "to replace it.";
-    let lh = 12.5 * MONO_LINE;
-    let mid_w = mono_w(mid, 12.5, 0.0);
-    let end_w = mono_w(end, 12.5, 0.0);
-    let one = tab_w + 8.0 + mid_w + 8.0 + ret_w + 8.0 + end_w;
-    let tab_cap = labeled(tab_word, tab_sym, str_seed(tab_word, 7), Face::Rest, scale);
-    let ret_cap = labeled(ret_word, ret_sym, str_seed(ret_word, 7), Face::Rest, scale);
-    if one <= w + 0.01 {
-        let h = 32.0f32.max(lh);
-        let y_txt = (h - lh) / 2.0;
-        let mut x = 0.0;
-        let e = sized(one, h)
-            .child(at(tab_cap, x, 0.0))
-            .child(at(t(mid, body(), hue::I11), { x += tab_w + 8.0; x }, y_txt))
-            .child(at(ret_cap, { x += mid_w + 8.0; x }, 0.0))
-            .child(at(t(end, body(), hue::I11), { x += ret_w + 8.0; x }, y_txt));
-        (e, h)
-    } else {
-        let line1_txt = "tries each tone.";
-        let line2_pre = "Press";
-        let y_txt = (32.0 - lh) / 2.0;
-        let pre_w = mono_w(line2_pre, 12.5, 0.0);
-        let h = 32.0 + 6.0 + 32.0;
-        let e = sized(w, h)
-            .child(at(tab_cap, 0.0, 0.0))
-            .child(at(t(line1_txt, body(), hue::I11), tab_w + 8.0, y_txt))
-            .child(at(t(line2_pre, body(), hue::I11), 0.0, 38.0 + y_txt))
-            .child(at(ret_cap, pre_w + 8.0, 38.0))
-            .child(at(t(end, body(), hue::I11), pre_w + 8.0 + ret_w + 8.0, 38.0 + y_txt));
-        (e, h)
-    }
+    use crate::panel_keys::{Action, Keymap};
+    let map = Keymap::now();
+    let (mid, end) = ("tries each tone.", "to replace it.");
+    let text_w = |s: &str| mono_w(s, 12.5, 0.0);
+    let (mid_w, press_w, end_w) = (text_w(mid), text_w("Press"), text_w(end));
+    let words = |s: &'static str| t(s, body(), hue::I11);
+    let y = (32.0 - 12.5 * MONO_LINE) / 2.0;
+    // `room`: for the caps alone, which shrink into it.
+    let caps = |a: Action, room: f32| {
+        map.key(a).map(|k| {
+            let trigger = crate::store::Trigger::Keys(k);
+            crate::keycap::trigger_row_fit(trigger, 3 + a as i64, room, crate::keycap::Face::Rest, &[], scale)
+        })
+    };
+    let (tone, tone_w) = caps(Action::NextTone, w - 8.0 - mid_w).unwrap_or((div(), 0.0));
+    let (replace, replace_w) = caps(Action::Replace, w - 16.0 - press_w - end_w).unwrap_or((div(), 0.0));
+    let first = tone_w + 8.0 + mid_w;
+    let second = press_w + 8.0 + replace_w + 8.0 + end_w;
+    let gap = text_w(" ");
+    let (x2, y2, h) = if first + gap + second <= w + 0.01 { (first + gap, 0.0, 32.0) } else { (0.0, 38.0, 70.0) };
+    let e = sized(w.max(first), h)
+        .child(at(tone, 0.0, 0.0))
+        .child(at(words(mid), tone_w + 8.0, y))
+        .child(at(words("Press"), x2, y2 + y))
+        .child(at(replace, x2 + press_w + 8.0, y2))
+        .child(at(words(end), x2 + press_w + 16.0 + replace_w, y2 + y));
+    (e, h)
 }
 
 #[cfg(test)]

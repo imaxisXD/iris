@@ -837,6 +837,70 @@ import Testing
         #expect(session.savedSlots == [1: plan.prefixTokens.count])
     }
 
+    /// A tone read for the first time is saved although a resident slot took it, even when the person
+    /// steps on before the first word: the slot is gone two tones later. Never before the words,
+    /// which would wait for it, and once.
+    @Test func aPinnedPrefixIsSavedOnceRightAfterTheFirstWords() throws {
+        final class Session: LlamaTokenSession, @unchecked Sendable {
+            let nCtx = 2048, nVocab = 1000, eog: Int32 = 99
+            var nPast = 0, isDirty = false, isCancelled = false
+            let supportsVerify = false
+            let prefixSlotCount = 1
+            var cancelAfterPrefix = false, slotTaken = true
+            var log: [String] = []
+            var words: [Int32] = [65, 66, 67]
+            func tokenize(_ text: String, addSpecial: Bool, parseSpecial: Bool) throws -> [Int32] {
+                Array(text.utf8).map { Int32($0) }
+            }
+            func isEOG(_ token: Int32) -> Bool { token == eog }
+            func isControl(_ token: Int32) -> Bool { false }
+            func tokenBytes(_ token: Int32) -> [UInt8] { [UInt8(token)] }
+            func clear() throws { nPast = 0; isDirty = false }
+            func savePrefixSlot(_ slot: Int) -> Bool { log.append("pin \(nPast)"); return slotTaken }
+            func loadPrefixSlot(_ slot: Int, nPast: Int) -> Bool { false }
+            func restore(snapshot: Data, nPast: Int) throws { self.nPast = nPast }
+            func snapshot() throws -> Data { log.append("snapshot \(nPast)"); return Data([7]) }
+            func setSampling(temperature: Float, topP: Float, minP: Float, topK: Int, seed: UInt32, logitBiases: [(Int32, Float)]) throws {}
+            func next() -> Int32 { words.isEmpty ? eog : words.removeFirst() }
+            func prefill(_ tokens: [Int32], sampleNext: Bool) throws -> Int32? {
+                if sampleNext, cancelAfterPrefix { isCancelled = true; throw LlamaSessionError.cancelled }
+                nPast += tokens.count
+                return sampleNext ? next() : nil
+            }
+            func step(_ token: Int32) throws -> Int32 { next() }
+            func verify(y: Int32, drafts: [Int32]) throws -> (targets: [Int32], accepted: Int) { ([eog], 0) }
+        }
+        let turns = [PromptTurn(.system, "Make this friendly."), PromptTurn(.user, "private words")]
+        let planner = Session()
+        let plan = try #require(try LlamaPrefixPlanner.plan(turns: turns, family: .qwen35) {
+            try planner.tokenize($0, addSpecial: true, parseSpecial: true)
+        })
+        let request = LlamaGenerationRequest(
+            turns: turns, family: .qwen35, temperature: 0, maxTokens: 8, cacheKey: "friendly:1", pldEnabled: false)
+        let fixed = plan.prefixTokens.count
+        func run(_ session: Session) throws {
+            _ = try LlamaGenerationDriver.generate(
+                session: session, request: request, prefixPlan: plan, existingSnapshot: nil,
+                pinPrefix: { session.savePrefixSlot(1) }, savePinned: { session.log.append("save") },
+                onCapturedSnapshot: { _ in }, onEvent: { if case .text(let s) = $0 { session.log.append(s) } })
+        }
+
+        let whole = Session()
+        try run(whole)
+        #expect(whole.log == ["pin \(fixed)", "A", "save", "B", "C"])
+
+        let cancelled = Session()
+        cancelled.cancelAfterPrefix = true
+        #expect(throws: LlamaSessionError.cancelled) { try run(cancelled) }
+        #expect(cancelled.log == ["pin \(fixed)", "save"])
+
+        // No slot took it: copied out before the draft is read, as it always was.
+        let noSlot = Session()
+        noSlot.slotTaken = false
+        try run(noSlot)
+        #expect(noSlot.log == ["pin \(fixed)", "snapshot \(fixed)", "A", "B", "C"])
+    }
+
     @Test func tonePLDRunsWithCircuitBreakerAndRespectsCPUvsGPUPolicy() throws {
         // Policy check: all built-in + custom tones enabled on CPU & GPU; translate/custom-fix/plain off.
         #expect(LlamaGenerationDriver.isTonePLDCacheKey("funny:1", allowAllTones: false))

@@ -378,6 +378,7 @@ mod other {
     pub fn begin_replace_borrow() -> ReplaceBorrow { ReplaceBorrow }
     pub fn put_on_clipboard(_text: &str, _transient: bool) -> Option<isize> { None }
     pub fn clipboard_count() -> isize { 0 }
+    pub fn clipboard_is_empty() -> bool { false }
     pub fn activate(_pid: i32) {}
     pub fn has_keyboard(_pid: i32) -> bool { false }
     pub fn select_all_and_paste(_pid: i32, _whole: bool) -> bool { false }
@@ -385,7 +386,8 @@ mod other {
     pub fn read_rich() -> crate::rich::Rich { Default::default() }
     pub fn put_rich_on_clipboard(_text: &str, _rich: Option<&crate::rich::Rich>, _transient: bool) -> Option<isize> { None }
     pub fn copy_shortcut() {}
-    pub fn closing_key_down() -> bool { false }
+    pub fn closing_key_down(_button: Option<u16>) -> bool { false }
+    pub fn pressing_key_down() -> bool { false }
     pub fn clipboard_string() -> Option<String> { None }
     pub fn copy_notes() -> String { String::new() }
 }
@@ -408,6 +410,11 @@ mod mac {
     /// would otherwise stall Iris for seconds).
     const AX_TIMEOUT: f32 = 0.25;
 
+    /// Whether `pid` is this very Iris: never to be asked anything through Accessibility.
+    pub(super) fn is_iris(pid: Option<i32>) -> bool {
+        pid == Some(std::process::id() as i32)
+    }
+
     /// An Accessibility element, retained.
     pub struct Element(AXUIElementRef);
 
@@ -416,10 +423,16 @@ mod mac {
             unsafe { CFRetain(r as CFTypeRef) };
             Element(r)
         }
-        fn app(pid: i32) -> Element {
+        /// `None` for Iris itself. macOS answers an app's questions about itself on the thread that
+        /// asked: a read in the background looked straight into Iris's own window while the main
+        /// thread closed it, and now and then Iris crashed on a panel that was already gone.
+        pub(super) fn app(pid: i32) -> Option<Element> {
+            if is_iris(Some(pid)) {
+                return None;
+            }
             let e = Element(unsafe { AXUIElementCreateApplication(pid) });
             unsafe { AXUIElementSetMessagingTimeout(e.0, AX_TIMEOUT) };
-            e
+            Some(e)
         }
         fn system_wide() -> Element {
             let e = Element(unsafe { AXUIElementCreateSystemWide() });
@@ -487,6 +500,13 @@ mod mac {
         fn element(&self, name: &str) -> Option<Element> {
             let v = self.attr(name)?;
             (v.type_of() == unsafe { AXUIElementGetTypeID() }).then(|| unsafe { Element::retain(v.as_CFTypeRef() as AXUIElementRef) })
+        }
+        /// What the app answers about `arg` (a range, a place in the text).
+        fn attr_for(&self, name: &str, arg: &CFType) -> Option<CFType> {
+            let mut value: CFTypeRef = std::ptr::null();
+            let key = CFString::new(name);
+            let err = unsafe { AXUIElementCopyParameterizedAttributeValue(self.0, key.as_concrete_TypeRef(), arg.as_CFTypeRef(), &mut value) };
+            (err == kAXErrorSuccess && !value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) })
         }
         fn string(&self, name: &str) -> Option<String> {
             self.attr(name)?.downcast::<CFString>().map(|s| s.to_string())
@@ -581,7 +601,7 @@ mod mac {
     /// reasons of its own, so never when Iris is allowed in every app.
     pub(super) fn kept_out(pid: i32) -> bool {
         crate::app_access::asks()
-            && (crate::app_access::pretend_closed() || (Element::app(pid).refused() && crate::app_access::only_some()))
+            && (crate::app_access::pretend_closed() || (Element::app(pid).is_some_and(|a| a.refused()) && crate::app_access::only_some()))
     }
 
     /// The Mac's own question about an app is on the screen. It comes up a moment after Iris is
@@ -694,13 +714,13 @@ mod mac {
         std::sync::LazyLock::new(Default::default);
 
     #[derive(Default)]
-    struct Read {
-        element: Option<Element>,
+    pub(super) struct Read {
+        pub(super) element: Option<Element>,
         role: String,
-        text: Option<String>,
+        pub(super) text: Option<String>,
         scope: Option<Scope>,
         frame: Option<[f64; 4]>,
-        editable: bool,
+        pub(super) editable: bool,
         secure: bool,
         owner: Option<i32>,
         /// The box's classes, when it's in a page.
@@ -789,7 +809,8 @@ mod mac {
         let judged = terminals::app_to_judge(bundle_id.as_deref());
         let terminal = terminals::terminal(judged, "", &read.classes).or_else(|| terminals::in_jetbrains(judged, &read.role, &read.name));
         let take = terminal.map(|t| terminals::take(t, read.scope));
-        let can_replace = read.editable && terminal.is_none();
+        let says_where = is_settled_web_role(&read.role) && read.role != "AXWebArea";
+        let can_replace = read.editable && terminal.is_none() && !terminals::may_be_in_one(judged, says_where);
         if take == Some(Take::Nothing) {
             return Err(CaptureError::NothingToCheck);
         }
@@ -836,24 +857,116 @@ mod mac {
         !role.is_empty() && !matches!(role, "AXApplication" | "AXWindow" | "AXUnknown")
     }
 
-    /// A page that was asleep hasn't got to its text box yet: nothing has focus, or the page itself
-    /// does, with nothing selected in it.
-    pub(super) fn still_waking(has_focus: bool, role: &str, has_text: bool) -> bool {
-        !has_focus || (role == "AXWebArea" && !has_text)
+    /// What a page that gives no text box shows instead.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Shows {
+        /// Nothing that says whether a box is still to come.
+        Nothing,
+        /// Words selected on the page itself, outside any box.
+        SelectedWords,
+        /// A PDF filling the page. Safari never says what has focus there.
+        Pdf,
     }
 
-    fn read_focused(pid: i32, first_time: bool) -> (Read, bool) {
-        let app = Element::app(pid);
+    /// A page that was asleep hasn't got to its text box yet: nothing has focus, or the page itself
+    /// does, with nothing selected in it. A page that `shows` where the person is has no box to come:
+    /// waiting on would only keep them from the copy that reads it.
+    pub(super) fn still_waking(has_focus: bool, role: &str, has_text: bool, shows: Shows) -> bool {
+        if has_focus {
+            role == "AXWebArea" && !has_text && shows != Shows::SelectedWords
+        } else {
+            shows != Shows::Pdf
+        }
+    }
+
+    /// What's selected on a page, by the words, and the role of what they start in. Only a sure answer
+    /// counts: in a box, or in something that didn't say, the box itself may be on its way.
+    pub(super) fn selection_shows(words: &str, starts_in: Option<&str>, in_a_box: bool) -> Shows {
+        let plain = starts_in.is_some_and(|role| !role.is_empty() && !matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox"));
+        if plain && !in_a_box && !words.trim().is_empty() { Shows::SelectedWords } else { Shows::Nothing }
+    }
+
+    /// What the page in front shows, when `read` found no text box in it.
+    fn page_shows(app: &Element, read: &Read, until: std::time::Instant) -> Shows {
+        match &read.element {
+            None if shows_a_pdf(app, until) => Shows::Pdf,
+            Some(page) if read.role == "AXWebArea" && read.text.is_none() => selected_on(page).unwrap_or(Shows::Nothing),
+            _ => Shows::Nothing,
+        }
+    }
+
+    /// The words selected on `page`, and whether they're in a box.
+    fn selected_on(page: &Element) -> Option<Shows> {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            fn AXTextMarkerRangeGetTypeID() -> core_foundation::base::CFTypeID;
+            fn AXTextMarkerRangeCopyStartMarker(range: CFTypeRef) -> CFTypeRef;
+        }
+        let range = page.attr("AXSelectedTextMarkerRange").filter(|r| r.type_of() == unsafe { AXTextMarkerRangeGetTypeID() })?;
+        let words = page.attr_for("AXStringForTextMarkerRange", &range)?.downcast::<CFString>()?.to_string();
+        if words.trim().is_empty() {
+            return None;
+        }
+        let start = unsafe { AXTextMarkerRangeCopyStartMarker(range.as_CFTypeRef()) };
+        if start.is_null() {
+            return None;
+        }
+        let at = page.attr_for("AXUIElementForTextMarker", &unsafe { CFType::wrap_under_create_rule(start) })?;
+        if at.type_of() != unsafe { AXUIElementGetTypeID() } {
+            return None;
+        }
+        let at = unsafe { Element::retain(at.as_CFTypeRef() as AXUIElementRef) };
+        unsafe { AXUIElementSetMessagingTimeout(at.0, AX_TIMEOUT) };
+        Some(selection_shows(&words, Some(&at.role()), at.attr("AXEditableAncestor").is_some()))
+    }
+
+    /// Whether the window in front is a page that is a PDF. Looks only where a page can be (not in the
+    /// toolbar or the tabs), and not inside one: a PDF set in a page may have a box beside it. Gives up
+    /// at `until`, so an app that hangs is never waited for longer than without it.
+    fn shows_a_pdf(app: &Element, until: std::time::Instant) -> bool {
+        let Some(window) = app.element("AXFocusedWindow") else { return false };
+        unsafe { AXUIElementSetMessagingTimeout(window.0, AX_TIMEOUT) };
+        let mut next = window.children();
+        for _ in 0..40 {
+            let Some(e) = next.pop().filter(|_| std::time::Instant::now() < until) else { return false };
+            unsafe { AXUIElementSetMessagingTimeout(e.0, AX_TIMEOUT) };
+            if e.string("AXSubrole").as_deref() == Some("AXPDFPluginSubrole") {
+                return true;
+            }
+            if matches!(e.role().as_str(), "AXGroup" | "AXSplitGroup" | "AXTabGroup" | "AXScrollArea") {
+                next.extend(e.children());
+            }
+        }
+        false
+    }
+
+    /// What there is to know about Iris's own window in front (Settings, the panel) without asking
+    /// it: a place text may be pasted into. What's selected in it is copied, as from any app that
+    /// hides its text, and where it is comes from the main thread (`own_window_frame`).
+    fn own_window() -> Read {
+        Read { role: "AXWindow".into(), editable: true, ..Read::default() }
+    }
+
+    /// Iris's window that has the keyboard, in screen points from the top left.
+    pub fn own_window_frame(mtm: objc2::MainThreadMarker) -> Option<[f64; 4]> {
+        let f = objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow()?.frame();
+        let top = crate::primary_screen_height()?;
+        Some([f.origin.x, top - (f.origin.y + f.size.height), f.size.width, f.size.height])
+    }
+
+    pub(super) fn read_focused(pid: i32, first_time: bool) -> (Read, bool) {
+        let Some(app) = Element::app(pid) else { return (own_window(), false) };
         // Always try reading immediately first: native macOS apps (and Electron/Chromium apps
         // whose tree is already built) answer in ~1–5 ms via 1 batched AX IPC.
         let mut read = read_in(&app);
         // A web page in Safari has no focus to tell until something looks, and this was the look. It
         // answers 0.15 to 0.3 s later (seconds on a busy Mac): first with the page itself, then with
-        // the box in it. Chromium and Electron are asked their own way, below.
+        // the box in it. A page that shows there's no box coming isn't waited for. Chromium and Electron
+        // are asked their own way, below.
         if read.element.is_none() && !draws_pages_like_chrome(pid) {
             let safari = bundle_id_of(pid).is_some_and(|b| b.starts_with("com.apple.Safari"));
             let until = std::time::Instant::now() + std::time::Duration::from_millis(if safari { 2000 } else { 400 });
-            while still_waking(read.element.is_some(), &read.role, read.text.is_some()) && std::time::Instant::now() < until {
+            while std::time::Instant::now() < until && still_waking(read.element.is_some(), &read.role, read.text.is_some(), page_shows(&app, &read, until)) {
                 std::thread::sleep(std::time::Duration::from_millis(40));
                 read = read_in(&app);
             }
@@ -1117,6 +1230,10 @@ mod mac {
         if under_test() {
             return None;
         }
+        // Iris took the keyboard meanwhile: its own window would be asked (`Element::app`).
+        if is_iris(focused_application_pid()) {
+            return None;
+        }
         Element::system_wide().element("AXFocusedUIElement")
     }
 
@@ -1205,8 +1322,7 @@ mod mac {
     /// must never paste over something else). Lightweight check: 1 batched multi-attr AX IPC.
     pub fn still_holds(c: &Captured) -> bool {
         let Some(element) = &c.element else { return false };
-        let app = Element::app(c.pid);
-        let Some(now) = focused_element(&app) else { return false };
+        let Some(now) = Element::app(c.pid).and_then(|app| focused_element(&app)) else { return false };
         if !now.same(element) {
             return false;
         }
@@ -1239,7 +1355,7 @@ mod mac {
 
     /// Under test: selects everything in the box of app `pid`, as a person drags over it.
     pub fn select_box_for_test(pid: i32) -> bool {
-        let Some(element) = focused_element(&Element::app(pid)).filter(|_| under_test()) else { return false };
+        let Some(element) = Element::app(pid).and_then(|app| focused_element(&app)).filter(|_| under_test()) else { return false };
         let length = element.attr("AXValue").and_then(|v| v.downcast::<CFString>()).map_or(0, |s| s.char_len());
         let range = core_foundation::base::CFRange { location: 0, length };
         let value = unsafe { AXValueCreate(kAXValueTypeCFRange, &range as *const _ as *const c_void) };
@@ -1336,6 +1452,10 @@ mod mac {
         autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount())
     }
 
+    pub fn clipboard_is_empty() -> bool {
+        autoreleasepool(|_| NSPasteboard::generalPasteboard().types().is_none_or(|t| t.is_empty()))
+    }
+
     pub fn clipboard_string() -> Option<String> {
         autoreleasepool(|_| NSPasteboard::generalPasteboard().stringForType(&NSString::from_str("public.utf8-plain-text")).map(|s| s.to_string()))
     }
@@ -1378,14 +1498,24 @@ mod mac {
         })
     }
 
-    /// Whether Esc, Return or Enter is held down: the keys that put the panel away.
-    pub fn closing_key_down() -> bool {
+    /// Whether a key that puts the panel away is held down: Esc, Return, Enter, or the `button`'s own
+    /// when someone has picked another.
+    pub fn closing_key_down(button: Option<u16>) -> bool {
+        any_down(&[53, 36, 76]) || button.is_some_and(|key| any_down(&[key]))
+    }
+
+    /// Whether a key that presses a button is held down: Return, Enter, Esc or Space.
+    pub fn pressing_key_down() -> bool {
+        any_down(&[53, 36, 76, 49])
+    }
+
+    fn any_down(keys: &[u16]) -> bool {
         #[link(name = "CoreGraphics", kind = "framework")]
         unsafe extern "C" {
             fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
         }
         const SESSION: i32 = 0;
-        [53, 36, 76].into_iter().any(|key| unsafe { CGEventSourceKeyState(SESSION, key) })
+        keys.iter().any(|key| unsafe { CGEventSourceKeyState(SESSION, *key) })
     }
 
     /// ⌘ and a key, by its place on the keyboard (`keys::edit_keys`), to the app in front.
@@ -1464,7 +1594,21 @@ mod menu_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::copy_poll_schedule;
-    use super::mac::{clean, is_known_chromium_bundle, still_waking};
+    use super::mac::{clean, is_iris, is_known_chromium_bundle, read_focused, selection_shows, still_waking, Element, Shows};
+
+    /// Asked about itself off the main thread, Iris could crash when the shortcut met one of its
+    /// own windows closing.
+    #[test]
+    fn iris_never_asks_itself_through_accessibility() {
+        let me = std::process::id() as i32;
+        assert!(Element::app(me).is_none(), "Iris itself");
+        assert!(Element::app(1).is_some(), "any other app");
+        assert!(is_iris(Some(me)) && !is_iris(Some(1)) && !is_iris(None));
+        // Its own window in front still takes a paste over what's selected in it.
+        let (read, _) = read_focused(me, true);
+        assert!(read.element.is_none() && read.text.is_none(), "nothing is read out of it");
+        assert!(read.editable, "Replace, not Copy, over words selected in Settings");
+    }
 
     #[test]
     fn teams_is_asked_for_its_text_the_way_edge_is() {
@@ -1479,10 +1623,33 @@ mod tests {
 
     #[test]
     fn a_waking_page_is_waited_for_until_its_box_answers() {
-        assert!(still_waking(false, "", false), "nothing has focus yet");
-        assert!(still_waking(true, "AXWebArea", false), "the page answers before its box does");
-        assert!(!still_waking(true, "AXWebArea", true), "text selected on the page is what to read");
-        assert!(!still_waking(true, "AXTextArea", false), "an empty box is an answer");
+        let wakes = |focus, role, text| still_waking(focus, role, text, Shows::Nothing);
+        assert!(wakes(false, "", false), "nothing has focus yet");
+        assert!(wakes(true, "AXWebArea", false), "the page answers before its box does");
+        assert!(!wakes(true, "AXWebArea", true), "text selected on the page is what to read");
+        assert!(!wakes(true, "AXTextArea", false), "an empty box is an answer");
+    }
+
+    #[test]
+    fn a_page_that_shows_no_box_is_coming_is_not_waited_for() {
+        assert!(!still_waking(true, "AXWebArea", false, Shows::SelectedWords), "words selected on the page");
+        assert!(!still_waking(false, "", false, Shows::Pdf), "a PDF in Safari, where nothing ever has focus");
+        // Focus on the page around a PDF: its box may still come.
+        assert!(still_waking(true, "AXWebArea", false, Shows::Pdf));
+    }
+
+    #[test]
+    fn only_words_surely_outside_a_box_end_the_wait() {
+        assert_eq!(selection_shows("he go to school", Some("AXStaticText"), false), Shows::SelectedWords);
+        // In a box: stopping there would offer Copy where Replace works.
+        assert_eq!(selection_shows("he go to school", Some("AXStaticText"), true), Shows::Nothing);
+        for of_a_box in ["AXTextArea", "AXTextField", "AXComboBox"] {
+            assert_eq!(selection_shows("\u{2022}\u{2022}\u{2022}", Some(of_a_box), false), Shows::Nothing, "a password box, too");
+        }
+        // Nothing selected, or no word on where.
+        assert_eq!(selection_shows(" \n", Some("AXStaticText"), false), Shows::Nothing);
+        assert_eq!(selection_shows("he go to school", Some(""), false), Shows::Nothing);
+        assert_eq!(selection_shows("he go to school", None, false), Shows::Nothing);
     }
 
     #[test]

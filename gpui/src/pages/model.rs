@@ -241,7 +241,7 @@ impl Look {
     fn detail(&self) -> String {
         match &self.engine {
             Engine::Resting if !self.on_disk(&self.chosen) => self.not_downloaded_note(),
-            Engine::Resting => "The model loads on your first check.".into(),
+            Engine::Resting => "Iris wakes up on your first check.".into(),
             Engine::Downloading(_) => "Getting the model. One time only.".into(),
             Engine::Loading => format!("Getting ready. {}", crate::loading_note::how_long(self.loading_for)),
             Engine::Ready => crate::words::w("Runs on this Mac. Nothing leaves it.").into(),
@@ -258,7 +258,7 @@ impl Look {
             return None;
         }
         match self.engine {
-            Engine::Resting | Engine::Failed(_) => Some(if self.on_disk(&self.chosen) { "Load model now".into() } else { format!("Download ({})", self.chosen_size()) }),
+            Engine::Resting | Engine::Failed(_) => Some(if self.on_disk(&self.chosen) { "Wake Iris up".into() } else { format!("Download ({})", self.chosen_size()) }),
             Engine::Downloading(_) => Some("Stop download".into()),
             Engine::Ready => Some("Free model memory".into()),
             Engine::Loading => None,
@@ -954,7 +954,7 @@ mod tests {
         assert!(look.needs_download());
         assert_eq!(look.title(), "Not downloaded");
         assert_eq!(look.action().as_deref(), Some(if crate::keys::is_mac() { "Download (444 MB)" } else { "Download (471 MB)" }));
-        assert!(!look.detail().contains("loads on your first check"));
+        assert!(!look.detail().contains("wakes up on your first check"));
     }
 
     #[test]
@@ -972,7 +972,7 @@ mod tests {
         assert_eq!(look.engine, Engine::Resting);
         assert!(!look.needs_download());
         assert_eq!(look.title(), "Resting");
-        assert_eq!(look.action().as_deref(), Some("Load model now"));
+        assert_eq!(look.action().as_deref(), Some("Wake Iris up"));
     }
 
     #[test]
@@ -1045,7 +1045,7 @@ mod tests {
         assert_eq!(look.engine, Engine::Resting);
         assert!(!look.needs_download());
         assert_eq!(look.title(), "Resting");
-        assert_eq!(look.action().as_deref(), Some("Load model now"));
+        assert_eq!(look.action().as_deref(), Some("Wake Iris up"));
         assert!(look.on_disk("best"));
         assert!(!look.on_disk("fast"));
     }

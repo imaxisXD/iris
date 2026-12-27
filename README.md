@@ -37,7 +37,7 @@ Press <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>G</kbd> (<kbd>Ctrl</kbd> <kbd>Alt</kbd>
 
 **Professional**, **Friendly**, **Shorter** and **Clearer** are built in, **Funny** is one click away in Settings, and you can add your own ("Customer update: polite, says what happens next").
 
-<kbd>Return</kbd> (<kbd>Enter</kbd>) replaces your text, and <kbd>Esc</kbd> closes the panel without changing anything. <kbd>⌘</kbd> <kbd>R</kbd> (<kbd>Ctrl</kbd> <kbd>R</kbd>) tries again. Changed your mind after replacing? Undo it in your app with <kbd>⌘</kbd> <kbd>Z</kbd> (<kbd>Ctrl</kbd> <kbd>Z</kbd>). Where Iris can't type into the box, it gives you the result to copy instead.
+<kbd>Return</kbd> (<kbd>Enter</kbd>) replaces your text, and <kbd>Esc</kbd> closes the panel without changing anything. <kbd>R</kbd> tries again. Every one of these keys but <kbd>Esc</kbd> and the numbers can be changed in **Settings › Shortcuts**. Changed your mind after replacing? Undo it in your app with <kbd>⌘</kbd> <kbd>Z</kbd> (<kbd>Ctrl</kbd> <kbd>Z</kbd>). Where Iris can't type into the box, it gives you the result to copy instead.
 
 ### Quick Fix, without the panel
 
@@ -209,7 +209,7 @@ The signing step gives your builds a stable identity, so the Accessibility permi
 swift test                                                # engine, rewriter and protector rules
 scripts/build-app.sh                                      # build build/Iris.app without installing it
 gpui/scripts/build-app.sh                                 # a development copy (Iris GPUI, on ⌃⌥I) beside the installed Iris
-(cd gpui && cargo run -- --snap <dir>)                    # draw all 38 panel states as pictures
+(cd gpui && cargo run -- --snap <dir>)                    # draw all 42 panel states as pictures
 ```
 
 Build through the scripts rather than `swift build` or `cargo build` alone: only Xcode's build system compiles MLX's Metal shaders, and the app needs its helper beside it. The look follows a risograph zine: printed paper, pen lines, a pink plate printed off register, brush lettering.

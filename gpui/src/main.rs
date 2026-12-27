@@ -20,6 +20,7 @@ mod hotkey;
 mod keycap;
 mod keys;
 mod words;
+mod icon_moves;
 mod icons;
 mod language;
 mod learn_words;
@@ -52,6 +53,7 @@ mod opening;
 mod page;
 mod pages;
 mod panel;
+mod panel_keys;
 mod paste;
 mod parts;
 mod pen;
@@ -75,6 +77,7 @@ mod setup_sky;
 mod setup_storyboard;
 mod slip;
 mod star;
+mod stay_awake;
 mod store;
 mod textbridge;
 #[cfg(windows)]
@@ -93,6 +96,7 @@ mod update_install;
 mod update_policy;
 mod update_watch;
 mod updater;
+mod veil;
 mod winopen;
 #[cfg(test)]
 mod property_tests;
@@ -433,6 +437,13 @@ thread_local! {
     static SLIP: RefCell<Option<WindowHandle<live_slip::SlipView>>> = const { RefCell::new(None) };
     /// The slip asked for and not open yet.
     static SLIP_OPENING: winopen::Slot = const { winopen::Slot::new() };
+}
+
+/// Presses a key in the slip for a test, where a real one would go to the person's own app.
+pub fn slip_key(name: &str, cx: &mut App) -> bool {
+    let Some(h) = SLIP.with(|s| *s.borrow()) else { return false };
+    // The window alone: its view takes the key itself, and can't while it's held here.
+    AnyWindowHandle::from(h).update(cx, |_, window, cx| text_field::key_into(window, name, cx)).unwrap_or(false)
 }
 
 /// Settings at `page`: on the test display when `IRIS_TEST_DISPLAY` says where it is (tests

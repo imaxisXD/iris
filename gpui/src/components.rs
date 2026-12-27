@@ -104,7 +104,7 @@ fn build(scale: f32) -> Div {
     let focus_row = div().flex().flex_row().gap(z(26.0)).items_center().py(z(8.0))
         .child(cell(focused(&|| controls::toggle(true, "On", scale, nothing())), "Switch, focused"))
         .child(cell(focused(&|| controls::checkbox(true, 1.0, "On", scale, Some(nothing()))), "Check, focused"))
-        .child(cell(focused(&|| controls::choice(&["Panel", "Message"], 0, "x", scale, |_| nothing())), "Choice, focused"))
+        .child(cell(focused(&|| controls::choice(&["Panel", "Message"], 0, "x", Side::Left, scale, |_| nothing())), "Choice, focused"))
         .child(cell(focused(&|| controls::menu(vec!["Fix".into()], 0, None, 120.0, |_, _| {})), "Picker, focused"));
     let plain = div().flex().flex_row().gap(z(14.0)).items_center()
         .child(cell(rest(&|| div().flex().flex_row().gap(z(8.0))
@@ -182,7 +182,7 @@ impl Render for Workbench {
                 .child(controls::button(&Button::ghost("Remove").id("bench-ghost"), scale, set(|v| v.pressed += 1)).0)
                 .child(controls::toggle(on, "bench switch", scale, set(|v| v.on = !v.on)))
                 .child(controls::checkbox(checked, 1.0, "bench check", scale, Some(set(|v| v.checked = !v.checked))))
-                .child(controls::choice(&["Panel", "Message"], choice, "bench choice", scale, move |i| {
+                .child(controls::choice(&["Panel", "Message"], choice, "bench choice", Side::Left, scale, move |i| {
                     let me = me2.clone();
                     live::act(move |_, cx| { let _ = me.update(cx, |v, cx| { v.choice = i; cx.notify() }); })
                 }))

@@ -234,6 +234,9 @@ pub struct Settings {
     pub hidden_notes: Vec<String>,
     pub open_shortcut: Trigger,
     pub quick_fix_shortcut: Option<Trigger>,
+    /// The keys inside the panel someone has changed (`panel_keys`).
+    #[serde(default, skip_serializing_if = "crate::panel_keys::Saved::is_empty")]
+    pub panel_keys: crate::panel_keys::Saved,
     /// `ToneList`'s parts, in the Swift app's shapes (read by the brain): custom tones, their
     /// order, the hidden ones, the starting tone, and the starting tone per app.
     pub custom_tones: Option<Value>,
@@ -301,6 +304,7 @@ impl Default for Settings {
             // ⌃⌥G on Mac / Ctrl+Alt+G on Windows for Open Iris; tap left Control twice for Quick Fix.
             open_shortcut: Trigger::Keys(dev(crate::keys::open_default())),
             quick_fix_shortcut: Some(crate::keys::quick_fix_default_trigger()),
+            panel_keys: Default::default(),
             custom_tones: None,
             tone_order: None,
             hidden_tones: None,

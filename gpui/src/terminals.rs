@@ -87,9 +87,11 @@ pub fn keeps_the_keyboard(window: &str) -> bool {
     window == OLD_CONSOLE
 }
 
-/// The box that takes the keys of a terminal drawn in a page (xterm.js, in VS Code, Cursor, Hyper,
-/// Tabby and most web ones), by its class on that page.
-const PAGE_BOX: &str = "xterm-helper-textarea";
+/// The boxes that take the keys of a terminal drawn in a page, by their class on that page: xterm.js's
+/// (VS Code, Cursor, Hyper, Tabby and most web ones), and that of T3 Code, which draws its own. T3
+/// Code's also holds the line at the prompt, for VoiceOver, so it read as a box people write in: Iris
+/// offered Replace there and pasted the whole line, prompt and all, at the prompt.
+const PAGE_BOXES: [&str; 2] = ["xterm-helper-textarea", "t3-ghostty-input"];
 
 /// Whether the person is in a terminal: `app` is the bundle ID or the program, `window` the window's
 /// class (Windows only) and `classes` those of the box with the keyboard, when it's in a page.
@@ -132,7 +134,7 @@ pub fn hides_its_terminal(app: Option<&str>, window: &str, maker: &str) -> bool 
 
 /// Whether a box in a page, by its classes there, is a terminal's.
 pub fn in_page(classes: &str) -> bool {
-    classes.split_whitespace().any(|c| c == PAGE_BOX)
+    classes.split_whitespace().any(|c| PAGE_BOXES.contains(&c))
 }
 
 /// What to do with what was read in a terminal.
@@ -232,11 +234,15 @@ const EDITORS: [&str; 9] = [
     "antigravity.exe",
 ];
 
-/// Whether the keyboard may be in a terminal in this Windows app although nothing says so yet: such
-/// an editor takes up to a second to say where it is, and Ctrl+C in its terminal stops what runs there.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// T3 Code, which has a terminal in it too, on Windows and on a Mac. Its program is named after its
+/// edition: "t3 code (nightly).exe".
+const T3_CODE: [&str; 2] = ["t3 code", "com.t3tools.t3code"];
+
+/// Whether the keyboard may be in a terminal in this app although nothing says so yet: such an app takes
+/// up to a second to say where it is. On Windows, Ctrl+C in its terminal stops what runs there; on a Mac
+/// a copy does no harm, but the answer mustn't be pasted at a prompt.
 pub fn may_be_in_one(app: Option<&str>, says_where: bool) -> bool {
-    !says_where && app.is_some_and(|a| EDITORS.contains(&a))
+    !says_where && app.is_some_and(|a| EDITORS.contains(&a) || T3_CODE.iter().any(|t| a.starts_with(t)))
 }
 
 /// What was selected in a terminal, without the spaces that fill its lines to the window's width
@@ -281,6 +287,11 @@ mod tests {
             assert_eq!(terminal(Some(app), "Chrome_WidgetWin_1", "xterm-helper-textarea"), Some(Terminal::InPage));
             assert_eq!(terminal(Some(app), "Chrome_WidgetWin_1", "native-edit-context"), None);
             assert_eq!(terminal(Some(app), "Chrome_WidgetWin_1", ""), None);
+        }
+        // T3 Code: the same, and its terminal says so whichever app or browser it's in.
+        for app in ["com.t3tools.t3code", "t3 code (nightly).exe", "com.google.Chrome"] {
+            assert_eq!(terminal(Some(app), "Chrome_WidgetWin_1", "t3-ghostty-input"), Some(Terminal::InPage), "{app}");
+            assert_eq!(terminal(Some(app), "Chrome_WidgetWin_1", "ProseMirror t3-ghostty-input-wide"), None, "{app}: people write there");
         }
         for app in WARP {
             assert_eq!(terminal(Some(app), "", ""), Some(Terminal::Warp), "{app}");
@@ -379,9 +390,11 @@ mod tests {
 
     #[test]
     fn an_editor_that_has_not_said_where_the_keyboard_is_gets_no_ctrl_c() {
-        assert!(may_be_in_one(Some("code.exe"), false));
+        for app in ["code.exe", "t3 code.exe", "t3 code (beta).exe", "t3 code (nightly).exe", "com.t3tools.t3code"] {
+            assert!(may_be_in_one(Some(app), false), "{app}");
+            assert!(!may_be_in_one(Some(app), true), "{app}");
+        }
         // It's in the editor, which only copying reads; or an app with no terminal in it.
-        assert!(!may_be_in_one(Some("code.exe"), true));
         assert!(!may_be_in_one(Some("slack.exe"), false));
         assert!(!may_be_in_one(None, false));
     }

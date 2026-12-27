@@ -76,13 +76,14 @@ public enum CodeSpotter {
         "with", "about", "when", "what", "how", "there", "please", "just", "also", "very",
     ]
 
-    private static let shapes: [(NSRegularExpression, Int)] = [
+    /// Each is looked for at the start of the line only.
+    static let shapes: [(NSRegularExpression, Int)] = [
         // let x =, const x =, var x:, auto x =, val x =
         (#"^(?:export\s+|pub\s+|private\s+|public\s+|static\s+|final\s+|@\w+\s+)*(?:let|var|const|val|auto)\s+(?:mut\s+)?[\[{(]?[\w$]+.*[=:]"#, 4),
         // fn x(, func x(, def x(, function x(
         (#"^(?:[\w@()]+\s+)*(?:fn|func|def|function)\s+[\w$.]+\s*[(<\[]|^def\s+[\w.]+[?!=]?$"#, 4),
         // items.each do |item|, attr_reader :name
-        (#"\bdo\s*\|[^|]*\|$|^(?:attr_\w+|has_many|belongs_to|validates|private_constant)\s+:\w"#, 4),
+        (#"^.*\bdo\s*\|[^|]*\|$|^(?:attr_\w+|has_many|belongs_to|validates|private_constant)\s+:\w"#, 4),
         // class X {, struct X:, enum X {
         (#"^(?:[\w@]+\s+)*(?:class|struct|enum|interface|protocol|extension|impl|trait|namespace|module)\s+[\w.<>:,& ]+(?:\([\w., ]*\))?\s*[{:]\s*$"#, 4),
         (#"^(?:import|from)\s+[\w.@/{}*, '"-]+(?:\s+(?:import|from|as)\s+[\w.{}*, @/'"-]+);?$"#, 4),
@@ -90,7 +91,7 @@ public enum CodeSpotter {
         // if (x) {, for x in y {, while cond:, } else {
         (#"^\}?\s*(?:if|else if|elif|for|while|switch|match|guard|catch|do|try|else|with|unless|foreach)\b.*(?:\{|\bthen|\bdo)$"#, 4),
         (#"^(?:if|elif|for|while|with|except)\b[^,]*[\w)\]'"]\s*:$"#, 2),
-        (#"^(?:if|unless|while|until|elsif|when|rescue)\s+[!@:]?[\w.]*[._?@:(]\w*[\w.?!()\[\]:&| =<>'"-]*$"#, 2),
+        (#"^(?:if|unless|while|until|elsif|when|rescue)\s+[!@:]?[\w.]*[._?@:(][\w.?!()\[\]:&| =<>'"-]*$"#, 2),
         (#"^(?:else|try|finally|default|do|then|fi|done|esac|end|endif|begin|pass|break|continue|return)\s*[:;]?$"#, 2),
         (#"^(?:return|throw|yield|await|raise|case|print|echo|export|local|set|unset|source|exit|assert)\b.*[;:)}\]"$]$"#, 2),
         // "name": value, 'name': value
@@ -109,7 +110,7 @@ public enum CodeSpotter {
         (#"^</?[a-zA-Z][\w:.-]*(?:\s+[\w:@.-]+(?:=(?:"[^"]*"|'[^']*'|\{.*|\S+))?)*\s*/?>?"#, 3),
         (#"^[\w:@.-]+=(?:"[^"]*"|\{.*\})\s*/?>?$"#, 3),
         (#"^(?:SELECT|INSERT INTO|UPDATE|DELETE FROM|CREATE|ALTER|DROP|FROM|WHERE|(?:LEFT |INNER |RIGHT )?JOIN|GROUP BY|ORDER BY|VALUES|SET|LIMIT|BEGIN|COMMIT|REFERENCES|PRIMARY KEY|FOREIGN KEY)\b(?:.*[*(),;=]|\s+[\w."]+$)"#, 3),
-        (#"^select\s+.+\s+from\s+[\w."]+"#, 3),
+        (#"^select\s.+\sfrom\s+[\w."]"#, 3),
         (#"^\w+\s+(?:INTEGER|TEXT|VARCHAR|BIGINT|BOOLEAN|TIMESTAMP|REAL|BLOB|NUMERIC|SERIAL|UUID|INT)\b"#, 3),
         (#"^[`"\w]+\s+(?i:integer|text|varchar|bigint|boolean|timestamp|real|blob|numeric|uuid|int)\b.*\b(?i:not null|primary key|default|references|unique)\b"#, 4),
         (#"^`\w+`\s+\w+(?:\(\d+\))?,?$"#, 3),
@@ -154,10 +155,11 @@ public enum CodeSpotter {
             if body.utf8.allSatisfy({ "{}[]();,<>/".utf8.contains($0) }) {
                 if body != ";)", body != ")", body != "/", body != ";", body != "<3" { found.score += 3 }
             } else {
-                let range = NSRange(body.startIndex..., in: body)
-                var shaped = 0
+                let short = shortRuns(body)
+                let range = NSRange(short.startIndex..., in: short)
+                var shaped = 0, rounds = patience
                 for (shape, weight) in shapes where weight > shaped {
-                    if shape.firstMatch(in: body, range: range) != nil { shaped = weight }
+                    if has(shape, in: short, range: range, rounds: &rounds) { shaped = weight }
                 }
                 let called = calls(in: bare)
                 found.score = shaped
@@ -191,6 +193,42 @@ public enum CodeSpotter {
             && (words.count >= 4 && glued >= 1 || words.count >= 6 || glued >= 2)
         if found.isComment { found.score = min(found.score, 1) }
         found.score = max(found.score, 0)
+        return found
+    }
+
+    /// `s` with every run of more than 8 of one character cut to 8. Several shapes have parts next
+    /// to each other that can all take the same characters, so their time grows with the cube of a
+    /// run: "Total:", 800 spaces and a price took 14 seconds. No shape can count past 5 of one
+    /// character, so none can tell; keep it so when adding one.
+    static func shortRuns(_ s: String) -> String {
+        var last: Unicode.Scalar?, run = 0
+        func isExtra(_ c: Unicode.Scalar) -> Bool {
+            run = c == last ? run + 1 : 1
+            last = c
+            return run > 8
+        }
+        guard s.unicodeScalars.contains(where: isExtra) else { return s }
+        last = nil
+        return String(s.unicodeScalars.filter { !isExtra($0) })
+    }
+
+    /// How long the shapes may take over one line in all, in rounds of 10,000 steps. The regex
+    /// engine counts them, so it's the same on every computer. Real code in one line of 6,000
+    /// characters takes 3; the worst line takes about 40 ms to use up 40.
+    static let patience = 40
+
+    /// Whether `line` has `shape`, using up `rounds`. Once they're gone the answer is no: a search
+    /// that long is trying every way to share out a line that doesn't fit. A short line can't take
+    /// long. Anchored, or a round is reported for every place the search starts from too.
+    static func has(_ shape: NSRegularExpression, in line: String, range: NSRange, rounds: inout Int) -> Bool {
+        if range.length <= 100 { return shape.firstMatch(in: line, options: .anchored, range: range) != nil }
+        guard rounds > 0 else { return false }
+        var found = false, left = rounds
+        shape.enumerateMatches(in: line, options: [.anchored, .reportProgress], range: range) { match, _, stop in
+            if match != nil { found = true } else { left -= 1 }
+            if found || left <= 0 { stop.pointee = true }
+        }
+        rounds = left
         return found
     }
 

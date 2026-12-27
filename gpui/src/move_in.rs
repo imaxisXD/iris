@@ -101,7 +101,8 @@ fn made_up() -> bool {
 
 /// This Iris runs from its download.
 pub fn loose() -> bool {
-    if made_up() {
+    // Made up for a picture of it, too (`scenes`).
+    if made_up() || PRETEND.get().is_some() {
         return PRETEND.get().is_some();
     }
     static LOOSE: OnceLock<bool> = OnceLock::new();

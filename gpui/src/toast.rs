@@ -122,6 +122,11 @@ impl Message {
         Message { keys: crate::keys::command("V"), ..Self::new("copied", Some("Paste it where you need it."), Kind::Success) }
     }
 
+    /// The answer didn't get onto the clipboard: another app wouldn't let go of it.
+    pub fn not_copied() -> Message {
+        Self::problem("couldn't copy", "Another app is holding the clipboard. Try again in a moment.")
+    }
+
     /// You put a word back after a replace, so Iris learned it.
     pub fn kept(word: &str) -> Message {
         Self::new("kept", Some(&format!("Iris won't change \u{201C}{word}\u{201D} again.")), Kind::Success)
@@ -239,6 +244,7 @@ pub fn states() -> Vec<(&'static str, Message)> {
         ("not-allowed-here-unknown", Message::not_allowed_here(None)),
         ("mac-asking", Message::mac_asking(Some("TextEdit"))),
         ("asked-before", Message::asked_before(Some("TextEdit"))),
+        ("not-copied", Message::not_copied()),
     ]
 }
 
@@ -783,17 +789,23 @@ pub fn brush_cross(seed: i64, w: f32, h: f32, scale: f32) -> Div {
 
 /// `brush_cross` with only the first `u` (0…1) of it pulled: one stroke, then the other.
 pub fn brush_cross_drawn(seed: i64, w: f32, h: f32, u: f32, scale: f32) -> Div {
+    dry_brush_x_drawn(ink::INK, seed, 0.12, 0.4, w, h, u, scale)
+}
+
+/// `dry_brush_x`, as far as `u` (0…1) of it is pulled.
+#[allow(clippy::too_many_arguments)]
+pub fn dry_brush_x_drawn(rgb: Rgb8, seed: i64, width: f32, dryness: f32, w: f32, h: f32, u: f32, scale: f32) -> Div {
     const STEPS: f32 = 10.0;
     let step = (u.clamp(0.0, 1.0) * STEPS).round();
     if step >= STEPS {
-        return brush_cross(seed, w, h, scale);
+        return dry_brush_x(rgb, seed, width, dryness, w, h, scale);
     }
     if step <= 0.0 {
         return sized(w, h);
     }
     let plate = Plate { w, h, scale };
-    let px = riso::cached(format!("brush-x-{seed}-{w}-{h}-part{step}"), &plate, || {
-        let mut out = dry_brush_x_rgba(ink::INK, seed, 0.12, 0.4, &plate, Transform::identity());
+    let px = riso::cached(format!("brush-x-{seed}-{rgb:?}-{width}-{dryness}-{w}-{h}-part{step}"), &plate, || {
+        let mut out = dry_brush_x_rgba(rgb, seed, width, dryness, &plate, Transform::identity());
         // The strokes' own lines (`dry_brush_x_rgba`): a point stays when the brush has passed it.
         let lines = [([0.03 * w, 0.08 * h], [0.97 * w, 0.95 * h]), ([0.96 * w, 0.03 * h], [0.05 * w, 0.93 * h])];
         let (pw, _) = plate.px();
@@ -806,7 +818,7 @@ pub fn brush_cross_drawn(seed: i64, w: f32, h: f32, u: f32, scale: f32) -> Div {
                 let along = ((x - a[0]) * dx + (y - a[1]) * dy) / (len * len);
                 let across = ((x - a[0]) * dy - (y - a[1]) * dx) / len;
                 // The bristles don't stop level.
-                gone > 0.0 && across.abs() < len * 0.1 && along <= gone * 1.06 + (across * 1.7).sin() * 0.03
+                gone > 0.0 && across.abs() < len * (width / 2.0 + 0.04) && along <= gone * 1.06 + (across * 1.7).sin() * 0.03
             });
             if !kept {
                 c[3] = 0;

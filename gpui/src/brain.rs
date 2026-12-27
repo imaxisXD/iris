@@ -210,6 +210,9 @@ pub enum Event {
     /// The answer, and how many words it changed (`changedWords`).
     Finished(Answer, usize),
     Failed(Problem),
+    /// Nothing went wrong: the helper stopped it for a newer check, or refused a tone read ahead
+    /// while a check ran (`stopped: true`). The words are for a panel that gives up on it.
+    Stopped(Problem),
 }
 
 /// Plug-and-play transport between GPUI and the inference brain (currently JSON-lines over
@@ -682,6 +685,9 @@ struct WireResult {
     verdict: Option<String>,
     #[serde(default)]
     translated: Option<bool>,
+    /// The draft's list lines that aren't in this tone's answer. Only sent when that's most of them.
+    #[serde(default, rename = "lostLines")]
+    lost_lines: Option<crate::model::LostLines>,
     #[serde(default, rename = "changedWords")]
     changed_words: Option<u64>,
 }
@@ -884,6 +890,9 @@ enum WireEvent {
         problem: WireProblem,
         #[serde(default, rename = "checkFailed")]
         check_failed: Option<bool>,
+        /// Stopped for a newer check, not failed (`Event::Stopped`).
+        #[serde(default)]
+        stopped: Option<bool>,
     },
     #[serde(other)]
     Unknown,
@@ -919,6 +928,7 @@ enum NewsEvent {
     Failed {
         id: i64,
         problem: Problem,
+        stopped: bool,
     },
     Gone,
 }
@@ -1076,7 +1086,7 @@ fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &
             let answer = answer_from_wire(result);
             push_news_coalesced(queue, NewsEvent::Finished { id, answer, changed_words });
         }
-        WireEvent::Failed { id, problem, check_failed } => {
+        WireEvent::Failed { id, problem, check_failed, stopped } => {
             accum.remove(&id);
             let can_retry = problem.can_retry.unwrap_or(false);
             let p = Problem {
@@ -1087,7 +1097,7 @@ fn decode_wire_event(wire: WireEvent, accum: &mut HashMap<i64, String>, queue: &
                 circled: problem.circled.unwrap_or(false),
                 check_failed: check_failed.unwrap_or(false),
             };
-            push_news_coalesced(queue, NewsEvent::Failed { id, problem: p });
+            push_news_coalesced(queue, NewsEvent::Failed { id, problem: p, stopped: stopped.unwrap_or(false) });
         }
         WireEvent::Held { on } => queue.push(NewsEvent::Held(on.unwrap_or(true))),
         WireEvent::Hashed { id, sha256 } => queue.push(NewsEvent::Hashed { id, sha256 }),
@@ -1118,6 +1128,7 @@ pub fn start(cx: &mut App) {
     if crate::mock::on() {
         return crate::mock::start(&brain, cx);
     }
+    crate::stay_awake::watch(&brain, cx);
     RESPAWN.with(|p| *p.borrow_mut() = RespawnPolicy::new());
     if !launch(&brain, false, cx) {
         after_stop(&brain, cx);
@@ -1492,8 +1503,8 @@ fn handle_news(ev: NewsEvent, brain: &Entity<Brain>, cx: &mut App) -> bool {
         NewsEvent::Finished { id, answer, changed_words } => {
             deliver(id, Event::Finished(answer, changed_words), cx);
         }
-        NewsEvent::Failed { id, problem } => {
-            deliver(id, Event::Failed(problem), cx);
+        NewsEvent::Failed { id, problem, stopped } => {
+            deliver(id, if stopped { Event::Stopped(problem) } else { Event::Failed(problem) }, cx);
         }
         // Its reader thread's last word (the pipe closed): `stopped` takes it from there.
         NewsEvent::Gone => return true,
@@ -1576,7 +1587,9 @@ fn answer_from_wire(r: WireResult) -> Answer {
     let (fix, translated) = (r.mode.as_deref() == Some("fix"), r.translated.unwrap_or(false));
     // Only an English Fix leaves a word the writer might put back.
     let keep = if fix && !translated { crate::model::could_be_meant(&segments) } else { vec![] };
-    Answer::with(fix, r.text.unwrap_or_default(), segments, verdict, translated, keep)
+    let mut answer = Answer::with(fix, r.text.unwrap_or_default(), segments, verdict, translated, keep);
+    answer.lost_lines = r.lost_lines;
+    answer
 }
 
 // MARK: - Asking
@@ -1873,7 +1886,7 @@ fn push_early_event(events: &mut Vec<Event>, event: Event) {
                 events.push(event);
             }
         }
-        Event::Finished(..) | Event::Failed(_) => {
+        Event::Finished(..) | Event::Failed(_) | Event::Stopped(_) => {
             // Terminal event supersedes any buffered partial that was never rendered yet.
             events.retain(|e| !matches!(e, Event::Partial(_) | Event::PartialPatch(_)));
             events.push(event);
@@ -2094,6 +2107,112 @@ mod windows_job {
     }
 }
 
+/// A stand-in helper for tests of what the app does with a check's news: it writes down what it's
+/// asked and answers nothing by itself (`deliver` does).
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Helper(Mutex<Vec<Value>>);
+
+    impl BrainTransport for Helper {
+        fn send(&self, line: &str) -> bool {
+            self.0.lock().unwrap().push(serde_json::from_str(line).unwrap());
+            true
+        }
+        fn close(&self) {}
+    }
+
+    impl Helper {
+        /// The checks asked for so far: their numbers and tones.
+        pub fn checks(&self) -> Vec<(i64, String)> {
+            let sent = self.0.lock().unwrap();
+            let checks = sent.iter().filter(|v| v["op"] == "check");
+            checks.map(|v| (v["id"].as_i64().unwrap(), v["mode"]["id"].as_str().unwrap().to_string())).collect()
+        }
+        /// The number of the newest check.
+        pub fn newest(&self) -> i64 {
+            self.checks().last().expect("no check was asked for").0
+        }
+    }
+
+    /// What the app knows of a helper that has said nothing but its model's state.
+    pub fn brain(engine: Engine) -> Brain {
+        Brain {
+            engine,
+            load: LoadClock::default(),
+            models: vec![],
+            recommended: None,
+            chosen: None,
+            alive: true,
+            fast_prefetch: false,
+            backend: String::new(),
+            capabilities: Capabilities::os_defaults(false),
+            place: FolderNews::default(),
+        }
+    }
+
+    /// The app with a helper that has its model loaded.
+    pub fn start(cx: &mut App) -> Arc<Helper> {
+        let helper = Arc::new(Helper::default());
+        TRANSPORT.with(|t| *t.borrow_mut() = Some(helper.clone()));
+        let brain = cx.new(|_| Brain {
+            chosen: Some("fast".into()),
+            fast_prefetch: true,
+            backend: "mlx".into(),
+            place: FolderNews { there: true, ..Default::default() },
+            ..brain(Engine::Ready("fast".into()))
+        });
+        cx.set_global(BrainHandle(brain));
+        helper
+    }
+
+    /// The helper's own line for a check, heard as the app hears it.
+    pub fn hear(line: Value, cx: &mut App) {
+        let mut queue = Vec::new();
+        decode_wire_event(serde_json::from_value(line).unwrap(), &mut HashMap::new(), &mut queue);
+        let brain = get(cx).unwrap();
+        for news in queue {
+            handle_news(news, &brain, cx);
+        }
+    }
+
+    pub fn failed(id: i64) -> Value {
+        json!({"event": "failed", "id": id, "checkFailed": true,
+               "problem": {"note": "couldn't finish that. one more go?", "lead": "couldn't fix", "detail": "Try again.", "canRetry": true, "circled": false}})
+    }
+
+    /// What the helper says of a check that gave way to a newer one.
+    pub fn stopped(id: i64) -> Value {
+        let mut line = failed(id);
+        line["stopped"] = json!(true);
+        line
+    }
+
+    pub fn finished(id: i64, mode: &str, text: &str) -> Value {
+        json!({"event": "finished", "id": id, "result": {"mode": mode, "original": text, "text": text, "segments": [["same", text]], "verdict": "unchanged"}})
+    }
+
+    /// A text box somebody is in.
+    pub fn captured(text: &str) -> crate::textbridge::Captured {
+        crate::textbridge::Captured {
+            pid: 1,
+            app_name: Some("Notes".into()),
+            bundle_id: None,
+            #[cfg(any(target_os = "macos", windows))]
+            element: None,
+            #[cfg(windows)]
+            window: 0,
+            text: text.into(),
+            scope: crate::textbridge::Scope::WholeField,
+            field_frame: None,
+            can_replace: true,
+            own: false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Named one by one: `super::*` would bring in GPUI's own `test` attribute over the standard one.
@@ -2195,6 +2314,21 @@ mod tests {
         let away = super::away_problem("Samsung T7");
         assert!(!away.can_retry && away.detail.contains("Samsung T7"));
         assert_eq!(away.lead, "my model's drive is away");
+    }
+
+    #[test]
+    fn a_check_stopped_for_a_newer_one_is_told_from_a_failed_one() {
+        use super::stand_in::{failed, stopped};
+        let (mut accum, mut q) = (HashMap::new(), Vec::new());
+        for line in [stopped(5), failed(6)] {
+            decode_wire_event(serde_json::from_value(line).unwrap(), &mut accum, &mut q);
+        }
+        assert!(matches!(&q[0], NewsEvent::Failed { id: 5, stopped: true, problem } if problem.can_retry));
+        assert!(matches!(&q[1], NewsEvent::Failed { id: 6, stopped: false, .. }));
+        // Stopped before the panel was up: it hears that and no words from before.
+        let mut early = vec![Event::Partial("Hey".into())];
+        push_early_event(&mut early, Event::Stopped(super::gone_problem(false)));
+        assert!(matches!(&early[..], [Event::Stopped(_)]));
     }
 
     #[test]
@@ -2428,6 +2562,18 @@ mod tests {
         }
     }
 
+    /// The helper says so only when it's so, and an older one never does.
+    #[test]
+    fn a_missing_list_comes_in_with_the_answer() {
+        let come_in = |extra: &str| {
+            let line = format!(r#"{{"mode":"professional","text":"Call me.","segments":[["same","Call me."]],"translated":false{extra}}}"#);
+            super::answer_from_wire(serde_json::from_str(&line).unwrap()).lost_lines
+        };
+        let lost = come_in(r#","lostLines":{"lines":["- oil filters","- coolant"],"of":3}"#).unwrap();
+        assert_eq!((lost.lines, lost.of), (vec!["- oil filters".to_string(), "- coolant".into()], 3));
+        assert!(come_in("").is_none());
+    }
+
     /// A name the model changed is back before anyone sees the answer, in the panel or Quick Fix.
     #[test]
     fn a_fix_comes_in_with_its_names_put_back() {
@@ -2492,7 +2638,7 @@ mod tests {
             decode_wire_event(serde_json::from_str(line).unwrap(), &mut accum, &mut q2);
         }
         assert_eq!(q2.len(), 1);
-        assert!(matches!(&q2[0], NewsEvent::Failed { id: 5, .. }));
+        assert!(matches!(&q2[0], NewsEvent::Failed { id: 5, stopped: false, .. }), "an older helper never says stopped");
         assert!(!accum.contains_key(&5));
 
         // Mid-UTF-8 and out-of-range offsets clamp safely without panicking.

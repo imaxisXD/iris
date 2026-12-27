@@ -454,6 +454,116 @@ public enum FixChunker {
     }
 }
 
+/// Tells which part a corrected text belongs to, since the model can write one part's text under
+/// another part's number. It happens in a list under a heading, where the model's "§7" and the
+/// writer's "7." are different lines: one line would go, and its neighbour stand there twice.
+///
+/// Careful on purpose: a text only leaves the part it was written for when another part fits it
+/// clearly better. A short or badly spelled line, items that look alike and the same item twice
+/// all keep their fix.
+enum FixPartMatch {
+    /// How much of the text the other part has to have...
+    static let closeEnough = 0.75
+    /// ...and by how much it has to beat the part the text was written for.
+    static let clearlyCloser = 0.4
+    /// "thx" to "Thanks" shares next to nothing, so the same word further down proves nothing.
+    static let shortest = 5
+    /// The start of a line tells it from the others, and keeps a long one quick to compare.
+    static let read = 300
+
+    /// The part `text`, written for part `k`, belongs to (both from 1), and how it reads there: under
+    /// the writer's own number. Nil when it isn't part `k`'s and nothing says whose it is.
+    static func home(of text: String, writtenFor k: Int, in chunks: [FixChunk]) -> (part: Int, text: String)? {
+        let new = Line(text), own = Line(chunks[k - 1].core)
+        let kept = likeness(new.letters, own.letters)
+        if kept <= 1 - clearlyCloser, !new.letters.isEmpty {
+            var best: (part: Int, line: Line, likeness: Double)?
+            // Its neighbours below first: that's where a slip in the counting lands.
+            for j in Array(k..<chunks.count) + Array(0..<(k - 1)) {
+                let line = Line(chunks[j].core), other = likeness(new.letters, line.letters, atLeast: closeEnough)
+                guard other >= closeEnough, other - kept >= clearlyCloser, other > best?.likeness ?? 0,
+                      other < 1 || own.letters.count > shortest else { continue }
+                best = (j + 1, line, other)
+            }
+            if let best { return (best.part, best.line.mark + new.rest) }
+        }
+        // "7." that became the "8." of another line. A list the writer misnumbered may be put right.
+        if let was = own.number, let now = new.number, was != now {
+            let numbers = chunks.map { Line($0.core).number }
+            if numbers.contains(now), numbers.filter({ $0 == was }).count == 1 {
+                return kept > 1 - clearlyCloser ? (k, own.mark + new.rest) : nil
+            }
+        }
+        return (k, text)
+    }
+
+    struct Line {
+        /// What stands in front, as the writer typed it: "7. ", "(7) ", "- ", or nothing.
+        let mark: String
+        /// The writer's own number in it.
+        let number: Int?
+        /// The text after it.
+        let rest: String
+        /// That text as far as it's read, without case, spaces and marks.
+        let letters: [Unicode.Scalar]
+
+        init(_ text: String) {
+            let all = Substring(text).unicodeScalars
+            var after = all
+            if after.first == "(" { after.removeFirst() }
+            var value = 0, digits = 0
+            while digits < 4, let first = after.first, let digit = Character(first).wholeNumberValue, digit < 10 {
+                value = value * 10 + digit
+                digits += 1
+                after.removeFirst()
+            }
+            // "7." and "7)", not "7.5", "7:30" or "7 eggs".
+            let end = after.popFirst()
+            let isNumber = digits > 0 && (end == "." || end == ")")
+                && after.first.map { Character($0).wholeNumberValue == nil } ?? true
+            number = isNumber ? value : nil
+            if !isNumber { after = all.drop { "-*•·・–".unicodeScalars.contains($0) } }
+            if isNumber || after.startIndex > all.startIndex {
+                after = after.drop { $0.properties.isWhitespace }
+            }
+            mark = String(all[..<after.startIndex])
+            rest = String(after)
+            letters = String(after.prefix(FixPartMatch.read)).lowercased().unicodeScalars
+                .filter(CharacterSet.alphanumerics.contains)
+        }
+    }
+
+    /// The share of the longer one that stays when letters are added, dropped, changed or swapped:
+    /// 1 for the same letters, 0 for nothing in common, and 0 when it can't reach `atLeast`.
+    static func likeness(_ a: [Unicode.Scalar], _ b: [Unicode.Scalar], atLeast: Double = 0) -> Double {
+        let longest = max(a.count, b.count)
+        guard longest > 0 else { return 1 }
+        guard Double(min(a.count, b.count)) >= atLeast * Double(longest) else { return 0 }
+        var from = 0, endA = a.count, endB = b.count
+        while from < endA, from < endB, a[from] == b[from] { from += 1 }
+        while endA > from, endB > from, a[endA - 1] == b[endB - 1] {
+            endA -= 1
+            endB -= 1
+        }
+        let n = endA - from, m = endB - from
+        guard n > 0, m > 0 else { return 1 - Double(max(n, m)) / Double(longest) }
+        var before = [Int](repeating: 0, count: m + 1), last = Array(0...m), row = before
+        for i in 1...n {
+            row[0] = i
+            for j in 1...m {
+                let x = a[from + i - 1], y = b[from + j - 1]
+                var best = min(last[j] + 1, row[j - 1] + 1, last[j - 1] + (x == y ? 0 : 1))
+                if i > 1, j > 1, x == b[from + j - 2], a[from + i - 2] == y {
+                    best = min(best, before[j - 2] + 1)
+                }
+                row[j] = best
+            }
+            (before, last, row) = (last, row, before)
+        }
+        return 1 - Double(last[m]) / Double(longest)
+    }
+}
+
 /// Incremental parser for Hybrid Edit-only Fix streams (`✓`, 1-chunk plain text, or `§k <text>` lines).
 ///
 /// Enforces every safety invariant from the 3-way review:
@@ -463,6 +573,7 @@ public enum FixChunker {
 ///   or non-`§` prose without waiting for `\n`).
 /// - Rejects empty replacements, stray `§`/`✓` in replacements, or silent deletion of a sentence.
 /// - Drops no-op lines (`newCore == "✓"` or unchanged) cleanly.
+/// - Puts a text written under another part's number where it belongs (`FixPartMatch`).
 /// - Checks cross-chunk sentence-terminator shifts affecting untouched same-line `k+1` (CRLF-safe).
 public struct FixEditStreamParser: Sendable {
     public enum Outcome: Equatable, Sendable {
@@ -492,6 +603,8 @@ public struct FixEditStreamParser: Sendable {
     public private(set) var shouldAbort = false
     public var isSectionZero: Bool { isSectionZeroMode }
     public var rawUTF8Count: Int { raw.utf8.count }
+    /// What the model wrote so far, part numbers and all.
+    var written: String { raw }
 
     public init(original: String, chunks: [FixChunk], marked: Bool) {
         self.original = original
@@ -816,9 +929,14 @@ public struct FixEditStreamParser: Sendable {
         if newCore.unicodeScalars.contains(where: { $0.value == 0x2713 }) {
             return false
         }
-        let orig = chunks[k - 1]
-        updatedChunks[k - 1] = FixChunk(lead: orig.lead, core: newCore, trail: orig.trail)
-        editedIndices.insert(k)
+        // Another part's text would write over this one, and stand there twice. It goes to its own
+        // part, unless that one has its fix already; what the writer typed here stays.
+        guard let (part, text) = FixPartMatch.home(of: newCore, writtenFor: k, in: chunks),
+              part == k || !editedIndices.contains(part), text != chunks[part - 1].core
+        else { return true }
+        let orig = chunks[part - 1]
+        updatedChunks[part - 1] = FixChunk(lead: orig.lead, core: text, trail: orig.trail)
+        editedIndices.insert(part)
         return true
     }
 

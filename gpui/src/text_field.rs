@@ -24,7 +24,7 @@ actions!(iris_text_field, [Backspace, Delete, Left, Right, SelectLeft, SelectRig
     WordLeft, WordRight, DeleteWordLeft, DeleteToStart, Paste, Cut, Copy, Submit, Cancel, Up, Down, SelectUp, SelectDown, NextField, PreviousField]);
 
 /// The caret's blink: on, then off, this many milliseconds each (the Mac's own pace).
-const BLINK_MS: u64 = 530;
+pub const BLINK_MS: u64 = 530;
 
 /// The key context the field's keys are bound in.
 const CONTEXT: &str = "IrisTextField";

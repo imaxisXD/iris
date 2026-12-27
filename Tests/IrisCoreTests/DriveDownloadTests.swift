@@ -23,6 +23,19 @@ struct DriveDownloadTests {
         #expect(u?.absoluteString == "https://huggingface.co/org/model/resolve/abc123/sub%20dir/file%20%231%3Fv=2.json")
     }
 
+    /// The right size isn't enough for a file without a SHA-256: a page that broke off, with the rest of
+    /// the real file behind it, has that too.
+    @Test func aSmallFileIsCheckedByGitsNameForIt() throws {
+        let dir = try folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let real = Data(#"{"model_type":"made_up"}"#.utf8), file = dir.appendingPathComponent("config.json.part")
+        let entry = DriveDownload.Listing.Entry(path: "config.json", type: "file", size: Int64(real.count), oid: "8a4a87ebb191f8f785ca2b41c95fdf4e36cf9939", lfs: nil)
+        try real.write(to: file)
+        #expect(try DriveDownload.isAsListed(file, entry))
+        try (Data("<html>".utf8) + real.dropFirst(6)).write(to: file)
+        #expect(try !DriveDownload.isAsListed(file, entry))
+    }
+
     @Test func macResumeRoomCheckCountsPartialBytesOnDisk() throws {
         let dir = try folder()
         defer { try? FileManager.default.removeItem(at: dir) }

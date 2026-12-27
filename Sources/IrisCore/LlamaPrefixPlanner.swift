@@ -143,6 +143,36 @@ public struct LlamaSnapshotMetadata: Equatable, Sendable {
     }
 }
 
+/// How saved prefix states are filed on this machine.
+///
+/// On the processor, Qwen 3.5's state after a prompt is the same bytes whatever the session's
+/// context size and slot count. So it is always filed under the size and slots the session started
+/// with: a long draft, the shrink after it, or a machine that gave up slots for lack of memory
+/// finds the same file. Files older versions saved at the starting size are those same files, in
+/// both directions. It is saved during the first answer that read it, before the next tone can
+/// take its slot.
+///
+/// A graphics card (reading a state back crosses the bus) and Gemma 4 (its sliding window depends
+/// on the session) keep one file per context size, for that exact slot count, saved once quiet.
+public struct LlamaSnapshotFiling: Equatable, Sendable {
+    /// Saved during its first answer, and good for every context size and slot count.
+    public let anySession: Bool
+    private let startingNCtx: Int
+    private let startingSlots: Int
+
+    public init(family: LlamaModelFamily, usingGPU: Bool, startingNCtx: Int, startingSlots: Int) {
+        anySession = family == .qwen35 && !usingGPU
+        self.startingNCtx = startingNCtx
+        self.startingSlots = startingSlots
+    }
+
+    /// The context size in the file's name and header, for a session that has `active` now.
+    public func nCtx(active: Int) -> UInt32 { UInt32(clamping: anySession ? startingNCtx : active) }
+
+    /// The sequence count in the file's header, for a session that has `activeSlots` now.
+    public func nSeqMax(activeSlots: Int) -> UInt32 { UInt32(clamping: 1 + (anySession ? startingSlots : activeSlots)) }
+}
+
 /// The `IRS1` file a saved prefix state is kept in on disk: a header naming everything the
 /// state depends on, then the state itself, with a checksum.
 ///
@@ -180,16 +210,24 @@ public enum LlamaSnapshotEnvelope {
     /// Zero-copy decode: verifies the header, length, and checksum in place and returns a `Data`
     /// slice pointing directly into `data` (preserving `data`'s backing storage with zero copy;
     /// callers must use `withUnsafeBytes` / `startIndex` rather than assuming `startIndex == 0`).
+    /// With `anySlotCount` the file may come from a session with any `nSeqMax`
+    /// (`LlamaSnapshotFiling.anySession`); everything else must still match.
     public static func decodeSlice(
         _ data: Data,
         expected: LlamaSnapshotMetadata,
+        anySlotCount: Bool = false,
         hash: (UnsafeRawBufferPointer) -> [UInt8] = IrisSHA256.hash
     ) -> Data? {
         guard expected.prefixTokensSHA256.count == IrisSHA256.digestLength else { return nil }
-        let want = header(expected)
+        var want = header(expected)
         let fixed = want.count + 8 + IrisSHA256.digestLength
         guard data.count >= fixed else { return nil }
         let start = data.startIndex
+        if anySlotCount {
+            // nSeqMax is the u32 before the header's last two fields (prefixTokenCount, its hash).
+            let slots = want.count - IrisSHA256.digestLength - 8 ..< want.count - IrisSHA256.digestLength - 4
+            want.replaceSubrange(slots, with: data[start + slots.lowerBound ..< start + slots.upperBound])
+        }
         guard data[start ..< start + want.count].elementsEqual(want) else { return nil }
 
         var blobLength: UInt64 = 0

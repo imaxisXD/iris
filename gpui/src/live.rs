@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 
 use gpui::*;
 
-use crate::model::{self, Phase};
+use crate::model::{self, Copied, Phase};
+use crate::panel_keys::{Action as Does, Keymap, Typing};
 use crate::opening::{self, Script};
 use crate::riso::Img;
-use crate::store::AnswerCache;
+use crate::store::{AnswerCache, KeyCombo};
 
 /// A picture of the flower drawn for a moment of the script.
 struct Drawn {
@@ -640,7 +641,11 @@ pub(crate) struct InFlightCheck {
     pub(crate) partial: String,
     pub(crate) is_patch: bool,
     pub(crate) is_prefetch: bool,
+    /// Asked for with Try again, past the answer kept from before.
+    pub(crate) retry: bool,
     pub(crate) prev_retry_text: Option<String>,
+    /// The second go, after the first was stopped for a newer check (`ask_when_free`).
+    pub(crate) second_go: bool,
 }
 
 /// Decision for a tone switch given cache state and any active `InFlightCheck`.
@@ -824,6 +829,13 @@ pub struct OpeningView {
     pub modes: Vec<crate::brain::Mode>,
     /// Generation counter for the 1.2 s "copied" flash so rapid ⌘C presses don't clear early.
     pub copied_gen: u64,
+    /// The Copy under way.
+    pub(crate) copying: Option<Rc<Copying>>,
+    /// Holds a letter back while someone may still be typing.
+    pub(crate) typing: Typing,
+    /// When the answer, or the note that there isn't one, was put on the open paper: none while Iris is
+    /// still writing.
+    pub(crate) answered: Option<Instant>,
     pub focus: FocusHandle,
     pub paper_h: Rc<Cell<f32>>,
     pub feed: RigFeed,
@@ -969,7 +981,7 @@ fn memo_key(text: &str, mode: &crate::brain::Mode, glossary: &[String], style_ru
     .join("\x02")
 }
 
-/// Drops all remembered cross-panel answers (called when Remember answers leaves Recent).
+/// Drops all remembered cross-panel answers (called when Keep answers ready leaves Recent ones).
 pub fn clear_memo() {
     MEMO.with(|m| m.borrow_mut().clear());
 }
@@ -1084,11 +1096,11 @@ pub fn set_open_panel(h: Option<WindowHandle<OpeningView>>) {
     OPEN.with(|o| *o.borrow_mut() = h);
 }
 
-/// A key pressed in the open panel (tab, shift-tab, 1…5, return, escape, cmd-r), as tests send
-/// it. False when there's no panel to take it.
+/// A key pressed in the open panel (tab, shift-tab, 1…5, return, escape, r: `panel_keys::named`), as
+/// tests send it. False when there's no panel to take it, or no such key.
 pub fn key(name: &str, cx: &mut App) -> bool {
-    let Some(h) = open_panel() else { return false };
-    h.update(cx, |v, window, cx| v.key(name, window, cx)).is_ok()
+    let (Some(h), Some(k)) = (open_panel(), crate::panel_keys::named(name)) else { return false };
+    h.update(cx, |v, window, cx| v.press(Some(k), false, window, cx)).is_ok()
 }
 
 /// Tells a test what happened ("iris: panel open", "iris: replaced …"), on stderr.
@@ -1139,14 +1151,25 @@ impl OpeningView {
             }
         })
         .detach();
+        // Changed in Settings while this is open: its keys are the new ones at once. Nothing else draws
+        // a panel again, and Return went on pasting after Replace had been given another key.
+        let settings = crate::app::settings_signal(cx);
+        cx.observe(&settings, |v, _, cx| {
+            v.panel.keys = Keymap::now();
+            cx.notify();
+        })
+        .detach();
         OpeningView {
             start: Instant::now(),
-            panel: opening::panel_state(),
+            panel: model::Panel { keys: Keymap::now(), ..opening::panel_state() },
             went: None,
             due: None,
             results: HashMap::new(),
             modes: vec![crate::brain::Mode::fix()],
             copied_gen: 0,
+            copying: None,
+            typing: Typing::default(),
+            answered: None,
             focus: cx.focus_handle(),
             paper_h: Rc::new(Cell::new(173.0)),
             feed,
@@ -1441,7 +1464,19 @@ impl OpeningView {
                                     v.schedule_prefetch(cx);
                                 }
                             }
-                            crate::brain::Event::Failed(p) => {
+                            // Stopped for a Quick Fix (or read ahead while one ran), and wanted: the
+                            // panel goes on waiting and asks again, after each Quick Fix pressed, and
+                            // once when it was anything else. One nobody is looking at is forgotten
+                            // below, and asked for afresh when its tone is.
+                            crate::brain::Event::Stopped(_)
+                                if is_visible && (crate::flow::is_busy() || !v.in_flight.as_ref().is_some_and(|f| f.second_go)) =>
+                            {
+                                news("panel's check stopped: asking again");
+                                if let Some(stopped) = v.in_flight.take() {
+                                    v.ask_when_free(stopped, cx);
+                                }
+                            }
+                            crate::brain::Event::Failed(p) | crate::brain::Event::Stopped(p) => {
                                 v.cold_wake.clear();
                                 let _ = v.in_flight.take();
                                 if is_visible {
@@ -1538,6 +1573,37 @@ impl OpeningView {
         }
     }
 
+    /// Asks again for the tone on screen, whose check was `stopped` for a newer one, as soon as no
+    /// Quick Fix is running: the newest check stops the one before, so asked at once it would stop
+    /// the Quick Fix the person has just pressed. Unless they've moved on by then.
+    fn ask_when_free(&mut self, stopped: InFlightCheck, cx: &mut Context<Self>) {
+        let (token, tone) = (self.check_token, self.panel.selected);
+        cx.spawn(async move |this, cx| {
+            loop {
+                let busy = this.update(cx, |v, cx| {
+                    if v.went.is_some() || v.check_token != token || v.panel.selected != tone || v.in_flight.is_some() {
+                        return false;
+                    }
+                    if crate::flow::is_busy() {
+                        return true;
+                    }
+                    v.ask(tone, stopped.retry, cx);
+                    if let Some(f) = v.in_flight.as_mut() {
+                        f.second_go = true;
+                        f.prev_retry_text = stopped.prev_retry_text.clone();
+                    }
+                    cx.notify();
+                    false
+                });
+                if !matches!(busy, Ok(true)) {
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+            }
+        })
+        .detach();
+    }
+
     /// 250 ms after the active (or prefetched) tone finishes, speculatively prefetches the next
     /// uncached tone up to `PREFETCH_LOOKAHEAD` (2) tones ahead in Tab order on fast backends
     /// (`brain.fast_prefetch && !light_mode_active() && answer_cache != Off && !mock::on()`).
@@ -1589,7 +1655,9 @@ impl OpeningView {
                     partial: String::new(),
                     is_patch: false,
                     is_prefetch: true,
+                    retry: false,
                     prev_retry_text: None,
+                    second_go: false,
                 });
             });
         })
@@ -1604,7 +1672,7 @@ impl OpeningView {
 
     fn ask_with_early(&mut self, tone: usize, retry: bool, early: Option<crate::brain::EarlyCheck>, cx: &mut Context<Self>) {
         // A new answer coming: "copied" was about the last one (`clearCopiedFlash`).
-        self.panel.copied = false;
+        self.panel.copied = Copied::No;
         self.panel.retry_note = None;
         self.panel.picked = None;
         self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
@@ -1689,7 +1757,9 @@ impl OpeningView {
             partial: String::new(),
             is_patch: false,
             is_prefetch: false,
+            retry,
             prev_retry_text,
+            second_go: false,
         });
     }
 
@@ -1759,7 +1829,7 @@ impl OpeningView {
                     // Keyboard Tab/arrow onto an uncached tone: show waiting state immediately
                     // while delaying cancellation of prior work & new check dispatch by 150 ms so
                     // multi-Tab jumps never waste LLM calls or destroy in-flight work.
-                    self.panel.copied = false;
+                    self.panel.copied = Copied::No;
                     self.panel.retry_note = None;
                     self.panel.streaming_patch = false;
                     let ready = self.engine_ready_for_chosen(&brain, cx);
@@ -1825,6 +1895,9 @@ impl OpeningView {
             return;
         }
         self.went = Some((self.t(), replaced));
+        if replaced && let Some(copy) = self.copying.take() {
+            copy.quiet.set(true);
+        }
         // Clear the active-panel slot as soon as closing starts so a quick follow-up ⌃⌥G
         // opens a fresh panel instead of trying to dismiss this wilting window.
         if open_panel().is_some_and(|h| h.window_id() == window.window_handle().window_id()) {
@@ -1852,8 +1925,9 @@ impl OpeningView {
             // repeating into the app. Looked up, since macOS never tells this panel of a key-up.
             #[cfg(windows)]
             let captured = self.captured.clone();
+            let button = self.panel.keys.key(Does::Replace).and_then(crate::hotkey::key_number);
             cx.spawn_in(window, async move |_, cx| {
-                while crate::textbridge::closing_key_down() {
+                while crate::textbridge::closing_key_down(button) {
                     cx.background_executor().timer(Duration::from_millis(8)).await;
                 }
                 let handed = cx.update(|window, _| crate::hand_back_keys(window)).unwrap_or(false);
@@ -1908,13 +1982,7 @@ impl OpeningView {
                 crate::learn_words::offer(kept, frame, false, cx);
             }
             model::Action::Copy => {
-                let Some(text) = self.panel.text() else { return };
-                put_on_clipboard(&text);
-                let kept = self.panel.kept_words();
-                let frame = self.captured.as_ref().and_then(|c| c.field_frame);
-                self.go(false, window, cx);
-                crate::notes_live::show(crate::toast::Message::copied(), None, frame, cx);
-                crate::learn_words::offer(kept, frame, true, cx);
+                self.copy_out(true, window, cx);
             }
             model::Action::TryAgain => {
                 let tone = self.panel.selected;
@@ -1925,28 +1993,96 @@ impl OpeningView {
         }
     }
 
-    /// ⌘C (`PanelModel.copy`): the answer on the clipboard, "copied" in the footer for a moment.
-    fn copy(&mut self, cx: &mut Context<Self>) {
+    /// The Copy key (`PanelModel.copy`): the answer on the clipboard, "copied" in the footer for a moment.
+    fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.went.is_some() || !self.open() {
             return;
         }
-        let Some(text) = self.panel.text() else { return };
-        put_on_clipboard(&text);
-        news("panel copied");
-        self.panel.copied = true;
+        self.copy_out(false, window, cx);
+    }
+
+    /// The answer onto the clipboard, and what's said once it's known whether it got there. `leaves`: the
+    /// footer's button, with which the panel goes. It stays until the answer is safe: when the copy
+    /// fails, the panel is the only place it still is.
+    fn copy_out(&mut self, leaves: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.panel.text().map(|t| t.into_owned()) else { return };
+        if let Some(under_way) = &self.copying {
+            // The same words are on their way already: pressing again is still one Copy.
+            if under_way.words == text {
+                under_way.leaves.set(under_way.leaves.get() || leaves);
+                return;
+            }
+            under_way.quiet.set(true);
+        }
+        // What was said about the last Copy stays until this one has something to say.
         self.copied_gen = self.copied_gen.wrapping_add(1);
-        let gen_id = self.copied_gen;
+        let copy = Rc::new(Copying { words: text.clone(), leaves: Cell::new(leaves), quiet: Cell::new(false), picked: self.panel.picked });
+        self.copying = Some(copy.clone());
+        let (view, window) = (cx.weak_entity(), window.window_handle());
+        let frame = self.captured.as_ref().and_then(|c| c.field_frame);
+        let done = copy.clone();
+        put_on_clipboard_then(text, cx, move |landed, cx| {
+            if done.quiet.get() {
+                return;
+            }
+            // The panel may be gone by now, or be about something else.
+            let here = window.update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| v.copy_went(landed, &done, window, cx)).unwrap_or(false)
+            });
+            if !here.unwrap_or(false) {
+                let m = if landed { crate::toast::Message::copied() } else { crate::toast::Message::not_copied() };
+                crate::notes_live::show(m, None, frame, cx);
+            }
+        });
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs_f64(1.2)).await;
+            cx.background_executor().timer(COPY_BLINK).await;
             let _ = this.update(cx, |v, cx| {
-                if v.copied_gen == gen_id {
-                    v.panel.copied = false;
+                let still = v.went.is_none() && v.copying.as_ref().is_some_and(|c| Rc::ptr_eq(c, &copy));
+                // Not over another tone's words, nor over the hint for a fix gone to since.
+                if still && v.panel.picked == copy.picked && v.panel.text().as_deref() == Some(&*copy.words) {
+                    news("panel copying");
+                    v.panel.copied = Copied::Going;
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// Says how the copy went, in the panel. False when it's no longer there to say it.
+    fn copy_went(&mut self, landed: bool, copy: &Copying, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // It's over, whatever is said about it: its own timer has no "copying…" left to say.
+        self.copying = None;
+        self.copied_gen = self.copied_gen.wrapping_add(1);
+        if self.went.is_some() {
+            return false;
+        }
+        news(if landed { "panel copied" } else { "panel copy failed" });
+        let same = self.panel.text().as_deref() == Some(&*copy.words);
+        // With another tone picked meanwhile the panel stays.
+        if landed && copy.leaves.get() && same {
+            let kept = self.panel.kept_words();
+            let frame = self.captured.as_ref().and_then(|c| c.field_frame);
+            self.go(false, window, cx);
+            crate::notes_live::show(crate::toast::Message::copied(), None, frame, cx);
+            crate::learn_words::offer(kept, frame, true, cx);
+            return true;
+        }
+        self.panel.copied = Copied::ended(landed, same);
         cx.notify();
+        let gen_id = self.copied_gen;
+        let stays = if landed { 1.2 } else { 6.0 };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs_f64(stays)).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.copied_gen == gen_id {
+                    v.panel.copied = Copied::No;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
     }
 
     /// Turns fix `i` off, or on again: its mark clicked, or Space on it.
@@ -1967,7 +2103,7 @@ impl OpeningView {
             Some(to) => {
                 if self.panel.picked != to {
                     // The keyboard's hint takes the note's place.
-                    self.panel.copied = false;
+                    self.panel.copied = Copied::No;
                     self.panel.retry_note = None;
                     self.panel.picked = to;
                     news(&to.map_or("no fix picked".into(), |i| format!("fix {} picked", i + 1)));
@@ -1978,43 +2114,61 @@ impl OpeningView {
         cx.notify();
     }
 
-    /// A key in the panel (`PanelController.handle`): Tab, ⇧Tab, Left/Right and 1–6 move through
-    /// the tones, ↓ ↑ through the fixes and Space turns one off or on, Return replaces, Escape puts
-    /// it away, ⌘R tries again, ⌘C copies.
-    pub fn key(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// A key pressed in the panel, `held` when it's one that was already down. None for a key Iris has no
+    /// name for. True when it's one of the panel's (`panel_keys`), also when it was held back because
+    /// someone may still be typing.
+    pub fn press(&mut self, k: Option<KeyCombo>, held: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.went.is_some() {
             return false;
         }
+        let does = k.and_then(|k| crate::panel::does(&self.panel, k));
+        let now = |at: Instant| at.saturating_duration_since(self.start).as_secs_f64();
+        let (at, answered) = (now(Instant::now()), self.answered.map(now));
+        if !self.typing.lets(k, does.map(|(action, _)| action), held, at, answered) {
+            return k.is_some_and(|k| self.panel.keys.find(k).is_some());
+        }
+        if let Some((action, tone)) = does {
+            self.act(action, tone, window, cx);
+        }
+        true
+    }
+
+    /// What each key does (`PanelController.handle`). `tone`: which one, for a number.
+    fn act(&mut self, action: Does, tone: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let n = self.panel.tones.len().max(1);
-        match name {
-            "tab" | "right" => self.pick_with_debounce((self.panel.selected + 1) % n, true, cx),
-            "shift-tab" | "left" => self.pick_with_debounce((self.panel.selected + n - 1) % n, true, cx),
-            "1" | "2" | "3" | "4" | "5" | "6" => {
-                let idx = name.parse::<usize>().unwrap() - 1;
-                if idx < n {
-                    self.pick(idx, cx);
-                }
-            }
-            "enter" | "return" => self.accept(window, cx),
-            "up" | "down" => self.step(name == "down", cx),
-            "space" => {
+        match action {
+            Does::Replace => self.accept(window, cx),
+            Does::NextTone => self.pick_with_debounce((self.panel.selected + 1) % n, true, cx),
+            Does::PreviousTone => self.pick_with_debounce((self.panel.selected + n - 1) % n, true, cx),
+            Does::NextFix => self.step(true, cx),
+            Does::PreviousFix => self.step(false, cx),
+            Does::UndoFix => {
                 if let Some(i) = self.panel.picked {
                     self.toggle_fix(i, cx);
                 }
             }
-            "cmd-c" => self.copy(cx),
-            "escape" => self.go(false, window, cx),
-            "cmd-r" => {
-                if !self.open() {
-                    return true;
+            Does::Copy => self.copy(window, cx),
+            Does::TryAgain => {
+                if self.open() {
+                    let tone = self.panel.selected;
+                    self.ask(tone, true, cx);
+                    cx.notify();
                 }
-                let tone = self.panel.selected;
-                self.ask(tone, true, cx);
-                cx.notify();
             }
-            _ => return false,
+            Does::JumpToTone => {
+                if let Some(tone) = tone.filter(|t| *t < n) {
+                    self.pick(tone, cx);
+                }
+            }
+            Does::Close => self.go(false, window, cx),
         }
-        true
+    }
+
+    /// Puts it away, as Esc does. False when it's already on its way out.
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let here = self.went.is_none();
+        self.go(false, window, cx);
+        here
     }
 }
 
@@ -2039,6 +2193,11 @@ impl Render for OpeningView {
         if !crate::panel::undoable(&self.panel) {
             self.panel.picked = None;
         }
+        self.panel.keys = Keymap::now();
+        self.answered = match self.panel.phase {
+            Phase::Done(_) | Phase::Failed(_) if self.open() => self.answered.or(Some(Instant::now())),
+            _ => None,
+        };
         let t = self.t();
         let script = self.script();
         let scale = window.scale_factor();
@@ -2126,7 +2285,7 @@ impl Render for OpeningView {
         let folded_waiting = !script.replace.is_finite() && t < unfold_t;
         let actively_unrolling = !script.replace.is_finite() && t >= unfold_t && t < unfold_t + 0.75;
         let folding_away = self.went.is_some_and(|(at, replaced)| !replaced && t < at + 0.25);
-        let waking_max_w = (crate::panel::width() - 32.0 - 133.0 - 24.0).max(0.0);
+        let waking_max_w = crate::panel::beside_working(133.0).1;
         let waking_transition = self.went.is_none()
             && ((footer_visible && preparing_elapsed.is_some_and(|pt| crate::loading_note::transition_active_for(pt, quiet, waking_max_w)))
                 || waking_exit.is_some());
@@ -2210,18 +2369,9 @@ impl Render for OpeningView {
         }).absolute().size_0();
         div().size_full().track_focus(&self.focus)
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
-                let k = &e.keystroke;
-                let cmd = if crate::keys::is_mac() { k.modifiers.platform } else { k.modifiers.control };
-                let name = match (k.key.as_str(), k.modifiers.shift, cmd) {
-                    ("tab", true, _) => "shift-tab".to_string(),
-                    ("r", _, true) => "cmd-r".to_string(),
-                    ("c", _, true) => "cmd-c".to_string(),
-                    ("left" | "right", _, true) => String::new(),
-                    (key, _, _) => key.to_string(),
-                };
                 // Handled: said so, or GPUI hands the same press on by its other routes (macOS
                 // delivers a key more than one way) and it counts two or three times.
-                if v.key(&name, window, cx) {
+                if v.press(crate::hotkey::pressed(e), crate::hotkey::still_held(e), window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -2279,12 +2429,67 @@ impl OpeningView {
 
 /// The person's clipboard gets `text` (`TextBridge.copyToClipboard`); under test a clipboard of
 /// the test's own, never the Mac's.
-pub fn put_on_clipboard(text: &str) {
-    if crate::textbridge::under_test() {
-        crate::text_field::set_test_clipboard(text);
-    } else {
-        crate::textbridge::put_on_clipboard(text, false);
-    }
+///
+/// Never on the main thread: when the app that last filled the clipboard has stopped answering, Windows
+/// waits about 5 seconds for it, and Iris's own windows stood dead that long. `then` hears whether the
+/// words are really there. One at a time, and in turn with a Replace (`paste::in_turn`).
+pub fn put_on_clipboard_then(text: String, cx: &mut App, then: impl FnOnce(bool, &mut App) + 'static) {
+    crate::paste::in_turn(cx, move |cx| {
+        let test = crate::textbridge::under_test();
+        let fails = COPY_FAILS.with(|f| f.get());
+        cx.spawn(async move |cx| {
+            while COPY_HELD.with(|h| h.get()) {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+            }
+            let landed = if !test {
+                cx.background_executor().spawn(async move { crate::textbridge::put_on_clipboard(&text, false).is_some() }).await
+            } else {
+                if !fails {
+                    crate::text_field::set_test_clipboard(&text);
+                }
+                !fails
+            };
+            let _ = cx.update(|cx| {
+                then(landed, cx);
+                crate::paste::done(cx);
+            });
+        })
+        .detach();
+    });
+}
+
+/// A Copy under way. Its job may outlive the panel it was pressed in.
+pub(crate) struct Copying {
+    words: String,
+    /// Whether the panel goes once it has landed.
+    leaves: Cell<bool>,
+    /// Something pressed since says how it went: a Copy of other words, or a Replace.
+    quiet: Cell<bool>,
+    /// The fix the keyboard was on when it was pressed.
+    picked: Option<usize>,
+}
+
+/// How long a Copy may take before the panel says it's still at it.
+const COPY_BLINK: Duration = Duration::from_millis(250);
+
+thread_local! {
+    /// Under test: whether a copy is held up, and whether it fails (`pretend copy-held|copy-fails|copy-off`).
+    static COPY_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COPY_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `pretend copy-held`: the app that last filled the clipboard has stopped answering, so a copy waits,
+/// till `copy-off` lets it land. `copy-fails`: it never lands. `copy-off`: as ever.
+pub fn pretend_copy(what: &str) -> bool {
+    let (held, fails) = match what {
+        "copy-held" => (true, false),
+        "copy-fails" => (false, true),
+        "copy-off" => (false, false),
+        _ => return false,
+    };
+    COPY_HELD.with(|h| h.set(held));
+    COPY_FAILS.with(|f| f.set(fails));
+    true
 }
 
 #[cfg(test)]
@@ -2859,5 +3064,145 @@ mod tests {
         assert!(warm.check_preparing(true), "re-latched cold wake holds across lazy-mmap Ready");
         warm.clear();
         assert!(!warm.check_preparing(true));
+    }
+
+    // MARK: - A check stopped for a newer one (`Event::Stopped`)
+
+    use crate::brain::stand_in::{self, Helper, captured, failed, finished, hear, stopped};
+    use super::{Does, Keymap, OpeningView, PREFETCH_DELAY_MS};
+    use gpui::{AppContext as _, Entity, TestAppContext};
+
+    /// A panel on Fix, its check asked for.
+    fn panel(cx: &mut TestAppContext) -> (std::sync::Arc<Helper>, Entity<OpeningView>) {
+        let helper = cx.update(stand_in::start);
+        let view = cx.new(|cx| {
+            let mut v = OpeningView::new_blank(cx);
+            v.modes = crate::mock::tones();
+            v.panel.tones = v.modes.iter().map(|m| m.label.clone()).collect();
+            v.panel.original = "i has a apple.".into();
+            v.captured = Some(captured("i has a apple."));
+            v.ask(0, false, cx);
+            v
+        });
+        (helper, view)
+    }
+
+    fn phase(view: &Entity<OpeningView>, cx: &mut TestAppContext) -> &'static str {
+        view.read_with(cx, |v, _| match v.panel.phase {
+            Phase::Done(_) => "done",
+            Phase::Failed(_) => "failed",
+            _ => "waiting",
+        })
+    }
+
+    fn pass(ms: u64, cx: &mut TestAppContext) {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    }
+
+    /// The panel and Settings can stand side by side, and nothing else draws the panel again.
+    #[gpui::test]
+    fn a_key_changed_in_settings_is_the_open_panels_at_once(cx: &mut TestAppContext) {
+        let key = |name: &str| crate::panel_keys::named(name).expect("a key");
+        let (_helper, view) = panel(cx);
+        let does = |name: &str, cx: &mut TestAppContext| view.read_with(cx, |v, _| crate::panel::does(&v.panel, key(name)).map(|(a, _)| a));
+        assert_eq!((does("return", cx), does("f5", cx)), (Some(Does::Replace), None));
+        let had = Keymap::now();
+        crate::app::set_for_tests(|s| s.panel_keys.choose(&had, Does::Replace, key("f5")));
+        cx.update(|cx| crate::app::settings_signal(cx).update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert_eq!((does("return", cx), does("f5", cx)), (None, Some(Does::Replace)), "Return would still paste");
+    }
+
+    #[gpui::test]
+    fn the_panels_check_stopped_by_a_quick_fix_is_asked_for_again_after_it(cx: &mut TestAppContext) {
+        let (helper, view) = panel(cx);
+        crate::flow::pretend_quick_fix(true);
+        cx.update(|cx| hear(stopped(helper.newest()), cx));
+        pass(2_000, cx);
+        assert_eq!(phase(&view, cx), "waiting");
+        assert_eq!(helper.checks().len(), 1, "asked now, it would stop the Quick Fix");
+        crate::flow::pretend_quick_fix(false);
+        pass(100, cx);
+        assert_eq!(helper.checks().len(), 2);
+        // Quick Fix pressed again while the panel has its second go: it waits for that one too.
+        crate::flow::pretend_quick_fix(true);
+        cx.update(|cx| hear(stopped(helper.newest()), cx));
+        pass(2_000, cx);
+        assert_eq!((helper.checks().len(), phase(&view, cx)), (2, "waiting"));
+        crate::flow::pretend_quick_fix(false);
+        pass(100, cx);
+        assert_eq!(helper.checks().len(), 3);
+        cx.update(|cx| hear(finished(helper.newest(), "fix", "I have an apple."), cx));
+        assert_eq!(phase(&view, cx), "done");
+    }
+
+    #[gpui::test]
+    fn stopped_a_second_time_it_says_so(cx: &mut TestAppContext) {
+        let (helper, view) = panel(cx);
+        cx.update(|cx| hear(stopped(helper.newest()), cx));
+        pass(100, cx);
+        assert_eq!((helper.checks().len(), phase(&view, cx)), (2, "waiting"));
+        cx.update(|cx| hear(stopped(helper.newest()), cx));
+        pass(2_000, cx);
+        assert_eq!((helper.checks().len(), phase(&view, cx)), (2, "failed"));
+        // Try again is a fresh start, with a second go of its own.
+        view.update(cx, |v, cx| v.ask(0, true, cx));
+        cx.update(|cx| hear(stopped(helper.newest()), cx));
+        pass(100, cx);
+        assert_eq!((helper.checks().len(), phase(&view, cx)), (4, "waiting"));
+    }
+
+    #[gpui::test]
+    fn a_check_that_failed_still_says_so_at_once(cx: &mut TestAppContext) {
+        let (helper, view) = panel(cx);
+        cx.update(|cx| hear(failed(helper.newest()), cx));
+        pass(2_000, cx);
+        assert_eq!((helper.checks().len(), phase(&view, cx)), (1, "failed"));
+    }
+
+    #[gpui::test]
+    fn a_tone_read_ahead_and_stopped_is_asked_for_when_its_turn_comes(cx: &mut TestAppContext) {
+        let (helper, view) = panel(cx);
+        cx.update(|cx| hear(finished(helper.newest(), "fix", "I have an apple."), cx));
+        pass(PREFETCH_DELAY_MS + 10, cx);
+        assert_eq!(helper.checks()[1].1, "professional", "read ahead");
+        cx.update(|cx| hear(stopped(helper.newest()), cx));
+        pass(2_000, cx);
+        assert_eq!((helper.checks().len(), phase(&view, cx)), (2, "done"), "nothing to see, nothing asked");
+        view.update(cx, |v, cx| {
+            v.panel.selected = 1;
+            v.ask(1, false, cx);
+        });
+        assert_eq!((helper.checks().len(), phase(&view, cx)), (3, "waiting"));
+        assert_eq!(helper.checks()[2].1, "professional");
+    }
+
+    /// Somebody lands on a tone read ahead just before the helper says it was refused.
+    #[gpui::test]
+    fn a_tone_landed_on_just_before_it_was_stopped_is_asked_for_again(cx: &mut TestAppContext) {
+        let (helper, view) = panel(cx);
+        cx.update(|cx| hear(finished(helper.newest(), "fix", "I have an apple."), cx));
+        pass(PREFETCH_DELAY_MS + 10, cx);
+        view.update(cx, |v, cx| {
+            v.panel.selected = 1;
+            v.ask(1, false, cx);
+        });
+        assert_eq!(helper.checks().len(), 2, "the one read ahead is taken up");
+        cx.update(|cx| hear(stopped(helper.newest()), cx));
+        pass(100, cx);
+        assert_eq!((helper.checks().len(), phase(&view, cx)), (3, "waiting"));
+        // Moved on before the second go: nothing more is asked for the tone left behind.
+        crate::flow::pretend_quick_fix(true);
+        view.update(cx, |v, cx| v.ask(1, true, cx));
+        cx.update(|cx| hear(stopped(helper.newest()), cx));
+        view.update(cx, |v, cx| {
+            v.panel.selected = 0;
+            v.ask(0, false, cx);
+        });
+        crate::flow::pretend_quick_fix(false);
+        pass(100, cx);
+        assert!(helper.checks().iter().skip(4).all(|(_, tone)| tone != "professional"));
+        assert_eq!(phase(&view, cx), "done");
     }
 }

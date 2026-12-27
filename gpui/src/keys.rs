@@ -62,11 +62,6 @@ pub fn key(name: &str) -> String {
     key_for(os(), name)
 }
 
-/// Shift and the key, as one chip's text: "⇧⇥" on the Mac, "Shift+Tab" on Windows.
-pub fn shifted_chip(key_name: &str) -> String {
-    if is_mac() { format!("⇧{key_name}") } else { format!("Shift+{}", key(key_name)) }
-}
-
 /// A shortcut as caps for `os`, one per key.
 fn caps_for(os: Os, k: KeyCombo) -> Vec<String> {
     let mut out: Vec<String> = modifiers_for(os).iter().filter(|(bit, _)| k.modifiers & bit != 0).map(|(_, c)| c.to_string()).collect();
@@ -169,6 +164,20 @@ fn key_code_in(layout: &[Option<String>], key: &str) -> Option<u32> {
     (0..=50).find(|c| can_record_in(layout, *c) && key_name_in(layout, *c) == upper)
 }
 
+/// The arrows, which only the panel's own keys use.
+const ARROWS: [(&str, u32); 4] = [("left", 123), ("right", 124), ("down", 125), ("up", 126)];
+
+/// `key_code`, and the arrows: the keys one inside the panel can be (`panel_keys`).
+pub fn panel_key_code(key: &str) -> Option<u32> {
+    ARROWS.iter().find(|(n, _)| *n == key).map(|(_, c)| *c).or_else(|| key_code(key))
+}
+
+/// Never punctuation: where a comma or a bracket is, and what has to be held for it, differs from one
+/// keyboard to the next.
+pub fn can_be_a_panel_key(code: u32) -> bool {
+    ARROWS.iter().any(|(_, c)| *c == code) || with_layout(|l| can_record_in(l, code))
+}
+
 /// Whether a key pressed while recording can be part of a shortcut: a letter, a digit, or a key
 /// Iris has a name for. Never punctuation, arrows or the number pad.
 #[cfg(target_os = "macos")]
@@ -206,6 +215,7 @@ fn us_key_name(code: u32) -> String {
         (49, "Space"), (36, "↩"), (48, "⇥"), (53, "esc"), (51, "⌫"),
         (122, "F1"), (120, "F2"), (99, "F3"), (118, "F4"), (96, "F5"), (97, "F6"),
         (98, "F7"), (100, "F8"), (101, "F9"), (109, "F10"), (103, "F11"), (111, "F12"),
+        (123, "←"), (124, "→"), (125, "↓"), (126, "↑"),
     ];
     LETTERS.iter().chain(named.iter()).find(|(c, _)| *c == code).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("key {code}"))
 }
@@ -218,12 +228,6 @@ pub fn caps(k: KeyCombo) -> Vec<String> {
 /// A command inside Iris: ⌘ and the key on the Mac, Ctrl and the key on Windows.
 pub fn command(key_name: &str) -> Vec<String> {
     vec![if is_mac() { "⌘" } else { "Ctrl" }.into(), key(key_name)]
-}
-
-/// A command as one chip's text: "⌘R" on the Mac, "Ctrl+R" on Windows (`parts::split_keys`
-/// takes either apart into caps).
-pub fn command_chip(key_name: &str) -> String {
-    command(key_name).join(if is_mac() { "" } else { "+" })
 }
 
 /// A shortcut written in a sentence: "⌃⌥G" on the Mac, "Ctrl+Alt+G" on Windows.
@@ -507,6 +511,16 @@ pub enum Problem {
     TakenByAnotherApp,
     ShiftTwiceQuickFix,
     NearClash,
+    /// A shortcut for everywhere that's a key inside the panel: it would never reach the panel again.
+    IsAPanelKey(crate::panel_keys::Action),
+    /// The rest are about a key inside the panel. Another action there has it, and can take this one's.
+    PanelSwap(crate::panel_keys::Action),
+    /// Another has it, and this one has none to give for it.
+    PanelTaken(crate::panel_keys::Action),
+    OpensIris,
+    IsQuickFix,
+    NumbersPickATone,
+    NotAPanelKey,
 }
 
 impl Problem {
@@ -524,6 +538,10 @@ impl Problem {
             Problem::CommonConflict(_) | Problem::NearClash => "heads up".into(),
             Problem::UsedByOtherIrisShortcut => "already your other shortcut".into(),
             Problem::TakenByAnotherApp => "another app uses that".into(),
+            Problem::IsAPanelKey(_) => "a key in the panel already".into(),
+            Problem::PanelSwap(_) | Problem::PanelTaken(_) | Problem::OpensIris | Problem::IsQuickFix | Problem::NumbersPickATone | Problem::NotAPanelKey => {
+                self.on_the_slip("that key").0.join(" ")
+            }
         }
     }
 
@@ -537,12 +555,37 @@ impl Problem {
             Problem::TakenByAnotherApp => "Pick another shortcut so it reaches Iris.".into(),
             Problem::ShiftTwiceQuickFix => "Shift twice fires while you type.".into(),
             Problem::NearClash => "Same key as your other shortcut.".into(),
+            Problem::IsAPanelKey(a) => format!("It's {} there. Pick another.", a.spec().name),
+            Problem::PanelSwap(_) | Problem::PanelTaken(_) | Problem::OpensIris | Problem::IsQuickFix | Problem::NumbersPickATone | Problem::NotAPanelKey => {
+                self.on_the_slip("that key").1
+            }
+        }
+    }
+
+    /// The same on the slip that changes one of the panel's keys (`pages::key_slip`), which says it big: a
+    /// headline in two halves, and the line beside the key. `key` is what was pressed, by name.
+    pub fn on_the_slip(&self, key: &str) -> ([String; 2], String) {
+        let says = |first: &str, second: &str, line: &str| ([first.into(), second.into()], line.into());
+        const ANOTHER: &str = "Press a different key.";
+        match self {
+            Problem::PanelSwap(a) | Problem::PanelTaken(a) => says(&format!("{key} is taken"), &format!("by {}", a.spec().name), ANOTHER),
+            Problem::OpensIris => says("that one", "opens Iris", ANOTHER),
+            Problem::IsQuickFix => says("that one", "is Quick Fix", ANOTHER),
+            Problem::NumbersPickATone => says("the numbers", "pick a tone", ANOTHER),
+            Problem::NotAPanelKey => says("that key", "won't work here", "Try a letter, an arrow or an F key."),
+            Problem::ReservedBySystem(what) => {
+                let (whose, system) = if is_mac() { ("your Mac", "macOS") } else { ("Windows", "Windows") };
+                says(whose, "keeps that one", &format!("{system} uses it for {what}. Press another."))
+            }
+            // Only about the shortcuts that work everywhere, which have cards of their own.
+            Problem::NeedsModifier | Problem::CommonConflict(_) | Problem::TakenByAnotherApp | Problem::UsedByOtherIrisShortcut
+            | Problem::ShiftTwiceQuickFix | Problem::NearClash | Problem::IsAPanelKey(_) => ([self.lead(), String::new()], self.detail()),
         }
     }
 
     /// Warnings can still be saved; errors can't.
     pub fn is_blocking(&self) -> bool {
-        !matches!(self, Problem::CommonConflict(_) | Problem::NearClash)
+        !matches!(self, Problem::CommonConflict(_) | Problem::NearClash | Problem::PanelSwap(_))
     }
 
     pub fn check_trigger(trigger: Trigger, other: Option<Trigger>, is_quick_fix: bool) -> Option<Problem> {
@@ -617,12 +660,12 @@ impl Problem {
             return Some(Problem::NeedsModifier);
         }
         let name = key_name_in(layout, combo.key_code);
-        let reserved: [(&str, u32, &str); 14] = [
-            ("Space", CMD, "Spotlight"), ("Space", CONTROL, "switching input languages"), ("Space", CONTROL | OPTION, "switching input languages"),
-            ("⇥", CMD, "switching apps"), ("Q", CMD, "Quit"), ("W", CMD, "Close window"), ("C", CMD, "Copy"), ("V", CMD, "Paste"), ("X", CMD, "Cut"),
-            ("Z", CMD, "Undo"), ("A", CMD, "Select All"), ("S", CMD, "Save"), ("H", CMD, "Hide"), ("M", CMD, "Minimize"),
-        ];
-        if let Some(r) = reserved.iter().find(|r| r.0 == name && r.1 == mods) {
+        if let Some(what) = Self::kept_by_mac(&name, mods) {
+            return Some(Problem::ReservedBySystem(what));
+        }
+        let editing: [(&str, u32, &str); 6] =
+            [("C", CMD, "Copy"), ("V", CMD, "Paste"), ("X", CMD, "Cut"), ("Z", CMD, "Undo"), ("A", CMD, "Select All"), ("S", CMD, "Save")];
+        if let Some(r) = editing.iter().find(|r| r.0 == name && r.1 == mods) {
             return Some(Problem::ReservedBySystem(r.2));
         }
         let common: [(&str, u32, &str); 5] = [
@@ -635,22 +678,31 @@ impl Problem {
         None
     }
 
+    /// What macOS does with these keys whatever is in front, the panel too.
+    fn kept_by_mac(name: &str, mods: u32) -> Option<&'static str> {
+        use carbon::{CMD, CONTROL, OPTION, SHIFT};
+        let shifted = CONTROL | SHIFT;
+        let keeps: [(&str, u32, &str); 17] = [
+            ("Space", CMD, "Spotlight"), ("Space", CONTROL, "switching input languages"), ("Space", CONTROL | OPTION, "switching input languages"),
+            ("⇥", CMD, "switching apps"), ("⇥", CMD | SHIFT, "switching apps"), ("Q", CMD, "Quit"), ("W", CMD, "Close window"), ("H", CMD, "Hide"), ("M", CMD, "Minimize"),
+            // With Shift, the same in slow motion. macOS lists these as it lists the arrows alone, which it
+            // doesn't keep, so asking it (`hotkey::held_by`) can't tell.
+            ("←", CONTROL, "switching desktops"), ("→", CONTROL, "switching desktops"), ("←", shifted, "switching desktops"), ("→", shifted, "switching desktops"),
+            ("↑", CONTROL, "Mission Control"), ("↓", CONTROL, "showing an app's windows"), ("↑", shifted, "Mission Control"), ("↓", shifted, "showing an app's windows"),
+        ];
+        keeps.iter().find(|r| r.0 == name && r.1 == mods).map(|r| r.2)
+    }
+
     /// Windows' own keys, by the same Carbon codes (the ⌘ bit is the Windows key there). Win+G,
     /// Win+V, Ctrl+Win+V and Win+Alt+G were measured taken with RegisterHotKey on Windows 11.
     fn check_windows(combo: KeyCombo) -> Option<Problem> {
         use carbon::{CMD as WIN, CONTROL as CTRL, OPTION as ALT, SHIFT};
         let mods = combo.modifiers & (WIN | SHIFT | ALT | CTRL);
-        // Carbon key codes: L 37, D 2, E 14, R 15, V 9, G 5, I 34, S 1, A 0, Tab 48, Space 49, esc 53, F4 118,
-        // C 8, X 7, Z 6.
-        let reserved: [(u32, u32, &str); 21] = [
-            (37, WIN, "locking the PC"), (2, WIN, "showing the desktop"), (14, WIN, "File Explorer"), (15, WIN, "Run"),
-            (9, WIN, "clipboard history"), (9, CTRL | WIN, "choosing where sound plays"), (5, WIN, "the Game Bar"),
-            (5, WIN | ALT, "the Game Bar's recording"), (34, WIN, "Settings"), (1, WIN, "Search"), (1, WIN | SHIFT, "screenshots"),
-            (0, WIN, "quick settings"), (48, WIN, "Task view"), (48, ALT, "switching apps"), (49, WIN, "switching input languages"),
-            (53, CTRL | SHIFT, "Task Manager"), (118, ALT, "closing windows"),
-            (8, CTRL, "Copy"), (9, CTRL, "Paste"), (7, CTRL, "Cut"), (6, CTRL, "Undo"),
-        ];
-        if let Some(r) = reserved.iter().find(|r| r.0 == combo.key_code && r.1 == mods) {
+        if let Some(what) = Self::kept_by_windows(combo.key_code, mods) {
+            return Some(Problem::ReservedBySystem(what));
+        }
+        let editing: [(u32, u32, &str); 4] = [(8, CTRL, "Copy"), (9, CTRL, "Paste"), (7, CTRL, "Cut"), (6, CTRL, "Undo")];
+        if let Some(r) = editing.iter().find(|r| r.0 == combo.key_code && r.1 == mods) {
             return Some(Problem::ReservedBySystem(r.2));
         }
         let common: [(u32, u32, &str); 5] = [
@@ -661,6 +713,33 @@ impl Problem {
             return Some(Problem::CommonConflict(c.2));
         }
         None
+    }
+
+    /// What Windows does with these keys whatever is in front, the panel too.
+    fn kept_by_windows(code: u32, mods: u32) -> Option<&'static str> {
+        use carbon::{CMD as WIN, CONTROL as CTRL, OPTION as ALT, SHIFT};
+        // Carbon key codes: L 37, D 2, E 14, R 15, V 9, G 5, I 34, S 1, A 0, Tab 48, Space 49, esc 53, F4 118.
+        let keeps: [(u32, u32, &str); 18] = [
+            (37, WIN, "locking the PC"), (2, WIN, "showing the desktop"), (14, WIN, "File Explorer"), (15, WIN, "Run"),
+            (9, WIN, "clipboard history"), (9, CTRL | WIN, "choosing where sound plays"), (5, WIN, "the Game Bar"),
+            (5, WIN | ALT, "the Game Bar's recording"), (34, WIN, "Settings"), (1, WIN, "Search"), (1, WIN | SHIFT, "screenshots"),
+            (0, WIN, "quick settings"), (48, WIN, "Task view"), (48, ALT, "switching apps"), (48, ALT | SHIFT, "switching apps"),
+            (49, WIN, "switching input languages"), (53, CTRL | SHIFT, "Task Manager"), (118, ALT, "closing windows"),
+        ];
+        keeps.iter().find(|r| r.0 == code && r.1 == mods).map(|r| r.2)
+    }
+}
+
+/// What the computer does with `combo` before the panel would hear it. On Windows that's every key held
+/// with the Windows key, and the window's own menu on Alt and the space bar.
+pub fn kept_by_system(os: Os, combo: KeyCombo) -> Option<&'static str> {
+    use carbon::{CMD, CONTROL, OPTION, SHIFT};
+    let mods = combo.modifiers & (CMD | SHIFT | OPTION | CONTROL);
+    match os {
+        Os::Mac => Problem::kept_by_mac(&key_name(combo.key_code), mods),
+        Os::Windows => Problem::kept_by_windows(combo.key_code, mods)
+            .or_else(|| (combo.key_code == 49 && mods == OPTION).then_some("the window menu"))
+            .or_else(|| (mods & CMD != 0).then_some("its own shortcuts")),
     }
 }
 
@@ -809,7 +888,6 @@ mod tests {
         assert_eq!(caps(KeyCombo::OPEN), ["⌃", "⌥", "G"]);
         assert_eq!(caps(KeyCombo::QUICK_FIX), ["⌃", "⌥", "⇧", "G"]);
         assert_eq!(command("R"), ["⌘", "R"]);
-        assert_eq!(command_chip("R"), "⌘R");
         assert_eq!(inline(KeyCombo::OPEN), "⌃⌥G");
         assert_eq!(open_default(), KeyCombo::OPEN);
         assert_eq!(labelled("⌃".into()), (Some("⌃".to_string()), "control".to_string()));

@@ -365,6 +365,9 @@ public enum LlamaGenerationDriver {
     ///   without a saved state keeps the answer the same either way.
     /// - When the prefix is read fresh, its state goes to `onCapturedSnapshot` before any token
     ///   of the user's draft has reached the session.
+    /// - When a resident slot took it instead, `savePinned` is called once: right after the first
+    ///   words went out, or at the end of a run that sent none, cancelled or not. Copying a state
+    ///   out and writing it must hold up neither these first words nor those of the next tone.
     /// - The answer ends at the model's end token (whose text is never sent) or at `maxTokens`,
     ///   which sends `.truncated`.
     ///
@@ -381,11 +384,19 @@ public enum LlamaGenerationDriver {
         residentPrefixSlot: Int? = nil,
         onPrefixReady: (() -> Void)? = nil,
         pinPrefix: (() -> Bool)? = nil,
+        savePinned: (() -> Void)? = nil,
         onCapturedSnapshot: ((Data) -> Void)?,
         onEvent: (TextStreamEvent) -> Void
     ) throws -> LlamaGenerationStats {
         var stats = LlamaGenerationStats()
         if session.isCancelled { throw LlamaSessionError.cancelled }
+        var unsaved: (() -> Void)?  // set once the prefix is pinned
+        func savePinnedOnce() {
+            let save = unsaved
+            unsaved = nil
+            save?()
+        }
+        defer { savePinnedOnce() }
 
         let prompt = LlamaChatTemplate.render(request.turns, family: request.family)
         let fullTokens = try session.tokenize(prompt, addSpecial: true, parseSpecial: true)
@@ -485,7 +496,9 @@ public enum LlamaGenerationDriver {
                 guard session.nPast == prefix.count, !session.isDirty else { throw LlamaSessionError.stateError }
                 // The session holds exactly the prefix: the only moment its state may be saved or pinned.
                 let pinned = pinPrefix?() ?? false
-                if !pinned {
+                if pinned {
+                    unsaved = savePinned
+                } else {
                     if let onCapturedSnapshot, let captured = try captureIfPossible(session) {
                         onCapturedSnapshot(captured)
                         stats.snapshotCaptured = true
@@ -510,7 +523,10 @@ public enum LlamaGenerationDriver {
             if session.isEOG(token) { return false }
             emitted += 1
             let text = assembler.push(session.tokenBytes(token))
-            if !text.isEmpty { onEvent(.text(text)) }
+            if !text.isEmpty {
+                onEvent(.text(text))
+                savePinnedOnce()
+            }
             return true
         }
         /// Flushes held bytes and closes the answer.

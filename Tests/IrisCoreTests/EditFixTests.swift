@@ -339,15 +339,16 @@ import Testing
         #expect(g2.calls[1].temperature == 0)
 
         // 5) Real `.truncated` event propagation (Fable + Carbon Must-Fix #3/#2):
-        //    Marked stream hitting maxTokens mid-§3 keeps §1 and discards chopped §3.
-        let gTrunc = MockGen([[
-            .text("§1 First sentence fixed.\n"),
-            .text("§3 Third sent"),
-            .truncated,
-        ]])
+        //    Marked stream hitting maxTokens mid-§3 is asked again with more room: the chopped §3 is
+        //    never pasted, and §1 alone is never shown as the whole Fix.
+        let gTrunc = MockGen([
+            [.text("§1 First sentence fixed.\n"), .text("§3 Third sent"), .truncated],
+            [.text("§1 First sentence fixed.\n"), .text("§3 Third sentence is OK.")],
+        ])
         let rTrunc = Rewriter(generator: gTrunc, fixProtocol: .hybridEdit(cfg))
-        let outTrunc = try await rTrunc.check("First sentance fixed. Second sentence ok. Third sentence ok.", mode: .fix)
-        #expect(outTrunc.text == "First sentence fixed. Second sentence ok. Third sentence ok.")
+        let outTrunc = try await rTrunc.check("First sentance fixed. Second sentence ok. Third sentence are ok.", mode: .fix)
+        #expect(outTrunc.text == "First sentence fixed. Second sentence ok. Third sentence is OK.")
+        #expect(gTrunc.calls.count == 2)
     }
 
     private struct ParserParityVector: Decodable {

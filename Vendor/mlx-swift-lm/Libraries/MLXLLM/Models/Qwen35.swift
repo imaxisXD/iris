@@ -983,8 +983,10 @@ public class Qwen35TextModelInner: Module {
         super.init()
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache?]? = nil) -> MLXArray {
-        forward(inputs, cache: cache, applyFinalNorm: true)
+    func callAsFunction(
+        _ inputs: MLXArray, cache: [KVCache?]? = nil, inRuns: Bool = false
+    ) -> MLXArray {
+        forward(inputs, cache: cache, applyFinalNorm: true, inRuns: inRuns)
     }
 
     /// Backbone hidden states with optional final normalization.
@@ -997,7 +999,8 @@ public class Qwen35TextModelInner: Module {
         cache: [KVCache?]? = nil,
         applyFinalNorm: Bool,
         checkpointAfter: Int? = nil,
-        stashReplay: Bool = false
+        stashReplay: Bool = false,
+        inRuns: Bool = false
     ) -> MLXArray {
         if applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
             let step = decodeStep(inputs, caches)
@@ -1020,6 +1023,8 @@ public class Qwen35TextModelInner: Module {
             createSSMMask(h: hiddenStates, cache: cacheArray?[$0] as? MambaCache)
         }
 
+        let run = inRuns ? Self.layersPerRun(tokens: inputs.dim(1)) : nil
+        var runBefore: MLXArray?
         for (i, layer) in layers.enumerated() {
             let mask = layer.isLinear ? ssmMask : nil
             let attnMask =
@@ -1028,10 +1033,26 @@ public class Qwen35TextModelInner: Module {
             hiddenStates = layer(
                 hiddenStates, attentionMask: attnMask, ssmMask: mask, cache: cacheArray?[i],
                 checkpointAfter: checkpointAfter, stashReplay: stashReplay)
+            if let run, (i + 1).isMultiple(of: run), i + 1 < layers.count {
+                // The run's caches go with it: left for later, each would keep its layer's
+                // working memory until then.
+                let states = (i + 1 - run ... i).flatMap { cacheArray?[$0]?.innerState() ?? [] }
+                asyncEval([hiddenStates] + states)
+                if let runBefore { eval(runBefore) }
+                runBefore = hiddenStates
+            }
         }
 
         return applyFinalNorm ? norm(hiddenStates) : hiddenStates
     }
+
+    /// Iris: how many layers of a prompt are handed to the GPU at a time, or nil for all at once.
+    ///
+    /// Handing over a layer sets aside its working memory (~62 MB for 540 tokens of Qwen 3.5 2B),
+    /// which comes back only once the GPU has done it. Without waiting, ~15 of the 24 piled up, 1 GB
+    /// for a moment. Two at a time, the next two handed over while the GPU does the two before, take
+    /// a third of that and keep it just as busy. What comes out is the same, bit for bit.
+    static func layersPerRun(tokens: Int) -> Int? { tokens > 64 ? 2 : nil }
 
     // MARK: - Whole-step decode schedule
 
@@ -1307,13 +1328,13 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
             let numChunks = (totalPositions + stepSize - 1) / stepSize
             let reserving = Swift.max(1, Swift.min(stepSize, totalPositions / numChunks))
             processed = try prefill.forEachChunk(total: totalPositions, reserving: reserving) { range in
-                _ = model(y[0..., range], cache: optCache)
-                asyncEval(cache)
+                _ = model(y[0..., range], cache: optCache, inRuns: true)
+                eval(cache)  // Done before the next stretch, so the two never add up.
             }
         }
         try Task.checkCancellation()
         let tailInput = processed == 0 ? y : y[0..., processed...]
-        let hiddenStates = model(tailInput, cache: optCache)
+        let hiddenStates = model(tailInput, cache: optCache, inRuns: true)
         let logitsHidden =
             hiddenStates.dim(1) > 1 ? hiddenStates[0..., (-1)..., 0...] : hiddenStates
         let logits: MLXArray
@@ -1334,8 +1355,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         var pos = 0
         while pos < total {
             let end = Swift.min(pos + stepSize, total)
-            _ = model(y[0..., pos ..< end], cache: cache)
-            if end < total { asyncEval(cache) }
+            _ = model(y[0..., pos ..< end], cache: cache, inRuns: true)
+            if end < total { eval(cache) }
             pos = end
         }
     }

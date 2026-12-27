@@ -40,6 +40,11 @@ base64 = "0.22"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 sha2 = "0.10"
 
+# GPUI's Windows side with one fix GPUI has merged but not released (its thread for screen refreshes
+# sleeps while no window is open). Drop it at the next GPUI release: Vendor/…/IRIS-CHANGES.md.
+[patch.crates-io]
+gpui_platform_windows = { path = "../Vendor/gpui_platform_windows" }
+
 [profile.dev]
 debug = "line-tables-only"
 opt-level = 1

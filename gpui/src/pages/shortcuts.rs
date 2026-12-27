@@ -11,7 +11,9 @@ use crate::controls::{self as c, Button};
 use crate::hotkey::{Action, RecorderSignal};
 use crate::interact::{self as live, Act, Live, act};
 use crate::live_settings::MOMENT;
+use crate::pages::in_the_panel;
 use crate::pages::notes::{self, Cap};
+use crate::panel_keys;
 use crate::keycap::{Face as KeyFace, labeled as labeled_keycap_face, labeled_w};
 use crate::parts::*;
 use crate::pen::{self, Pen};
@@ -33,18 +35,67 @@ pub const BENCH_FIXED: &str = "Let's meet tomorrow at 3.";
 /// Fixed height of every `"you press"` scrap across all states (rest, listening, error, warn,
 /// nudge, off) so switching states never shifts the scraps or pushes Section 02.
 const SCRAP_H: f32 = 148.0;
+/// Where a scrap's buttons stand, Change at the left and Try at the right.
+const BUTTONS_Y: f32 = 110.0;
 
-/// A scrap recorder's live state: which shortcut is listening, currently held modifiers,
+/// Which key is being recorded: one of the two shortcuts for everywhere (`ACTION_OPEN`,
+/// `ACTION_QUICK_FIX`), or a key inside the panel (`pages::in_the_panel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Everywhere(i64),
+    Panel(panel_keys::Action),
+}
+
+/// `Fields::keys`: a keyboard each for the two scraps, and one for the panel's list, where only one row
+/// listens at a time.
+pub const PANEL_KEYBOARD: usize = 2;
+
+/// The recorder's live state: which key is listening, currently held modifiers,
 /// the keys last attempted (so error & warning states show the keys they're talking about),
-/// any validation problem, and a warned trigger awaiting `Use anyway`.
+/// any validation problem, and a warned trigger awaiting `Use anyway` or `Swap`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recording {
-    pub action: i64,
+    pub slot: Slot,
     pub listening: bool,
     pub held_mods: u32,
     pub attempted: Option<Trigger>,
     pub problem: Option<Problem>,
     pub pending: Option<Trigger>,
+    /// The new key of one of the panel's actions, saved already and shown for a moment (`land`).
+    pub landed: Option<Landed>,
+    /// Since when it's as it is: waiting for a key, refusing one, or showing the new one.
+    pub at: Instant,
+}
+
+/// A key somebody just gave one of the panel's actions, and the one it had.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Landed {
+    pub key: KeyCombo,
+    pub was: Option<KeyCombo>,
+}
+
+impl Recording {
+    /// Waiting for a key, nothing pressed yet.
+    pub fn of(slot: Slot) -> Recording {
+        Recording { slot, listening: true, held_mods: 0, attempted: None, problem: None, pending: None, landed: None, at: Instant::now() }
+    }
+
+    /// The key last pressed, when it was one and not a tap or a hold.
+    pub fn tried(&self) -> Option<KeyCombo> {
+        match self.attempted {
+            Some(Trigger::Keys(k)) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// Whether the slip shows an empty key, with a line blinking in it as in a box to type in.
+    pub fn blinks(&self) -> bool {
+        matches!(self.slot, Slot::Panel(_)) && self.held_mods == 0 && self.problem.is_none() && self.landed.is_none()
+    }
+
+    pub fn caret_is_on(&self, now: Instant) -> bool {
+        (now.duration_since(self.at).as_millis() as u64 / crate::text_field::BLINK_MS).is_multiple_of(2)
+    }
 }
 
 /// Try Bench's interactive stage state (kept in `MOMENT.bench`, never persisted to disk).
@@ -139,7 +190,7 @@ impl BenchState {
     }
 }
 
-/// Whether either scrap is actively listening for new keys (blocks stage routing).
+/// Whether a scrap or a key of the panel's is actively listening (blocks stage routing).
 pub fn is_recording() -> bool {
     MOMENT.with(|m| m.borrow().recording.as_ref().is_some_and(|r| r.listening))
 }
@@ -312,7 +363,9 @@ pub fn reset_bench(field: Option<&gpui::Entity<crate::text_field::TextField>>, c
 pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let s = cx.scale;
 
-    // 01: Shortcuts — Restore defaults on the heading baseline, then Try Bench + two scraps.
+    // 01: Shortcuts — Try Bench + two scraps, then how to undo a Replace and Restore shortcuts.
+    let d = crate::store::Settings::default();
+    let changed = v.open_shortcut != d.open_shortcut || v.quick_fix != d.quick_fix_shortcut;
     let bench_entity = v.fields.as_ref().map(|f| f.bench.entity.clone());
     let restore = act(move |window, cx| {
         let d = crate::store::Settings::default();
@@ -326,61 +379,29 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
         crate::hotkey::refresh();
         window.refresh();
     });
-    let (restore, restore_w) = c::button(&Button::secondary("Restore defaults").compact(), s, restore);
-    let brush_box = line_box(24.0, BRUSH_LINE);
-    let title_base = (brush_box - 24.0 * BRUSH_LINE) / 2.0 + 24.0 * BRUSH_ASCENT;
-    let button_base = (26.0 - 12.5 * MONO_LINE) / 2.0 + 12.5;
-    let restore = div().flex_none().mt(z(title_base - button_base)).child(restore);
+    // Under the two it restores, and only once one of them isn't as it came: beside the title it was
+    // printed over the corner's ghost word. "Restore defaults" is the next section's, just below.
+    let restore = changed.then(|| c::button(&Button::secondary("Restore shortcuts").compact(), s, restore).0);
 
-    let bench_body = try_bench(v, w, s);
-
-    // 02: the panel's keys, unchanged.
-    let next_tone = format!("Next tone ({} goes back)", crate::keys::shifted_chip("⇥"));
-    let keys = [
-        (crate::keys::key("↵"), "Replace your text with the result"),
-        (crate::keys::key("⇥"), next_tone.as_str()),
-        ("1–6".to_string(), "Jump to a tone"),
-        (crate::keys::key("↓"), "Go to the next fix (↑ goes back)"),
-        (crate::keys::key("space"), "Undo that fix, or fix it again"),
-        (crate::keys::command_chip("C"), "Copy the result"),
-        (crate::keys::command_chip("R"), "Try again: write a new version"),
-        (crate::keys::key("esc"), "Close without changing anything"),
-    ];
-    let mut table = column().w(z(w));
-    for (i, (combo, what)) in keys.iter().enumerate() {
-        let caps = split_keys(combo).into_iter().fold(row().gap(z(3.0)), |r, k| r.child(keycap(&k, s)));
-        let r = row().gap(z(12.0)).items_center()
-            .child(div().flex_none().w(z(56.0)).child(caps))
-            .child(t(*what, body(), hue::I11))
-            .child(grow());
-        table = table.child(c::table_row(&format!("panel-key-{i}"), r, i == keys.len() - 1, i as i64, w, 1.0));
-    }
+    let bench_body = try_bench(v, w, restore, s);
 
     vec![
         section(
             Some(1),
             "Shortcuts",
             Some("They work in any app."),
-            Some((restore.into_any_element(), restore_w)),
+            None,
             Some(bench_body),
             w,
             s,
         ),
-        section(
-            Some(2),
-            "In the panel",
-            Some("Only while the panel is open, so they never clash with other apps."),
-            None,
-            Some(table),
-            w,
-            s,
-        ),
+        in_the_panel::content(v, w, cx),
     ]
 }
 
 // MARK: - Try Bench
 
-fn try_bench(v: &Values, w: f32, scale: f32) -> Div {
+fn try_bench(v: &Values, w: f32, restore: Option<gpui::AnyElement>, scale: f32) -> Div {
     let narrow = w < 520.0;
     let stage_h: f32 = if narrow { 286.0 } else { 318.0 };
     let overlap: f32 = 16.0;
@@ -407,14 +428,14 @@ fn try_bench(v: &Values, w: f32, scale: f32) -> Div {
         .child(at(stage, 0.0, 0.0))
         .child(at(scraps_el, 0.0, stage_h - overlap));
 
-    // Footer below the scraps: ⌘ Z undoes a Replace.
-    let foot = column().w(z(w)).gap(z(6.0));
+    // Footer below the scraps: ⌘ Z undoes a Replace, and Restore shortcuts at the right.
+    let foot = row().w(z(w)).h(z(26.0)).items_center().justify_between();
     let undo_caps = crate::keys::command("Z");
     let undo_line = undo_caps.iter().fold(row().gap(z(4.0)).items_center(), |r, k| r.child(keycap(k, scale)))
         .child(t("undoes a Replace.", caption(), hue::I10))
         .id("settings-undo-keys")
         .aria_label(format!("{} Z undoes a Replace.", crate::keys::spoken_cap(&undo_caps[0])));
-    let foot = foot.child(undo_line);
+    let foot = foot.child(undo_line).children(restore);
 
     let mut page = column().w(z(w)).gap(z(12.0));
     // If something else answers to a shortcut (matches the menu bar slip's "Change shortcut…"
@@ -595,7 +616,7 @@ fn bench_stage(v: &Values, w: f32, h: f32, narrow: bool, scale: f32) -> Div {
         } else {
             act(|_, _| {})
         };
-        stage = stage.child(at(mini_panel(answer_text, v.bench.fixed_words, panel_w, panel_h, scale, replace_act).opacity(panel_p), box_stage_x, panel_y + dy));
+        stage = stage.child(at(mini_panel(answer_text, v.bench.fixed_words, &v.panel_keys.chip(panel_keys::Action::Replace), panel_w, panel_h, scale, replace_act).opacity(panel_p), box_stage_x, panel_y + dy));
     }
 
     // Real ToastView landing cleanly right above the text box INSIDE the Messages window (rises 8pt
@@ -754,6 +775,15 @@ fn bench_window(v: &Values, w: f32, h: f32, bubble_opacity: f32, mark0_p: f32, m
             }
         });
         let on_key: Rc<dyn Fn(&gpui::KeyDownEvent, &mut gpui::Window, &mut gpui::App)> = Rc::new(move |e, window, cx| {
+            // The mini panel's button, by the key it shows, a letter too: with the real panel open, the keys
+            // are the panel's. Return goes on working here (`submit`).
+            let open = MOMENT.with(|m| m.borrow().bench.panel_open);
+            if open && crate::hotkey::pressed(e).and_then(|k| panel_keys::Keymap::now().find(k)).is_some_and(|(a, _)| a == panel_keys::Action::Replace) {
+                cx.stop_propagation();
+                replace_bench(Some(&bench_ent_key), cx);
+                window.refresh();
+                return;
+            }
             let k = &e.keystroke;
             let m = k.modifiers;
             let has_shortcut_mod = m.control || m.alt || m.platform;
@@ -816,9 +846,8 @@ fn bench_window(v: &Values, w: f32, h: f32, bubble_opacity: f32, mark0_p: f32, m
 }
 
 /// The mini paper Iris panel floating above the practice box when Open Iris fires on Try Bench.
-fn mini_panel(answer: &str, words: usize, w: f32, h: f32, scale: f32, on_replace: Act) -> Div {
-    let chip = crate::keys::key("↵");
-    let (btn, _) = c::button(&Button::primary("Replace").key_chip(&chip).compact().id("bench-replace"), scale, on_replace);
+fn mini_panel(answer: &str, words: usize, key: &str, w: f32, h: f32, scale: f32, on_replace: Act) -> Div {
+    let (btn, _) = c::button(&Button::primary("Replace").key_chip(key).compact().id("bench-replace"), scale, on_replace);
     let max_text_w = w - 24.0;
     let shown = fit_single_line(answer, max_text_w, 13.5);
     let count_line = if words == 1 { "Fix · 1 word".to_string() } else { format!("Fix · {words} words") };
@@ -892,7 +921,8 @@ pub fn needs_a_look(v: &Values) -> bool {
 fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, scale: f32) -> Div {
     let saved = saved_trigger(v, action);
     let trouble = trouble_with(v, action);
-    let rec = v.recording.as_ref().filter(|r| r.action == action);
+    let slot = Slot::Everywhere(action);
+    let rec = v.recording.as_ref().filter(|r| r.slot == slot);
     let is_listening = rec.is_some_and(|r| r.listening);
     let held_mods = rec.map_or(0, |r| r.held_mods);
     let problem = rec.and_then(|r| r.problem.clone());
@@ -939,6 +969,7 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
     // Optional inner action button overlaid as a sibling above `card` (never nested inside the
     // scrap's `pressable` button, so clicks never bubble into recording mode or nest AXButtons).
     let mut overlay_btn: Option<(gpui::AnyElement, f32, f32)> = None;
+    let mut change: Option<Button> = None;
 
     // Bottom slot (`y = 58..136`, 78pt tall) — every state fits cleanly without resizing the scrap.
     let bottom: Div = if let Some(p) = &problem {
@@ -1066,12 +1097,11 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
                     let mut mm = m.borrow_mut();
                     mm.bench.fumble_nudge = false;
                     mm.recording = Some(Recording {
-                        action: ACTION_OPEN,
                         listening: false,
-                        held_mods: 0,
                         attempted: Some(candidate),
                         problem: Some(problem),
                         pending: (!blocking).then_some(candidate),
+                        ..Recording::of(Slot::Everywhere(ACTION_OPEN))
                     });
                 });
             } else if save_trigger(ACTION_OPEN, Some(candidate)) {
@@ -1093,7 +1123,7 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
             .child(t("hard to reach in one go", toast::brush_line(16.5, lead_h), hue::WARN_TEXT))
             .child(t("Tapping one key twice does the same.", caption(), hue::I11))
     } else {
-        // Rest: clear description of what this shortcut does, plus Click to change + Try on the bottom row.
+        // Rest: clear description of what this shortcut does, plus Change + Try on the bottom row.
         let desc = if action == ACTION_OPEN {
             "Checks the box you're typing in."
         } else {
@@ -1104,9 +1134,7 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
                 None => "Turned off. Only the panel opens.",
             }
         };
-        let prompt = if is_off { "Click to set keys" } else { "Click to change" };
-        let foot_row = row().w(z(inner_w)).h(z(26.0)).items_center().justify_between()
-            .child(t(prompt, caption(), hue::I10));
+        change = Some(Button::secondary(if is_off { "Set keys" } else { "Change" }).compact());
         // No Try for a shortcut that isn't getting through: it would play as if it worked.
         if !is_off && !matches!(trouble, Some(Trouble::Taken | Trouble::NotListening)) {
             let act_kind = if action == ACTION_OPEN { Action::Open } else { Action::QuickFix };
@@ -1116,8 +1144,8 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
                 trigger_bench(act_kind, bench_entity.as_ref(), cx);
                 window.refresh();
             });
-            let (try_btn, try_w) = c::button(&Button::ghost("Try").compact().id(format!("bench-try-{action}")), scale, test_act);
-            overlay_btn = Some((try_btn, w - 14.0 - try_w, 110.0));
+            let (try_btn, try_w) = c::button(&Button::secondary("Try").compact().id(format!("bench-try-{action}")), scale, test_act);
+            overlay_btn = Some((try_btn, w - 14.0 - try_w, BUTTONS_Y));
         }
         let says = match trouble {
             Some(tr) => {
@@ -1129,9 +1157,7 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
             }
             None => para_out(desc, caption(), hue::I11, inner_w),
         };
-        column().w(z(inner_w)).h(z(78.0)).justify_between()
-            .child(says)
-            .child(foot_row)
+        column().w(z(inner_w)).child(says)
     };
 
     let l = live::get().unwrap_or_else(Live::still);
@@ -1146,10 +1172,10 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
     let focus_handle = v.fields.as_ref().map(|f| f.keys[(action - 1) as usize].clone());
     let click_focus = focus_handle.clone();
     let press_act = act(move |window, cx| {
-        if listening(action) {
-            stop(Some(action));
+        if listening(slot) {
+            stop(Some(slot));
         } else if let Some(fh) = &click_focus {
-            start(action, fh, window, cx);
+            start(slot, fh, window, cx);
         }
         window.refresh();
     });
@@ -1182,42 +1208,17 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
         if let Some(b) = bottom_cell.take() {
             s = s.child(at(b, 14.0, 58.0));
         }
+        // The whole scrap is the button. This is where it says so, warming up with the rest of it.
+        if let Some(b) = &change {
+            s = s.child(at(c::button_face(b, live::Interaction { hover, ..Default::default() }, false, scale), 14.0, BUTTONS_Y));
+        }
         s.into_any_element()
     })
     .role(Role::Button)
     .aria_label(spoken);
 
     if let Some(fh) = focus_handle {
-        card = card.track_focus(&fh)
-            .on_key_down(move |e, window, cx| {
-                let has_problem = MOMENT.with(|m| {
-                    m.borrow().recording.as_ref().is_some_and(|r| r.action == action && !r.listening && r.problem.is_some())
-                });
-                if has_problem && e.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    MOMENT.with(|m| m.borrow_mut().recording = None);
-                    window.refresh();
-                    return;
-                }
-                if listening(action) {
-                    cx.stop_propagation();
-                    heard_key(action, e, window);
-                }
-            })
-            .on_modifiers_changed(move |e, window, _| {
-                if listening(action) {
-                    let mods = mods_from_gpui(e.modifiers);
-                    MOMENT.with(|m| {
-                        if let Some(r) = m.borrow_mut().recording.as_mut()
-                            && r.action == action
-                            && r.listening
-                        {
-                            r.held_mods = mods;
-                        }
-                    });
-                    window.refresh();
-                }
-            });
+        card = hear(card, slot, &fh);
     }
 
     // Tilted masking tape stuck over the scrap's top-left corner, bridging sky & paper.
@@ -1231,8 +1232,50 @@ fn scrap(v: &Values, action: i64, tape_title: &'static str, w: f32, seed: i64, s
     wrap
 }
 
-/// Renders currently held modifier caps + bare paper `"…"` cap immediately (zero transition frame).
-fn held_mods_row(mods: u32, max_w: f32, scale: f32) -> Div {
+/// Gives `el` the keyboard and the recorder's ears while `slot` listens.
+pub fn hear(el: gpui::Stateful<Div>, slot: Slot, focus: &gpui::FocusHandle) -> gpui::Stateful<Div> {
+    el.track_focus(focus)
+        .on_key_down(move |e, window, cx| {
+            // A new key being shown: the next one only puts the slip away.
+            if MOMENT.with(|m| m.borrow().recording.as_ref().is_some_and(|r| r.slot == slot && r.landed.is_some())) {
+                cx.stop_propagation();
+                if !crate::hotkey::still_held(e) {
+                    stop(None);
+                    window.refresh();
+                }
+                return;
+            }
+            let has_problem = MOMENT.with(|m| {
+                m.borrow().recording.as_ref().is_some_and(|r| r.slot == slot && !r.listening && r.problem.is_some())
+            });
+            if has_problem && e.keystroke.key == "escape" {
+                cx.stop_propagation();
+                MOMENT.with(|m| m.borrow_mut().recording = None);
+                window.refresh();
+                return;
+            }
+            if listening(slot) {
+                cx.stop_propagation();
+                heard_key(slot, e, window, cx);
+            }
+        })
+        .on_modifiers_changed(move |e, window, _| {
+            if listening(slot) {
+                let mods = mods_from_gpui(e.modifiers);
+                MOMENT.with(|m| {
+                    if let Some(r) = m.borrow_mut().recording.as_mut()
+                        && r.slot == slot
+                        && r.listening
+                    {
+                        r.held_mods = mods;
+                    }
+                });
+                window.refresh();
+            }
+        })
+}
+
+pub fn held_caps(mods: u32) -> Vec<Cap> {
     let mut caps: Vec<Cap> = vec![];
     let order = if crate::keys::is_mac() {
         [(carbon::CONTROL, Some("⌃"), "control"), (carbon::OPTION, Some("⌥"), "option"), (carbon::SHIFT, Some("⇧"), "shift"), (carbon::CMD, Some("⌘"), "command")]
@@ -1244,9 +1287,17 @@ fn held_mods_row(mods: u32, max_w: f32, scale: f32) -> Div {
             caps.push((sym, word));
         }
     }
-    let total_w: f32 = caps.iter().map(|(s, w)| labeled_w(w, *s)).sum::<f32>()
-        + 30.0
-        + 5.0 * caps.len() as f32;
+    caps
+}
+
+fn held_mods_w(mods: u32) -> f32 {
+    let caps = held_caps(mods);
+    caps.iter().map(|(s, w)| labeled_w(w, *s)).sum::<f32>() + 30.0 + 5.0 * caps.len() as f32
+}
+
+/// Renders currently held modifier caps + bare paper `"…"` cap immediately (zero transition frame).
+fn held_mods_row(mods: u32, max_w: f32, scale: f32) -> Div {
+    let (caps, total_w) = (held_caps(mods), held_mods_w(mods));
     let k = if total_w > max_w { (max_w / total_w).clamp(0.7, 1.0) } else { 1.0 };
     with_zoom(zoom() * k, || {
         let mut r = row().gap(z(5.0)).items_center().h(z(38.0));
@@ -1304,7 +1355,7 @@ fn trigger_visual(trigger: Trigger, action: i64, max_w: f32, face: KeyFace, scal
 
 // MARK: - Listening & saving
 
-fn mods_from_gpui(m: gpui::Modifiers) -> u32 {
+pub fn mods_from_gpui(m: gpui::Modifiers) -> u32 {
     let mut mods = 0u32;
     for (on, bit) in [
         (m.platform, carbon::CMD),
@@ -1319,22 +1370,19 @@ fn mods_from_gpui(m: gpui::Modifiers) -> u32 {
     mods
 }
 
-fn listening(action: i64) -> bool {
-    MOMENT.with(|m| m.borrow().recording.as_ref().is_some_and(|r| r.action == action && r.listening))
+pub fn recording_slot() -> Option<Slot> {
+    MOMENT.with(|m| m.borrow().recording.as_ref().map(|r| r.slot))
 }
 
-/// Starts listening on a scrap: pauses global hotkeys, takes keyboard focus, and installs the
+fn listening(slot: Slot) -> bool {
+    MOMENT.with(|m| m.borrow().recording.as_ref().is_some_and(|r| r.slot == slot && r.listening))
+}
+
+/// Starts listening on a scrap or a key of the panel's: pauses global hotkeys, takes keyboard focus, and installs the
 /// recorder for side-specific Tap twice, Hold, and live held modifiers.
-fn start(action: i64, focus: &gpui::FocusHandle, window: &mut gpui::Window, cx: &mut gpui::App) {
+pub fn start(slot: Slot, focus: &gpui::FocusHandle, window: &mut gpui::Window, cx: &mut gpui::App) {
     MOMENT.with(|m| {
-        m.borrow_mut().recording = Some(Recording {
-            action,
-            listening: true,
-            held_mods: 0,
-            attempted: None,
-            problem: None,
-            pending: None,
-        });
+        m.borrow_mut().recording = Some(Recording::of(slot));
     });
     crate::hotkey::set_paused(true);
     let acx = cx.to_async();
@@ -1344,7 +1392,7 @@ fn start(action: i64, focus: &gpui::FocusHandle, window: &mut gpui::Window, cx: 
                 let changed = MOMENT.with(|m| {
                     let mut m = m.borrow_mut();
                     if let Some(r) = m.recording.as_mut()
-                        && r.action == action
+                        && r.slot == slot
                         && r.listening
                         && r.held_mods != mods
                     {
@@ -1364,7 +1412,9 @@ fn start(action: i64, focus: &gpui::FocusHandle, window: &mut gpui::Window, cx: 
                 }
             }
             RecorderSignal::Gesture(trigger) => {
-                if !listening(action) {
+                // Tapping twice and holding are for the shortcuts that work everywhere.
+                let Slot::Everywhere(action) = slot else { return };
+                if !listening(slot) {
                     return;
                 }
                 commit_trigger(action, trigger);
@@ -1382,26 +1432,22 @@ fn start(action: i64, focus: &gpui::FocusHandle, window: &mut gpui::Window, cx: 
     window.focus(focus, cx);
 }
 
-/// Test/demo hook to enter listening mode on a scrap from the control socket.
-pub fn start_for_test(action: i64, focus: &gpui::FocusHandle, window: &mut gpui::Window, cx: &mut gpui::App) {
-    start(action, focus, window, cx);
-}
-
 /// Stops listening (Escape, a second click, clicking away, page turn): resumes global hotkeys.
-pub fn stop(action: Option<i64>) {
+pub fn stop(slot: Option<Slot>) {
     let was = MOMENT.with(|m| {
         let mut m = m.borrow_mut();
         let Some(r) = m.recording.as_mut() else { return false };
-        if action.is_some_and(|a| a != r.action) {
+        if slot.is_some_and(|s| s != r.slot) {
             return false;
         }
         let was_listening = r.listening;
         r.listening = false;
         r.held_mods = 0;
-        // On page turn / window close (`action.is_none()`), always clear stale errors and warnings.
-        // On blur / second click (`action.is_some()`), keep only a non-blocking warning waiting on
+        // On page turn / window close (`slot.is_none()`), always clear stale errors and warnings.
+        // On blur / second click (`slot.is_some()`), keep only a non-blocking warning waiting on
         // "Use anyway"; clear idle listening and blocking errors so nothing strands with a dead Esc.
-        if action.is_none() || r.pending.is_none() {
+        // The panel's list never keeps one: its slip lies over the rows somebody clicked away to.
+        if slot.is_none() || r.pending.is_none() || matches!(r.slot, Slot::Panel(_)) {
             m.recording = None;
         }
         was_listening
@@ -1419,19 +1465,30 @@ pub fn dismiss_bench() {
     });
 }
 
-/// A `KeyDownEvent` while listening on a scrap (Keys together, esc, or ⌫ for Quick Fix off).
-fn heard_key(action: i64, e: &gpui::KeyDownEvent, window: &mut gpui::Window) {
+/// A `KeyDownEvent` while listening (Keys together, esc, or ⌫ for Quick Fix off).
+fn heard_key(slot: Slot, e: &gpui::KeyDownEvent, window: &mut gpui::Window, cx: &mut gpui::App) {
     let k = &e.keystroke;
     let m = k.modifiers;
     let plain = !(m.platform || m.control || m.alt || m.shift);
     if plain && k.key == "escape" {
-        stop(Some(action));
+        stop(Some(slot));
         MOMENT.with(|mm| mm.borrow_mut().recording = None);
         window.refresh();
         return;
     }
+    let action = match slot {
+        Slot::Everywhere(action) => action,
+        Slot::Panel(a) => {
+            // Return, held a moment too long from pressing the row, isn't an answer.
+            if !crate::hotkey::still_held(e) {
+                commit_panel_key(a, crate::hotkey::pressed(e), cx);
+                window.refresh();
+            }
+            return;
+        }
+    };
     if plain && action == ACTION_QUICK_FIX && (k.key == "backspace" || k.key == "delete") {
-        stop(Some(action));
+        stop(Some(slot));
         MOMENT.with(|mm| mm.borrow_mut().recording = None);
         save_trigger(action, None);
         window.refresh();
@@ -1459,12 +1516,75 @@ fn held_problem(by: crate::hotkey::Holder) -> Problem {
     }
 }
 
+/// Saves a key pressed for one of the panel's actions, or says why it can't be. It goes on listening
+/// then, for another one: a taken key is offered as a swap meanwhile. No key: one Iris has no name for.
+fn commit_panel_key(a: panel_keys::Action, key: Option<KeyCombo>, cx: &mut gpui::App) {
+    let was = panel_keys::Keymap::now().key(a);
+    let problem = key.map_or(Some(Problem::NotAPanelKey), |k| in_the_panel::problem_with(a, k));
+    let Some(p) = problem else {
+        stop(None);
+        if let Some(key) = key.filter(|k| Some(*k) != was) {
+            in_the_panel::save(a, key);
+            land(a, Landed { key, was }, cx);
+        }
+        return;
+    };
+    let tried = key.map(Trigger::Keys);
+    MOMENT.with(|m| {
+        if let Some(r) = m.borrow_mut().recording.as_mut() {
+            r.pending = tried.filter(|_| !p.is_blocking());
+            r.attempted = tried;
+            r.problem = Some(p);
+            r.held_mods = 0;
+            r.at = Instant::now();
+        }
+    });
+}
+
+/// How long a new key is shown before the slip goes: long enough to see it go down and come up again.
+const LANDING: std::time::Duration = std::time::Duration::from_millis(420);
+
+/// Shows the new key for a moment, going down and coming up as it did under the finger. It's saved already,
+/// and any key or click puts the slip away sooner. Under Reduce Motion there's nothing to show.
+fn land(a: panel_keys::Action, landed: Landed, cx: &mut gpui::App) {
+    if crate::live_slip::reduce_motion() {
+        return;
+    }
+    let shown = Recording { listening: false, landed: Some(landed), ..Recording::of(Slot::Panel(a)) };
+    let at = shown.at;
+    MOMENT.with(|m| m.borrow_mut().recording = Some(shown));
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(LANDING.mul_f32(slow())).await;
+        cx.update(|cx| {
+            if MOMENT.with(|m| m.borrow().recording.as_ref().is_some_and(|r| r.at == at)) {
+                stop(None);
+                crate::live_settings::notify(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Swaps two of the panel's keys, as the slip offered.
+pub fn take_pending() {
+    let waiting = MOMENT.with(|m| m.borrow().recording.as_ref().map(|r| (r.slot, r.pending)));
+    if let Some((Slot::Panel(a), Some(Trigger::Keys(k)))) = waiting {
+        stop(None);
+        in_the_panel::save(a, k);
+    }
+}
+
 /// Validates and saves a captured `Trigger` (from `Keys`, `TapTwice`, or `Hold`).
 fn commit_trigger(action: i64, trigger: Trigger) {
     let s = crate::app::settings();
     let (current, other) = if action == ACTION_OPEN { (Some(s.open_shortcut), s.quick_fix_shortcut) } else { (s.quick_fix_shortcut, Some(s.open_shortcut)) };
     let held = || if Some(trigger) == current { None } else { crate::hotkey::held_by(trigger).map(held_problem) };
-    if let Some(p) = Problem::check_trigger(trigger, other, action == ACTION_QUICK_FIX).or_else(held) {
+    // Everywhere includes the panel, which would never hear this key again.
+    let in_panel = || match trigger {
+        Trigger::Keys(k) => panel_keys::Keymap::now().who_has(k).map(Problem::IsAPanelKey),
+        _ => None,
+    };
+    if let Some(p) = Problem::check_trigger(trigger, other, action == ACTION_QUICK_FIX).or_else(in_panel).or_else(held) {
         // A blocking problem stays listening, so the user can press another combo or Esc.
         let blocking = p.is_blocking();
         MOMENT.with(|m| {
@@ -1476,11 +1596,11 @@ fn commit_trigger(action: i64, trigger: Trigger) {
             }
         });
         if !blocking {
-            stop(Some(action));
+            stop(Some(Slot::Everywhere(action)));
         }
         return;
     }
-    stop(Some(action));
+    stop(Some(Slot::Everywhere(action)));
     MOMENT.with(|m| m.borrow_mut().recording = None);
     if save_trigger(action, Some(trigger)) {
         MOMENT.with(|m| {
@@ -1504,12 +1624,10 @@ pub fn save_trigger(action: i64, trigger: Option<Trigger>) -> bool {
         stop(None);
         MOMENT.with(|m| {
             m.borrow_mut().recording = Some(Recording {
-                action,
                 listening: false,
-                held_mods: 0,
                 attempted: Some(t),
                 problem: Some(problem),
-                pending: None,
+                ..Recording::of(Slot::Everywhere(action))
             });
         });
         return false;

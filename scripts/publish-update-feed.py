@@ -250,7 +250,7 @@ def run_binary_matrix(iris_bin: Path, policy_path: Path, payload: dict, test_key
         by_plat_verdict[plat] = groups
 
     ux_desc = {
-        "unsafe": "HARD KILL-SWITCH (no Use anyway, blocks Open Iris & Quick Fix)",
+        "unsafe": "HARD KILL-SWITCH (no way on without it, blocks Open Iris & Quick Fix)",
         "recalled-unsafe": "RECALLED UNSAFE (no fix yet, blocks checking text)",
         "required": "HARD GATE (pre-stage + clickable card + Open Iris/Quick Fix gate)",
         "recalled": "RECALLED (fix on the way, bypassable)",

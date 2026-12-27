@@ -2063,6 +2063,17 @@ mod tests {
         assert_eq!(words(2.3, false, Some(0.0), 251.0), LATE_LEAD, "the 440 pt panel");
         assert_eq!(words(12.0, true, Some(0.0), 251.0), LATE_STILL, "and held still");
         assert_eq!(words(2.3, false, Some(0.0), 151.0), LEADS[1], "the 340 pt panel");
+        // Beside how to stop it, on any panel wide enough to say both.
+        let mut both = 0;
+        for w in crate::panel::MIN_WIDTH as u32..=crate::panel::WIDTH as u32 {
+            crate::panel::set_width(w as f32);
+            if let (Some(_), room) = crate::panel::beside_working(133.0) {
+                assert_eq!((words(2.3, false, Some(0.0), room), words(12.0, true, Some(0.0), room)), (LATE_LEAD.into(), LATE_STILL.into()), "{w}");
+                both += 1;
+            }
+        }
+        crate::panel::set_width(crate::panel::WIDTH);
+        assert!(both > 0);
     }
 
     #[test]

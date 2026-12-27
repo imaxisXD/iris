@@ -31,6 +31,10 @@ let package = Package(
         .package(url: "https://github.com/ml-explore/mlx-swift", exact: "0.33.0"),
         .package(url: "https://github.com/huggingface/swift-huggingface", exact: "1.0.0"),
         .package(url: "https://github.com/huggingface/swift-transformers", exact: "1.3.5"),
+        // swift-transformers brings these two in as well; FlatTokenizer uses them itself. When
+        // swift-transformers moves, set them to the versions it resolves to.
+        .package(url: "https://github.com/huggingface/swift-jinja.git", exact: "2.5.2"),
+        .package(url: "https://github.com/ibireme/yyjson.git", exact: "0.12.0"),
     ],
     targets: [
         // Pure logic: prompts, protection of Slack tokens, word diff, fix guard.
@@ -48,6 +52,8 @@ let package = Package(
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
                 .product(name: "Tokenizers", package: "swift-transformers"),
+                .product(name: "Jinja", package: "swift-jinja"),
+                .product(name: "yyjson", package: "yyjson"),
             ]
         ),
 

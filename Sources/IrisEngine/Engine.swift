@@ -182,12 +182,17 @@ public enum ModelChoice: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
-    /// Bytes already on disk under `root` for this model's pinned snapshot(s) (both completed
-    /// files and `.part` resumes), subtracted from the free-space check when resuming.
+    /// Bytes already on disk under `root` for this model's pinned snapshot(s) (completed files, and
+    /// what there is of ones that broke off), subtracted from the free-space check when resuming.
     public func downloadedBytesOnDisk(in root: URL) -> Int64 {
         let fm = FileManager.default
         var total: Int64 = 0
         for repo in repositories {
+            if let known = ModelFiles.onDisk(
+                in: root, repoFolderName: Self.cacheFolderName(for: repo.name), revision: repo.revision) {
+                total += known.have
+                continue
+            }
             let snapshot = root
                 .appendingPathComponent(Self.cacheFolderName(for: repo.name))
                 .appendingPathComponent("snapshots")
@@ -379,8 +384,8 @@ public actor Engine: TextGenerator {
     }
 
     // Activity and idle unload
-    private var activeRequests = 0
-    private var activeGenerations = 0
+    private(set) var activeRequests = 0
+    private(set) var activeGenerations = 0
     private var lastActivity = Date()
     private var idleTask: Task<Void, Never>?
     public var idleUnloadAfter: Duration = .seconds(30 * 60)
@@ -427,6 +432,8 @@ public actor Engine: TextGenerator {
     private var downloadingDrafterChoice: ModelChoice?
     /// Background deferred shader warmup task, awaited on `unloadAndWait()`.
     private var warmupTask: Task<Void, Never>?
+    /// How far the download under way has come, as shown.
+    private var downloadBar = DownloadBar()
     /// Hold flag (`op: "hold"`): refuses loads, checks, prewarms, and deletes while moving models.
     public private(set) var isHeld: Bool = false
     /// True while `setPlace` is draining the previous folder so concurrent loads can't slip in.
@@ -457,10 +464,21 @@ public actor Engine: TextGenerator {
     /// models through the same pipeline. Always nil in the app.
     var configurationOverride: ModelConfiguration?
 
+    /// For tests: a model that needs no files or graphics chip, and a pause before whoever asked for
+    /// a load goes on, so a check waiting for the same load is sure to wake first. Always nil in the app.
+    struct StandIns {
+        var model: @Sendable (ModelChoice) async throws -> ModelContainer
+        var beforeCallerGoesOn: @Sendable () async -> Void = {}
+    }
+    var standIns: StandIns?
+
     private let pressureSource: DispatchSourceMemoryPressure
+    /// The Mac's word on its memory, kept while the model is in use.
+    private var pressure = MemoryPressure()
+    private var pressureTask: Task<Void, Never>?
 
     public init() {
-        pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
+        pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
         pressureSource.setEventHandler { [weak self, source = pressureSource] in
             let event = source.data
             Task { await self?.handleMemoryPressure(event) }
@@ -633,10 +651,13 @@ public actor Engine: TextGenerator {
     private struct HubDownloader: MLXLMCommon.Downloader {
         let upstream: HubClient
         let localFilesOnly: Bool
+        /// A file turned out wrong, and is being fetched again from its first byte.
+        var startedOver: @Sendable () -> Void = {}
 
         /// Reads from the folder the models are in. With one the person chose, nothing comes
         /// through here from the network: `DriveDownload` writes straight to that drive first.
-        init(localFilesOnly: Bool) {
+        init(localFilesOnly: Bool, startedOver: @escaping @Sendable () -> Void = {}) {
+            self.startedOver = startedOver
             let place = ModelPlace.chosen
             upstream = place.map { HubClient(cache: HubCache(cacheDirectory: $0.folder)) } ?? HubClient()
             self.localFilesOnly = localFilesOnly || place != nil
@@ -651,6 +672,22 @@ public actor Engine: TextGenerator {
         ) async throws -> URL {
             guard let repoID = Repo.ID(rawValue: id) else {
                 throw ModelFactoryError.invalidConfiguration("Invalid repository ID: \(id)")
+            }
+            // Iris fetches the files itself, so that one that breaks off carries on; the client then
+            // finds them all there. What Iris can't make sense of is left to the client.
+            if !localFilesOnly {
+                do {
+                    try await UsualDownload.fetch(
+                        repo: id, revision: revision ?? "main", hub: ModelChoice.usualHubDirectory,
+                        ours: ModelChoice.allCases.contains { $0.configuration.name == id }, startedOver: startedOver
+                    ) { fraction in
+                        let progress = Progress(totalUnitCount: 1_000_000)
+                        progress.completedUnitCount = Int64(fraction * 1_000_000)
+                        progressHandler(progress)
+                    }
+                } catch let refused as UsualDownload.Refused {
+                    Engine.log.notice("left the download to Hugging Face's client: \(refused.why, privacy: .public)")
+                }
             }
             return try await upstream.downloadSnapshot(
                 of: repoID,
@@ -708,13 +745,22 @@ public actor Engine: TextGenerator {
         }
     }
 
+    /// Iris's own reading of the files where it knows all of them (`FlatTokenizer`), which every model it
+    /// ships with is, and swift-transformers' for the rest. `IRIS_TOKENIZER=library` turns the first off,
+    /// to compare the two in one build.
+    ///
     /// Fast and Tiny name a tokenizer class swift-transformers doesn't list (`Qwen3_5Tokenizer`), and
     /// its strict loader refuses the whole model for it. It's the byte-level BPE of the listed
     /// `Qwen2Tokenizer`, which is what a loader that isn't strict uses.
     struct LanguageModelTokenizerLoader: MLXLMCommon.TokenizerLoader {
         var strict: Bool = false
+        var ownReading = ProcessInfo.processInfo.environment["IRIS_TOKENIZER"] != "library"
 
         func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
+            if ownReading {
+                if let tokenizer = FlatTokenizer(folder: directory, strict: strict) { return tokenizer }
+                Engine.log.notice("tokenizer files Iris doesn't know, loading them with swift-transformers")
+            }
             let upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: directory, strict: strict)
             return TokenizerBridge(upstream)
         }
@@ -760,11 +806,24 @@ public actor Engine: TextGenerator {
         // Set here, not in init, so creating the engine never touches the GPU.
         MLX.Memory.cacheLimit = lightMode ? 64 * 1024 * 1024 : choice.cacheLimitBytes
         prefixes.setCapacity(targetPrefixCapacity(for: choice))
+        // Beside the load, or the download: a first start waits for these longest.
+        EarlyPrograms.start(for: choice)
 
         let id = UUID()
         let loadAllowsDownload = !alreadyOnDisk && allowDownload
-        setState(alreadyOnDisk ? .loading : .downloading(0), for: choice)
-        let downloader = HubDownloader(localFilesOnly: !loadAllowsDownload && configurationOverride == nil)
+        // One that broke off carries on, so it starts from what's here.
+        let here = alreadyOnDisk ? nil : choice.pinnedRevision.flatMap {
+            ModelFiles.onDisk(in: ModelChoice.hubDirectory, repoFolderName: choice.cacheDirectory.lastPathComponent, revision: $0)
+        }
+        let share = here.map { min(0.998, Double($0.have) / Double($0.total)) } ?? 0
+        downloadBar = DownloadBar(share: share)
+        setState(alreadyOnDisk ? .loading : .downloading(share), for: choice)
+        let rounds = DownloadRounds()
+        let downloader = HubDownloader(localFilesOnly: !loadAllowsDownload && configurationOverride == nil) {
+            // The one time the bar goes back: what came was wrong, and is coming again.
+            let round = rounds.next()
+            Task { await self.reportDownload(0, round: round, load: id) }
+        }
         let configuration = configurationOverride ?? choice.configuration
         // The drafter only works with Gemma loaded through MLXVLM, whose Gemma 4 hands the
         // drafter its hidden state and K/V; other models load as plain language models.
@@ -779,11 +838,12 @@ public actor Engine: TextGenerator {
         let useVLM = configurationOverride == nil ? choice.usesVLMFactory : (drafterConfiguration != nil)
         let wordTableFile = effectiveWordTableFile(for: choice)
         let forceTextOnly = configurationOverride == nil && (choice == .best || choice == .lighter)
+        let standIns = self.standIns
         // Optional so it can be let go of: a finished task keeps its container alive.
         var task: Task<ModelContainer, Error>? = Task<ModelContainer, Error> {
             let progressHandler: @Sendable (Progress) -> Void = { progress in
-                let fraction = progress.fractionCompleted
-                Task { await self.reportDownload(fraction, load: id) }
+                let fraction = progress.fractionCompleted, round = rounds.now
+                Task { await self.reportDownload(fraction, round: round, load: id) }
             }
             // When the MTP drafter is already cached on disk (~190 MB bf16), load it concurrently
             // with the main weights so `.ready` already includes it and the first check gets full
@@ -822,7 +882,9 @@ public actor Engine: TextGenerator {
                         Task { await self.reportDownload(fraction, load: id) }
                     }
                 }
-                if useVLM {
+                if let standIns {
+                    container = try await standIns.model(choice)
+                } else if useVLM {
                     // Scoped to this load task so overlapping loads can't clobber each other.
                     // Always strip vision encoder layers for Iris's Gemma 4 models, even when
                     // `wordTableFile == nil` (resident PLE on >=24 GB Macs).
@@ -882,29 +944,24 @@ public actor Engine: TextGenerator {
                     }
                 }
             }
+            // The load's own last step, so the model is marked loaded before anyone waiting for it
+            // wakes. While whoever asked for the load did this, a check that woke first found the
+            // model still loading and was cancelled ("couldn't finish that"). It happens once a load,
+            // and a load that was let go of or replaced meanwhile stops here, for everyone waiting.
+            guard self.isCurrentLoad(id) else { throw CancellationError() }
+            self.markLoaded(container, choice: choice, load: id, drafterConfiguration: drafterConfiguration)
             return container
         }
         residency = .loading(choice, task!, id: id, allowsDownload: loadAllowsDownload)
         do {
             var loaded: ModelContainer? = try await task!.value
             task = nil
-            guard isCurrentLoad(id), let container = loaded else {
+            await standIns?.beforeCallerGoesOn()
+            // Let go of since it finished: not handed out, and not brought back.
+            guard isResident(loaded), let container = loaded else {
                 loaded = nil
                 throw CancellationError()
             }
-            residency = .loaded(choice, container, id: id)
-            setState(.ready(choice), for: choice)
-            lastActivity = Date()
-            scheduleIdleUnload()
-            Task { await self.acquireWiredMemory(for: container, load: id) }
-            if let drafterConfiguration, self.drafter == nil {
-                loadDrafter(drafterConfiguration, for: choice, load: id)
-            }
-            if shadersWarmedLoad != id {
-                needsShaderWarmup = true
-                scheduleDeferredWarmupIfNeeded()
-            }
-            Self.log.notice("loaded \(choice.rawValue, privacy: .public) drafter=\(self.drafter != nil) warmed=\(self.shadersWarmedLoad == id)")
             return container
         } catch {
             task = nil
@@ -945,6 +1002,27 @@ public actor Engine: TextGenerator {
         }
     }
 
+    /// The model a load brought in becomes the one in memory, and what follows from that starts.
+    /// Called once, by the load `id` itself, while it's still the load under way.
+    private func markLoaded(
+        _ container: ModelContainer, choice: ModelChoice, load id: UUID,
+        drafterConfiguration: ModelConfiguration?
+    ) {
+        residency = .loaded(choice, container, id: id)
+        setState(.ready(choice), for: choice)
+        lastActivity = Date()
+        scheduleIdleUnload()
+        Task { await self.acquireWiredMemory(for: container, load: id) }
+        if let drafterConfiguration, self.drafter == nil {
+            loadDrafter(drafterConfiguration, for: choice, load: id)
+        }
+        if shadersWarmedLoad != id {
+            needsShaderWarmup = true
+            scheduleDeferredWarmupIfNeeded()
+        }
+        Self.log.notice("loaded \(choice.rawValue, privacy: .public) drafter=\(self.drafter != nil) warmed=\(self.shadersWarmedLoad == id)")
+    }
+
     /// Waits for the load already under way (`id`) for a second caller. The task is held only
     /// while waiting (a finished task keeps its container), and a load unloaded meanwhile isn't
     /// handed out: the caller hears it was cancelled, as the load's own caller does.
@@ -960,7 +1038,8 @@ public actor Engine: TextGenerator {
             task = nil
             throw error
         }
-        guard isResident(container) || isCurrentLoad(id), let container else {
+        // A load marks its model loaded before it ends (`markLoaded`), so one that isn't was let go of.
+        guard isResident(container), let container else {
             container = nil
             MLX.Memory.clearCache()
             throw CancellationError()
@@ -1284,13 +1363,13 @@ public actor Engine: TextGenerator {
     /// Maximum tokens proposed per Fix-mode Prompt-Lookup Drafting round (31 + 1 bonus = 32 NAX tile).
     private static let promptLookupMaxDraft = 31
 
-    private func reportDownload(_ fraction: Double, load id: UUID) {
+    private func reportDownload(_ fraction: Double, round: Int = 0, load id: UUID) {
         guard case .loading(let choice, _, let current, let allowsDownload) = residency, current == id else { return }
         guard allowsDownload else { return }
         let clamped = fraction.isFinite ? min(max(fraction, 0), 1) : 0
         // Progress tasks arrive asynchronously; never regress backwards or flip `.loading` back to `.downloading`.
         if case .loading = state { return }
-        if case .downloading(let previous) = state, clamped < previous { return }
+        guard downloadBar.hears(clamped, round: round) else { return }
         // The last stretch is reading weights into memory, shown as "loading".
         setState(clamped >= 0.999 ? .loading : .downloading(clamped), for: choice)
     }
@@ -1308,7 +1387,9 @@ public actor Engine: TextGenerator {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let free = (try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage ?? Int64.max
-        let needed = choice.downloadBytes + 1_000_000_000
+        // The rest of a download that broke off is all the room it still needs.
+        let already = choice.downloadedBytesOnDisk(in: ModelChoice.usualHubDirectory)
+        let needed = max(0, choice.downloadBytes - already) + 1_000_000_000
         if free < needed {
             let format = { (bytes: Int64) in ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
             throw EngineError.notEnoughDisk(needed: format(needed), free: format(free))
@@ -1803,23 +1884,45 @@ public actor Engine: TextGenerator {
         lastActivity = Date()
         idleTask?.cancel()
         idleTask = nil
+        pressureTask?.cancel()
+        pressureTask = nil
     }
 
     private func endActivity() {
         activeRequests = max(0, activeRequests - 1)
         lastActivity = Date()
-        if activeRequests == 0 { scheduleIdleUnload() }
+        if activeRequests == 0 {
+            scheduleIdleUnload()
+            easePressureOnceQuiet()
+        }
     }
 
     private func scheduleIdleUnload() {
         idleTask?.cancel()
         guard isLoaded, activeRequests == 0 else { return }
         let delay = idleUnloadAfter
+        let spare = min(Self.spareMemoryKept, delay)
+        // Two moments set now, not two waits in a row: a Mac asleep between them would start the
+        // second wait over when it wakes, and keep the model for as long again.
+        let now = ContinuousClock.now
         idleTask = Task { [weak self] in
-            try? await Task.sleep(for: delay)
+            try? await Task.sleep(until: now + spare)
+            guard !Task.isCancelled else { return }
+            await self?.giveBackSpareMemory()
+            try? await Task.sleep(until: now + delay)
             guard !Task.isCancelled else { return }
             await self?.unloadIfStillIdle()
         }
+    }
+
+    /// How long MLX keeps the working memory of the last check (up to 128 MB) for the next one.
+    /// It saves that check ~10 ms: worth it between checks close together, not for the half hour
+    /// the model stays ready.
+    private static let spareMemoryKept: Duration = .seconds(60)
+
+    private func giveBackSpareMemory() {
+        guard activeRequests == 0, isLoaded else { return }
+        MLX.Memory.clearCache()
     }
 
     private func unloadIfStillIdle() {
@@ -1831,19 +1934,47 @@ public actor Engine: TextGenerator {
     }
 
     private func handleMemoryPressure(_ event: DispatchSource.MemoryPressureEvent) {
-        if event.contains(.warning) || event.contains(.critical) {
-            releaseWiredMemory()
-        }
-        guard activeRequests == 0 else { return }
-        if event.contains(.critical), isLoaded {
-            Self.log.info("critical memory pressure: unloading")
-            unload()
-        } else if event.contains(.warning) {
-            prefixes.clear()
-            MLX.Memory.clearCache()
+        let level: MemoryPressure.Level =
+            event.contains(.critical) ? .critical : event.contains(.warning) ? .warning : .normal
+        if level != .normal { releaseWiredMemory() }
+        giveBack(pressure.heard(level, inUse: activeRequests > 0))
+    }
+
+    /// Does what the Mac asked for during a check, once the check is over. One check can be
+    /// several requests in a row (a long text's parts, a second try), so not between them.
+    private func easePressureOnceQuiet() {
+        guard pressure.waiting != .normal else { return }
+        pressureTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            await self?.easePressureIfQuiet()
         }
     }
+
+    private func easePressureIfQuiet() {
+        guard activeRequests == 0 else { return }
+        giveBack(pressure.quiet())
+    }
+
+    private func giveBack(_ answer: MemoryPressure.Answer) {
+        switch answer {
+        case .nothing: break
+        case .trim:
+            prefixes.clear()
+            MLX.Memory.clearCache()
+        case .letGo:
+            guard isLoaded else { return }
+            Self.log.info("critical memory pressure: unloading")
+            unload()
+        }
+    }
+
+    /// Whether another tone may be read ahead now. Not while the Mac waits to have memory back,
+    /// nor when that would load the model again: nobody asked for that tone yet.
+    public var readsAhead: Bool { pressure.waiting == .normal && isLoaded }
 }
+
+extension FlatTokenizer: MLXLMCommon.Tokenizer {}
 
 /// Turns streamed token IDs into text deltas.
 ///

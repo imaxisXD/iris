@@ -138,7 +138,7 @@ impl Engine {
             Engine::Ready => "Free model memory",
             Engine::Downloading(_) => "Stop download",
             Engine::NotDownloaded => "Download model",
-            Engine::Idle | Engine::Loading => "Load model now",
+            Engine::Idle | Engine::Loading => "Wake Iris up",
         }
     }
 }
@@ -239,7 +239,7 @@ pub fn rows_with_update(shortcut_taken: bool, setup_complete: bool, model_ready:
 }
 
 /// `SlipRows.build` using the exact `Engine` state so the model row matches Settings › Model & memory
-/// (`Download model`, `Stop download`, `Free model memory`, or `Load model now`).
+/// (`Download model`, `Stop download`, `Free model memory`, or `Wake Iris up`).
 #[cfg(any(test, feature = "tooling"))]
 pub fn rows_for_engine(shortcut_taken: bool, setup_complete: bool, engine: Engine, update_label: Option<&str>) -> Vec<Vec<Command>> {
     rows_for_engine_with_listener(shortcut_taken, false, setup_complete, engine, update_label)

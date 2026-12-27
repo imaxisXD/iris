@@ -117,14 +117,41 @@ public enum Prompts {
         [PromptTurn(.system, toneSystem(mode, styleRules: styleRules)), PromptTurn(.user, text)]
     }
 
-    /// Room for the answer: roughly the input again plus headroom, capped for safety.
+    /// Room for the answer: roughly the input again plus headroom, capped for safety. A cap, not a
+    /// length: an answer that reaches it was cut off (`TextStreamEvent.truncated`).
     public static func maxTokens(for text: String, mode: Mode, markedEditFix: Bool = false) -> Int {
-        let approxTokens = max(16, text.count / 3)
-        if mode.isFix {
-            let cap = markedEditFix ? 1280 : 2048
-            return min(cap, Int(Double(approxTokens) * 1.6) + 48)
+        let usual = max(16, text.count / 3)
+        let factor: Double = mode.isFix ? 1.6 : mode.id == Mode.concise.id ? 1.35 : 2.2
+        func room(_ tokens: Int, cap: Int) -> Int { min(cap, Int(Double(tokens) * factor) + 48) }
+        // A marked Fix answers with the parts it changed only.
+        if mode.isFix, markedEditFix { return room(usual, cap: 1280) }
+        let dense = denseTokens(in: text)
+        return dense > usual ? room(dense, cap: max(2048, dense * 3 / 2)) : room(usual, cap: 2048)
+    }
+
+    /// About how many tokens `text` is where a third of its letters would be far too few: Chinese,
+    /// Japanese and Korean, where a sign is most of a token and about one of English, and lists of
+    /// prices and part numbers, where every digit and mark is one. Less than that third for ordinary
+    /// writing, which keeps the room it had: on a PC that also decides how much memory is set aside.
+    static func denseTokens(in text: String) -> Int {
+        var quarters = 0
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x20, 0x41...0x5A, 0x61...0x7A: quarters += 1
+            case ..<0x80: quarters += 4
+            case 0x2E80...0x9FFF, 0xAC00...0xD7AF, 0xF900...0xFAFF, 0xFF00...0xFFEF, 0x20000...0x3FFFF: quarters += 3
+            default: break
+            }
         }
-        let factor: Double = mode.id == Mode.concise.id ? 1.35 : 2.2
-        return min(2048, Int(Double(approxTokens) * factor) + 48)
+        return quarters / 4
+    }
+
+    /// Room for a second go at an answer that was cut off at `limit`: twice as much, as far as the
+    /// smallest model window (Windows') holds it beside the draft. Nil when that's hardly more, so
+    /// nobody waits again for the same ending.
+    static func moreTokens(than limit: Int, for text: String) -> Int? {
+        let window = LlamaContextPlan.fullContextTokens - 256
+        let more = min(limit * 2, window - max(text.count / 3, denseTokens(in: text)))
+        return more >= limit * 5 / 4 ? more : nil
     }
 }

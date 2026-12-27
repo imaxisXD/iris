@@ -66,7 +66,7 @@ fn art(f: sb::MoveFrame, newer: bool, scale: f32) -> Div {
     let sink = 3.0 * f.give;
 
     // From its place, over the arrow, to above the folder's mouth, getting small enough to go in.
-    let f = if newer { sb::MoveFrame { along: 1.0, down: 0.34, give: 0.0 } } else { f };
+    let f = if newer { sb::MoveFrame { along: 1.0, down: sb::PEEKING, give: 0.0, note: 1.0 } } else { f };
     let side = sb::mix(ICON, 54.0, f.along);
     let a = [ICON_AT.0 + ICON / 2.0, ICON_AT.1 + ICON / 2.0];
     let c = [fx + 50.0, fy + mouth - 30.0];
@@ -92,9 +92,13 @@ fn art(f: sb::MoveFrame, newer: bool, scale: f32) -> Div {
         .child(at(printed(fw, fh, &front_line), fx, fy + sink));
     let (tag, tw) = ink_label("Applications", 11.0, scale);
     e = e.child(at(tag, fx + (fw - tw) / 2.0, fy + 96.0));
-    if newer {
-        let (note, _, _) = hand_note_curl("i'm in here", 18.0, 91, pen::ArrowCurl::Right, (46.0, 22.0), scale);
-        return e.child(at(note, 86.0, 46.0));
+    if f.note > 0.0 {
+        let words = if newer { "i'm in here" } else { "moving in\u{2026}" };
+        let (note, _, _) = hand_note_curl(words, 18.0, 91, pen::ArrowCurl::Right, (46.0, 22.0), scale);
+        e = e.child(at(faded(note, f.note), 86.0, 46.0));
+    }
+    if f.along >= 1.0 {
+        return e;
     }
     // One loop on the way, as on the download's window.
     let way: Vec<[f32; 2]> = vec![[4.0, 48.0], [26.0, 34.0], [50.0, 34.0], [66.0, 50.0], [56.0, 66.0], [42.0, 56.0], [52.0, 36.0], [78.0, 28.0], [104.0, 36.0], [122.0, 50.0]];
@@ -104,9 +108,9 @@ fn art(f: sb::MoveFrame, newer: bool, scale: f32) -> Div {
     line.l(120.5, 38.5);
     let (tag, tw) = ink_label("Iris", 11.0, scale);
     let words = "in here, please";
-    e.child(at(drawn(126.0, 72.0, line, Some(2.0), col(hue::I12)), 110.0, 24.0))
-        .child(at(t(words, brush_px(20.0, scale), hue::I12), 110.0 + (126.0 - brush_w(words, 20.0)) / 2.0, 96.0))
-        // Its name stays behind, and goes as it lands.
+    // The arrow, its words and the icon's name are about where it was: they go as it does.
+    e.child(at(faded(drawn(126.0, 72.0, line, Some(2.0), col(hue::I12)), 1.0 - f.along), 110.0, 24.0))
+        .child(at(faded(t(words, brush_px(20.0, scale), hue::I12), 1.0 - f.along), 110.0 + (126.0 - brush_w(words, 20.0)) / 2.0, 96.0))
         .child(at(faded(tag, 1.0 - f.along), ICON_AT.0 + (ICON - tw) / 2.0, FOLDER_AT.1 + 96.0))
         .children(over_all)
 }

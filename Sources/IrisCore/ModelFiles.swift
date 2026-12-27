@@ -34,6 +34,7 @@ public enum ModelFiles {
             let path: String
             let type: String?
             let size: Int64?
+            let oid: String?
             let lfs: LFS?
         }
         let entries: [Entry]
@@ -124,6 +125,49 @@ public enum ModelFiles {
             out.append(KnownFile(path: ModelPlace.nativeRelativePath(rel), bytes: bytes, sha256: nil))
         }
         return out.sorted { $0.path < $1.path }
+    }
+
+    /// How much of a pinned snapshot is here, by its saved file list: whole files, and what there
+    /// is of ones that broke off (`blobs/<name>.incomplete` in Hugging Face's cache, `<file>.part`
+    /// on a chosen drive). Nil without a list, when there's no telling which version bytes are of.
+    public static func onDisk(in hubDirectory: URL, repoFolderName: String, revision: String) -> (have: Int64, total: Int64)? {
+        let fm = FileManager.default
+        let repo = hubDirectory.appendingPathComponent(repoFolderName)
+        let snapshot = repo.appendingPathComponent("snapshots").appendingPathComponent(revision)
+        let manifest = hubDirectory.appendingPathComponent(".metadata").appendingPathComponent(repoFolderName)
+            .appendingPathComponent("\(revision).json")
+        guard let data = try? Data(contentsOf: manifest),
+              let metadata = try? JSONDecoder().decode(SnapshotMetadata.self, from: data)
+        else { return nil }
+        var have: Int64 = 0, total: Int64 = 0
+        for entry in metadata.entries {
+            guard (entry.type ?? "file") == "file", !entry.path.split(separator: "/").contains(".."),
+                  matchesModelDownloadPattern(entry.path), let bytes = entry.lfs?.size ?? entry.size, bytes > 0
+            else { continue }
+            total += bytes
+            let file = snapshot.appendingPathComponent(entry.path)
+            var found = [file, file.appendingPathExtension("part")]
+            if let name = blobName(oid: entry.oid, lfs: entry.lfs?.oid) {
+                let blob = repo.appendingPathComponent("blobs").appendingPathComponent(name)
+                found += [blob, blob.appendingPathExtension("incomplete")]
+            }
+            have += found.compactMap { resolvedFileSize($0, fm: fm) }.map { min($0, bytes) }.max() ?? 0
+        }
+        return total > 0 ? (have, total) : nil
+    }
+
+    /// What Hugging Face's cache calls a file in `blobs/`: the SHA-256 of a big one, git's own
+    /// name for a small one. Nil for anything that isn't one of those, so a file list can't name
+    /// a path.
+    public static func blobName(oid: String?, lfs: String?) -> String? {
+        guard let name = (lfs ?? oid)?.lowercased(), name.count == (lfs == nil ? 40 : 64), isBlobName(name)
+        else { return nil }
+        return name
+    }
+
+    /// Whether this is all of a name `blobName` gives, and nothing more.
+    public static func isBlobName(_ name: String) -> Bool {
+        (name.count == 40 || name.count == 64) && name.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
     private static func fingerprint(for url: URL, followSymlinks: Bool, fm: FileManager) -> FileFingerprint {

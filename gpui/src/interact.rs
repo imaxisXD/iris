@@ -18,7 +18,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::*;
 
@@ -35,6 +35,24 @@ pub fn act(f: impl Fn(&mut Window, &mut App) + 'static) -> Act {
 /// An action that changes the settings (saved at once, as Swift's `AppSettings` saves).
 pub fn change(f: impl Fn(&mut crate::store::Settings) + 'static) -> Act {
     Rc::new(move |_, _| crate::app::change(&f))
+}
+
+/// The button after `on` among `all`, or before it going `back`, round and round, where Tab goes from
+/// button to button. None of them yet: the keyboard is on `main`, the one Return presses.
+pub fn next_button<T: Copy + PartialEq>(all: &[T], on: Option<T>, main: Option<T>, back: bool) -> Option<T> {
+    let n = all.len();
+    let at = on.or(main).and_then(|b| all.iter().position(|x| *x == b));
+    all.get(match at {
+        Some(i) => (i + if back { n - 1 } else { 1 }) % n,
+        None if back => n.saturating_sub(1),
+        None => 0,
+    }).copied()
+}
+
+/// What Return presses: the button Tab has gone to, else `main`. Nothing when the one Tab went to has
+/// gone since (it called the update off, or a fix came out): the key was meant for it, not for `main`.
+pub fn pressed_button<T: Copy + PartialEq>(all: &[T], on: Option<T>, main: Option<T>) -> Option<T> {
+    on.or(main).filter(|b| all.contains(b))
 }
 
 /// How a tracked value moves to a new one.
@@ -140,6 +158,34 @@ impl SpringTrack {
     }
 }
 
+/// A move that plays once while something's pointed at (`Live::play`).
+#[derive(Clone, Copy)]
+struct Play {
+    /// Seconds into the move at `since`; before 0, still waiting to begin.
+    from: f32,
+    since: Instant,
+    /// How fast it runs from there, and which way: `ONWARD`, or one of the two ways home.
+    rate: f32,
+}
+
+impl Play {
+    /// A pointer only passing over sets nothing off.
+    const WAIT: f32 = 0.04;
+    const ONWARD: f32 = 1.0;
+    /// The pointer left: back the way it came if it hadn't got this far through, else on to the end,
+    /// quicker than it plays either way.
+    const HALFWAY: f32 = 0.45;
+    const BACK: f32 = -2.0;
+    const HURRY: f32 = 3.0;
+    /// Drawn 30 times a second when nothing quicker is moving. The timer comes short of two frames
+    /// of a 60 Hz screen, or it would miss the second and be drawn at the third.
+    const EVERY: Duration = Duration::from_millis(25);
+
+    fn at(&self, now: Instant) -> f32 {
+        self.from + self.rate * now.duration_since(self.since).as_secs_f32() / crate::parts::slow()
+    }
+}
+
 /// State for a simultaneous in-place panel body cross-fade (`popLayout`).
 struct BodySwap {
     key: String,
@@ -155,16 +201,16 @@ struct BodySwap {
 /// Paced tick interval for subtle breathing pulses (`WaitingText`, `ink_dots`): 8 Hz on Windows
 /// and <=8-core machines (matching commit `9288837`'s waiting-flower budget), 30 Hz on >8-core
 /// Macs so a 1.4 s sine breath stays buttery smooth without spinning 120 Hz ProMotion RAF.
-pub fn pulse_tick_duration() -> std::time::Duration {
-    static DELAY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+pub fn pulse_tick_duration() -> Duration {
+    static DELAY: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *DELAY.get_or_init(|| {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         let forced_light = cfg!(feature = "tooling")
             && std::env::var("IRIS_LIGHT_CADENCE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         if cfg!(windows) || forced_light || cores <= 8 {
-            std::time::Duration::from_millis(125)
+            Duration::from_millis(125)
         } else {
-            std::time::Duration::from_millis(33)
+            Duration::from_millis(33)
         }
     })
 }
@@ -179,9 +225,16 @@ pub struct Anim {
     pressed: HashSet<String>,
     tracks: HashMap<String, Track>,
     springs: HashMap<String, SpringTrack>,
+    plays: HashMap<String, Play>,
+    /// Where each roaming marker lives (`Live::roam`).
+    homes: HashMap<String, f32>,
     pub bounds: HashMap<String, Bounds<Pixels>>,
     /// A marker's flight: the choice it left, the one it's going to, since when.
     flights: HashMap<String, (usize, usize, Instant)>,
+    /// The controls each list that draws only its rows in view (`build_later`) drew last, and the
+    /// ones being drawn now.
+    lists: HashMap<&'static str, HashSet<String>>,
+    drawing: Option<HashSet<String>>,
     /// Simultaneous in-place panel body cross-fade (`panel.rs`).
     body_swap: Option<BodySwap>,
     /// Measured panel chrome height (`paper_h - body_h`) at full scale, so `opening::scene`
@@ -189,6 +242,9 @@ pub struct Anim {
     pub panel_chrome_h: Option<f32>,
     /// Controls whose menu is open.
     open: HashSet<String>,
+    /// The control Tab has gone to, in a window whose keys go from button to button: it wears the
+    /// pen ring, and Return and Space press it.
+    pub keyed: Option<String>,
     /// The note demo's clock (`NotesSection`).
     pub demo: DemoClock,
     /// Frame counter and start instant for contiguous breathing pulses (`WaitingText`), so each
@@ -201,35 +257,114 @@ pub struct Anim {
     /// button's `ink_dots` have been pulsing throughout the wake.
     wait_text_frame: u64,
     wait_text_since: Option<Instant>,
+    /// How long the window has been busy, frame after frame (`busy_for`).
+    busy_frame: u64,
+    busy_since: Option<Instant>,
     /// Something is still moving at display cadence (springs, fades): request an animation frame.
     pub moving: bool,
-    /// Only a slow breathing pulse (`WaitingText` / `ink_dots`) is active: drive via paced timer
-    /// instead of 60–144 Hz `request_animation_frame`.
-    pub pulsing: bool,
-    /// True while a coalesced pulse timer task is already in flight for this view.
-    pulse_timer: bool,
+    /// Something moves that needn't be drawn at display cadence (`WaitingText` and `ink_dots`
+    /// breathing, an icon's move): how soon it wants drawing again, by a timer instead of
+    /// 60–144 Hz `request_animation_frame`.
+    paced: Option<Duration>,
+    /// When the timer already on its way for this view goes off.
+    timer: Option<Instant>,
+}
+
+/// When a window draws its next frame of what's moving on it.
+#[derive(Debug, PartialEq)]
+enum Redraw {
+    NextFrame,
+    At(Instant),
 }
 
 impl Anim {
     /// True while a coalesced pulse timer task is already scheduled for this view, letting
     /// `OpeningView` avoid scheduling a duplicate out-of-phase waiting tick.
     pub fn has_pulse_timer(&self) -> bool {
-        self.pulse_timer
+        self.timer.is_some()
+    }
+
+    /// Whether the pointer came onto `id` and hasn't been heard to leave.
+    #[cfg(all(test, feature = "tooling"))]
+    pub fn is_on(&self, id: &str) -> bool {
+        self.hovered.contains(id)
+    }
+
+    /// Whether `id`'s move is being played (`play`).
+    #[cfg(all(test, feature = "tooling"))]
+    pub fn is_playing(&self, id: &str) -> bool {
+        self.plays.contains_key(id)
+    }
+
+    /// Where the marker `id` last set off from, and where to (`roam`).
+    #[cfg(all(test, feature = "tooling"))]
+    pub fn journey(&self, id: &str) -> Option<(f32, f32)> {
+        self.springs.get(id).map(|s| (s.x0, s.target))
+    }
+
+    /// Before `window` is drawn: nothing has asked to move yet.
+    pub fn begin_frame(&mut self, window: &mut Window, cx: &mut App) {
+        self.frame_id = self.frame_id.wrapping_add(1);
+        self.moving = false;
+        self.paced = None;
+        #[cfg(windows)]
+        if pointer_slipped_away(window) {
+            pointer_left(window, cx);
+        }
+        #[cfg(not(windows))]
+        let _ = (window, cx);
+    }
+
+    /// Something wants drawing again in `every`, if nothing has the window drawn sooner.
+    fn pace(&mut self, every: Duration) {
+        self.paced = Some(self.paced.map_or(every, |p| p.min(every)));
+    }
+
+    /// What to ask for once a frame is built (none: nothing moves, or a timer that comes in time
+    /// is on its way already).
+    fn redraw(&self, now: Instant) -> Option<Redraw> {
+        if self.moving {
+            return Some(Redraw::NextFrame);
+        }
+        let due = now + self.paced?;
+        self.timer.is_none_or(|t| t > due).then_some(Redraw::At(due))
     }
 
     /// Forgets every tracked value (a page turned), so the next page starts at rest.
     pub fn reset(&mut self) {
-        self.tracks.clear();
-        self.springs.clear();
-        self.hovered.clear();
-        self.poked.clear();
-        self.pressed.clear();
-        self.bounds.clear();
+        self.turn_page(|_| false);
+    }
+
+    /// `reset`, but for the controls that `stay`: the ones round the page (Settings' rail), whose
+    /// hover and motion carry on as it turns.
+    pub fn turn_page(&mut self, stay: impl Fn(&str) -> bool) {
+        // `hover:<id>` and `press:<id>` are the control's too.
+        let keeps = |key: &str| stay(key.split_once(':').map_or(key, |(_, id)| id));
+        self.tracks.retain(|k, _| keeps(k));
+        self.springs.retain(|k, _| keeps(k));
+        self.plays.retain(|k, _| keeps(k));
+        self.homes.retain(|k, _| keeps(k));
+        self.bounds.retain(|k, _| keeps(k));
+        self.hovered.retain(|k| keeps(k));
+        self.poked.retain(|k| keeps(k));
+        self.pressed.retain(|k| keeps(k));
+        self.keyed = self.keyed.take().filter(|k| keeps(k));
         self.flights.clear();
+        self.lists.clear();
         self.body_swap = None;
         self.panel_chrome_h = None;
         self.pulse_since = None;
         self.wait_text_since = None;
+        self.busy_since = None;
+    }
+
+    /// Forgets the pointer was ever on control `id`.
+    fn forget(&mut self, id: &str) {
+        self.hovered.remove(id);
+        self.pressed.remove(id);
+        self.bounds.remove(id);
+        self.tracks.remove(&format!("hover:{id}"));
+        self.tracks.remove(&format!("press:{id}"));
     }
 
     fn track(&mut self, id: &str, target: f32, curve: Curve, now: Instant) -> f32 {
@@ -276,6 +411,48 @@ impl Anim {
             self.moving = true;
             (x, true)
         }
+    }
+
+    fn roam(&mut self, id: &str, home: f32, away: Option<f32>, duration: f32, bounce: f32, now: Instant) -> Option<f32> {
+        // Where a thing is drawn is rounded to a pixel, so a point off is where it was.
+        let moved_house = self.homes.insert(id.to_string(), home).is_some_and(|h| (h - home).abs() > 1.0);
+        if moved_house && away.is_none() {
+            self.springs.remove(id);
+        }
+        let (x, moving) = self.spring(id, away.unwrap_or(home), duration, bounce, now);
+        (moving || away.is_some_and(|a| a != home)).then_some(x)
+    }
+
+    fn play(&mut self, id: &str, on: bool, length: f32, now: Instant) -> Option<f32> {
+        let mut p = match self.plays.get(id) {
+            Some(p) => *p,
+            None if on => Play { from: -Play::WAIT, since: now, rate: Play::ONWARD },
+            None => return None,
+        };
+        if on != (p.rate == Play::ONWARD) {
+            let from = p.at(now);
+            let rate = if on {
+                Play::ONWARD
+            } else if from < length * Play::HALFWAY {
+                Play::BACK
+            } else {
+                Play::HURRY
+            };
+            p = Play { from, since: now, rate };
+        }
+        let at = p.at(now);
+        let over = at >= length;
+        if !on && (at <= 0.0 || over) {
+            self.plays.remove(id);
+            return None;
+        }
+        // Played through, it's kept until the pointer goes: it plays once a visit.
+        self.plays.insert(id.to_string(), p);
+        if over {
+            return None;
+        }
+        self.pace(Play::EVERY);
+        (at > 0.0).then_some(at)
     }
 }
 
@@ -425,7 +602,13 @@ impl Live {
         if let Some(f) = forced() {
             return Interaction { pressed: if presses { f.pressed } else { 0.0 }, ..f };
         }
-        Interaction { hover: self.hover(id), pressed: if presses { self.press(id) } else { 0.0 }, focused: false }
+        let focused = presses && self.keyed(id);
+        Interaction { hover: self.hover(id), pressed: if presses { self.press(id) } else { 0.0 }, focused }
+    }
+
+    /// Whether the keyboard is on `id`, one that can't be pressed just now too.
+    pub fn keyed(&self, id: &str) -> bool {
+        self.anim.borrow().keyed.as_deref() == Some(id)
     }
 
     /// Asks the window to draw again.
@@ -445,19 +628,54 @@ impl Live {
         self.anim.borrow_mut().track(id, target, curve, self.now)
     }
 
+    /// How far something that began at `then` has come, 0 → 1 over `secs`, drawing on until it's there. In a
+    /// picture drawn once, and under Reduce Motion, it's there already.
+    pub fn since(&self, then: Instant, secs: f32) -> f32 {
+        if self.view.is_none() || self.reduce_motion {
+            return 1.0;
+        }
+        let u = self.now.saturating_duration_since(then).as_secs_f32() / (secs * crate::parts::slow());
+        if u < 1.0 {
+            self.anim.borrow_mut().moving = true;
+        }
+        u.min(1.0)
+    }
+
     /// A value driven by an analytical damped spring (`DS.Motion.pill`), preserving live velocity
     /// when retargeted mid-flight. Under Reduce Motion it lands immediately with no travel.
     /// Returns `(current_value, still_moving)`.
-    /// Forgets spring `id`: its next `spring` call starts at rest on its target.
-    pub fn spring_reset(&self, id: &str) {
-        self.anim.borrow_mut().springs.remove(id);
-    }
-
     pub fn spring(&self, id: &str, target: f32, duration: f32, bounce: f32) -> (f32, bool) {
         if self.reduce_motion {
             return (target, false);
         }
         self.anim.borrow_mut().spring(id, target, duration, bounce, self.now)
+    }
+
+    /// Forgets spring `id`: its next `spring` call starts at rest on its target.
+    pub fn spring_reset(&self, id: &str) {
+        self.anim.borrow_mut().springs.remove(id);
+    }
+
+    /// Where to draw a marker that lives at `home` and goes `away` to what's pointed at, on a spring
+    /// (`Live::spring`); none while it's in at home. When home itself moves with nothing pointed at
+    /// (a page turned from elsewhere), it's simply home there: nobody sent it anywhere.
+    pub fn roam(&self, id: &str, home: f32, away: Option<f32>, duration: f32, bounce: f32) -> Option<f32> {
+        if self.reduce_motion {
+            return away.filter(|a| *a != home);
+        }
+        self.anim.borrow_mut().roam(id, home, away, duration, bounce, self.now)
+    }
+
+    /// How many seconds into its `length` a move that plays while `id` is pointed at (`on`) has got;
+    /// none when there's nothing to draw but the thing at rest: before it, after it, and always
+    /// under Reduce Motion. It plays once a visit, and when the pointer leaves it takes the shorter
+    /// way back to rest, so it's never cut off and never left halfway.
+    pub fn play(&self, id: &str, on: bool, length: f32) -> Option<f32> {
+        if self.reduce_motion {
+            self.anim.borrow_mut().plays.remove(id);
+            return None;
+        }
+        self.anim.borrow_mut().play(id, on, length, self.now)
     }
 
     /// Scaled seconds elapsed since a contiguous breathing wait (`WaitingText`) began, resetting
@@ -470,9 +688,27 @@ impl Live {
             a.pulse_since = Some(self.now);
         }
         a.pulse_frame = frame;
-        a.pulsing = true;
+        a.pace(pulse_tick_duration());
         let since = a.pulse_since.unwrap_or(self.now);
         self.now.duration_since(since).as_secs_f32() / crate::parts::slow().max(1e-3)
+    }
+
+    /// How far in something is that shows once the window has been busy for `after` seconds, 0 → 1. Asked on
+    /// every busy frame; it has the window draw again until it's there, and never after.
+    pub fn busy_for(&self, after: f32) -> f32 {
+        let mut a = self.anim.borrow_mut();
+        let frame = a.frame_id;
+        if a.busy_since.is_none() || (a.busy_frame != frame && a.busy_frame + 1 != frame) {
+            a.busy_since = Some(self.now);
+        }
+        a.busy_frame = frame;
+        let e = self.now.duration_since(a.busy_since.unwrap_or(self.now)).as_secs_f32() / crate::parts::slow().max(1e-3) - after;
+        if e < 0.0 {
+            a.pace(pulse_tick_duration());
+        } else if e < 0.15 {
+            a.moving = true;
+        }
+        ease_out((e / 0.15).clamp(0.0, 1.0))
     }
 
     /// Scaled seconds elapsed since `WaitingText` (`Phase::Generating("")`) began breathing,
@@ -486,7 +722,7 @@ impl Live {
             a.wait_text_since = Some(self.now);
         }
         a.wait_text_frame = frame;
-        a.pulsing = true;
+        a.pace(pulse_tick_duration());
         let since = a.wait_text_since.unwrap_or(self.now);
         self.now.duration_since(since).as_secs_f32() / crate::parts::slow().max(1e-3)
     }
@@ -546,7 +782,7 @@ impl Live {
                     // every 150 ms thereafter, avoiding 10 KB+ deep clones at 60–120 Hz.
                     let first_text = s.last_gen_len == 0 && gen_len > 0;
                     let interval_due = gen_len != s.last_gen_len
-                        && self.now.duration_since(s.last_snap) >= std::time::Duration::from_millis(150);
+                        && self.now.duration_since(s.last_snap) >= Duration::from_millis(150);
                     if first_text || interval_due {
                         s.current = Rc::new(panel.clone());
                         s.last_snap = self.now;
@@ -610,6 +846,9 @@ impl Live {
             return f.hover;
         }
         let on = self.is_hovered(id);
+        if let Some(d) = &mut self.anim.borrow_mut().drawing {
+            d.insert(id.to_string());
+        }
         self.track(&format!("hover:{id}"), on as u8 as f32, Curve::FAST)
     }
 
@@ -625,7 +864,7 @@ impl Live {
     /// A handler that keeps `id`'s hover, then calls `also`.
     pub fn hover_handler(&self, id: &str, also: Option<Rc<dyn Fn(bool, &mut App)>>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
         let (live, id) = (self.clone(), id.to_string());
-        move |on: &bool, _, cx| {
+        move |on: &bool, window, cx| {
             // Under /verify the pointer is never a person's: an accessibility press synthesizes a
             // click there, and Swift's controls take no hover from those presses.
             if crate::driven::on() {
@@ -633,7 +872,10 @@ impl Live {
             }
             {
                 let mut a = live.anim.borrow_mut();
-                if *on { a.hovered.insert(id.clone()); } else { a.hovered.remove(&id); }
+                // GPUI says the pointer has left as soon as it moves with the button down. A click by
+                // an unsteady hand isn't a leave: that's when it's off it (`bounds_marker` hears it go).
+                let held = a.pressed.contains(&id) && a.bounds.get(&id).is_some_and(|b| b.contains(&window.mouse_position()));
+                if *on || held { a.hovered.insert(id.clone()); } else { a.hovered.remove(&id); }
             }
             if let Some(f) = &also {
                 f(*on, cx);
@@ -658,12 +900,68 @@ impl Live {
     }
 }
 
+/// The pointer has left the window. GPUI goes on taking its last place there for where it is, so what
+/// it shot out from would stay pointed at, hint and all: it's told the pointer is nowhere in the window.
+///
+/// On Windows every window built here finds out for itself (`Anim::begin_frame`). On a Mac a window has
+/// to listen for it (`pointer_exit`).
+fn pointer_left(window: &mut Window, cx: &mut App) {
+    let nowhere = MouseMoveEvent { position: point(px(-1.0), px(-1.0)), pressed_button: None, modifiers: window.modifiers() };
+    window.defer(cx, |window, cx| {
+        window.dispatch_event(PlatformInput::MouseMove(nowhere), cx);
+    });
+}
+
+/// Whether the pointer has left the window since the window last heard of it. All Windows says is that
+/// it isn't over the window now, and it says the same of one resting on Minimise, Maximise or Close:
+/// taken for gone, it would have nothing under it, and the click would do nothing.
+#[cfg(windows)]
+fn pointer_slipped_away(window: &Window) -> bool {
+    use windows::Win32::{Foundation::POINT, Graphics::Gdi::ScreenToClient, UI::WindowsAndMessaging::GetCursorPos};
+    let heard = window.mouse_position();
+    if window.is_window_hovered() || !Bounds::new(Point::default(), window.viewport_size()).contains(&heard) {
+        return false;
+    }
+    let Some(handle) = crate::win32_handle(window) else { return false };
+    let mut now = POINT::default();
+    if unsafe { GetCursorPos(&mut now).is_err() || !ScreenToClient(handle, &mut now).as_bool() } {
+        return false;
+    }
+    let now = point(px(now.x as f32), px(now.y as f32)) / window.scale_factor();
+    (now.x - heard.x).abs() > px(1.0) || (now.y - heard.y).abs() > px(1.0)
+}
+
+/// Draws nothing, and hears the pointer leave the window it's in (`pointer_left`). GPUI's own
+/// `on_mouse_exit` says nothing if the last thing pressed was a key.
+pub fn pointer_exit() -> AnyElement {
+    canvas(|_, _, _| (), |_, _, window, _| {
+        window.on_mouse_event(|_: &MouseExitEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble {
+                pointer_left(window, cx);
+            }
+        });
+    })
+    .absolute().size_0().into_any_element()
+}
+
 /// Records where its parent is drawn under `id` (for a menu to pop from it). Fills the parent.
+/// While the parent's held down, it also hears the pointer dragged off it, which GPUI doesn't tell
+/// (`Live::hover_handler`).
 pub fn bounds_marker(live: &Live, id: &str) -> AnyElement {
-    let (anim, id) = (live.anim.clone(), id.to_string());
+    let (anim, live, id) = (live.anim.clone(), live.clone(), id.to_string());
+    let name = id.clone();
     canvas(move |b, _, _| {
-        anim.borrow_mut().bounds.insert(id.clone(), b);
-    }, |_, _, _, _| {})
+        anim.borrow_mut().bounds.insert(name, b);
+    }, move |b, _, window, _| {
+        if !live.anim.borrow().pressed.contains(&id) {
+            return;
+        }
+        window.on_mouse_event(move |e: &MouseMoveEvent, _, _, cx| {
+            if !b.contains(&e.position) && live.anim.borrow_mut().hovered.remove(&id) {
+                live.notify(cx);
+            }
+        });
+    })
     .absolute().top_0().left_0().size_full().into_any_element()
 }
 
@@ -733,7 +1031,7 @@ pub fn alpha(c: Rgba, a: f32) -> Rgba {
 mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the standard one.
     use std::time::{Duration, Instant};
-    use super::{Anim, ease_out, spring};
+    use super::{Anim, Redraw, ease_out, spring};
 
     #[test]
     fn curves_run_from_zero_to_one() {
@@ -799,6 +1097,143 @@ mod tests {
         assert!(m_rev && (h_after_rev - h_mid).abs() < 1e-3);
     }
 
+    /// `Anim::play` as a window would ask for it, a frame every 8 ms from `from` to `to`, `on` being
+    /// where the pointer is. What each frame drew.
+    fn played(anim: &mut Anim, t0: Instant, from: u64, to: u64, on: bool) -> Vec<Option<f32>> {
+        (from..to).step_by(8).map(|ms| anim.play("icon", on, 0.8, t0 + Duration::from_millis(ms))).collect()
+    }
+
+    #[test]
+    fn a_move_plays_once_a_visit() {
+        let (t0, mut anim) = (Instant::now(), Anim::default());
+        assert_eq!(anim.play("icon", false, 0.8, t0), None);
+        assert!(anim.plays.is_empty(), "nothing is kept for what was never pointed at");
+        // Nothing for the first 40 ms, then straight through, then still for as long as it's pointed at.
+        let visit = played(&mut anim, t0, 0, 3000, true);
+        let moving: Vec<f32> = visit.iter().flatten().copied().collect();
+        assert_eq!(visit.iter().position(|t| t.is_some()), Some(6));
+        assert!(moving.is_sorted() && moving.last().is_some_and(|t| *t > 0.78));
+        assert!(visit[6 + moving.len()..].iter().all(|t| t.is_none()));
+        // It asks for no more frames then, however long it's pointed at.
+        let later = t0 + Duration::from_millis(3000);
+        anim.paced = None;
+        anim.play("icon", true, 0.8, later);
+        assert_eq!(anim.redraw(later), None);
+        // Gone and come back: once more.
+        assert!(played(&mut anim, t0, 3000, 3100, false).iter().all(|t| t.is_none()));
+        assert!(anim.plays.is_empty());
+        assert!(played(&mut anim, t0, 3100, 4000, true).iter().any(|t| t.is_some()));
+    }
+
+    #[test]
+    fn a_move_left_early_takes_the_shorter_way_home() {
+        let t0 = Instant::now();
+        for (left, back) in [(200, true), (600, false)] {
+            let mut anim = Anim::default();
+            let there = played(&mut anim, t0, 0, left, true).last().copied().flatten().unwrap();
+            let home: Vec<f32> = played(&mut anim, t0, left, left + 400, false).into_iter().flatten().collect();
+            assert_eq!(home.last().unwrap() < &there, back, "left {left} ms in");
+            assert!(if back { home.is_sorted_by(|a, b| a > b) } else { home.is_sorted() });
+            // Within a tenth of a second or so.
+            assert!(home.len() < 15 && anim.plays.is_empty(), "still going {} frames later", home.len());
+        }
+    }
+
+    #[test]
+    fn a_move_come_back_to_carries_on_from_where_it_is() {
+        let (t0, mut anim) = (Instant::now(), Anim::default());
+        played(&mut anim, t0, 0, 200, true);
+        let going = played(&mut anim, t0, 200, 240, false).last().copied().flatten().unwrap();
+        let back = anim.play("icon", true, 0.8, t0 + Duration::from_millis(240)).unwrap();
+        assert!((back - going).abs() < 0.02, "{going} then {back}");
+        assert!(anim.play("icon", true, 0.8, t0 + Duration::from_millis(248)).unwrap() > back);
+    }
+
+    /// The pointer drawn down a list of ten: nothing it only brushes past sets off, and at a hand's
+    /// speed no more than two move at once.
+    #[test]
+    fn a_pointer_passing_by_leaves_little_moving() {
+        let most = |row: u64| {
+            let (t0, mut anim) = (Instant::now(), Anim::default());
+            (0..row * 12)
+                .step_by(8)
+                .map(|ms| {
+                    let now = t0 + Duration::from_millis(ms);
+                    (0..10).filter(|i| anim.play(&i.to_string(), ms / row == *i, 0.8, now).is_some()).count()
+                })
+                .max()
+        };
+        assert_eq!(most(32), Some(0));
+        assert_eq!(most(90), Some(1));
+        assert_eq!(most(250), Some(2));
+    }
+
+    #[test]
+    fn a_marker_leaves_home_and_comes_back() {
+        let (t0, mut anim) = (Instant::now(), Anim::default());
+        let mut at = |home, away, ms| anim.roam("wash", home, away, 0.42, 0.24, t0 + Duration::from_millis(ms));
+        assert_eq!(at(0.0, None, 0), None);
+        // Out to what's pointed at, from home.
+        assert_eq!(at(0.0, Some(99.0), 10), Some(0.0));
+        assert!(at(0.0, Some(99.0), 100).is_some_and(|y| y > 0.0 && y < 99.0));
+        assert_eq!(at(0.0, Some(99.0), 2000), Some(99.0));
+        // The thing pointed at is clicked, and is home now: it's in, and hasn't stirred.
+        assert_eq!(at(99.0, Some(99.0), 2010), None);
+        assert_eq!(at(99.0, None, 2020), None);
+        // Home changes with nothing pointed at: it's there, not on its way.
+        assert_eq!(at(231.0, None, 2030), None);
+        assert_eq!(at(231.0, Some(198.0), 2040), Some(231.0));
+        // On its way home, which is drawn a pixel off (the rail scrolled): it goes on.
+        at(231.0, None, 2100);
+        assert!(at(231.5, None, 2110).is_some());
+    }
+
+    /// Clicked before the marker has got there: it carries on to its new home, and is in when it lands.
+    #[test]
+    fn a_marker_on_its_way_isnt_stopped_by_home_moving() {
+        let (t0, mut anim) = (Instant::now(), Anim::default());
+        let mut at = |home, away, ms| anim.roam("wash", home, away, 0.42, 0.24, t0 + Duration::from_millis(ms));
+        at(0.0, None, 0);
+        at(0.0, Some(99.0), 0);
+        let before = at(0.0, Some(99.0), 100).unwrap();
+        let after = at(99.0, Some(99.0), 104).unwrap();
+        assert!(after > before && after - before < 6.0, "{before} then {after}");
+        assert_eq!(at(99.0, Some(99.0), 2000), None);
+    }
+
+    #[test]
+    fn a_page_turned_leaves_what_stays_as_it_was() {
+        let (t0, mut anim) = (Instant::now(), Anim::default());
+        for id in ["rail-tones", "switch"] {
+            anim.hovered.insert(id.into());
+            anim.track(&format!("hover:{id}"), 0.0, super::Curve::FAST, t0);
+            anim.play(id, true, 0.8, t0);
+        }
+        anim.turn_page(|id| id.starts_with("rail-"));
+        assert_eq!(anim.hovered.iter().collect::<Vec<_>>(), ["rail-tones"]);
+        assert_eq!(anim.tracks.keys().collect::<Vec<_>>(), ["hover:rail-tones"]);
+        assert_eq!(anim.plays.keys().collect::<Vec<_>>(), ["rail-tones"]);
+        anim.reset();
+        assert!(anim.hovered.is_empty() && anim.tracks.is_empty() && anim.plays.is_empty());
+    }
+
+    #[test]
+    fn the_next_frame_comes_as_soon_as_whats_moving_wants_it() {
+        let (t0, ms) = (Instant::now(), Duration::from_millis);
+        let mut anim = Anim::default();
+        assert_eq!(anim.redraw(t0), None);
+        anim.pace(ms(125));
+        anim.pace(ms(33));
+        assert_eq!(anim.redraw(t0), Some(Redraw::At(t0 + ms(33))));
+        // A timer already on its way will do if it comes in time, and won't if it doesn't.
+        anim.timer = Some(t0 + ms(20));
+        assert_eq!(anim.redraw(t0), None);
+        anim.timer = Some(t0 + ms(100));
+        assert_eq!(anim.redraw(t0), Some(Redraw::At(t0 + ms(33))));
+        anim.moving = true;
+        assert_eq!(anim.redraw(t0), Some(Redraw::NextFrame));
+    }
+
     #[test]
     fn flight_elapsed_and_body_swap_track_changes_cleanly() {
         use std::cell::RefCell;
@@ -853,43 +1288,52 @@ pub fn build<V: 'static, R>(anim: &Rc<RefCell<Anim>>, reduce_motion: bool, windo
             w.push((Rc::downgrade(anim), view.clone()));
         }
     });
-    {
-        let mut a = anim.borrow_mut();
-        a.frame_id = a.frame_id.wrapping_add(1);
-        a.moving = false;
-        a.pulsing = false;
-    }
+    anim.borrow_mut().begin_frame(window, cx);
     let live = Live { anim: anim.clone(), view: Some(view), now: Instant::now(), reduce_motion, mouse: Some(window.mouse_position()), scale: window.scale_factor() };
     let out = with(live, f);
-    let (moving, pulsing) = {
-        let a = anim.borrow();
-        (a.moving, a.pulsing)
-    };
-    if moving {
-        window.request_animation_frame();
-    } else if pulsing {
-        let arm = {
-            let mut a = anim.borrow_mut();
-            if !a.pulse_timer {
-                a.pulse_timer = true;
-                true
-            } else {
-                false
-            }
-        };
-        if arm {
-            let anim_weak = Rc::downgrade(anim);
-            let delay = pulse_tick_duration();
+    let next = anim.borrow().redraw(Instant::now());
+    match next {
+        Some(Redraw::NextFrame) => window.request_animation_frame(),
+        Some(Redraw::At(due)) => {
+            anim.borrow_mut().timer = Some(due);
+            let anim = Rc::downgrade(anim);
             cx.spawn(async move |this: WeakEntity<V>, cx| {
-                cx.background_executor().timer(delay).await;
-                if let Some(a) = anim_weak.upgrade() {
-                    a.borrow_mut().pulse_timer = false;
+                cx.background_executor().timer(due.saturating_duration_since(Instant::now())).await;
+                if let Some(a) = anim.upgrade() {
+                    // Unless a sooner one was set meanwhile, which is still to come.
+                    a.borrow_mut().timer.take_if(|t| *t == due);
                 }
                 let _ = this.update(cx, |_, cx| cx.notify());
             })
             .detach();
         }
+        None => {}
     }
+    out
+}
+
+/// Builds part of a live page once it's laid out: the rows of `list` that turned out to be in the
+/// window. What moves in them asks for the next frame, as `build` does for the page. A row that's no
+/// longer drawn is forgotten: GPUI doesn't say the pointer left something that's gone, so it would
+/// come back still lit.
+pub fn build_later<R>(live: &Live, list: &'static str, window: &Window, f: impl FnOnce() -> R) -> R {
+    let moving = {
+        let mut a = live.anim.borrow_mut();
+        a.drawing = Some(HashSet::new());
+        std::mem::take(&mut a.moving)
+    };
+    let out = with(live.clone(), f);
+    let mut a = live.anim.borrow_mut();
+    if a.moving && !moving {
+        window.request_animation_frame();
+    }
+    a.moving |= moving;
+    let now = a.drawing.take().unwrap_or_default();
+    let before = a.lists.remove(list).unwrap_or_default();
+    for gone in before.difference(&now) {
+        a.forget(gone);
+    }
+    a.lists.insert(list, now);
     out
 }
 
@@ -920,4 +1364,38 @@ pub fn names() -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+#[cfg(all(test, feature = "tooling"))]
+mod window_tests {
+    use super::{Anim, build, get};
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, div};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    /// A window with nothing on it but a move that plays.
+    struct Playing {
+        anim: Rc<RefCell<Anim>>,
+        frames: Rc<Cell<usize>>,
+    }
+
+    impl Render for Playing {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.frames.set(self.frames.get() + 1);
+            build(&self.anim.clone(), false, window, cx, || get().unwrap().play("icon", true, 0.8));
+            div()
+        }
+    }
+
+    /// The timer a move is drawn by has the window drawn again.
+    #[gpui::test]
+    fn a_move_draws_its_next_frame(cx: &mut TestAppContext) {
+        let frames = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| Playing { anim: Rc::default(), frames: frames.clone() });
+        let first = frames.get();
+        cx.executor().advance_clock(Duration::from_millis(30));
+        cx.run_until_parked();
+        assert_eq!(frames.get(), first + 1);
+    }
 }

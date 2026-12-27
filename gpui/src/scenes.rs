@@ -134,11 +134,13 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             col.into_any_element()
         }
         // `rewrite-break-<demo|worst|scripts|empty|one|narrow>`: a big rewrite's bottom row beside the names
-        // apps really have. `IRIS_PLATFORM=windows` for Windows' wider keys.
+        // apps really have; `list-break-…`: the same for a tone that left most of a list out.
+        // `IRIS_PLATFORM=windows` for Windows' wider keys.
         #[cfg(feature = "tooling")]
-        _ if name.starts_with("rewrite-break-") => {
+        _ if name.starts_with("rewrite-break-") || name.starts_with("list-break-") => {
             let mut col = div().flex().flex_col().gap(px(14.0)).p(px(24.0)).size_full().bg(crate::riso::col(crate::riso::hue::GROUND));
-            for (label, w, p) in rewrite_break(&name["rewrite-break-".len()..])? {
+            let (what, kind) = name.split_once("-break-")?;
+            for (label, w, p) in warning_break(what == "list", kind)? {
                 panel::set_width(w);
                 let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, late_from: None, waking_exit: None };
                 col = col.child(div().flex().flex_col().gap(px(4.0))
@@ -149,11 +151,34 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             col.into_any_element()
         }
         // `footers`: the panel's bottom row in every state it has, `FOOTER_PITCH` apart, to hold a
-        // ruler to: whatever stands in it, its words stand on one line.
+        // ruler to: whatever stands in it, its words stand on one line. `footers-changed`: with keys people
+        // are likely to pick; `-long`: the longest there are; `-waiting`: some that have none. Any with
+        // `-narrow`: on the narrowest paper.
         #[cfg(feature = "tooling")]
-        "footers" => {
+        _ if name == "footers" || name.starts_with("footers-") => {
+            use crate::panel_keys::{Action, Keymap, Saved, named};
+            let chosen: &[(Action, &str)] = if name.contains("-changed") {
+                &[(Action::Replace, "cmd-enter"), (Action::NextTone, "right"), (Action::TryAgain, "f5"), (Action::UndoFix, "x")]
+            } else if name.contains("-long") {
+                &[(Action::Replace, "ctrl-alt-shift-backspace"), (Action::NextTone, "ctrl-alt-shift-f12"), (Action::TryAgain, "ctrl-alt-shift-f11"), (Action::NextFix, "ctrl-alt-shift-down"), (Action::UndoFix, "ctrl-alt-shift-space")]
+            } else {
+                &[]
+            };
+            let mut saved = Saved::default();
+            for (a, key) in chosen {
+                saved.choose(&Keymap::of(&saved, [None, None]), *a, named(key)?);
+            }
+            if name.contains("-waiting") {
+                let taken = format!(r#"{{"nextFix":{},"copy":{}}}"#, serde_json::to_string(&named("space")?).ok()?, serde_json::to_string(&named("tab")?).ok()?);
+                saved = serde_json::from_str(&taken).ok()?;
+            }
+            let keys = Keymap::of(&saved, [None, None]);
+            if name.ends_with("-narrow") {
+                panel::set_width(panel::MIN_WIDTH);
+            }
             let mut col = div().flex().flex_col().size_full().bg(crate::riso::col(crate::riso::ink::PAPER));
             for (p, waited) in footers() {
+                let p = crate::model::Panel { keys: keys.clone(), ..p };
                 let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: waited, late_from: None, waking_exit: None };
                 col = col.child(div().flex().flex_col().flex_none().justify_center().h(px(FOOTER_PITCH)).child(panel::footer(&p, &look)));
             }
@@ -258,6 +283,27 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             col.into_any_element()
         }
         "slips" => slips_sheet(scale).into_any_element(),
+        // The menu bar's page once a check has found a new Iris (`slip-new-iris`), in an Iris that can't put
+        // it in by itself (`-download`), in one opened from its download (`-move`), and when it's needed
+        // (`-needed`).
+        "slip-new-iris" | "slip-new-iris-download" | "slip-new-iris-move" | "slip-new-iris-needed" => {
+            use crate::updater::{Phase, Status};
+            let (tag, page, zip) = ("v0.16.0".to_string(), crate::updater::RELEASES.to_string(), Some("https://example.invalid/Iris.zip".to_string()));
+            let status = match name {
+                "slip-new-iris" => Status::NewRelease(tag, page, zip),
+                "slip-new-iris-needed" => Status::RequiredRelease(tag, page, zip, "This version can paste the wrong text in some chat apps. Updating takes about a minute.".into()),
+                _ => Status::NewRelease(tag, page, None),
+            };
+            let found = Phase::Answered(status, std::time::Instant::now());
+            if name == "slip-new-iris-move" {
+                crate::move_in::pretend("download");
+            }
+            let page = crate::live_slip::update_page(&found, &crate::update_policy::Verdict::Unknown, &crate::update_install::InstallPhase::Idle, false);
+            crate::move_in::pretend("download-off");
+            let st = Slip { page: Some(page), engine: Engine::Ready, groups: rows(false, true, true), highlighted: None, busy: vec![], setup_line: None, setup_garden: None, update_line: None, problem_line: None, updating: None };
+            div().size_full().bg(crate::riso::col(crate::riso::hue::GROUND)).flex().items_center().justify_center().p(px(20.0))
+                .child(slip::slip(&st, 1000.0, scale)).into_any_element()
+        }
         "toasts" => crate::toast::sheet(scale).into_any_element(),
         // The note beside System Settings (`guide`, `guide-some`, `guide-add`, `guide-stop`).
         "guide" | "guide-some" | "guide-add" | "guide-stop" => {
@@ -279,6 +325,9 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         // Every riso icon at 72 and at 24 points (Swift's `after-icons`).
         #[cfg(feature = "tooling")]
         "icons" => crate::icons::sheet(scale).into_any_element(),
+        // Every icon that moves, still and at each tenth of its move.
+        #[cfg(feature = "tooling")]
+        "icon-moves" => crate::icon_moves::sheet(scale).into_any_element(),
         // One row of every icon at `<pt>` points, 24 in and `pt + 26` apart.
         #[cfg(feature = "tooling")]
         _ if name.starts_with("icons-") => {
@@ -299,7 +348,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
         "live-slip" => div().pl(px(18.0)).pr(px(18.0)).pb(px(26.0))
             .child(slip::slip(&live_slip_state(), 1000.0 + at, scale)).into_any_element(),
         // Compact clickable Update Card states (`update-card-recommended`, `-soft`, `-quickfix`,
-        // `-downloading`, `-failed`).
+        // `-by-hand`, `-downloading`, `-failed`).
         #[cfg(feature = "tooling")]
         _ if name.starts_with("update-card-") => {
             let kind = &name["update-card-".len()..];
@@ -327,7 +376,7 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 .items_center()
                 .justify_center()
                 .p(px(24.0))
-                .child(crate::update_gate::gate_card(&model, None, scale))
+                .child(crate::update_gate::gate_picture(&model, scale))
                 .into_any_element()
         }
         // Menu bar slip showing a quiet Soft update (`Get the new Iris…`) or Hard update header.
@@ -403,9 +452,9 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 problem_line: Some("Couldn't reach GitHub. Check your connection and try again.".into()),
                 updating: None,
                 page: Some(Page {
-                    title: "Update failed".into(),
+                    title: "Couldn't update".into(),
                     lead: "Couldn't reach GitHub. Check your connection and try again.".into(),
-                    outcome: Outcome::Failed,
+                    outcome: Outcome::NotInstalled,
                     changes: vec![],
                     button: Some("Download"),
                     other: None, warning: true,
@@ -758,13 +807,13 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             let page = crate::settings::Page::Words;
             let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
             let mut v = crate::settings::Values::default();
-            v.glossary = ["Northwind", "OKR", "Kubernetes", "ACME-2041"].map(String::from).to_vec();
+            v.glossary = ["Northwind", "OKR", "Kubernetes", "ACME-2041"].map(String::from).into();
             crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
         }
         // Try Bench interactive states (`try-bench-open`, `try-bench-quick`, `try-bench-listening`,
         // `try-bench-error`, `try-bench-warn`, `try-bench-tap`, `try-bench-hold`, `try-bench-off`).
         _ if name.starts_with("try-bench-") => {
-            use crate::pages::shortcuts::{ACTION_OPEN, BenchState, Recording};
+            use crate::pages::shortcuts::{ACTION_OPEN, BenchState, Recording, Slot};
             use crate::store::{KeyCombo, SingleKey, Trigger, carbon};
             use crate::keys::Problem;
             let state = &name["try-bench-".len()..];
@@ -779,34 +828,17 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                     v.bench = BenchState { fixed: true, toast: true, note_text: "fixed right in place".into(), flower_snap_t: Some(1.6), ..Default::default() };
                 }
                 "listening" => {
-                    v.recording = Some(Recording {
-                        action: ACTION_OPEN,
-                        listening: true,
-                        held_mods: carbon::CONTROL | carbon::OPTION,
-                        attempted: None,
-                        problem: None,
-                        pending: None,
-                    });
+                    v.recording = Some(Recording { held_mods: carbon::CONTROL | carbon::OPTION, ..Recording::of(Slot::Everywhere(ACTION_OPEN)) });
                 }
                 "listening-quick" => {
-                    v.recording = Some(Recording {
-                        action: crate::pages::shortcuts::ACTION_QUICK_FIX,
-                        listening: true,
-                        held_mods: 0,
-                        attempted: None,
-                        problem: None,
-                        pending: None,
-                    });
+                    v.recording = Some(Recording::of(Slot::Everywhere(crate::pages::shortcuts::ACTION_QUICK_FIX)));
                 }
                 "error" => {
                     let cmd_c = KeyCombo { key_code: 8, modifiers: if crate::keys::is_mac() { carbon::CMD } else { carbon::CONTROL } };
                     v.recording = Some(Recording {
-                        action: ACTION_OPEN,
-                        listening: true,
-                        held_mods: 0,
                         attempted: Some(Trigger::Keys(cmd_c)),
                         problem: Some(Problem::ReservedBySystem("Copy")),
-                        pending: None,
+                        ..Recording::of(Slot::Everywhere(ACTION_OPEN))
                     });
                 }
                 "warn" => {
@@ -816,12 +848,11 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                         (KeyCombo { key_code: 11, modifiers: carbon::CONTROL }, "Bold in most editors")
                     };
                     v.recording = Some(Recording {
-                        action: ACTION_OPEN,
                         listening: false,
-                        held_mods: 0,
                         attempted: Some(Trigger::Keys(warn_k.0)),
                         problem: Some(Problem::CommonConflict(warn_k.1)),
                         pending: Some(Trigger::Keys(warn_k.0)),
+                        ..Recording::of(Slot::Everywhere(ACTION_OPEN))
                     });
                 }
                 "tap" => {
@@ -853,6 +884,90 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
                 let press = |_: crate::settings::Page| -> Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)> { Box::new(|_, _, _| {}) };
                 let turn = crate::settings::Turn { press: &press };
                 let scroll = gpui::ScrollHandle::new();
+                crate::settings::window_live(page, &v, &turn, viewport, Some(&scroll), None, &crate::settings::Ctx { scale }).into_any_element()
+            } else {
+                crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
+            }
+        }
+        // Settings › Shortcuts › In the panel, at a moment (`panel-keys-listening`, `-held`, `-swap`, `-swap-long-name`,
+        // `-taken`, `-numbers`, `-cant`, `-landed`, `-changed`, `-long`, `-long-swap`, `-no-key`,
+        // `-no-key-yet`), the page whole.
+        _ if name.starts_with("panel-keys-") => {
+            use crate::pages::shortcuts::{Landed, Recording, Slot};
+            use crate::panel_keys::{Action, Keymap, Saved, named};
+            use crate::store::{Trigger, carbon};
+            let page = crate::settings::Page::Shortcuts;
+            let height = crate::settings::asked_height().unwrap_or(page.snapshot_height());
+            let mut v = crate::settings::Values::default();
+            let everywhere = [Some(v.open_shortcut), v.quick_fix];
+            let mut saved = Saved::default();
+            let mut choose = |a, key: &str| {
+                let map = Keymap::of(&saved, everywhere);
+                saved.choose(&map, a, named(key).unwrap());
+            };
+            let long = "ctrl-alt-shift-backspace";
+            // `-window`: in the window as it opens, scrolled to the list.
+            let state = &name["panel-keys-".len()..];
+            let (state, in_window) = state.strip_suffix("-window").map_or((state, false), |s| (s, true));
+            // The key being changed, what's held, and what was pressed.
+            let (mut on, mut held, mut tried) = (None, 0, None);
+            match state {
+                "rest" => {}
+                "listening" => on = Some(Action::NextTone),
+                "held" => (on, held) = (Some(Action::NextTone), carbon::CONTROL | carbon::OPTION),
+                "swap" => (on, tried) = (Some(Action::Copy), Some("r")),
+                "swap-long-name" => (on, tried) = (Some(Action::UndoFix), Some("down")),
+                "taken" => (on, tried) = (Some(Action::Copy), Some(if crate::keys::is_mac() { "cmd-tab" } else { "alt-tab" })),
+                "numbers" => (on, tried) = (Some(Action::TryAgain), Some("3")),
+                "cant" => on = Some(Action::PreviousFix),
+                "landed" => {
+                    on = Some(Action::NextTone);
+                    choose(Action::NextTone, "g");
+                }
+                "changed" => {
+                    choose(Action::NextTone, "right");
+                    choose(Action::TryAgain, "f5");
+                    choose(Action::Copy, "r");
+                }
+                "long" => {
+                    choose(Action::NextTone, long);
+                    choose(Action::Replace, "cmd-enter");
+                }
+                "long-swap" => {
+                    choose(Action::NextTone, long);
+                    (on, tried) = (Some(Action::PreviousTone), Some(long));
+                }
+                "long-back" => {
+                    choose(Action::NextTone, long);
+                    (on, tried) = (Some(Action::NextTone), Some("shift-tab"));
+                }
+                "no-key" | "no-key-yet" => {
+                    on = (state == "no-key-yet").then_some(Action::UndoFix);
+                    let file = format!(r#"{{"nextTone":{}}}"#, serde_json::to_string(&named("space")?).ok()?);
+                    saved = serde_json::from_str(&file).ok()?;
+                }
+                _ => return None,
+            }
+            v.panel_keys = Keymap::of(&saved, everywhere);
+            let key = tried.and_then(named);
+            let problem = on.and_then(|a| key.and_then(|k| v.panel_keys.problem(a, k, everywhere)));
+            let problem = if state == "cant" { Some(crate::keys::Problem::NotAPanelKey) } else { problem };
+            v.recording = on.map(|a| Recording {
+                held_mods: held,
+                attempted: key.map(Trigger::Keys),
+                pending: key.filter(|_| problem.as_ref().is_some_and(|p| !p.is_blocking())).map(Trigger::Keys),
+                problem,
+                landed: (state == "landed").then(|| Landed { key: named("g").unwrap(), was: a.default_key() }),
+                ..Recording::of(Slot::Panel(a))
+            });
+            let viewport = crate::settings::asked_size().unwrap_or((crate::settings::WIDTH, height));
+            if in_window || (viewport.0 - crate::settings::WIDTH).abs() > 1.0 {
+                let press = |_: crate::settings::Page| -> Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)> { Box::new(|_, _, _| {}) };
+                let turn = crate::settings::Turn { press: &press };
+                let scroll = gpui::ScrollHandle::new();
+                if in_window {
+                    scroll.set_offset(gpui::point(px(0.0), px(-624.0)));
+                }
                 crate::settings::window_live(page, &v, &turn, viewport, Some(&scroll), None, &crate::settings::Ctx { scale }).into_any_element()
             } else {
                 crate::settings::window(page, &v, height, &crate::settings::Ctx { scale }).into_any_element()
@@ -1173,11 +1288,12 @@ fn update_failed_break() -> Vec<(&'static str, f32, Box<dyn Fn() -> crate::setti
     ]
 }
 
-/// The rows of `rewrite-break-<kind>`: what each one tries, how wide the paper is, and the panel.
+/// The rows of `rewrite-break-<kind>` and `list-break-<kind>`: what each one tries, how wide the paper is, and the panel.
 #[cfg(feature = "tooling")]
-fn rewrite_break(kind: &str) -> Option<Vec<(String, f32, crate::model::Panel)>> {
+fn warning_break(list: bool, kind: &str) -> Option<Vec<(String, f32, crate::model::Panel)>> {
     use crate::model::{Note, Panel};
-    let big = crate::model::states().into_iter().map(|s| s.panel).find(|p| p.footer().note == Note::BigRewrite)?;
+    let note = if list { Note::ListMissing } else { Note::BigRewrite };
+    let big = crate::model::states().into_iter().map(|s| s.panel).find(|p| p.footer().note == note)?;
     let beside = |app: &str| Panel { app_name: Some(app.into()), ..big.clone() };
     let named = |apps: &[&str]| apps.iter().map(|a| (format!("“{a}”"), panel::WIDTH, beside(a))).collect::<Vec<_>>();
     Some(match kind {

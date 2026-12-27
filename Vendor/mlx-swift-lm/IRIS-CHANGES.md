@@ -70,6 +70,10 @@ stock model on 732 test drafts, at the same speed, with 1.6 to 1.9 GB less memor
   - `rewindSpeculativePromptCache` handles arbitrary rewind depths `numTokens >= 1`: full-attention layers trim
     normally while `MambaCache` slices `convState` from `concat([preConvState, qkv])` and replays only
     `gatedDeltaUpdate` over `[0 ..< keep]` from `preRecState`.
+- **A prompt is read two layers at a time (`Qwen35.swift`, `layersPerRun`)**: reading 540 tokens in one go let
+  the working memory of ~15 layers pile up, 1 GB for a moment. The next two layers are handed to
+  the GPU while it does the two before, and a long prompt's stretches are finished one by one (`eval(cache)`,
+  not `asyncEval`). Same numbers bit for bit.
 - **Drafter-less Prompt-Lookup Decoding (`PromptLookupTokenIterator.swift`, `SuppressTokens.swift`, `Evaluate.swift`)**:
   - Greedy PLD iterator proposing verbatim spans from the user's draft tokens (`promptLookupMaxDraft` up to 31),
     reusing compiled single-token decode steps during cooldown/divergence, overlapping GPU GDN replay via `asyncEval`,

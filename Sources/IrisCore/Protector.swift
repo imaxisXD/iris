@@ -62,7 +62,9 @@ public struct Protector: Sendable {
         "`[^`\\n]+`",  // inline code
         "<[^>\\s]+>",  // Slack raw tokens: <@U123>, <#C123|name>, <https://...|label>
         "https?://[^\\s<>]*[^\\s<>.,!?;:)\\]'\"]",  // URLs, minus trailing punctuation
-        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",  // emails
+        // emails: only from where a word starts or the last one ended, or a giant word beside an "@" is
+        // read again from each of its letters
+        "(?:\\G|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._%+-]++@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
         "(?<![\\w@])@\\w(?:[\\w.\\-]*\\w)?",  // @mentions, minus trailing punctuation
         "(?<![\\w&])#[\\w\\-]+",  // #channels
         ":[a-z0-9_+\\-]+:",  // :emoji:

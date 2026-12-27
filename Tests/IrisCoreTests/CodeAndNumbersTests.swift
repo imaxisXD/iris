@@ -65,6 +65,86 @@ import Testing
     }
 }
 
+/// A long gap, or any line built to be hard, can't keep the shapes busy.
+@Suite struct LongGapTests {
+    private static func gap(_ n: Int, _ c: String = " ") -> String { String(repeating: c, count: n) }
+
+    @Test func aLongGapTakesNoTime() {
+        // About 25 seconds before runs were cut, 2 milliseconds since: room for a very busy computer.
+        let list = (1...3).map { "Item \($0):" + Self.gap(1000) + "$450.00" }.joined(separator: "\n")
+        var masked = ""
+        let time = ContinuousClock().measure { masked = Protector().mask(list).text }
+        #expect(masked == list)
+        #expect(time < .seconds(5))
+    }
+
+    @Test(arguments: ["Total:%$450.00", "कुल राशि:%₹450", "Total 🎉:%💸 $450", "from %the shop", "select %one", "x =%3", "let x =%3", "class A%{", "\"a\":%3,", "import a%from b", "if a.b%:"])
+    func aLongGapIsJudgedLikeAShortOne(_ line: String) {
+        for space in [" ", "\t", "\u{A0}", "\u{3000}"] {
+            let short = CodeSpotter.look(at: Substring(line.replacingOccurrences(of: "%", with: Self.gap(9, space))))
+            let long = CodeSpotter.look(at: Substring(line.replacingOccurrences(of: "%", with: Self.gap(2000, space))))
+            #expect(short.score == long.score && short.isSentence == long.isSentence, "\(line)")
+        }
+    }
+
+    @Test func onlyLongRunsAreCut() {
+        #expect(CodeSpotter.shortRuns("a" + Self.gap(8) + "b") == "a" + Self.gap(8) + "b")
+        #expect(CodeSpotter.shortRuns("a" + Self.gap(500) + "b") == "a" + Self.gap(8) + "b")
+        #expect(CodeSpotter.shortRuns(Self.gap(20, "अ") + Self.gap(20, "🙂")) == Self.gap(8, "अ") + Self.gap(8, "🙂"))
+        #expect(CodeSpotter.shortRuns("👨‍👩‍👧 a--b \t \t") == "👨‍👩‍👧 a--b \t \t")
+    }
+
+    /// Counted in the regex engine's steps, not in seconds.
+    @Test func aLineMadeToBeHardIsGivenUpOn() {
+        for line in ["Total:" + Self.gap(3000) + "$450.00", "from " + Self.gap(1500, "\u{A0} ") + "!", "class " + Self.gap(1500, "\t ") + "!"] {
+            let range = NSRange(line.startIndex..., in: line)
+            var rounds = CodeSpotter.patience
+            for (shape, _) in CodeSpotter.shapes { _ = CodeSpotter.has(shape, in: line, range: range, rounds: &rounds) }
+            #expect(rounds == 0)
+        }
+    }
+
+    /// Ordinary writing and code stay far from the limit, even as one line of 6,000 characters.
+    @Test func ordinaryLinesNeverMeetTheLimit() {
+        for piece in ["please look at the report we sent on monday, do | it | and tell me what is left. ", "if let item = rows.first(where: { $0.id == id }) { total += item.price * 2; } ", "Item 4: $20.00, ", "\"name\": \"iris\", "] {
+            let line = String(String(repeating: piece, count: 400).prefix(6000))
+            var rounds = CodeSpotter.patience
+            for (shape, _) in CodeSpotter.shapes { _ = CodeSpotter.has(shape, in: line, range: NSRange(line.startIndex..., in: line), rounds: &rounds) }
+            #expect(rounds > CodeSpotter.patience / 2, "\(piece)")
+        }
+    }
+
+    /// Shapes are looked for at the start of a line only, so one without its ^ would never be found.
+    @Test func everyShapeStartsAtTheLine() {
+        for (shape, _) in CodeSpotter.shapes { #expect(shape.pattern.hasPrefix("^")) }
+        #expect(CodeSpotter.look(at: "  rows.each do |row|").score >= CodeSpotter.strong)
+    }
+}
+
+@Suite struct AddressTests {
+    /// Every address is found where it always was, also one that starts right where another ended.
+    @Test(arguments: [
+        ("write to sam@acme.com, or anna.k+iris@mail.co.uk.", ["sam@acme.com", "anna.k+iris@mail.co.uk"]),
+        ("a@b.co1c@d.org", ["a@b.co", "1c@d.org"]),
+        ("sam@acme.com_x@y.io", ["sam@acme.com", "_x@y.io"]),
+        ("%@a.io.sam@acme.com-", ["%@a.io.sam", "@acme.com"]),
+        ("éa@b.com है@b.com", ["a@b.com"]),
+        ("sam@acme or @sam@acme.com", ["sam@acme.com"]),
+    ])
+    func addressesAreKept(_ text: String, _ kept: [String]) {
+        #expect(Protector().mask(text).originals == kept)
+    }
+
+    @Test func aGiantWordBesideAnAtTakesNoTime() {
+        // 31 seconds when it was read again from each of its letters, 30 milliseconds since.
+        let text = "@sam " + String(repeating: "eyJhbGciOi", count: 6000)
+        var masked = ""
+        let time = ContinuousClock().measure { masked = Protector().mask(text).text }
+        #expect(masked == "{{1}} " + text.dropFirst(5))
+        #expect(time < .seconds(5))
+    }
+}
+
 @Suite struct PastedCodeTests {
     /// A model that would spoil everything it's shown.
     private func fix(_ text: String, answer: String, mode: Mode = .fix) async throws -> RewriteResult {

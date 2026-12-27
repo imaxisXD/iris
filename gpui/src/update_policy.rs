@@ -827,7 +827,7 @@ pub fn decide_posture(i: &PostureInput<'_>) -> Posture {
                 slip_header_line: Some("Iris needs this update before it checks text again.".into()),
                 panel_strip: Some("Update needed".into()),
                 show_settings_dot: true,
-                // Unsafe never offers "Use anyway" for checking/pasting; Settings/Updates/Quit still work.
+                // Unsafe never offers "Fix my text" (`update_gate::ANYWAY`); Settings/Updates/Quit still work.
                 gate: GatePolicy::Block { allow_bypass: false, bypass_reason: None },
                 should_stage,
             }

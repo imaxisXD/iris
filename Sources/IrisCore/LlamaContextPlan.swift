@@ -63,6 +63,10 @@ public struct LlamaContextPlan: Equatable, Sendable {
     /// so sessions avoid jumping straight to 6144 (3x KV) unless genuinely required.
     public static let mediumDynamicContextTokens = 4096
 
+    /// The most a session grows to on every tier (`LlamaBudget.contextPerSlot`): the draft and its
+    /// answer both have to fit in it.
+    public static let fullContextTokens = 6144
+
     /// Default idle duration before an expanded session (`4096` / `6144`) shrinks back down to
     /// `initialDynamicContextTokens` (`2048`) to reclaim 2–3x KV RAM/VRAM and restore full prefix slots.
     public static let defaultIdleShrinkDelay: Duration = .seconds(45)

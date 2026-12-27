@@ -10,7 +10,10 @@
 //   delete {model}             → hello (frees the model's folders on disk, as Settings' Delete does)
 //   check {id, text, mode:{id,label,instruction}, retry, background?, glossary, styleRules}
 //                              → {event:"partial_delta", id, offset, text, kind:"stream"|"patch"} … then finished | failed
-//   cancel {id}
+//                                Every check ends in exactly one of the two, unless the app cancels it.
+//                                failed {id, problem, checkFailed, stopped?}: `stopped: true` when nothing went
+//                                wrong with it, a newer check took its place (or it read ahead while one ran)
+//   cancel {id}                → nothing more about that check
 //   prewarm {mode, glossary, styleRules}
 //   selftest {forceVariant?, modelPath?}
 //                              → {event:"selftest", ok, abi, hasLlama, backend, error?}: the llama.cpp
@@ -125,6 +128,7 @@ func encode(_ r: RewriteResult) -> [String: Any] {
         "segments": r.segments.map(encode), "translated": r.translated,
         "latencyMs": r.latencyMs, "changedWords": r.changedWords,
     ]
+    if let lost = r.lostLines { out["lostLines"] = ["lines": lost.lines, "of": lost.of] }
     if let v = r.verdict {
         switch v {
         case .unchanged: out["verdict"] = "unchanged"
@@ -162,89 +166,31 @@ final class HoldState: @unchecked Sendable {
     func set(_ on: Bool) { lock.withLock { held = on } }
 }
 
-/// Lock-protected map of in-flight foreground & background check tasks so `cancel` and
-/// foreground preemption fire in <0.1 ms directly on the stdin reader thread without waiting
-/// on `actor Brain` or any `DispatchSemaphore`.
-final class ActiveChecks: @unchecked Sendable {
-    static let shared = ActiveChecks()
-    private let lock = NSLock()
-    private var foreground: [Int: (token: Foundation.UUID, task: Task<Void, Never>)] = [:]
-    private var background: (id: Int, token: Foundation.UUID, task: Task<Void, Never>)? = nil
+/// The check running now: `cancel` and a newer check stop it in <0.1 ms, directly on the stdin
+/// reader thread, without waiting on `actor Brain` or any `DispatchSemaphore`.
+let checks = RunningChecks()
 
-    func hasActiveForeground() -> Bool {
-        lock.withLock { !foreground.isEmpty }
-    }
+/// Tells the app that check `id` didn't finish, and why.
+func sayFailed(_ id: Int, _ note: ProblemNote, checkFailed: Bool = true, stopped: Bool = false) {
+    var line: [String: Any] = ["event": "failed", "id": id, "problem": encode(note), "checkFailed": checkFailed]
+    if stopped { line["stopped"] = true }
+    Out.shared.send(line)
+}
 
-    /// Cancels every active foreground and background check and awaits their completion.
-    func cancelAllAndWait() async {
-        let tasks: [Task<Void, Never>] = lock.withLock {
-            var all = Array(foreground.values.map(\.task))
-            foreground.removeAll(keepingCapacity: true)
-            if let bg = background {
-                all.append(bg.task)
-                background = nil
-            }
-            return all
-        }
-        for t in tasks { t.cancel() }
-        for t in tasks { await t.value }
-    }
+/// Check `id` gave way to a newer one, or read ahead while one ran. The app didn't cancel it, so
+/// somebody still waits (Quick Fix when the panel opens, the panel when Quick Fix is pressed).
+func sayStopped(_ id: Int) {
+    sayFailed(id, engine.problem(CancellationError(), draft: ""), stopped: true)
+}
 
-    /// Registers a foreground check and immediately cancels any prior foreground OR background check.
-    func registerForeground(id: Int, token: Foundation.UUID, task: Task<Void, Never>) {
-        let toCancel: [Task<Void, Never>] = lock.withLock {
-            var old: [Task<Void, Never>] = foreground.values.map(\.task)
-            foreground.removeAll(keepingCapacity: true)
-            if let bg = background {
-                old.append(bg.task)
-                background = nil
-            }
-            foreground[id] = (token, task)
-            return old
-        }
-        for t in toCancel { t.cancel() }
-    }
-
-    /// Registers a speculative background check; returns `false` (without storing) if any foreground
-    /// check is currently active, and cancels any prior background check otherwise.
-    func registerBackground(id: Int, token: Foundation.UUID, task: Task<Void, Never>) -> Bool {
-        let (accepted, prevBg): (Bool, Task<Void, Never>?) = lock.withLock {
-            if !foreground.isEmpty {
-                return (false, nil)
-            }
-            let prev = background?.task
-            background = (id, token, task)
-            return (true, prev)
-        }
-        prevBg?.cancel()
-        return accepted
-    }
-
-    /// Cancels only the check matching `id` (foreground or background).
-    func cancel(id: Int) {
-        let task: Task<Void, Never>? = lock.withLock {
-            if let fg = foreground.removeValue(forKey: id) {
-                return fg.task
-            }
-            if let bg = background, bg.id == id {
-                background = nil
-                return bg.task
-            }
-            return nil
-        }
-        task?.cancel()
-    }
-
-    func done(id: Int, token: Foundation.UUID) {
-        lock.withLock {
-            if foreground[id]?.token == token {
-                foreground[id] = nil
-            }
-            if let bg = background, bg.id == id, bg.token == token {
-                background = nil
-            }
-        }
-    }
+/// Check `id` can't be done while the model's folder is held (`hold`).
+func sayHeld(_ id: Int) {
+    sayFailed(id, ProblemNote(
+        note: "moving my model. try in a moment",
+        lead: "moving the model",
+        detail: "Iris is moving its model right now. Try again once it finishes.",
+        canRetry: true
+    ))
 }
 
 /// Serializes `hello` snapshots independently from `Brain` so filesystem model scans in
@@ -313,39 +259,30 @@ actor ModelsReporter {
     }
 }
 
-/// Starts a `check` immediately off the stdin reader thread and registers its task synchronously
-/// in `ActiveChecks`, so a subsequent `cancel` or foreground check preempts in <0.1 ms with zero
-/// head-of-line wait behind `ModelsReporter` or `Brain`.
+/// Starts a `check` immediately off the stdin reader thread and puts it on `checks` synchronously,
+/// so a subsequent `cancel` or foreground check preempts in <0.1 ms with zero head-of-line wait
+/// behind `ModelsReporter` or `Brain`.
 func startCheck(_ req: [String: Any]) {
     guard let id = req["id"] as? Int, let text = req["text"] as? String, let m = mode(req["mode"]) else { return }
     let retry = req["retry"] as? Bool ?? false
     let background = req["background"] as? Bool ?? false
-    if HoldState.shared.isHeld {
-        if !background {
-            let note = ProblemNote(
-                note: "moving my model. try in a moment",
-                lead: "moving the model",
-                detail: "Iris is moving its model right now. Try again once it finishes.",
-                canRetry: true
-            )
-            Out.shared.send(["event": "failed", "id": id, "problem": encode(note), "checkFailed": true])
-        }
-        return
-    }
-    if background && ActiveChecks.shared.hasActiveForeground() {
-        return
-    }
+    if HoldState.shared.isHeld { return sayHeld(id) }
     let glossary = req["glossary"] as? [String] ?? []
     let styleRules = req["styleRules"] as? [String] ?? []
     let foreign = req["looksForeign"] as? Bool
     let explicitIntervalMs = (req["partialIntervalMs"] as? Int).map { max(0, $0) }
-    let token = Foundation.UUID()
     let priority: TaskPriority = background ? .utility : .userInitiated
     let genPriority: GenerationPriority = background ? .background : .foreground
-    let task = Task(priority: priority) {
-        defer { ActiveChecks.shared.done(id: id, token: token) }
+    let gaveWay = checks.start(id: id, readAhead: background) { check in Task(priority: priority) {
+        // Whatever happened below, a check that nobody took off `checks` has its ending said.
+        defer { if checks.end(check) { sayFailed(id, engine.problem(CancellationError(), draft: text)) } }
         do {
             if Task.isCancelled { return }
+            // Not read ahead now, which isn't a failure: whoever turns to that tone meanwhile asks again.
+            if background, !(await engine.readsAhead()) {
+                if checks.end(check) { sayStopped(id) }
+                return
+            }
             let fixProto = await engine.fixProtocol()
             let caps = await engine.capabilities()
             let lightMode = await engine.isLightMode()
@@ -389,27 +326,21 @@ func startCheck(_ req: [String: Any]) {
                 case .partialPatch(let p):
                     emitDelta(p, kind: "patch")
                 case .finished(let r):
+                    guard checks.end(check) else { return }
                     Out.shared.send(["event": "finished", "id": id, "result": encode(r)])
                 }
             }
         } catch {
-            // Cancelled by the app (`cancel`, or preempted by a foreground check): it isn't
-            // waiting. Anything else, the engine stopping it too (the model was switched
-            // or unloaded mid-check), is said, so the panel never waits for ever.
-            if Task.isCancelled { return }
+            // Taken off `checks` already: the app cancelled it, or was told it gave way. Anything
+            // else, the engine stopping it too (the model was switched or unloaded mid-check),
+            // is said, so nobody waits for ever.
+            guard checks.end(check) else { return }
             log("check \(id): \(error)")
             // Whether the check itself failed (another try can help) or getting the model did.
-            Out.shared.send(["event": "failed", "id": id, "problem": encode(engine.problem(error, draft: text)),
-                             "checkFailed": error is RewriteError || error is CancellationError])
+            sayFailed(id, engine.problem(error, draft: text), checkFailed: error is RewriteError || error is CancellationError)
         }
-    }
-    if background {
-        if !ActiveChecks.shared.registerBackground(id: id, token: token, task: task) {
-            task.cancel()
-        }
-    } else {
-        ActiveChecks.shared.registerForeground(id: id, token: token, task: task)
-    }
+    } }
+    if let gaveWay { sayStopped(gaveWay) }
 }
 
 actor Brain {
@@ -448,7 +379,10 @@ actor Brain {
             let on = req["on"] as? Bool ?? true
             if on {
                 HoldState.shared.set(true)
-                await ActiveChecks.shared.cancelAllAndWait()
+                if let stopped = checks.stop() {
+                    sayHeld(stopped.id)
+                    await stopped.task.value
+                }
                 await engine.setHeld(true)
             } else {
                 await engine.setHeld(false)
@@ -490,7 +424,7 @@ actor Brain {
 
         case "cancel":
             if let id = req["id"] as? Int {
-                ActiveChecks.shared.cancel(id: id)
+                checks.cancel(id: id)
             }
 
         case "prewarm":
@@ -568,7 +502,7 @@ let processLine: (String) -> Void = { line in
     let op = req["op"] as? String ?? ""
     if op == "cancel" {
         if let id = req["id"] as? Int {
-            ActiveChecks.shared.cancel(id: id)
+            checks.cancel(id: id)
         }
         return
     }

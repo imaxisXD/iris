@@ -1,9 +1,10 @@
 //! Settings' controls as the pages use them: each one draws static when there's no live window
 //! (`interact::get()` is none), and in the live window works and moves as its Swift counterpart.
 
+use std::ops::Range;
 use std::rc::Rc;
 
-use gpui::{AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled, Toggled, div};
+use gpui::{AnyElement, App, AvailableSpace, Bounds, Div, InteractiveElement, IntoElement, ParentElement, Pixels, Role, StatefulInteractiveElement, Styled, Toggled, accesskit, canvas, div, point, px, size};
 
 use crate::parts::{self as kit, *};
 use crate::pen::Pen;
@@ -70,11 +71,14 @@ pub fn toggle_if(on: bool, title: &str, scale: f32, enabled: bool, act: Act) -> 
 /// `InkChoice`: the snapshot's `kit::ink_choice`, or live: each tab a button (squeezed to 0.97),
 /// the pink brushstroke lifting from the old tab and painting itself across the chosen one in
 /// lockstep with the brush/mono label cross-fade; a tab under the pointer darkens to i12.
-pub fn choice(labels: &[&str], selected: usize, title: &str, scale: f32, pick: impl Fn(usize) -> Act) -> AnyElement {
+///
+/// `side`: where it stands on its page. At the right edge (`Side::Right`) its last word ends on the line
+/// the rules, switches and dropdowns end on.
+pub fn choice(labels: &[&str], selected: usize, title: &str, side: Side, scale: f32, pick: impl Fn(usize) -> Act) -> AnyElement {
     let l = live::get().unwrap_or_else(Live::still);
     let tab_h = line_box(23.0, BRUSH_LINE).max(line_box(12.5, MONO_LINE) + 4.0);
     let id = format!("choice-{title}");
-    let marker = tone_marker_live(&l, &id, labels, selected, scale);
+    let marker = tone_marker_live_gap(&l, &id, labels, selected, 18.0, side, scale);
     let mut tabs = row().gap(z(18.0));
     for (i, label) in labels.iter().enumerate() {
         let tw_ = brush_w(label, 23.0).max(mono_w(label, 12.5, -0.12));
@@ -84,7 +88,7 @@ pub fn choice(labels: &[&str], selected: usize, title: &str, scale: f32, pick: i
         let chosen_k = l.track(&format!("choice-sel-{title}-{i}"), chosen as u8 as f32, curve);
         let label_s = label.to_string();
         let el = pressable(&l, &tab_id, tw_, tab_h, 0.97, Some(pick(i)), move |hover| {
-            tone_tab_blend(&label_s, chosen_k, hover).into_any_element()
+            tone_tab_blend_at(&label_s, chosen_k, hover, side).into_any_element()
         });
         tabs = tabs.child(el.role(Role::Tab).aria_label(label.to_string()).aria_selected(chosen));
     }
@@ -110,7 +114,7 @@ pub fn choice_marked(labels: &[&str], selected: usize, title: &str, scale: f32, 
     let l = live::get().unwrap_or_else(Live::still);
     let id = format!("choice-{title}");
     let before = MARK.0 + MARK.1;
-    let marker = tone_marker_live_gap(&l, &id, labels, selected, MARKED_GAP + before, scale);
+    let marker = tone_marker_live_gap(&l, &id, labels, selected, MARKED_GAP + before, Side::Left, scale);
     let tab_h = tone_tab_size(labels.first().copied().unwrap_or("")).1;
     let mut tabs = row().gap(z(MARKED_GAP));
     for (i, label) in labels.iter().enumerate() {
@@ -304,6 +308,67 @@ pub fn table_row(id: &str, content: Div, last: bool, seed: i64, w: f32, dim: f32
         .into_any_element()
 }
 
+/// Rows drawn past each edge of the window, so one is there before it comes into view.
+const ROWS_AROUND: usize = 2;
+
+/// Which of `n` rows, `pitch` tall from `top` down, have something between `from` and `to`, when
+/// what a row holds can hang `hang` out of it both ways.
+fn rows_in_view(n: usize, top: f32, pitch: f32, from: f32, to: f32, hang: f32) -> Range<usize> {
+    if to <= from || pitch <= 0.0 {
+        return 0..0;
+    }
+    let row = |y: f32| ((y - top) / pitch).clamp(0.0, n as f32);
+    let first = (row(from - hang).floor() as usize).saturating_sub(ROWS_AROUND);
+    let last = (row(to + hang).ceil() as usize + ROWS_AROUND).min(n);
+    first..last
+}
+
+/// A list of `n` `table_row`s as long as anyone cares to make it: only the rows in the window are
+/// built, so a redraw costs the same however many there are. It picks them once the page is laid
+/// out and it knows where it stands, so no first frame, scroll or resize can catch it out. `hang`:
+/// how far a row's words can stand out of it above and below. `heard`: a row's button as VoiceOver
+/// reads it, for the rows that aren't drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn table_rows(id: &'static str, n: usize, w: f32, hang: f32, scale: f32, row: impl Fn(usize) -> AnyElement + 'static, heard: impl Fn(usize) -> String + 'static) -> AnyElement {
+    let (live, k) = (live::get(), zoom());
+    // A row's height on whole pixels, as GPUI lays it out (37.6 points at 125%), or they'd drift.
+    let pitch = ((kit::ROW_H * k * scale - 0.5).ceil() / scale).max(1.0);
+    let heard = Rc::new(heard);
+    canvas(move |b, window, cx| {
+        let view = window.content_mask().bounds;
+        let drawn = rows_in_view(n, b.top().into(), pitch, view.top().into(), view.bottom().into(), hang * k);
+        let build = || with_zoom(k, || drawn.clone().map(&row).collect::<Vec<_>>());
+        let rows = match &live {
+            Some(l) => live::build_later(l, id, window, build),
+            None => build(),
+        };
+        let unseen = |side: &str, rows: Range<usize>| (window.is_a11y_active() && !rows.is_empty())
+            .then(|| unseen_rows(format!("{id}-{side}"), rows, b, pitch, scale, heard.clone()));
+        let mut list = column().w(b.size.width)
+            .children(unseen("above", 0..drawn.start)).children(rows).children(unseen("below", drawn.end..n))
+            .into_any_element();
+        let top = b.top() + px(pitch * drawn.start as f32);
+        list.prepaint_as_root(point(b.left(), top), size(AvailableSpace::Definite(b.size.width), AvailableSpace::MaxContent), window, cx);
+        list
+    }, |_, mut list, window, cx| list.paint(window, cx))
+    .flex_none().w(z(w)).h(px(pitch * n as f32)).into_any_element()
+}
+
+/// Rows of a `table_rows` that aren't drawn, as VoiceOver hears them: each its button's name, where
+/// it would be. `all`: the whole list's place in the window.
+fn unseen_rows(id: String, rows: Range<usize>, all: Bounds<Pixels>, pitch: f32, scale: f32, heard: Rc<dyn Fn(usize) -> String>) -> AnyElement {
+    let on_screen = move |v: f32| f64::from(v * scale);
+    let (left, right) = (on_screen(all.left().into()), on_screen(all.right().into()));
+    div().flex_none().h(px(0.0)).id(gpui::SharedString::from(id)).role(Role::Group)
+        .a11y_synthetic_children(move |tree| for i in rows {
+            let top = f32::from(all.top()) + pitch * i as f32;
+            let mut button = accesskit::Node::new(Role::Button);
+            button.set_label(heard(i));
+            button.set_bounds(accesskit::Rect { x0: left, y0: on_screen(top), x1: right, y1: on_screen(top + pitch) });
+            tree.push_child(tree.synthetic_node_id(i), button);
+        })
+        .into_any_element()
+}
 
 // MARK: - Buttons
 
@@ -509,6 +574,9 @@ pub struct Button {
     pub icon: Option<&'static str>,
     /// Keys drawn in the button's own ink ("↵", "⌘C").
     pub key_chip: Option<String>,
+    /// Those keys do something else for now (Tab has gone to another button): they fade back, and
+    /// the button keeps its width.
+    pub key_waits: bool,
     /// 26 points tall instead of 32.
     pub compact: bool,
     pub enabled: bool,
@@ -533,6 +601,7 @@ impl Button {
             kind,
             icon: None,
             key_chip: None,
+            key_waits: false,
             compact: false,
             enabled: true,
             loading: false,
@@ -562,6 +631,10 @@ impl Button {
     }
     pub fn key_chip(mut self, keys: impl Into<String>) -> Button {
         self.key_chip = Some(keys.into());
+        self
+    }
+    pub fn key_waits(mut self, waits: bool) -> Button {
+        self.key_waits = waits;
         self
     }
     pub fn compact(mut self) -> Button {
@@ -620,10 +693,16 @@ impl Button {
         self.lead() + glyph + self.title_w() + self.chips_w() + self.trail()
     }
 
+    /// It can't be pressed because Iris is busy with it ("Checking…"), and its words are what says so:
+    /// the brush under them pales, they don't.
+    fn waits(&self) -> bool {
+        self.loading && !self.enabled
+    }
+
     fn text(&self, hover: f32) -> Rgb8 {
         match self.kind {
             Kind::Primary => hue::I1,
-            Kind::Secondary => if self.enabled { hue::I12 } else { hue::I10 },
+            Kind::Secondary => if self.enabled { hue::I12 } else if self.waits() { hue::I11 } else { hue::I10 },
             Kind::Ghost => mix(hue::I10, hue::I12, hover),
             #[cfg(feature = "tooling")]
             Kind::DestructiveConfirm => (255, 255, 255),
@@ -674,6 +753,10 @@ pub fn secondary_stroke(w: f32, h: f32, active: f32, enabled: bool, scale: f32) 
 /// reads under the button's 0.6 fade.
 const SECONDARY_GREY: Rgb8 = (0xD6, 0xCC, 0xC4);
 
+/// How much of a waiting button's brush is left: paler than one that can be pressed, dark enough that
+/// its words read at once (over 6 to 1).
+const WAITING_BRUSH: f32 = 0.74;
+
 /// `focusRing`: a pen ring 4 points outside the control, in i10.
 pub fn focus_ring(w: f32, h: f32) -> AnyElement {
     at(hand_outline(61, 0.6, 4.0, w + 8.0, h + 8.0, col(hue::I10), 2.0), -4.0, -4.0).into_any_element()
@@ -706,7 +789,8 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
             if hover < 0.999 {
                 let top = riso::cached(format!("slab-top-{w}-{h}"), &plate, || riso::print(&plate, ink::INK, BRUSH, &slab_mask(&plate, BRUSH, 1.9), 1.0));
                 let el = printed(w, h, &top);
-                face = face.child(at(if hover <= 0.001 { el } else { faded(el, 1.0 - hover).into_any_element() }, 0.0, 0.0));
+                let shown = if b.waits() { WAITING_BRUSH } else { 1.0 - hover };
+                face = face.child(at(if shown >= 0.999 { el } else { faded(el, shown).into_any_element() }, 0.0, 0.0));
             }
             if hover > 0.001 {
                 let drier = riso::cached(format!("slab-top-dry-{w}-{h}"), &plate, || riso::print(&plate, ink::INK, BRUSH, &slab_mask(&plate, BRUSH, 2.6), 1.0));
@@ -749,7 +833,7 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
     let ts = if crate::parts::zoom() < 0.999 { body() } else { body().tracked(-0.12) };
     words = words.child(div().flex_none().w(z(b.title_w())).child(t(b.title.clone(), ts, text)));
     if let Some(k) = &b.key_chip {
-        words = words.child(button_chips(k, scale).0);
+        words = words.child(faded(button_chips(k, scale).0, if b.key_waits { 0.3 } else { 1.0 }));
     }
     face = face.child(at(words, 0.0, 0.0));
     if st.focused {
@@ -758,14 +842,22 @@ pub fn button_face(b: &Button, st: Interaction, reduce_motion: bool, scale: f32)
     face
 }
 
+/// How `b` is drawn. One that's waiting keeps the keyboard's ring, or there'd be no telling where Tab is
+/// until it's done.
+fn state_of(b: &Button, l: &Live) -> Interaction {
+    let id = b.key();
+    let st = l.state(&id, b.enabled);
+    Interaction { focused: st.focused || (b.waits() && l.keyed(&id)), ..st }
+}
+
 /// A `TactileButton` that does `act` when pressed: hovered, pressed (squeezed to 0.97) and
 /// focused as the window's dispatcher says, or as a forced state says; faded to 0.6 and inert
-/// when not enabled. Returns it with its width.
+/// when not enabled (one that's waiting keeps its words whole). Returns it with its width.
 pub fn button(b: &Button, scale: f32, act: Act) -> (AnyElement, f32) {
     let l = live::get().unwrap_or_else(Live::still);
     let (w, h) = (b.width(), b.height());
     let id = b.key();
-    let st = l.state(&id, b.enabled);
+    let st = state_of(b, &l);
     let k = if l.reduce_motion || !b.enabled { 1.0 } else { 1.0 - 0.03 * st.pressed };
     let face = if (1.0 - k).abs() > 1e-4 {
         let outer = crate::parts::zoom();
@@ -794,11 +886,21 @@ pub fn button(b: &Button, scale: f32, act: Act) -> (AnyElement, f32) {
     }
     // Heard as SwiftUI hears `TactileButton`: its title and its key chip together ("Replace, ↵").
     let label = b.label.clone().unwrap_or_else(|| match &b.key_chip {
-        Some(k) => format!("{}, {k}", b.title),
-        None => b.title.clone(),
+        Some(k) if !b.key_waits => format!("{}, {k}", b.title),
+        _ => b.title.clone(),
     });
-    let el = name(el, Role::Button, &label);
-    (faded(el, if b.enabled { 1.0 } else { 0.6 }).into_any_element(), w)
+    let mut el = name(el, Role::Button, &label);
+    // Where Tab is, in a window that keeps the keyboard itself: a screen reader says it as it moves.
+    if st.focused && l.view.is_some() {
+        el = el.aria_active_descendant();
+    }
+    (faded(el, if b.enabled || b.waits() { 1.0 } else { 0.6 }).into_any_element(), w)
+}
+
+/// A button under a sheet: seen as it stands, and neither pressed nor read out.
+pub fn button_seen(b: &Button, scale: f32) -> Div {
+    let l = Live::still_at(scale);
+    sized(b.width(), b.height()).child(at(button_face(b, l.state(&b.key(), b.enabled), true, scale), 0.0, 0.0))
 }
 
 // MARK: - Links
@@ -848,6 +950,18 @@ pub fn pen_link(title: &str, url: &'static str, s: f32) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    /// The ring stays on the button that's looking; one that can't be pressed at all never has it.
+    #[test]
+    fn a_waiting_button_keeps_the_ring() {
+        let l = super::Live::still();
+        let ring = |b: super::Button| super::state_of(&b.id("it"), &l).focused;
+        let waiting = || super::Button::secondary("Checking…").loading(true).enabled(false);
+        assert!(!ring(waiting()));
+        l.anim.borrow_mut().keyed = Some("it".into());
+        assert!(ring(waiting()) && ring(super::Button::secondary("Check again")));
+        assert!(!ring(super::Button::secondary("Check again").enabled(false)));
+    }
 
     fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -932,5 +1046,142 @@ mod tests {
         assert!(setup_code.contains("appicon::iris_icon_img"), "setup.rs must use Iris's real white appicon::iris_icon_img");
         assert!(setup_code.contains("panel::printed_marker"), "setup.rs must use panel::printed_marker for rewrite diffs");
         assert!(setup_code.contains("parts::ink_scrollbar"), "setup.rs must use parts::ink_scrollbar");
+    }
+}
+
+/// `table_rows`, laid out in GPUI's test window (needs the `tooling` feature's test support).
+#[cfg(all(test, feature = "tooling"))]
+mod long_list_tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use gpui::{Context, InteractiveElement, IntoElement, Modifiers, MouseButton, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, TestAppContext, VisualTestContext, Window, div, point, px, size};
+
+    use super::{rows_in_view, table_row, table_rows};
+    use crate::interact::{Anim, build};
+    use crate::parts::ROW_H;
+
+    #[test]
+    fn only_the_rows_in_the_window_are_drawn() {
+        let rows = |n, top, hang| rows_in_view(n, top, 38.0, 32.0, 768.0, hang);
+        assert_eq!(rows(5000, 232.0, 0.0), 0..17, "from the first to the window's foot, and two more");
+        assert_eq!(rows(10, 232.0, 0.0), 0..10, "a short list is drawn whole");
+        assert_eq!(rows(5000, 32.0 - 38.0 * 100.0, 0.0), 98..122);
+        assert_eq!(rows(5000, 768.0 - 38.0 * 5000.0, 0.0), 4978..5000, "scrolled to its end, the last row is there");
+        assert_eq!(rows(5000, 32.0 - 38.0 * 100.0, 380.0), 88..132, "a phrase of many lines reaches in from further off");
+        assert_eq!(rows(0, 232.0, 0.0), 0..0);
+        assert!(rows(5000, 2000.0, 0.0).len() <= 2 && rows(3, -9000.0, 0.0).len() <= 2, "a list out of the window");
+        assert_eq!(rows_in_view(9, 0.0, 38.0, 50.0, 50.0, 0.0), 0..0, "nothing shows at all");
+    }
+
+    /// A page that scrolls: something above, then a list of `n` rows, each counted as it's built.
+    struct Page {
+        n: Rc<Cell<usize>>,
+        scroll: ScrollHandle,
+        anim: Rc<RefCell<Anim>>,
+        built: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (n, built, scale) = (self.n.get(), self.built.clone(), window.scale_factor());
+            built.borrow_mut().clear();
+            let list = build(&self.anim.clone(), false, window, cx, || {
+                table_rows("test-list", n, 400.0, 0.0, scale, move |i| {
+                    built.borrow_mut().push(i);
+                    table_row(&format!("row-{i}"), div(), true, i as i64, 400.0, 1.0)
+                }, |i| format!("Remove {i}"))
+            });
+            div().id("page").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(div().h(px(100.0)).flex_none()).child(list)
+        }
+    }
+
+    struct Open {
+        cx: VisualTestContext,
+        n: Rc<Cell<usize>>,
+        scroll: ScrollHandle,
+        anim: Rc<RefCell<Anim>>,
+        built: Rc<RefCell<Vec<usize>>>,
+    }
+
+    fn open(n: usize, cx: &mut TestAppContext) -> Open {
+        let (n, scroll, anim, built) = (Rc::new(Cell::new(n)), ScrollHandle::new(), Rc::default(), Rc::default());
+        let page = Page { n: n.clone(), scroll: scroll.clone(), anim: Rc::clone(&anim), built: Rc::clone(&built) };
+        let win = cx.open_window(size(px(400.0), px(480.0)), move |_, _| page);
+        cx.run_until_parked();
+        Open { cx: VisualTestContext::from_window(win.into(), cx), n, scroll, anim, built }
+    }
+
+    impl Open {
+        fn drawn_at(&mut self, y: f32) -> (usize, usize, usize) {
+            self.scroll.set_offset(point(px(0.0), px(-y)));
+            self.cx.update(|w, _| w.refresh());
+            self.cx.run_until_parked();
+            let b = self.built.borrow();
+            (b.len(), b.first().copied().unwrap_or(0), b.last().copied().unwrap_or(0))
+        }
+    }
+
+    /// 5,000 kept words took 3.8 seconds of the main thread for every key typed: each redraw built
+    /// a row for all of them.
+    #[gpui::test]
+    fn a_long_list_costs_what_a_short_one_does(cx: &mut TestAppContext) {
+        let mut o = open(5000, cx);
+        let first = o.built.borrow().len();
+        assert!((10..=14).contains(&first), "the very first frame drew {first} rows");
+        let end = f32::from(o.scroll.max_offset().y);
+        assert!((end - (100.0 + 5000.0 * ROW_H - 480.0)).abs() < 1.0, "the page is as long as all of them: {end}");
+        for y in [0.0, 1000.0, 95_000.3, end] {
+            let (n, _, _) = o.drawn_at(y);
+            assert!(n <= 18, "{n} rows drawn at {y}");
+        }
+        assert_eq!(o.drawn_at(end).2, 4999, "the last one is there at the end");
+        // Most of them go while someone's at the end: the page comes back up to what's left.
+        o.n.set(20);
+        assert_eq!(o.drawn_at(end).2, 19);
+        assert!((f32::from(o.scroll.offset().y) + 100.0 + 20.0 * ROW_H - 480.0).abs() < 1.0);
+    }
+
+    /// At 125% a row is 47 pixels tall, not 47.5: a list that counted in halves was 50 rows out by the end.
+    #[gpui::test]
+    fn rows_keep_their_places_at_any_scale(cx: &mut TestAppContext) {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let mut o = open(5000, cx);
+            o.cx.simulate_scale_factor_change(scale);
+            o.drawn_at(0.0);
+            let pitch = (ROW_H * scale - 0.5).ceil() / scale;
+            let end = f32::from(o.scroll.max_offset().y);
+            assert!((end - (100.0 + 5000.0 * pitch - 480.0)).abs() < 1.0, "at {scale}: {end}");
+            assert_eq!(o.drawn_at(end).2, 4999, "at {scale}");
+        }
+    }
+
+    /// GPUI never says the pointer left a row that's no longer drawn: scrolled back to, it was still lit.
+    #[gpui::test]
+    fn a_row_scrolled_away_doesnt_come_back_lit(cx: &mut TestAppContext) {
+        let mut o = open(300, cx);
+        // The third row: 100 above the list, then two rows.
+        o.cx.simulate_mouse_move(point(px(50.0), px(100.0 + 2.5 * ROW_H)), None::<MouseButton>, Modifiers::default());
+        o.drawn_at(0.0);
+        assert!(o.anim.borrow().is_on("row-2"), "the pointer is on it");
+        o.drawn_at(8000.0);
+        assert!(!o.anim.borrow().is_on("row-2"), "it's gone, and so is the pointer");
+        o.drawn_at(60.0);
+        o.drawn_at(60.0);
+        assert!(!o.anim.borrow().is_on("row-2") && o.anim.borrow().is_on("row-4"), "back, a little further up: another row is under the pointer");
+    }
+
+    /// VoiceOver still finds every row's button, in order, drawn or not.
+    #[gpui::test]
+    fn voiceover_has_every_row(cx: &mut TestAppContext) {
+        let mut o = open(300, cx);
+        o.cx.simulate_accessibility_activation();
+        o.drawn_at(4000.0);
+        let tree = o.cx.update(|w, _| w.debug_a11y_tree_json()).unwrap_or_default();
+        let b = o.built.borrow();
+        // The rows drawn here have no buttons of their own.
+        for i in (0..300).filter(|i| !b.contains(i)) {
+            assert!(tree.contains(&format!("\"Remove {i}\"")), "row {i} is missing");
+        }
     }
 }

@@ -1933,6 +1933,55 @@ private struct MLXReferenceLookup {
             #expect(LlamaSnapshotEnvelope.decode(file, expected: shifted) == nil)
         }
 
+        /// Qwen on the processor files a prompt once, under the session it started with, so a long
+        /// draft or a machine short of memory finds it. A graphics card and Gemma keep today's key.
+        @Test func onlyQwenOnTheProcessorIsFiledOnceForEverySession() {
+            let sessions = [(2048, 4), (4096, 2), (6144, 2), (6144, 0), (2048, 0)]
+            let qwen = LlamaSnapshotFiling(family: .qwen35, usingGPU: false, startingNCtx: 2048, startingSlots: 4)
+            #expect(qwen.anySession)
+            for (nCtx, slots) in sessions {
+                // What today's version wrote at the start: read here, and written so it reads it back.
+                #expect(qwen.nCtx(active: nCtx) == 2048)
+                #expect(qwen.nSeqMax(activeSlots: slots) == 5)
+            }
+            for (family, gpu) in [(LlamaModelFamily.gemma4, false), (.gemma4, true), (.qwen35, true)] {
+                let own = LlamaSnapshotFiling(family: family, usingGPU: gpu, startingNCtx: 2048, startingSlots: 4)
+                #expect(!own.anySession)
+                for (nCtx, slots) in sessions {
+                    #expect(own.nCtx(active: nCtx) == UInt32(nCtx))
+                    #expect(own.nSeqMax(activeSlots: slots) == UInt32(1 + slots))
+                }
+            }
+        }
+
+        @Test func anySlotCountLetsNothingElseThrough() async {
+            let state = blob(40)
+            var other = metadata
+            other.nSeqMax = 7
+            let file = LlamaSnapshotEnvelope.encode(metadata: other, blob: state)
+            #expect(LlamaSnapshotEnvelope.decodeSlice(file, expected: metadata) == nil)
+            #expect(LlamaSnapshotEnvelope.decodeSlice(file, expected: metadata, anySlotCount: true) == state)
+            #expect(LlamaSnapshotEnvelope.decodeSlice(Data([1, 2, 3]) + file, expected: metadata, anySlotCount: true) == nil)
+            #expect(LlamaSnapshotEnvelope.decodeSlice((Data([1, 2, 3]) + file)[3...], expected: metadata, anySlotCount: true) == state)
+            // Every other bit still counts: only the four bytes that hold the slot count may differ.
+            var survivors = Set<Int>()
+            for index in 0 ..< file.count {
+                if index % 16 == 0 { await Task.yield() }
+                for bit in 0 ..< 8 {
+                    var damaged = file
+                    damaged[index] ^= UInt8(1 << bit)
+                    if LlamaSnapshotEnvelope.decodeSlice(damaged, expected: metadata, anySlotCount: true) != nil { survivors.insert(index) }
+                }
+            }
+            let differing = zip(file, LlamaSnapshotEnvelope.encode(metadata: metadata, blob: state)).enumerated()
+                .filter { $0.element.0 != $0.element.1 }.map(\.offset)
+            #expect(survivors.count == 4)
+            #expect(survivors.isSuperset(of: differing))
+            for length in 0 ..< file.count {
+                #expect(LlamaSnapshotEnvelope.decodeSlice(file.prefix(length), expected: metadata, anySlotCount: true) == nil)
+            }
+        }
+
         @Test func envelopeRejectsEveryFlippedBit() async {
             let state = blob(40)
             let file = LlamaSnapshotEnvelope.encode(metadata: metadata, blob: state)

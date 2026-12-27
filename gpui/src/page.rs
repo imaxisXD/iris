@@ -21,8 +21,13 @@ use crate::riso::{self, Img, Plate, Rgb8, col, hue, ink, over};
 pub enum Outcome {
     UpToDate,
     Changes(usize),
-    /// Came back empty-handed: the letter's answer half stays blank.
+    /// A new Iris is out: its ✻ on the letter. How many changes are in it isn't known here, and a lone
+    /// "1" beside the words meant nothing to anybody.
+    NewIris,
+    /// Looked and couldn't find out: the butterfly's back empty-handed, a red "?" where the letter would be.
     Failed,
+    /// There's a new Iris, and it didn't go in: a red "!", and nobody flying.
+    NotInstalled,
     /// Still looking: the letter hasn't come yet (drawn blank, the flower closed).
     Looking,
     /// Installing an update: resting open flower + perched butterfly, no letter.
@@ -316,10 +321,24 @@ fn page_button_spec(p: &Page, has_changes: bool) -> Option<(&'static str, bool)>
     Some((title, primary))
 }
 
-/// True when `p` renders a visible action button (`"page-action"`).
-pub fn has_action_button(p: &Page) -> bool {
+/// The page's buttons, the main one first: what each does and what it says.
+pub fn buttons(p: &Page) -> Vec<(&'static str, &'static str)> {
     let has_changes = !clean_changes(&p.changes).is_empty();
-    page_button_spec(p, has_changes).is_some()
+    let main = page_button_spec(p, has_changes).map(|(title, _)| ("page-action", title));
+    // The second one is only ever drawn beside the first.
+    let other = main.and(p.other).map(|title| ("page-other", title));
+    main.into_iter().chain(other).collect()
+}
+
+/// The page's button Return presses until Tab goes to another. None when all there is to press is
+/// Cancel: a second Return on "Update & reopen" would call the update off.
+pub fn main_button(p: &Page) -> Option<&'static str> {
+    buttons(p).first().map(|(_, title)| *title).filter(|title| *title != "Cancel")
+}
+
+/// What the kit knows a page's button by.
+pub fn button_id(title: &str) -> String {
+    format!("page-{title}")
 }
 
 /// What a press on the page's buttons does (`"page-action"`, `"page-other"`), when the slip is live.
@@ -335,6 +354,17 @@ pub(crate) const LEAD_MAX_LINES: usize = 12;
 /// "Update needed" and "Couldn't check" keep their 26 pt there.
 pub(crate) const TITLE_SPILL: f32 = 10.0;
 
+/// The narrowest the page's words may get beside the letter, about twelve letters to a line.
+const WORDS_MIN: f32 = 100.0;
+
+/// The most lines a lead takes beside the letter.
+const LEAD_LINES_BESIDE: usize = 4;
+
+/// Whether `lead` is too long for the words' column beside the letter, `beside` wide.
+pub(crate) fn lead_goes_under(lead: &str, beside: f32) -> bool {
+    !lead.trim().is_empty() && wrap_text(lead.trim(), body(), beside, Some(LEAD_MAX_LINES)).0.len() > LEAD_LINES_BESIDE
+}
+
 /// The width a page title may take. The letter art sits at the bottom of the row; once the lead
 /// below the title is as tall as the art (6 pt gap + its lines ≥ the art's 76 pt), the art is
 /// wholly below the title and the title may run the slip's full inner width, as it always did.
@@ -348,7 +378,7 @@ pub fn view_live_w(p: &Page, press: Press, slip_w: f32, t_clock: f64, scale: f32
     // The answer's button: the shared kit's (hover, press), the slip hearing the press.
     let one = |act: &'static str, title: &'static str, primary: bool| -> AnyElement {
         use crate::controls::{self, Button};
-        let b = if primary { Button::primary(title) } else { Button::secondary(title) }.compact().id(format!("page-{title}"));
+        let b = if primary { Button::primary(title) } else { Button::secondary(title) }.compact().id(button_id(title));
         let (el, _) = controls::button(&b, scale, crate::interact::act(|_, _| {}));
         let wrap = div().id(act).child(el);
         match press {
@@ -405,12 +435,17 @@ pub fn view_live_w(p: &Page, press: Press, slip_w: f32, t_clock: f64, scale: f32
             .child(details);
     }
 
-    let art_w = 116.0;
-    let text_col_w = (inner - art_w - 8.0).max(80.0);
+    // On the narrowest slip the words need the letter's room: beside it they'd go one to a line.
+    let beside = inner - SIZE.0 - 8.0;
+    let with_art = beside >= WORDS_MIN;
+    // Too much to say beside the letter goes under it, the slip's width: five or six short lines there
+    // read as a column of scraps. The title keeps its place.
+    let under = with_art && lead_goes_under(&p.lead, beside);
+    let text_col_w = if with_art { beside } else { inner };
     let title_color = if p.warning { hue::RED_TEXT } else { hue::I12 };
     let mut words = div().flex().flex_col().flex_none().gap(z(6.0)).w(z(text_col_w));
-    let lead_lines = if p.lead.trim().is_empty() { 0 } else { wrap_text(p.lead.trim(), body(), text_col_w, Some(LEAD_MAX_LINES)).0.len() };
-    let title_w = title_room(text_col_w, inner, lead_lines);
+    let lead_lines = if p.lead.trim().is_empty() || under { 0 } else { wrap_text(p.lead.trim(), body(), text_col_w, Some(LEAD_MAX_LINES)).0.len() };
+    let title_w = if with_art { title_room(text_col_w, inner, lead_lines) } else { inner };
     let (title_size, title_lines, title_truncated) = fit_title(&p.title, title_w);
     if !title_lines.is_empty() {
         let cave_ok = raster::has_all_glyphs(CAVEAT, &p.title);
@@ -434,18 +469,14 @@ pub fn view_live_w(p: &Page, press: Press, slip_w: f32, t_clock: f64, scale: f32
             }
         }
     }
-    if let Some(lead_el) = para_clamped("page-lead", &p.lead, body(), hue::I11, text_col_w, LEAD_MAX_LINES) {
-        words = words.child(lead_el);
-    }
-    // Live, the letter plays from the update check's clocks.
-    let live = crate::interact::get().filter(|l| l.view.is_some());
-    let moment = live.as_ref().and_then(|l| PHASE.with(|ph| ph.borrow().as_ref().and_then(|ph| Moment::of(ph, l.reduce_motion))));
-    let art = match (&live, &moment) {
-        (Some(l), Some(m)) => compact_scene(&p.outcome, l, m, scale),
-        _ => div().flex_none().child(printed(SIZE.0, SIZE.1, &scene(&p.outcome, scale))),
-    };
-    let top = div().flex().flex_row().items_end().gap(z(8.0)).child(words).child(art);
-    let mut v = div().flex().flex_col().gap(z(10.0)).px(z(16.0)).pt(z(14.0)).pb(z(10.0)).child(top);
+    let lead = para_clamped("page-lead", &p.lead, body(), hue::I11, if under { inner } else { text_col_w }, LEAD_MAX_LINES);
+    let (beside_it, under_it) = if under { (None, lead) } else { (lead, None) };
+    let words = words.children(beside_it);
+    let top = div().flex().flex_row().gap(z(8.0));
+    // A title alone sits level with the letter: at its foot it left a hole under the running head.
+    let top = if under { top.items_center() } else { top.items_end() };
+    let top = top.child(words).children(with_art.then(|| compact_scene(&p.outcome, scale)));
+    let mut v = div().flex().flex_col().gap(z(10.0)).px(z(16.0)).pt(z(14.0)).pb(z(10.0)).child(top).children(under_it);
     let items = clean_changes(&p.changes);
     let btn_spec = page_button_spec(p, !items.is_empty());
     if !items.is_empty() {
@@ -485,11 +516,9 @@ fn changes(lines: &[&str], w: f32) -> Div {
         .child(para("Iris installs it, then quits and reopens. About a minute.", caption(), hue::I10, w))
 }
 
-// MARK: - The letter from GitHub (compact, settled)
+// MARK: - The letter from GitHub
 
-/// The scene's moment: 3 s after the click, the answer 1.4 s in (`frozenAt: start + 3`).
-const A: f64 = 1.4;
-/// `Date(timeIntervalSince1970: 3).timeIntervalSinceReferenceDate`, for the wings' slow beat.
+/// `Date(timeIntervalSince1970: 3).timeIntervalSinceReferenceDate`, for the wings where nothing moves.
 const NOW_REF: f64 = 3.0 - 978_307_200.0;
 
 pub(crate) fn seg(t: f64, start: f64, length: f64) -> f64 {
@@ -505,10 +534,10 @@ pub(crate) fn ease_in_out(x: f64) -> f64 {
 const SIZE: (f32, f32) = (116.0, 76.0);
 const ROOT: (f64, f64) = (94.0, 76.0);
 const BUD: f64 = 46.0;
-const LETTER_AT: (f32, f32) = (36.0, 46.0);
 const LETTER: (f32, f32) = (58.0, 42.0);
 const BACK: [(f64, f64); 4] = [(166.0, 54.0), (114.0, 60.0), (70.0, 26.0), (38.0, 14.0)];
-const SKY: (f32, f32, f32, f32) = (48.0, 8.0, 90.0, 72.0);
+/// Its fade reaches nothing before the slip's paper ends, 16 past the picture.
+const SKY: (f32, f32, f32, f32) = (62.0, 8.0, 68.0, 72.0);
 
 fn along(pts: &[(f64, f64)], k: f64) -> (f64, f64) {
     let n = pts.len() - 1;
@@ -520,64 +549,10 @@ fn along(pts: &[(f64, f64)], k: f64) -> (f64, f64) {
     (f(p0.0, p1.0, p2.0, p3.0), f(p0.1, p1.1, p2.1, p3.1))
 }
 
-/// The whole scene, printed once.
-fn scene(outcome: &Outcome, scale: f32) -> Img {
-    let plate = Plate { w: SIZE.0, h: SIZE.1, scale };
-    riso::cached(format!("letter-scene-{outcome:?}"), &plate, || {
-        // Came back empty-handed, or still looking: the bud stays shut under a grey sky.
-        let shut = matches!(outcome, Outcome::Failed | Outcome::Looking);
-        let open = if shut { 0.0 } else { ease_out(seg(A, 1.15, 0.45)) };
-        let sway = (seg(A, 1.15, 0.45) * std::f64::consts::PI).sin() * 2.0;
-        let clears = if shut { 0.0 } else { ease_in_out(seg(A, 1.15 - 0.35, 0.9)) };
-        let sun_up = if shut { 0.0 } else { ease_out(seg(A, 1.15, 0.8)) };
-        let drift = (NOW_REF * 0.7).sin() * 3.0;
-        let resting_wings = 0.45 + 0.2 * (NOW_REF * 2.4).sin().max(0.0);
-        let perch = (ROOT.0 + 4.0, ROOT.1 - BUD - open * 4.0);
-        let mut sh = Sheet::new(plate, 0.0, 0.0, 0.0);
-        let id = Transform::identity();
-        let (sw, shh) = (SKY.2, SKY.3);
-        let sky_rgba = sky_patch(sw, shh, clears, sun_up, drift, scale);
-        let (spw, sph) = Plate { w: sw, h: shh, scale }.px();
-        sh.picture_at(&sky_rgba, spw, sph, sw, shh, id.pre_translate(SKY.0, SKY.1), 1.0);
-
-        // The way back, a faint dotted trail fading (none while updating: resting bloom only).
-        if !matches!(outcome, Outcome::Updating) {
-            let dots_opacity = 0.3 * (1.0 - seg(A, 1.2, 0.5));
-            for i in 0..14 {
-                let k = (i as f64 + 0.5) / 14.0;
-                let q = along(&BACK, k);
-                sh.fill_at(&crate::icons::circle(q.0 as f32, q.1 as f32, 1.0), id, hue::I12, dots_opacity as f32);
-            }
-        }
-
-        // The flower: the bud opening into bloom, swaying from its root.
-        let bud = BUD as f32;
-        let plant = id.pre_translate((ROOT.0 - BUD / 2.0) as f32, (ROOT.1 - BUD) as f32).pre_concat(Transform::from_rotate_at(sway as f32, bud / 2.0, bud));
-        let closed = garden::flower_raw(false, scale);
-        sh.picture_at(&closed.1, closed.0, closed.0, bud, bud, plant, (1.0 - open) as f32);
-        let opened = garden::flower_raw(true, scale);
-        let pop = (0.85 + 0.15 * (open + (open * std::f64::consts::PI).sin() * 0.12)) as f32;
-        let popped = plant.pre_translate(bud / 2.0, bud).pre_scale(pop, pop).pre_translate(-bud / 2.0, -bud);
-        sh.picture_at(&opened.1, opened.0, opened.0, bud, bud, popped, open as f32);
-
-        // The letter, leaning (none while actively updating: resting bloom only).
-        if !matches!(outcome, Outcome::Updating) {
-            let (lw, lh) = LETTER;
-            let lean = id.pre_translate(LETTER_AT.0 - lw / 2.0, LETTER_AT.1 - lh / 2.0).pre_concat(Transform::from_rotate_at(-3.0, lw / 2.0, lh / 2.0));
-            letter(&mut sh, lean, outcome, scale);
-        }
-
-        let b = 20.0f32;
-        let wings = garden::butterfly_raw();
-        let at = id.pre_translate(perch.0 as f32 - b / 2.0 + b * (1.0 - resting_wings as f32) / 2.0, perch.1 as f32 - b / 2.0);
-        sh.sprite_at(&wings.1, wings.0, wings.0, b * resting_wings as f32, b, at, 1.0);
-        sh.rgba()
-    })
-}
-
 /// The patch of sky: the plate, the sun coming up, the cloud drifting off, thinning into the
-/// paper from round the flower (an elliptical fade, no edge).
-pub(crate) fn sky_patch(w: f32, h: f32, clears: f64, sun_up: f64, drift: f64, scale: f32) -> Vec<u8> {
+/// paper from round the flower (an elliptical fade, no edge). `gloom` 0 → 1 takes the blue out of it, for
+/// bad news: only the cloud is left, on the bare paper (a grey sky there looked like a stain).
+fn sky_patch(w: f32, h: f32, clears: f64, sun_up: f64, drift: f64, gloom: f64, scale: f32) -> Vec<u8> {
     let plate = Plate { w, h, scale };
     let (pw, ph) = plate.px();
     let dots = riso::screen(w as usize, h as usize, (120, 162, 220), 23, 1.0, 1.0);
@@ -591,8 +566,11 @@ pub(crate) fn sky_patch(w: f32, h: f32, clears: f64, sun_up: f64, drift: f64, sc
     }
     let sun = (w.min(h) * 0.26) as f64;
     stamp(&mut out, pw, ph, scale, &garden::sun_rgba(), 44, (w as f64 * 0.42, h as f64 * 0.66 - sun_up * h as f64 * 0.32), sun, if sun_up > 0.0 { 1.0 } else { 0.0 });
-    let cloud = (w.min(h) * 0.5) as f64;
-    stamp(&mut out, pw, ph, scale, &garden::mist_cloud_rgba(), 44, (w as f64 * 0.47 + drift + clears * w as f64 * 0.35, h as f64 * 0.32), cloud, 1.0 - clears);
+    let cloud = |out: &mut [u8], opacity: f64| {
+        let (centre, size) = ((w as f64 * 0.47 + drift + clears * w as f64 * 0.35, h as f64 * 0.32), (w.min(h) * 0.5) as f64);
+        stamp(out, pw, ph, scale, &garden::mist_cloud_rgba(), 44, centre, size, opacity * (1.0 - clears));
+    };
+    cloud(&mut out, 1.0);
     // Fade out from (0.54, 0.5), reaching nothing at the frame's edge.
     let stops = [(0.0, 1.0), (0.3, 0.8), (0.62, 0.4), (0.85, 0.12), (1.0, 0.0)];
     for y in 0..ph {
@@ -608,9 +586,10 @@ pub(crate) fn sky_patch(w: f32, h: f32, clears: f64, sun_up: f64, drift: f64, sc
                 }
             }
             let o = ((y * pw + x) * 4 + 3) as usize;
-            out[o] = (out[o] as f32 * a).round() as u8;
+            out[o] = (out[o] as f32 * a * (1.0 - gloom as f32)).round() as u8;
         }
     }
+    cloud(&mut out, gloom);
     out
 }
 
@@ -633,19 +612,14 @@ fn stamp(out: &mut [u8], pw: u32, ph: u32, scale: f32, rgba: &[u8], px: u32, cen
             let a = s[3] as f64 / 255.0 * opacity;
             if a <= 0.0 { continue }
             let o = ((y as u32 * pw + x as u32) * 4) as usize;
+            // What's under it shows through as much as it's there itself.
+            let under = out[o + 3] as f64 / 255.0 * (1.0 - a);
             for k in 0..3 {
-                out[o + k] = (s[k] as f64 * a + out[o + k] as f64 * (1.0 - a)).round() as u8;
+                out[o + k] = ((s[k] as f64 * a + out[o + k] as f64 * under) / (a + under)).round() as u8;
             }
+            out[o + 3] = ((a + under) * 255.0).round() as u8;
         }
     }
-}
-
-/// The opened letter (`LetterView`, compact): two halves of paper, a few pen lines on the top
-/// one where writing would be, and the tick or the count on the bottom; drawn through `at`.
-fn letter(sh: &mut Sheet, at: Transform, outcome: &Outcome, scale: f32) {
-    let half = LETTER.1 / 2.0;
-    letter_bottom(sh, at.pre_translate(0.0, half), outcome, scale, true);
-    letter_top(sh, at.pre_translate(0.0, 0.0), scale);
 }
 
 /// A half of the letter's paper, `seed`'s, with its crema shadow printed off register.
@@ -679,25 +653,25 @@ pub(crate) fn letter_count_fit(n: usize) -> (String, f32) {
     (s, 11.0)
 }
 
-/// The bottom half, drawn through `bottom` (its own top left): the answer, the tick when
-/// `with_tick` (the live scene draws it in itself).
-fn letter_bottom(sh: &mut Sheet, bottom: Transform, outcome: &Outcome, scale: f32, with_tick: bool) {
+/// How far the ✻ of a new Iris reaches from its middle on the letter: about as tall as a count.
+const NEW_IRIS_STAR: f32 = 7.5;
+
+/// The bottom half, drawn through `bottom` (its own top left): the count or the ✻, when there is one
+/// (the scene draws the tick in itself).
+fn letter_bottom(sh: &mut Sheet, bottom: Transform, outcome: &Outcome, scale: f32) {
     let (w, h) = LETTER;
     let half = h / 2.0;
     half_sheet(sh, bottom, 61, scale);
-    match outcome {
-        Outcome::Changes(n) => {
-            let (s, size) = letter_count_fit(*n);
-            let (lead, bw) = brush_box(&s, size);
-            let lh = line_box(size, BRUSH_LINE);
-            if let Some(p) = raster::text_path(CAVEAT, size, &s, (w - bw) / 2.0 + lead, (half - lh) / 2.0 + size * BRUSH_ASCENT + (lh - size * 1.26) / 2.0, 0.0) {
-                sh.fill_at(&p, bottom, ink::PINK_TEXT, 1.0);
-            }
+    if let Outcome::Changes(n) = outcome {
+        let (s, size) = letter_count_fit(*n);
+        let (lead, bw) = brush_box(&s, size);
+        let lh = line_box(size, BRUSH_LINE);
+        if let Some(p) = raster::text_path(CAVEAT, size, &s, (w - bw) / 2.0 + lead, (half - lh) / 2.0 + size * BRUSH_ASCENT + (lh - size * 1.26) / 2.0, 0.0) {
+            sh.fill_at(&p, bottom, ink::PINK_TEXT, 1.0);
         }
-        Outcome::UpToDate if with_tick => {
-            sh.stroke_at(&pen::hand_tick(18.0, 13.0).skia().unwrap(), bottom.pre_translate((w - 18.0) / 2.0, (half - 13.0) / 2.0), 2.4, ink::PINK_TEXT);
-        }
-        _ => {}
+    }
+    if *outcome == Outcome::NewIris {
+        crate::star::fill_sheet(sh, bottom, w / 2.0, half / 2.0, NEW_IRIS_STAR, ink::PINK_TEXT, 1.0);
     }
     half_outline(sh, bottom, 61);
 }
@@ -735,15 +709,12 @@ pub struct Stage {
     pub sky: (f32, f32, f32, f32),
     pub butterfly: f32,
     pub wide: bool,
-    /// Whether the sky may spread past the stage's right edge (Settings) or stops at it (the
-    /// slip, whose paper ends there).
-    pub sky_spills: bool,
 }
 
 pub const COMPACT: Stage = Stage {
     size: SIZE, root: ROOT, bud: BUD, letter_at: (36.0, 46.0), letter: LETTER, carried: 0.5, reach: 50.0,
     out: &[(98.0, 30.0), (70.0, 10.0), (38.0, 6.0), (52.0, -8.0), (104.0, -8.0), (166.0, 4.0)],
-    back: &BACK, out_dots: 22, back_dots: 14, sky: SKY, butterfly: 20.0, wide: false, sky_spills: false,
+    back: &BACK, out_dots: 22, back_dots: 14, sky: SKY, butterfly: 20.0, wide: false,
 };
 
 #[allow(dead_code)]
@@ -751,7 +722,7 @@ pub const WIDE: Stage = Stage {
     size: (222.0, 100.0), root: (188.0, 100.0), bud: 50.0, letter_at: (78.0, 54.0), letter: (156.0, 80.0), carried: 0.3, reach: 230.0,
     out: &[(194.0, 50.0), (150.0, 24.0), (96.0, 10.0), (122.0, -10.0), (206.0, -6.0), (290.0, -16.0), (444.0, -2.0)],
     back: &[(444.0, 70.0), (340.0, 86.0), (250.0, 66.0), (146.0, 20.0), (80.0, 8.0)],
-    out_dots: 46, back_dots: 30, sky: (116.0, 6.0, 134.0, 100.0), butterfly: 22.0, wide: true, sky_spills: true,
+    out_dots: 46, back_dots: 30, sky: (116.0, 6.0, 134.0, 100.0), butterfly: 22.0, wide: true,
 };
 
 /// The looking loop, and how long the ending plays after the answer.
@@ -761,7 +732,7 @@ pub const ENDING: f64 = 1.7;
 const SETTLED: f64 = 2.0;
 
 /// Where the check stands, as the scene plays it: seconds since the click and since the
-/// answer (if it has come), and what came back.
+/// answer (if it has come), and whether that was bad news.
 #[derive(Clone, Copy, Debug)]
 pub struct Moment {
     pub t: f64,
@@ -772,18 +743,24 @@ pub struct Moment {
 
 impl Moment {
     /// The moment `phase` is at now (none when the scene stands still: idle, updating).
-    pub fn of(phase: &crate::updater::Phase, reduce: bool) -> Option<Moment> {
-        use crate::updater::{Phase, Status};
+    fn of(phase: &crate::updater::Phase, failed: bool, reduce: bool) -> Option<Moment> {
+        use crate::updater::Phase;
         let slow = crate::parts::slow() as f64;
         match phase {
             Phase::Looking(since) => Some(Moment { t: since.elapsed().as_secs_f64() / slow, a: None, failed: false, reduce }),
-            Phase::Answered(status, at) => {
+            Phase::Answered(_, at) => {
                 let a = at.elapsed().as_secs_f64() / slow;
                 // The answer waits for at least one loop, so the click was more than a second ago.
-                Some(Moment { t: 10.0 + a, a: Some(a), failed: !matches!(status, Status::UpToDate | Status::Behind(..) | Status::NewRelease(..) | Status::RequiredRelease(..)), reduce })
+                Some(Moment { t: 10.0 + a, a: Some(a), failed, reduce })
             }
             _ => None,
         }
+    }
+
+    /// Where it ends up for `outcome`, with nothing moving.
+    fn at_rest(outcome: &Outcome, failed: bool) -> Moment {
+        let a = (!matches!(outcome, Outcome::Looking)).then_some(20.0);
+        Moment { t: 30.0, a, failed, reduce: true }
     }
 
     /// Landed and at rest: only the wings' slow beat is left (the sun is the last up, 1.95 s
@@ -797,16 +774,18 @@ impl Moment {
 pub struct Art<'a> {
     /// A name for what the letter says, for keeping its halves.
     pub key: String,
-    /// The sky patch for (clears, sun up, drift): straight RGBA at the plate's scale.
-    pub sky: &'a dyn Fn(f64, f64, f64) -> Vec<u8>,
+    /// The sky patch for (clears, sun up, drift, gloom): straight RGBA at the plate's scale.
+    pub sky: &'a dyn Fn(f64, f64, f64, f64) -> Vec<u8>,
     /// The letter's bottom half without its tick, and its top half, each drawn through a
     /// transform from the half's own points (`letter.0` × `letter.1 / 2`).
     pub bottom: &'a dyn Fn(&mut Sheet, Transform),
     pub top: &'a dyn Fn(&mut Sheet, Transform),
     /// The tick in the bottom half (x, y, w, h), when the letter has one.
     pub tick: Option<(f32, f32, f32, f32)>,
-    /// Back empty-handed: the red ring (drawn 0 → 1) round "?" (its opacity), through a transform.
+    /// Bad news: the red ring (drawn 0 → 1) round its mark (its opacity), through a transform.
     pub ring: &'a dyn Fn(&mut Sheet, Transform, f64, f64),
+    /// Whether anybody flew to GitHub for this.
+    pub butterfly: bool,
 }
 
 fn ease_in(x: f64) -> f64 {
@@ -948,11 +927,11 @@ pub fn scene_live(st: &Stage, m: &Moment, art: &Art, scale: f32) -> (Img, bool) 
         let key = format!("letter-live-{}-{}-{}-{}", st.wide, m.failed, m.reduce, art.key);
         // Drawn at a moment well after every beat, whichever frame first gets here.
         let rest = Moment { t: 30.0, a: Some(20.0), ..*m };
-        let img = riso::cached(key, &plate, || scene_rgba(st, &rest, art, &plate, m.reduce));
+        let img = riso::cached(key, &plate, || scene_rgba(st, &rest, art, &plate, m.reduce && art.butterfly));
         return (img, true);
     }
     let (pw, ph) = plate.px();
-    (riso::frame_image(pw, ph, scene_rgba(st, m, art, &plate, true)), false)
+    (riso::frame_image(pw, ph, scene_rgba(st, m, art, &plate, art.butterfly)), false)
 }
 
 /// The resting wings over a settled scene: (picture, where in the stage, wide, tall).
@@ -974,7 +953,7 @@ fn scene_rgba(st: &Stage, m: &Moment, art: &Art, plate: &Plate, with_butterfly: 
     let (t, a, failed, reduce) = (m.t, m.a, m.failed, m.reduce);
     let still = reduce;
     let p = (t / LOOP).rem_euclid(1.0);
-    let now = now_ref();
+    let now = if still { NOW_REF } else { now_ref() };
 
     // The bud grows up on the click, then opens on a good answer.
     let grow = if still || a.is_some() && t > 1.0 { 1.0 } else { ease_spring(seg(t, 0.0, 0.5), 0.2) };
@@ -1016,28 +995,12 @@ fn scene_rgba(st: &Stage, m: &Moment, art: &Art, plate: &Plate, with_butterfly: 
     let sun_up = a.map_or(0.0, |a| if good { if reduce { 1.0 } else { ease_out(seg(a, 1.15, 0.8)) } } else { 0.0 });
     let drift = if still { 0.0 } else { (now * 0.7).sin() * 3.0 };
     let (sx, sy, sw, shh) = st.sky;
-    let sky_rgba = (art.sky)(clears, sun_up, drift);
+    let gloom = a.map_or(0.0, |a| if !failed { 0.0 } else if reduce { 1.0 } else { ease_in_out(seg(a, 0.8, 0.9)) });
+    let sky_rgba = (art.sky)(clears, sun_up, drift, gloom);
     let (spw, sph) = Plate { w: sw, h: shh, scale }.px();
     let rise = grow as f32;
     let sky_at = id.pre_translate(sx + sw / 2.0, sy + shh).pre_scale(rise, rise).pre_translate(-sw / 2.0, -shh);
-    if st.sky_spills {
-        sh.picture_at(&sky_rgba, spw, sph, sw, shh, sky_at, 1.0);
-    } else {
-        // Cut at the stage's right edge, where the slip's paper ends.
-        let mut l = Sheet::new(Plate { w: plate.w, h: plate.h, scale }, 0.0, 0.0, 0.0);
-        l.turn = sh.turn;
-        l.picture_at(&sky_rgba, spw, sph, sw, shh, sky_at, 1.0);
-        let edge = ((ROOM.0 + st.size.0) * scale).round() as usize;
-        let pw = l.pm.width() as usize;
-        for row in l.pm.data_mut().chunks_exact_mut(pw * 4) {
-            row[edge.min(pw) * 4..].fill(0);
-        }
-        let (lw, lh) = plate.px();
-        let rgba = l.rgba();
-        sh.turn = Transform::identity();
-        sh.picture_at(&rgba, lw, lh, plate.w, plate.h, id, 1.0);
-        sh.turn = Transform::from_translate(ROOM.0, ROOM.1);
-    }
+    sh.picture_at(&sky_rgba, spw, sph, sw, shh, sky_at, 1.0);
 
     // The dotted path: drawn behind it on the way out, pulsing while it's away, gone on the answer.
     let out_drawn = if still { 0.0 } else if a.is_none() { ease_in_out(seg(t, 0.25, 0.9)) } else { 1.0 };
@@ -1080,7 +1043,7 @@ fn scene_rgba(st: &Stage, m: &Moment, art: &Art, plate: &Plate, with_butterfly: 
         sh.picture_at(&opened.1, opened.0, opened.0, bud, bud, popped, open as f32);
     }
 
-    // Back empty-handed: the red ring round "?".
+    // Bad news: the red ring round its mark.
     if failed && let Some(a) = a {
         let drawn = if reduce { 1.0 } else { ease_out(seg(a, 0.9, 0.4)) };
         let q = if reduce { 1.0 } else { seg(a, 0.9 + 0.25, 0.2) };
@@ -1168,13 +1131,13 @@ fn scene_rgba(st: &Stage, m: &Moment, art: &Art, plate: &Plate, with_butterfly: 
 
 /// The live scene as an element the size of the stage: the picture spills out round it and is
 /// drawn over what's next to it (the flight crosses the button), the resting wings over that.
-/// Asks for the next frame while anything moves.
-pub fn scene_element(st: &Stage, m: &Moment, art: &Art, live: &crate::interact::Live, scale: f32) -> Div {
+/// Asks a `live` window for the next frame while anything moves.
+pub fn scene_element(st: &Stage, m: &Moment, art: &Art, live: Option<&crate::interact::Live>, scale: f32) -> Div {
     let (img, settled) = scene_live(st, m, art, scale);
     let plate_w = st.size.0 + ROOM.0 * 2.0 + st.reach;
     let plate_h = st.size.1 + ROOM.1 + ROOM.0;
     let mut el = sized(st.size.0, st.size.1).child(gpui::deferred(at(printed(plate_w, plate_h, &img), -ROOM.0, -ROOM.1)).with_priority(1));
-    if settled && !m.reduce {
+    if settled && !m.reduce && art.butterfly {
         let (wings, x, y, w, h) = resting_butterfly(st, m.failed, scale);
         el = el.child(gpui::deferred(at(printed(w, h, &wings), x, y)).with_priority(2));
     }
@@ -1182,7 +1145,9 @@ pub fn scene_element(st: &Stage, m: &Moment, art: &Art, live: &crate::interact::
     // Motion or light mode nothing keeps repainting once the letter is in and the words and
     // button have changed (1.25 s after the answer).
     let light = crate::app::with_settings(|s| s.light_mode_active());
-    if !(settled && (m.reduce || light) && m.a.is_some_and(|a| a > 1.3)) {
+    if let Some(live) = live
+        && !(settled && (m.reduce || light) && m.a.is_some_and(|a| a > 1.3))
+    {
         live.anim.borrow_mut().moving = true;
     }
     el
@@ -1198,19 +1163,29 @@ pub fn set_phase(phase: &crate::updater::Phase) {
     PHASE.with(|p| *p.borrow_mut() = Some(phase.clone()));
 }
 
-/// The compact letter's art: its sky, its halves (pen lines; the tick or the count).
-fn compact_scene(outcome: &Outcome, live: &crate::interact::Live, m: &Moment, scale: f32) -> Div {
+/// The compact letter: its sky, its halves (pen lines; the tick, the count or the ✻). In a live window it
+/// plays from the update check's clocks.
+fn compact_scene(outcome: &Outcome, scale: f32) -> Div {
+    let failed = matches!(outcome, Outcome::Failed | Outcome::NotInstalled);
+    let live = crate::interact::get().filter(|l| l.view.is_some());
+    // An update that didn't go in isn't the check's answer: nothing to play.
+    let playing = live.as_ref().filter(|_| *outcome != Outcome::NotInstalled);
+    let m = playing
+        .and_then(|l| PHASE.with(|ph| ph.borrow().as_ref().and_then(|ph| Moment::of(ph, failed, l.reduce_motion))))
+        .unwrap_or_else(|| Moment::at_rest(outcome, failed));
     let outcome = outcome.clone();
     let key = format!("compact-{outcome:?}");
-    let sky_ = move |clears: f64, sun_up: f64, drift: f64| sky_patch(SKY.2, SKY.3, clears, sun_up, drift, scale);
+    let sky_ = move |clears: f64, sun_up: f64, drift: f64, gloom: f64| sky_patch(SKY.2, SKY.3, clears, sun_up, drift, gloom, scale);
     let o1 = outcome.clone();
-    let bottom = move |sh: &mut Sheet, at_: Transform| letter_bottom(sh, at_, &o1, scale, false);
+    let bottom = move |sh: &mut Sheet, at_: Transform| letter_bottom(sh, at_, &o1, scale);
     let top = move |sh: &mut Sheet, at_: Transform| letter_top(sh, at_, scale);
     let (w, half) = (LETTER.0, LETTER.1 / 2.0);
     let tick = matches!(outcome, Outcome::UpToDate).then_some(((w - 18.0) / 2.0, (half - 13.0) / 2.0, 18.0, 13.0));
-    let ring = move |sh: &mut Sheet, at_: Transform, drawn: f64, q: f64| crate::pages::updates::ring_drawn(sh, at_.pre_translate(COMPACT.letter_at.0 as f32 + 6.0 - 14.0, COMPACT.letter_at.1 as f32 - 4.0 - 14.0), 28.0, drawn, q, scale);
-    let art = Art { key, sky: &sky_, bottom: &bottom, top: &top, tick, ring: &ring };
-    scene_element(&COMPACT, m, &art, live, scale)
+    let butterfly = outcome != Outcome::NotInstalled;
+    let mark = if butterfly { "?" } else { "!" };
+    let ring = move |sh: &mut Sheet, at_: Transform, drawn: f64, q: f64| crate::pages::updates::ring_drawn(sh, at_.pre_translate(COMPACT.letter_at.0 as f32 + 6.0 - 14.0, COMPACT.letter_at.1 as f32 - 4.0 - 14.0), 28.0, mark, drawn, q, scale);
+    let art = Art { key, sky: &sky_, bottom: &bottom, top: &top, tick, ring: &ring, butterfly };
+    scene_element(&COMPACT, &m, &art, live.as_ref(), scale)
 }
 
 #[cfg(test)]
@@ -1303,6 +1278,23 @@ mod tests {
         assert_eq!(title_room(col_w, inner, 5), inner);
     }
 
+    /// "Move this one to Applications first. From there it updates itself." stood in five lines of two
+    /// words beside the letter.
+    #[test]
+    fn a_long_lead_goes_under_the_letter_and_a_short_one_stays_beside_it() {
+        let beside = crate::slip::WIDTH - 32.0 - SIZE.0 - 8.0;
+        for short in ["", "You have the latest Iris.", "Ready to install.", "Ready to install. Your settings stay.", "Couldn't reach GitHub. Check your connection and try again."] {
+            assert!(!lead_goes_under(short, beside), "{short:?}");
+        }
+        for long in [
+            "Move this one to Applications first. From there it updates itself.",
+            "Download it, then replace Iris in Applications. Your settings stay.",
+            "This version can paste the wrong text in some chat apps. Updating takes about a minute.",
+        ] {
+            assert!(lead_goes_under(long, beside), "{long:?}");
+        }
+    }
+
     #[test]
     fn letter_count_fit_keeps_small_counts_and_clamps_huge() {
         let max_w = LETTER.0 - 12.0;
@@ -1348,7 +1340,7 @@ mod tests {
             other: None, warning: false,
             progress: None,
         };
-        assert!(!has_action_button(&blank_only));
+        assert!(buttons(&blank_only).is_empty());
 
         // Explicit button overrides default "Update & reopen" even when changes are non-empty.
         let cancel_with_changes = Page {
@@ -1361,7 +1353,7 @@ mod tests {
             progress: None,
         };
         assert_eq!(page_button_spec(&cancel_with_changes, true), Some(("Cancel", false)));
-        assert!(has_action_button(&cancel_with_changes));
+        assert_eq!(buttons(&cancel_with_changes), [("page-action", "Cancel")]);
 
         let dl_with_changes = Page { button: Some("Download"), ..cancel_with_changes.clone() };
         assert_eq!(page_button_spec(&dl_with_changes, true), Some(("Download", true)));

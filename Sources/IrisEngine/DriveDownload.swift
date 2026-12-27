@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import IrisCore
 
@@ -10,7 +11,7 @@ import IrisCore
 /// Files here are plain ones, with no `blobs/` behind links: nothing else shares this folder,
 /// and not every drive's format has links.
 enum DriveDownload {
-    private struct Listing: Codable {
+    struct Listing: Codable {
         struct Entry: Codable {
             struct LFS: Codable { let oid: String?; let size: Int64? }
             let path: String
@@ -29,7 +30,7 @@ enum DriveDownload {
         let entries: [Entry]
     }
 
-    private static var host: String {
+    static var host: String {
         ProcessInfo.processInfo.environment["HF_ENDPOINT"].flatMap { $0.isEmpty ? nil : $0 } ?? "https://huggingface.co"
     }
 
@@ -45,6 +46,43 @@ enum DriveDownload {
         return base
     }
 
+    /// The files of one pinned commit, saved in `folder` where Hugging Face's client saves its own.
+    /// It's for one commit, so a saved one is as good as a fresh one.
+    static func listing(repo: String, revision: String, in folder: URL, session: URLSession = .shared) async throws -> Listing {
+        let file = folder.appendingPathComponent(".metadata/\(ModelChoice.cacheFolderName(for: repo))/\(revision).json")
+        if let saved = try? JSONDecoder().decode(Listing.self, from: Data(contentsOf: file)), !saved.entries.isEmpty {
+            return saved
+        }
+        guard let url = URL(string: "\(host)/api/models/\(repo)/tree/\(revision)?recursive=true") else {
+            throw CurlDownload.Failure.wrongSize
+        }
+        let (data, response) = try await session.data(from: url)
+        try Task.checkCancellation()
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        let listing = Listing(entries: try JSONDecoder().decode([Listing.Entry].self, from: data))
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(listing).write(to: file, options: .atomic)
+        return listing
+    }
+
+    /// Whether `file` is the one the list promised: the weights by their SHA-256, a small file, which
+    /// comes without one, by git's name for it. A page to sign in on that broke off, with the rest of
+    /// the real file put behind it, has the right size too.
+    static func isAsListed(_ file: URL, _ entry: Listing.Entry) throws -> Bool {
+        if let sha = entry.lfs?.oid?.lowercased() { return try IrisSHA256.hashFile(at: file) == sha }
+        guard let name = ModelFiles.blobName(oid: entry.oid, lfs: nil) else { return true }
+        return try gitName(of: file) == name
+    }
+
+    /// The name git gives a file with these bytes. Only for the small ones: it's read whole.
+    static func gitName(of file: URL) throws -> String {
+        let bytes = try Data(contentsOf: file)
+        var sha = Insecure.SHA1()
+        sha.update(data: Data("blob \(bytes.count)\0".utf8))
+        sha.update(data: bytes)
+        return IrisSHA256.hex(Array(sha.finalize()))
+    }
+
     static func fetch(repo: String, revision: String, to place: ModelPlace,
                       progress: @escaping @Sendable (Double) -> Void) async throws {
         try Task.checkCancellation()
@@ -52,24 +90,8 @@ enum DriveDownload {
         let fm = FileManager.default
         let folderName = ModelChoice.cacheFolderName(for: repo)
         let snapshot = place.folder.appendingPathComponent("\(folderName)/snapshots/\(revision)")
-        let listingFile = place.folder.appendingPathComponent(".metadata/\(folderName)/\(revision).json")
         try fm.createDirectory(at: snapshot, withIntermediateDirectories: true)
-        try fm.createDirectory(at: listingFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-
-        // The list is for one pinned commit, so a saved one is as good as a fresh one.
-        let listing: Listing
-        if let saved = try? JSONDecoder().decode(Listing.self, from: Data(contentsOf: listingFile)), !saved.entries.isEmpty {
-            listing = saved
-        } else {
-            guard let url = URL(string: "\(host)/api/models/\(repo)/tree/\(revision)?recursive=true") else {
-                throw CurlDownload.Failure.wrongSize
-            }
-            let (data, response) = try await URLSession.shared.data(from: url)
-            try Task.checkCancellation()
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-            listing = Listing(entries: try JSONDecoder().decode([Listing.Entry].self, from: data))
-            try JSONEncoder().encode(listing).write(to: listingFile, options: .atomic)
-        }
+        let listing = try await listing(repo: repo, revision: revision, in: place.folder)
 
         // Biggest first, as it's what the wait is for.
         let wanted = listing.entries.filter(\.isWanted).sorted { $0.bytes > $1.bytes }
@@ -88,8 +110,8 @@ enum DriveDownload {
                 let part = try await CurlDownload.fetch(url, toPartOf: file, bytes: entry.bytes) { have in
                     progress(Double(before + have) / total)
                 }
-                // The weights carry their SHA-256: a file that doesn't match is thrown away.
-                if let expected = entry.lfs?.oid?.lowercased(), try IrisSHA256.hashFile(at: part) != expected {
+                // A file that isn't the one in the list is thrown away.
+                if try !isAsListed(part, entry) {
                     try? fm.removeItem(at: part)
                     throw CurlDownload.Failure.wrongSize
                 }

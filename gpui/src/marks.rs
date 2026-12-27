@@ -93,7 +93,7 @@ const MOST_PARTS: usize = 8;
 /// What a press on the mark does, in the words the footer uses, and which word comes back once it's
 /// off.
 pub fn help(c: &Change, one: One, off: bool) -> String {
-    let ([undo, _], [again, _]) = (one.undo(), one.again());
+    let ([undo, _], [again, _]) = (*one.undo(), *one.again());
     if let Some(lines) = blank_lines(c) {
         return if off { format!("{again}: take out {lines}") } else { format!("{undo}: put {lines} back") };
     }

@@ -1461,12 +1461,18 @@ final class LlamaRuntime: @unchecked Sendable {
 
     // MARK: Prefix states
 
+    /// Under which session size prompts are saved, and whether at once (`LlamaSnapshotFiling`).
+    private var filing: LlamaSnapshotFiling {
+        LlamaSnapshotFiling(
+            family: family, usingGPU: usingGPU, startingNCtx: plan.initialNCtx, startingSlots: prefixSlots)
+    }
+
     private func metadata(for prefix: LlamaPrefixPlan, state: LlamaWorkerState) -> LlamaSnapshotMetadata {
         LlamaSnapshotMetadata(
             abiVersion: IRIS_LLAMA_ABI, llamaCommit: LlamaPin.commit, modelSHA256: modelSHA256,
-            nCtx: UInt32(clamping: state.activeNCtx), kvType: UInt32(clamping: state.effectiveKVType.rawValue),
+            nCtx: filing.nCtx(active: state.activeNCtx), kvType: UInt32(clamping: state.effectiveKVType.rawValue),
             nRsSeq: UInt32(clamping: plan.nRsSeq), swaFull: state.effectiveSwaFull,
-            nSeqMax: UInt32(clamping: 1 + state.slotTable.capacity),
+            nSeqMax: filing.nSeqMax(activeSlots: state.slotTable.capacity),
             prefixTokenCount: UInt32(clamping: prefix.prefixTokens.count),
             prefixTokensSHA256: prefix.prefixSHA256)
     }
@@ -1505,7 +1511,9 @@ final class LlamaRuntime: @unchecked Sendable {
     ) -> Data? {
         let key = Self.ramKey(cacheKey, prefix)
         if let blob = state.ram.get(key) { return blob }
-        guard let blob = store.load(key: cacheKey, expected: metadata(for: prefix, state: state)) else { return nil }
+        guard let blob = store.load(
+            key: cacheKey, expected: metadata(for: prefix, state: state), anySlotCount: filing.anySession)
+        else { return nil }
         if state.slotTable.capacity == 0 {
             state.ram.put(key, blob)
         }
@@ -1524,7 +1532,9 @@ final class LlamaRuntime: @unchecked Sendable {
 
     /// Persists a freshly-pinned prefix slot to disk once the worker has been quiet for 2s,
     /// keeping uncancellable PCIe readback + SHA-256 + disk I/O off both cold TTFT and rapid
-    /// tone-switching paths.
+    /// tone-switching paths. Where `filing.anySession`, a prompt is saved during its first answer
+    /// instead (`savePinned`): a quick step to the next tone would take the slot, or the quiet,
+    /// before this gets to run.
     private func scheduleDeferredSlotSnapshot(
         slot: Int, key: String, cacheKey: String, prefix: LlamaPrefixPlan, expectedNCtx: Int
     ) {
@@ -1596,7 +1606,7 @@ final class LlamaRuntime: @unchecked Sendable {
                             throw LlamaSessionError.cancelled
                         } catch {
                             state.ram.remove(key)
-                            store.remove(key: cacheKey, nCtx: UInt32(clamping: state.activeNCtx))
+                            store.remove(key: cacheKey, nCtx: filing.nCtx(active: state.activeNCtx))
                         }
                     } else {
                         return
@@ -1607,7 +1617,7 @@ final class LlamaRuntime: @unchecked Sendable {
                 state.activePrefixCount = 0
                 // When a free resident slot exists, prefill + pin directly and defer disk snapshot
                 // until idle so prewarm doesn't hold the worker thread for a synchronous readback.
-                if session.prefixSlotCount > 0, state.slotTable.hasFreeSlot {
+                if !filing.anySession, session.prefixSlotCount > 0, state.slotTable.hasFreeSlot {
                     try LlamaGenerationDriver.prefillPrefixOnly(
                         session: session, turns: turns, family: family, plan: prefix)
                     state.activePrefixKey = key
@@ -1950,7 +1960,7 @@ final class LlamaRuntime: @unchecked Sendable {
                 // Refused on restore and not replaced (even if cancelled before recapturing):
                 // forget the stale snapshot everywhere so the next request refills cleanly.
                 state.ram.remove(Self.ramKey(cacheKey, prefix))
-                store.remove(key: cacheKey, nCtx: UInt32(clamping: state.activeNCtx))
+                store.remove(key: cacheKey, nCtx: filing.nCtx(active: state.activeNCtx))
             }
         }
         let request = LlamaGenerationRequest(
@@ -1960,6 +1970,14 @@ final class LlamaRuntime: @unchecked Sendable {
             allowAllTonesPLD: true, usingGPU: usingGPU, maxExpandableNCtx: plan.nCtx,
             prefillChunkLimit: prefillChunkLimit, defaultTopK: state.defaultTopK,
             pldEnabled: plan.pldEnabled, maxDraft: state.maxDraft)
+        var savePinned: (() -> Void)?
+        if filing.anySession, let cacheKey, let prefix {
+            let metadata = metadata(for: prefix, state: state)
+            savePinned = { [store] in
+                guard let slot = pinnedFreshSlot, let blob = try? session.snapshotSlot(slot) else { return }
+                store.save(key: cacheKey, metadata: metadata, blob: blob)
+            }
+        }
         let started = ProcessInfo.processInfo.systemUptime
         var ramCache = state.ram
         let stats: LlamaGenerationStats
@@ -1973,7 +1991,8 @@ final class LlamaRuntime: @unchecked Sendable {
                         return ramHit
                     }
                     guard let diskHit = store.load(
-                        key: cacheKey, expected: metadata(for: prefix, state: currentStateSnapshot))
+                        key: cacheKey, expected: metadata(for: prefix, state: currentStateSnapshot),
+                        anySlotCount: filing.anySession)
                     else { return nil }
                     loadedExistingSnapshot = true
                     if useSnapshotCache {
@@ -1997,6 +2016,7 @@ final class LlamaRuntime: @unchecked Sendable {
                         }
                     }
                 },
+                savePinned: savePinned,
                 onCapturedSnapshot: prefix == nil ? nil : { captured = $0 }, onEvent: yield)
         } catch let err as LlamaSessionError where usingGPU {
             state.ram = ramCache
@@ -2020,7 +2040,8 @@ final class LlamaRuntime: @unchecked Sendable {
         }
         // Deferred post-generation disk persistence for freshly prefilled & slot-pinned prefixes:
         // zero synchronous PCIe readback / SHA-256 / disk write on the cold TTFT path.
-        if let slot = pinnedFreshSlot, !stats.snapshotHit, !stats.snapshotCaptured,
+        // Not where `savePinned` has already seen to it.
+        if savePinned == nil, let slot = pinnedFreshSlot, !stats.snapshotHit, !stats.snapshotCaptured,
            let key = prefixKey, let cacheKey, let prefix
         {
             scheduleDeferredSlotSnapshot(

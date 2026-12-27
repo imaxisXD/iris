@@ -8,7 +8,7 @@
 //! - `panel`: the panel over a stand-in draft.
 //! - `open-panel <pid>`: the open shortcut, reading the text box of the app with this pid.
 //! - `quick-fix <pid>`: the Quick Fix shortcut, the same way.
-//! - `key <name>`: a key in the open panel (tab, shift-tab, 1…5, return, escape, cmd-r).
+//! - `key <name>`: a key in the open panel (tab, shift-tab, 1…5, return, escape, r).
 //! - `state`: the settings as saved, as JSON.
 //! - `quit`.
 
@@ -440,6 +440,7 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
                 let _ = crate::app_access::pretend("off");
                 let _ = crate::move_in::pretend("download-off");
                 let _ = crate::terminals::pretend("off");
+                let _ = crate::live::pretend_copy("copy-off");
                 let _ = crate::hotkey::pretend_listener_status("off");
                 let _ = crate::hotkey::pretend_conflict("off");
                 let _ = crate::hotkey::pretend_layout("off");
@@ -458,7 +459,7 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
                 #[cfg(feature = "tooling")]
                 crate::update_install::pretend_can_self_update();
                 cfg!(feature = "tooling")
-            } else if crate::terminals::pretend(what) {
+            } else if crate::terminals::pretend(what) || crate::live::pretend_copy(what) {
                 true
             } else if crate::app_access::pretend(what) {
                 crate::app::notify_settings();
@@ -466,7 +467,7 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
             } else {
                 crate::live_setup::pretend(what)
             };
-            if ok { cx.refresh_windows(); "ok".into() } else { "error: pretend untrusted|trusted|no-model|downloading|read-only|in-terminal|listener-blocked|listener-accessibility|listener-ok|can-update|conflict-<who>|layout-<name>|app-by-app|app-closed|app-asking|app-open|reach-<every|some>|granted|off|download|download-<state>|place-<state>".into() }
+            if ok { cx.refresh_windows(); "ok".into() } else { "error: pretend untrusted|trusted|no-model|downloading|read-only|in-terminal|listener-blocked|listener-accessibility|listener-ok|can-update|copy-<held|fails|off>|conflict-<who>|layout-<name>|app-by-app|app-closed|app-asking|app-open|reach-<every|some>|granted|off|download|download-<state>|place-<state>".into() }
         }
         // `pick-folder <path>`: what the next Change (where the model is kept) picks, in place of
         // the folder picker, which never opens under test.
@@ -574,6 +575,14 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
         Some("update-gate") => {
             crate::update_gate::show(None, cx);
             "ok".into()
+        }
+        // `update-key tab|shift-tab|enter|space|…`: a key in the update window, as if it had the keyboard.
+        Some("update-key") => {
+            if crate::update_gate::key(words.next().unwrap_or(""), cx) { "ok".into() } else { "error: no update window to take it".into() }
+        }
+        // `slip-key tab|down|enter|…`: the same, in the menu bar slip.
+        Some("slip-key") => {
+            if crate::slip_key(words.next().unwrap_or(""), cx) { "ok".into() } else { "error: no slip to take it".into() }
         }
         Some("update-card") => {
             if crate::update_gate::is_card_open() {

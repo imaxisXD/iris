@@ -75,16 +75,20 @@ public struct RewriteResult: Equatable, Sendable {
     public let verdict: FixGuard.Verdict.Kind?
     /// The draft was mostly another language: Fix translated it, and a tone wrote it in English.
     public let translated: Bool
+    /// The lines of the draft's list that aren't in the answer, when that's most of them
+    /// (`MissingList`): worth a look before it's pasted.
+    public let lostLines: LostLines?
     public let latencyMs: Int
 
     public init(mode: Mode, original: String, text: String, segments: [WordDiff.Segment],
-                verdict: FixGuard.Verdict.Kind?, translated: Bool = false, latencyMs: Int) {
+                verdict: FixGuard.Verdict.Kind?, translated: Bool = false, lostLines: LostLines? = nil, latencyMs: Int) {
         self.mode = mode
         self.original = original
         self.text = text
         self.segments = segments
         self.verdict = verdict
         self.translated = translated
+        self.lostLines = lostLines
         self.latencyMs = latencyMs
     }
 
@@ -129,6 +133,8 @@ public enum RewriteError: Error, Equatable, LocalizedError {
     case emptyInput
     case tooLong(limit: Int)
     case lostProtectedText
+    /// The answer stopped before its end, or left out some of what the writer wrote.
+    case incomplete
     case emptyOutput
     case timedOut
     /// The model answered something other than the message (reasoning, an explanation),
@@ -262,6 +268,30 @@ public struct Rewriter: Checker {
         deadline(maxTokens: maxTokens, mode: mode) * (scale * 4)
     }
 
+    /// One go at an answer.
+    struct Attempt {
+        /// Fix only: the second go, without part numbers.
+        var isFallback = false
+        var temperature: Float
+        /// Room for the answer: the usual (`Prompts.maxTokens`), or what a cut-off one is given instead.
+        var limit: Int?
+        /// UTF-8 bytes already on screen from the go that was cut off. Nothing is shown until this one
+        /// is past them, so the text people are reading never starts over.
+        var shown = 0
+
+        /// What to try after this go was cut off at `limit`, having written `written`: the same with more
+        /// room, then the `rest`. When more room can't bring the end (it had more already, or there's
+        /// none), another go would stop in the same place and only keep the writer waiting, unless this
+        /// one numbered its parts or was saying the same thing over and over.
+        func afterCut(at limit: Int, marked: Bool = false, written: String, draft: String, rest: [Attempt]) -> [Attempt] {
+            if Circles.end(written, draft: draft) { return rest }
+            guard self.limit == nil, let more = Prompts.moreTokens(than: limit, for: draft) else { return marked ? rest : [] }
+            var next = self
+            (next.limit, next.shown) = (more, written.utf8.count)
+            return [next] + rest
+        }
+    }
+
     /// Adapts partial emit cadence for long outputs: keeps 16 ms responsiveness on short drafts
     /// while easing to 33 ms once output exceeds 800 UTF-8 bytes; preserves larger intervals
     /// (e.g. Windows 90 ms / 120 ms light mode).
@@ -368,20 +398,22 @@ public struct Rewriter: Checker {
         case (false, true): [0.95, 0.95]
         }
         var restored: String?
-        var offTask = false, lostText = false
+        var offTask = false, lostText = false, incomplete = false
         let canMarkEdit = useEditFix && editChunks.count >= 2 && editChunks.count <= FixChunker.maxChunks
 
-        for (attemptIndex, baseTemperature) in temperatures.enumerated() {
+        var attempts = temperatures.enumerated().map { Attempt(isFallback: $0 > 0, temperature: $1) }
+        while !attempts.isEmpty {
+            let attempt = attempts.removeFirst(), baseTemperature = attempt.temperature
             if let editCfg, useEditFix {
                 // Attempt 0 uses Hybrid Edit-only Fix (1-chunk plain or >=2-chunk §1..§n);
                 // Attempt 1 falls back to trained unmarked plain Fix on the exact same warm fix-v2 slot
                 // with both ✓ (+ aliases) and § hard-banned. Keep temperature=0 when switching from
                 // marked -> unmarked so Prompt Lookup Decoding (PLD) stays active on fallback!
-                let isFallback = attemptIndex > 0
+                let isFallback = attempt.isFallback
                 let marked = !isFallback && canMarkEdit
                 let overMaxChunks = editChunks.count > FixChunker.maxChunks
                 let temperature: Float = (isFallback && canMarkEdit && !retry) ? 0 : baseTemperature
-                let attemptMaxTokens = Prompts.maxTokens(for: body, mode: mode, markedEditFix: marked)
+                let attemptMaxTokens = attempt.limit ?? Prompts.maxTokens(for: body, mode: mode, markedEditFix: marked)
                 let attemptTurns = Prompts.fixTurns(
                     for: body, editFix: true, markedChunks: marked ? editChunks : nil
                 )
@@ -406,9 +438,9 @@ public struct Rewriter: Checker {
                 )
                 let restorerLock = NSLock()
                 nonisolated(unsafe) var streamRestorer = Protector.StreamRestorer(masked: masked)
-                let outcome = try await generateEditFixWithDeadline(
+                let (outcome, written, wasCut) = try await generateEditFixWithDeadline(
                     request,
-                    original: body, chunks: editChunks, marked: marked,
+                    original: body, chunks: editChunks, marked: marked, shown: attempt.shown,
                     firstTokenTimeout: Self.deadline(maxTokens: attemptMaxTokens, mode: mode) * timeLimitScale,
                     stallTimeout: Self.stallTimeout(scale: timeLimitScale),
                     hardCap: Self.hardCap(maxTokens: attemptMaxTokens, mode: mode, scale: timeLimitScale)
@@ -422,6 +454,16 @@ public struct Rewriter: Checker {
                                 : restorerLock.withLock { streamRestorer.restore(partialCleaned) })
                         onPartial(restoredPartial, isPatch)
                     }
+                }
+                if wasCut {
+                    guard marked || !Self.isOffTask(written, input: body, mode: mode) else {
+                        offTask = true
+                        continue
+                    }
+                    incomplete = true
+                    attempts = attempt.afterCut(
+                        at: attemptMaxTokens, marked: marked, written: written, draft: body, rest: attempts)
+                    continue
                 }
                 var cleaned: String
                 switch outcome {
@@ -443,11 +485,15 @@ public struct Rewriter: Checker {
                     continue
                 }
                 guard !cleaned.isEmpty else { continue }
-                cleaned = FixGuard.capitalizingI(cleaned)
                 guard !Self.isOffTask(cleaned, input: body, mode: mode) else {
                     offTask = true
                     continue
                 }
+                guard let whole = WholeFix.keeping(body, in: cleaned) else {
+                    incomplete = true
+                    continue
+                }
+                cleaned = FixGuard.capitalizingI(whole)
                 if let value = try? protector.restore(cleaned, from: masked) {
                     restored = value
                     break
@@ -456,7 +502,7 @@ public struct Rewriter: Checker {
                 continue
             }
 
-            let maxTokens = Prompts.maxTokens(for: body, mode: mode)
+            let maxTokens = attempt.limit ?? Prompts.maxTokens(for: body, mode: mode)
             let modeKind: GenerationModeKind = translating ? .translate : (mode.isFix ? .fix : .tone)
             let request = GenerationRequest(
                 turns: baseTurns,
@@ -470,8 +516,8 @@ public struct Rewriter: Checker {
             nonisolated(unsafe) var pipeline = StreamingPartialPipeline(
                 mode: mode, trimmedDraft: trimmedDraft, originalDraft: text, masked: masked
             )
-            let output = try await generateWithDeadline(
-                request,
+            let (output, wasCut) = try await generateWithDeadline(
+                request, draft: body, shown: attempt.shown,
                 firstTokenTimeout: Self.deadline(maxTokens: maxTokens, mode: mode) * timeLimitScale,
                 stallTimeout: Self.stallTimeout(scale: timeLimitScale),
                 hardCap: Self.hardCap(maxTokens: maxTokens, mode: mode, scale: timeLimitScale)
@@ -483,10 +529,22 @@ public struct Rewriter: Checker {
             }
             var cleaned = Self.answer(in: output, mode: mode, trimmedDraft: trimmedDraft, originalDraft: text)
             guard !cleaned.isEmpty else { continue }
-            if mode.isFix, !translating { cleaned = FixGuard.capitalizingI(cleaned) }
             guard !Self.isOffTask(cleaned, input: body, mode: mode) else {
                 offTask = true
                 continue
+            }
+            // Half an answer is never one: it stops mid-sentence, and what came after is gone.
+            if wasCut {
+                incomplete = true
+                attempts = attempt.afterCut(at: maxTokens, written: output, draft: body, rest: attempts)
+                continue
+            }
+            if mode.isFix, !translating {
+                guard let whole = WholeFix.keeping(body, in: cleaned) else {
+                    incomplete = true
+                    continue
+                }
+                cleaned = FixGuard.capitalizingI(whole)
             }
             if let value = try? protector.restore(cleaned, from: masked) {
                 restored = value
@@ -496,6 +554,7 @@ public struct Rewriter: Checker {
         }
         guard let finalText = restored else {
             if lostText { throw RewriteError.lostProtectedText }
+            if incomplete { throw RewriteError.incomplete }
             throw offTask ? RewriteError.offTask : RewriteError.emptyOutput
         }
 
@@ -511,8 +570,9 @@ public struct Rewriter: Checker {
             of: text, in: ToneNumbers.keepingNumbers(of: text, in: FixGuard.replacingAddedDashes(
                 in: FixGuard.removingAddedEmoji(from: finalText, keeping: text), keeping: text)))
         let foreign = mode.isFix ? fixForeign : await (foreignTask?.value ?? false)
+        let lost = !foreign && MissingList.keepsEverything(mode) ? MissingList.lost(from: toned, of: text) : nil
         return RewriteResult(mode: mode, original: text, text: toned, segments: WordDiff.diff(text, toned),
-                             verdict: nil, translated: foreign, latencyMs: latency)
+                             verdict: nil, translated: foreign, lostLines: lost, latencyMs: latency)
     }
 
     /// A Fix as the writer sees it: none of the model's own dashes, and every number the writer's.
@@ -539,6 +599,7 @@ public struct Rewriter: Checker {
         var anySucceeded = false
         var anyOffTask = false
         var anyLostText = false
+        var anyIncomplete = false
 
         @Sendable func emitDocumentPatch(windowIndex: Int, windowRaw: String) {
             let joined: String = stateLock.withLock {
@@ -562,20 +623,22 @@ public struct Rewriter: Checker {
                 ? Set<Int>()
                 : Protector.placeholderIndices(in: win.raw, maxIndex: masked.originals.count)
             // Keep temperature=0 when falling back from marked -> unmarked so PLD stays active.
-            let attempts: [(marked: Bool, temperature: Float)] = [
-                (winMarked0, retry ? 0.6 : 0),
-                (false, retry ? 0.6 : (winMarked0 ? 0 : 0.3)),
+            var attempts = [
+                Attempt(temperature: retry ? 0.6 : 0),
+                Attempt(isFallback: true, temperature: retry ? 0.6 : (winMarked0 ? 0 : 0.3)),
             ]
 
             var accepted = false
             var winOffTask = false
             var winLostText = false
+            var winIncomplete = false
 
-            for (attemptIdx, plan) in attempts.enumerated() {
+            while !attempts.isEmpty {
                 try Task.checkCancellation()
-                let isFallback = attemptIdx > 0
-                let marked = plan.marked
-                let winMaxTokens = Prompts.maxTokens(for: winTrimmed, mode: .fix, markedEditFix: marked)
+                let plan = attempts.removeFirst()
+                let isFallback = plan.isFallback
+                let marked = winMarked0 && !isFallback
+                let winMaxTokens = plan.limit ?? Prompts.maxTokens(for: winTrimmed, mode: .fix, markedEditFix: marked)
                 let turns = Prompts.fixTurns(
                     for: winTrimmed, editFix: true, markedChunks: marked ? win.chunks : nil
                 )
@@ -598,9 +661,9 @@ public struct Rewriter: Checker {
                     ),
                     priority: priority
                 )
-                let outcome = try await generateEditFixWithDeadline(
+                let (outcome, written, wasCut) = try await generateEditFixWithDeadline(
                     request,
-                    original: win.raw, chunks: win.chunks, marked: marked,
+                    original: win.raw, chunks: win.chunks, marked: marked, shown: plan.shown,
                     firstTokenTimeout: Self.deadline(maxTokens: winMaxTokens, mode: .fix) * timeLimitScale,
                     stallTimeout: Self.stallTimeout(scale: timeLimitScale),
                     hardCap: Self.hardCap(maxTokens: winMaxTokens, mode: .fix, scale: timeLimitScale)
@@ -616,6 +679,16 @@ public struct Rewriter: Checker {
                     emitDocumentPatch(windowIndex: wIdx, windowRaw: preserved)
                 }
 
+                if wasCut {
+                    guard marked || !Self.isOffTask(written, input: winTrimmed, mode: .fix) else {
+                        winOffTask = true
+                        continue
+                    }
+                    winIncomplete = true
+                    attempts = plan.afterCut(
+                        at: winMaxTokens, marked: marked, written: written, draft: winTrimmed, rest: attempts)
+                    continue
+                }
                 var cleaned = ""
                 switch outcome {
                 case .clean:
@@ -634,11 +707,15 @@ public struct Rewriter: Checker {
                 }
                 if accepted { break }
                 guard !cleaned.isEmpty else { continue }
-                cleaned = FixGuard.capitalizingI(cleaned)
                 guard !Self.isOffTask(cleaned, input: winTrimmed, mode: .fix) else {
                     winOffTask = true
                     continue
                 }
+                guard let whole = WholeFix.keeping(winTrimmed, in: cleaned) else {
+                    winIncomplete = true
+                    continue
+                }
+                cleaned = FixGuard.capitalizingI(whole)
                 guard Protector.preservesPlaceholders(cleaned, expected: winShown, maxIndex: masked.originals.count) else {
                     winLostText = true
                     continue
@@ -661,11 +738,13 @@ public struct Rewriter: Checker {
             } else {
                 anyOffTask = anyOffTask || winOffTask
                 anyLostText = anyLostText || winLostText
+                anyIncomplete = anyIncomplete || winIncomplete
             }
         }
 
         guard anySucceeded else {
             if anyLostText { throw RewriteError.lostProtectedText }
+            if anyIncomplete { throw RewriteError.incomplete }
             throw anyOffTask ? RewriteError.offTask : RewriteError.emptyOutput
         }
         let joined = stateLock.withLock { windowTexts.joined() }
@@ -856,24 +935,31 @@ public struct Rewriter: Checker {
         }
     }
 
+    /// What the model wrote, and whether it was cut off before its end: by the engine, or here when
+    /// it goes in circles.
     private func generateWithDeadline(
-        _ request: GenerationRequest,
+        _ request: GenerationRequest, draft: String, shown: Int,
         firstTokenTimeout: Duration, stallTimeout: Duration, hardCap: Duration,
         onPartial: @escaping @Sendable (_ fullOutput: String, _ deltaSinceEmit: String) -> Void
-    ) async throws -> String {
+    ) async throws -> (output: String, wasCut: Bool) {
         let generator = self.generator
         let minInterval: Duration = .milliseconds(self.partialIntervalMs)
         return try await runWithDeadline(firstTokenTimeout: firstTokenTimeout, stallTimeout: stallTimeout, hardCap: hardCap) { watch in
             var output = ""
+            var wasCut = false
+            var circles = Circles(draft: draft)
             var pendingDelta = ""
             var lastEmit = ContinuousClock.Instant.now - .seconds(1)
             for try await event in generator.stream(request) {
                 try Task.checkCancellation()
-                guard case .text(let delta) = event else { continue }
+                // Only noted: the last letters can still come after it.
+                guard case .text(let delta) = event else { wasCut = true; continue }
                 let now = ContinuousClock.Instant.now
                 watch.noteToken(at: now)
                 output += delta
                 pendingDelta += delta
+                if circles.started(in: output) { return (output, true) }
+                guard output.utf8.count > shown else { continue }
                 // First delta fires immediately (TTFT); burst tokens coalesce and adapt to 33 ms
                 // on long (>800 B) outputs. When caller asks for a larger interval (Windows 90/120 ms),
                 // flush early at >=30 ms on clause-ending punctuation for crisp phrase landing.
@@ -888,7 +974,7 @@ public struct Rewriter: Checker {
                     pendingDelta = ""
                 }
             }
-            return output
+            return (output, wasCut)
         }
     }
 
@@ -896,23 +982,29 @@ public struct Rewriter: Checker {
     /// when Token 0 is `✓` or when the `§k` parser detects a loop/malformed line.
     private func generateEditFixWithDeadline(
         _ request: GenerationRequest,
-        original: String, chunks: [FixChunk], marked: Bool,
+        original: String, chunks: [FixChunk], marked: Bool, shown: Int,
         firstTokenTimeout: Duration, stallTimeout: Duration, hardCap: Duration,
         onPartial: @escaping @Sendable (_ partial: String, _ isPatch: Bool) -> Void
-    ) async throws -> FixEditStreamParser.Outcome {
+    ) async throws -> (outcome: FixEditStreamParser.Outcome, written: String, wasCut: Bool) {
         let generator = self.generator
         let minInterval: Duration = .milliseconds(self.partialIntervalMs)
         return try await runWithDeadline(firstTokenTimeout: firstTokenTimeout, stallTimeout: stallTimeout, hardCap: hardCap) { watch in
             var parser = FixEditStreamParser(original: original, chunks: chunks, marked: marked)
             var wasTruncated = false
+            var circles = Circles(draft: original)
             var lastEmit = ContinuousClock.Instant.now - .seconds(1)
-            for try await event in generator.stream(request) {
+            writing: for try await event in generator.stream(request) {
                 try Task.checkCancellation()
                 switch event {
                 case .text(let delta):
                     let now = ContinuousClock.Instant.now
                     watch.noteToken(at: now)
-                    if parser.ingest(delta) {
+                    let isNew = parser.ingest(delta)
+                    if circles.started(in: parser.written) {
+                        wasTruncated = true
+                        break writing
+                    }
+                    if isNew, parser.rawUTF8Count > shown {
                         let interval = Self.effectivePartialInterval(base: minInterval, currentUTF8Bytes: parser.rawUTF8Count)
                         let elapsed = now - lastEmit
                         let isPatch = marked && !parser.isSectionZero
@@ -934,7 +1026,7 @@ public struct Rewriter: Checker {
                     break
                 }
             }
-            return parser.finish(wasTruncated: wasTruncated)
+            return (parser.finish(wasTruncated: wasTruncated), parser.written, wasTruncated)
         }
     }
 

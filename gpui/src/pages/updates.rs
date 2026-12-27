@@ -626,7 +626,7 @@ impl PosterSpec {
         last_shown: Check,
         installed_ver: &str,
         facts: Option<&crate::updater::Status>,
-        today_label: &str,
+        last_checked: Option<u64>,
         can_self_install: bool,
     ) -> Self {
         let effective = if check == Check::Looking {
@@ -645,7 +645,7 @@ impl PosterSpec {
 
         let mut spec = match effective {
             Check::Idle | Check::Looking | Check::Updating => {
-                let foot = crate::words::w("The version on this Mac.").to_string();
+                let foot = last_checked.map_or_else(|| crate::words::w("The version on this Mac.").to_string(), last_checked_words);
                 PosterSpec {
                     lines: ("IRIS".into(), "ON THIS".into(), mac_word.into()),
                     figure: installed_ver.into(),
@@ -662,10 +662,10 @@ impl PosterSpec {
                 figure: installed_ver.into(),
                 unit: vec!["YOURS".into(), "& LATEST".into()],
                 fig_tone: FigTone::Ink,
-                foot: format!("from GitHub · {today_label}"),
+                foot: last_checked_words(last_checked.unwrap_or(0)),
                 warning: false,
                 foot_red: false,
-                spoken: format!("Your Iris is the latest. Up to date, version {installed_ver}."),
+                spoken: format!("Your Iris is the latest. Up to date, version {installed_ver}. {}", last_checked_words(last_checked.unwrap_or(0))),
             },
             Check::New => {
                 let noun = if count == 1 { "CHANGE" } else { "CHANGES" };
@@ -757,12 +757,20 @@ impl PosterSpec {
     }
 }
 
-/// Today formatted as `"18 Dec"` in the user's local clock for the UpToDate foot line.
-fn today_short() -> String {
-    use chrono::Datelike;
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let now = chrono::Local::now();
-    format!("{} {}", now.day(), MONTHS[now.month0() as usize])
+/// When GitHub last answered, `ago` seconds back.
+fn last_checked_words(ago: u64) -> String {
+    let (n, unit) = match ago {
+        0..60 => return "Checked just now.".into(),
+        60..3600 => (ago / 60, "minute"),
+        3600..86400 => (ago / 3600, "hour"),
+        _ => (ago / 86400, "day"),
+    };
+    format!("Last checked {n} {unit}{} ago.", if n == 1 { "" } else { "s" })
+}
+
+/// How big the small words beside a figure `fig` points tall are.
+fn unit_size(fig: f32) -> f32 {
+    11.0 * (fig / 62.0).clamp(0.9, 1.0)
 }
 
 /// Responsive layout metrics for the inverted poster inside a column `w` points wide.
@@ -790,7 +798,7 @@ fn poster_layout(spec: &PosterSpec, w: f32) -> PosterLayout {
         let stair_w = l1.max(l2).max(l3);
 
         let num_w = martian_w(&spec.figure, fsz, 500.0, 75.0, -0.01 * fsz);
-        let unit_sz = (9.5 * (fsz / base_fig).clamp(0.85, 1.0)).max(8.5);
+        let unit_sz = unit_size(fsz);
         let unit_w = spec
             .unit
             .iter()
@@ -944,11 +952,10 @@ fn poster_figure(spec: &PosterSpec, layout: PosterLayout, dimmed: bool, scale: f
     let fsz = layout.fig_size;
     let fig_h = (fsz * 0.88).round();
     let (num_el, _) = martian_line(&spec.figure, fsz, 500.0, 75.0, -0.01 * fsz, fig_h, spec.fig_tone.rgb(), scale);
-    let unit_sz = (9.5 * (fsz / 62.0).clamp(0.85, 1.0)).max(8.5);
-    let unit_ts = martian(unit_sz, 450).tracked(0.4);
+    let unit_ts = martian(unit_size(fsz), 450).tracked(0.4);
     let mut unit_col = column().pt(z(4.0));
     for line in &spec.unit {
-        unit_col = unit_col.child(t(line.clone(), unit_ts, hue::I10));
+        unit_col = unit_col.child(t(line.clone(), unit_ts, hue::I11));
     }
     let fig = row().gap(z(8.0)).items_start().child(num_el).child(unit_col);
     if dimmed { fig.opacity(0.30) } else { fig }
@@ -1001,7 +1008,8 @@ fn updating_band(
         col = col.child(div().pt(z(10.0)).child(cap));
     }
     if let Some(f) = progress_frac {
-        col = col.child(crate::slip::progress_track(f, w, s));
+        // Clear of the rule under it, which would read as a second track.
+        col = col.child(div().pb(z(12.0)).child(crate::slip::progress_track(f, w, s)));
     }
     col
 }
@@ -1045,7 +1053,7 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
                 | Some(crate::updater::Status::RequiredRelease(_, _, Some(_), _))
         );
         let last_shown = LAST_SHOWN.with(|c| c.get());
-        let mut spec = PosterSpec::of(*check, last_shown, installed_ver, current_facts.as_ref(), &today_short(), can_self_install);
+        let mut spec = PosterSpec::of(*check, last_shown, installed_ver, current_facts.as_ref(), v.last_checked, can_self_install);
         // An update that didn't install, on a copy that can have another go: what went wrong takes the
         // foot, beside the button that tries again, and getting it by hand is the line under them.
         let didnt_install = if matches!(check, Check::Release | Check::Required) && can_self_install {
@@ -1090,6 +1098,8 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
         });
         // The line under a failed update: the other way to get the new Iris, and its button.
         let mut other_way = None;
+        // Where the new Iris goes, beside a Download this copy can't do better than.
+        let mut where_to = None;
         let button: Option<(gpui::AnyElement, f32)> = match check {
             Check::Idle => Some(c::button(&Button::primary("Check for updates").id("update-check"), s, ask)),
             Check::Looking => {
@@ -1139,6 +1149,7 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
                         | Some(crate::updater::Status::RequiredRelease(_, page, None, _)) => page,
                         _ => crate::updater::RELEASES.to_string(),
                     };
+                    where_to = crate::update_gate::by_hand(crate::update_install::is_app_translocated(), crate::update_install::can_self_update(), true);
                     Some(c::button(
                         &Button::primary("Download").id("update-download"),
                         s,
@@ -1190,7 +1201,8 @@ fn your_copy(v: &Values, check: &Check, installed_ver: &str, w: f32, s: f32) -> 
             .gap(z(12.0))
             .child(column().w(z(w)).pt(z(16.0)).pb(z(8.0)).child(top)
                 .children(why.map(|why| div().w(z(w)).pt(z(16.0)).child(para_floor(&why, caption(), hue::RED_TEXT, w))))
-                .child(foot));
+                .child(foot)
+                .children(where_to.map(|words| div().w(z(w)).pt(z(10.0)).child(para_floor(words, caption(), hue::I10, w)))));
 
         if *check == Check::New {
             col = col.child(
@@ -1301,10 +1313,10 @@ fn update_changes_list(lines_: &[String], w: f32) -> Div {
     list
 }
 
-// MARK: - Red brush ring round "?" (used by the menu bar slip's compact Updates sub-page)
+// MARK: - Red brush ring round "?" or "!" (the menu bar slip's Updates page)
 
-/// The ring `d` points across, drawn `drawn` of the way round, the "?" at `q` opacity.
-pub fn ring_drawn(sh: &mut Sheet, at_: Transform, d: f32, drawn: f64, q: f64, scale: f32) {
+/// The ring `d` points across, drawn `drawn` of the way round, `mark` in it at `q` opacity.
+pub fn ring_drawn(sh: &mut Sheet, at_: Transform, d: f32, mark: &str, drawn: f64, q: f64, scale: f32) {
     let weight = (d * 0.062).max(2.2);
     let b = (d + 2.0 * weight) / 0.9;
     let turn = at_.pre_concat(Transform::from_rotate_at(-6.0, d / 2.0, d / 2.0));
@@ -1325,9 +1337,9 @@ pub fn ring_drawn(sh: &mut Sheet, at_: Transform, d: f32, drawn: f64, q: f64, sc
         return;
     }
     let qs = d * 0.62;
-    let (lead, qw) = brush_box("?", qs);
+    let (lead, qw) = brush_box(mark, qs);
     let lh = line_box(qs, BRUSH_LINE);
-    if let Some(p) = raster::text_path(CAVEAT, qs, "?", (d - qw) / 2.0 + lead, (d - lh) / 2.0 + (lh - qs * BRUSH_LINE) / 2.0 + qs * BRUSH_ASCENT, 0.0) {
+    if let Some(p) = raster::text_path(CAVEAT, qs, mark, (d - qw) / 2.0 + lead, (d - lh) / 2.0 + (lh - qs * BRUSH_LINE) / 2.0 + qs * BRUSH_ASCENT, 0.0) {
         sh.fill_at(&p, turn, hue::RED_TEXT, q as f32);
     }
 }
@@ -1418,19 +1430,39 @@ Older detail.
     }
 
     #[test]
+    fn last_checked_is_said_in_everyday_words() {
+        use super::{Check, PosterSpec, last_checked_words as said};
+        for (ago, words) in [
+            (0, "Checked just now."),
+            (59, "Checked just now."),
+            (60, "Last checked 1 minute ago."),
+            (59 * 60 + 59, "Last checked 59 minutes ago."),
+            (3600, "Last checked 1 hour ago."),
+            (23 * 3600 + 3599, "Last checked 23 hours ago."),
+            (86400, "Last checked 1 day ago."),
+            (40 * 86400, "Last checked 40 days ago."),
+        ] {
+            assert_eq!(said(ago), words);
+        }
+        let idle = |ago| PosterSpec::of(Check::Idle, Check::Idle, "0.10.0", None, ago, false).foot;
+        assert_eq!(idle(Some(7200)), "Last checked 2 hours ago.");
+        assert_eq!(idle(None), crate::words::w("The version on this Mac."), "it never has");
+    }
+
+    #[test]
     fn inverted_poster_spec_covers_every_state_and_verify_accessibility() {
         use super::{Check, FigTone, PosterSpec, poster_layout};
         use crate::updater::Status;
 
-        let up = PosterSpec::of(Check::UpToDate, Check::Idle, "0.10.0", Some(&Status::UpToDate), "18 Dec", false);
+        let up = PosterSpec::of(Check::UpToDate, Check::Idle, "0.10.0", Some(&Status::UpToDate), Some(12 * 60 + 5), false);
         assert_eq!(up.lines, ("YOUR IRIS".into(), "IS THE".into(), "LATEST".into()));
         assert_eq!(up.figure, "0.10.0");
         assert_eq!(up.unit, vec!["YOURS", "& LATEST"]);
-        assert_eq!(up.foot, "from GitHub · 18 Dec");
+        assert_eq!(up.foot, "Last checked 12 minutes ago.");
         assert!(!up.warning);
         assert!(up.spoken.to_lowercase().contains("up to date"));
 
-        let looking = PosterSpec::of(Check::Looking, Check::UpToDate, "0.10.0", None, "18 Dec", false);
+        let looking = PosterSpec::of(Check::Looking, Check::UpToDate, "0.10.0", None, None, false);
         assert_eq!(looking.lines, up.lines, "Looking keeps the last poster dimmed in place");
         assert_eq!(looking.foot, "Looking on GitHub…");
 
@@ -1439,7 +1471,7 @@ Older detail.
             Check::Idle,
             "0.10.0",
             Some(&Status::NewRelease("v0.11.0".into(), "https://example.invalid".into(), Some("https://example.invalid/Iris.zip".into()))),
-            "18 Dec",
+            None,
             true,
         );
         assert_eq!(rel.lines, ("A NEW".into(), "IRIS IS".into(), "OUT".into()));
@@ -1447,7 +1479,7 @@ Older detail.
         assert_eq!(rel.fig_tone, FigTone::Pink);
         assert!(!rel.warning);
 
-        let fail = PosterSpec::of(Check::Failed, Check::Idle, "0.10.0", Some(&Status::Failed("offline".into())), "18 Dec", false);
+        let fail = PosterSpec::of(Check::Failed, Check::Idle, "0.10.0", Some(&Status::Failed("offline".into())), None, false);
         assert_eq!(fail.lines, ("COULDN'T".into(), "REACH".into(), "GITHUB".into()));
         assert_eq!(fail.figure, "?");
         assert_eq!(fail.fig_tone, FigTone::Red);

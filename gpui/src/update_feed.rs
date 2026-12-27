@@ -62,6 +62,9 @@ pub struct LocalUpdateState {
     pub cached_at_epoch: Option<u64>,
     pub highest_seen_seq: u64,
     pub last_check_epoch: Option<u64>,
+    /// When GitHub last answered a copy that asks it some other way than the feed (one built from a
+    /// checkout). `last_answer` has it whichever way was asked.
+    pub last_other_answer_epoch: Option<u64>,
     pub consecutive_failures: u32,
     pub last_soft_nudge_epoch: Option<u64>,
     pub last_hard_nudge_epoch: Option<u64>,
@@ -118,6 +121,11 @@ impl LocalUpdateState {
             *guard = Some((path, self.clone()));
         }
         Ok(())
+    }
+
+    /// When GitHub last answered. `last_check_epoch` won't do: it's when Iris last asked, answered or not.
+    pub fn last_answer(&self) -> Option<u64> {
+        self.cached_at_epoch.max(self.last_other_answer_epoch)
     }
 
     /// Re-verifies and returns the last cached signed policy payload, if still valid.

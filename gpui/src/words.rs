@@ -13,7 +13,11 @@ use crate::keys::is_mac;
 
 /// The Mac's phrases and Windows' for them, longest first, so a sentence's whole phrase goes
 /// before any of its words do.
-const WINDOWS: [(&str, &str); 18] = [
+const WINDOWS: [(&str, &str); 19] = [
+    (
+        "Iris can't update itself from this folder. Download the new one and put it in Applications, in place of this one. Your settings stay.",
+        "Iris can't update itself here. Download the new one and run the installer. Your settings stay.",
+    ),
     ("Open me to change them.", "Click the Iris icon by the clock to change them."),
     ("Open me to change it.", "Click the Iris icon by the clock to change it."),
     ("Open the menu bar flower", "Click the Iris icon by the clock"),

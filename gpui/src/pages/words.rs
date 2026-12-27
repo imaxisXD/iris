@@ -42,17 +42,21 @@ pub fn content(v: &Values, w: f32, cx: &Ctx) -> Vec<Div> {
     let list = if v.glossary.is_empty() {
         empty_state(&["No words yet.", "Add the names Iris should never touch."], w)
     } else {
-        let mut list = column().w(z(w));
-        let n = v.glossary.len();
-        for (i, word) in v.glossary.iter().enumerate() {
+        let (n, words, heard) = (v.glossary.len(), v.glossary.clone(), v.glossary.clone());
+        let word_w = (w - Button::ghost("Remove").compact().width() - 16.0).max(80.0);
+        // A long phrase stands out of its row above and below. It never takes more lines than this:
+        // any two next to each other are wider than one.
+        let longest = words.iter().map(|w| w.len()).max().unwrap_or(0) as f32 * body().size * MONO_ADVANCE;
+        let hang = (((2.0 * longest / word_w).floor() + 1.0) * body().line - ROW_H).max(0.0) / 2.0;
+        let row_of = move |i: usize| {
+            let word = &words[i];
             let gone = word.clone();
             let remove = act(move |_, _| crate::app::change(|s| s.glossary.retain(|x| *x != gone)));
-            let (remove, rem_w) = c::button(&Button::ghost("Remove").compact().label(format!("Remove {word}")).id(format!("remove-word-{word}")), s, remove);
-            let word_w = (w - rem_w - 16.0).max(80.0);
+            let (remove, _) = c::button(&Button::ghost("Remove").compact().label(format!("Remove {word}")).id(format!("remove-word-{word}")), s, remove);
             let r = row().w(z(w)).gap(z(12.0)).items_center().child(para_out(word, body(), hue::I12, word_w)).child(grow()).child(remove);
-            list = list.child(c::table_row(&format!("word-{word}"), r, i == n - 1, i as i64, w, 1.0));
-        }
-        list
+            c::table_row(&format!("word-{word}"), r, i == n - 1, i as i64, w, 1.0)
+        };
+        column().w(z(w)).child(c::table_rows("kept-words", n, w, hang, s, row_of, move |i| format!("Remove {}", heard[i])))
     };
     let keep = column().w(z(w)).gap(z(12.0)).child(field_box).child(column().pt(z(2.0)).child(list));
 

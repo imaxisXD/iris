@@ -29,6 +29,8 @@ pub struct WatchState {
     pub posture: Posture,
     pub online_reachable: bool,
     pub feed_cached_at_epoch: Option<u64>,
+    /// When GitHub last answered, for Settings to say.
+    last_answer: Option<u64>,
     pub last_install_error: Option<String>,
     /// The version `last_install_error` is about.
     failed_version: Option<String>,
@@ -86,6 +88,7 @@ pub fn state(cx: &mut App) -> Entity<WatchState> {
             posture: Posture::quiet(),
             online_reachable: true,
             feed_cached_at_epoch: None,
+            last_answer: None,
             last_install_error: None,
             failed_version: None,
             checking: false,
@@ -211,6 +214,7 @@ pub fn init(cx: &mut App) -> StartupReport {
     st.update(cx, |v, cx| {
         v.verdict = initial_verdict;
         v.feed_cached_at_epoch = local.cached_at_epoch;
+        v.last_answer = local.last_answer();
         v.failed_version = local.failed_install_version.clone();
         v.last_install_error = report.failed_message.clone().or(local.last_install_error.clone())
             .filter(|_| !update_install::is_old_news(v.failed_version.as_deref(), v.verdict.target()));
@@ -424,12 +428,31 @@ pub fn pre_gate_recheck(cx: &mut App, then: impl FnOnce(Verdict, Posture, &mut A
     .detach();
 }
 
+/// GitHub answered a check that didn't go through the feed.
+pub fn answered(cx: &mut App) {
+    let mut local = LocalUpdateState::load();
+    local.last_other_answer_epoch = Some(update_feed::now_epoch());
+    let _ = local.save();
+    state(cx).update(cx, |v, cx| {
+        v.last_answer = local.last_answer();
+        cx.notify();
+    });
+}
+
+/// How many seconds ago GitHub last answered. None if it never has, or if the clock has been set back
+/// since and there's no telling.
+pub fn last_answered(cx: &App) -> Option<u64> {
+    let at = cx.try_global::<Handle>()?.0.read(cx).last_answer?;
+    update_feed::now_epoch().checked_sub(at)
+}
+
 /// Applies a verified feed check result (used by both background watcher and manual Settings/slip check).
 pub fn apply_outcome(outcome: CheckOutcome, allow_ambient_hint: bool, cx: &mut App) {
     let st = state(cx);
     let local = LocalUpdateState::load();
     st.update(cx, |v, cx| {
         v.checking = false;
+        v.last_answer = local.last_answer();
         if v.test_override.is_none() {
             if outcome.verdict != Verdict::Unknown || v.verdict == Verdict::Unknown {
                 v.verdict = outcome.verdict.clone();
