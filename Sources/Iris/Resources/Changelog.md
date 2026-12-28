@@ -12,6 +12,20 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.17.1 · Right where it goes
+date: 2026-12-28
+
+## Replace finds your text, even with Spotlight open
+On a Mac, open Spotlight while Iris is showing you a fix, click Replace, and the fix still goes into your text. If it can't, Iris says “copied” and the fix is ready to paste.
+
+## Quick Fix stays out of your way
+If you type on or go to another window while Quick Fix is checking, Iris pastes nothing and tells you why. And a fix that took long is no longer thrown away: where Iris can't tell if your text is still the same, it shows you the fix, and you press Replace.
+
+## Iris tells you when a tone leaves something out
+When a tone like Professional or Friendly skips a good part of a long text, you see “Part of your text is missing” before you press Replace, with the key to try again beside it.
+
+- While it's open, Iris now looks for a new version about once an hour, so you hear about an urgent fix sooner.
+
 # 0.17.0 · A sharper eye
 date: 2026-12-28
 

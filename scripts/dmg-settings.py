@@ -10,8 +10,10 @@ symlinks = {"Applications": "/Applications"}
 icon = defines["icon"]
 background = defines["background"]
 
-# The window: 660 × 495 points of picture under Finder's title bar.
-window_rect = ((300, 220), (660, 495 + 32))
+# The window: 660 × 690 points of picture under Finder's title bar, 32 points of it. Low enough
+# to clear the menu bar and high enough to clear the Dock on a 1440 × 900 screen.
+picture = (660, 690)
+window_rect = ((300, 86), (picture[0], picture[1] + 32))
 default_view = "icon-view"
 show_status_bar = show_tab_view = show_toolbar = show_pathbar = show_sidebar = False
 arrange_by = None

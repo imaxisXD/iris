@@ -2,7 +2,8 @@
 //! you're in, then show the panel by it, or fix it in place; and say what happened by your text.
 
 use std::cell::Cell;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui::*;
 
@@ -13,24 +14,60 @@ use crate::model::Verdict;
 use crate::notes_live;
 use crate::record::{self, AppName, Doing, Job, LeftWhy, Line, Model, ModelWhy, Nothing, ReadWhy, Told};
 use crate::textbridge::{self, CaptureError, Captured};
-use crate::toast::Message;
+use crate::toast::{Left, Message};
+use crate::went_on::{Since, WentOn};
 
 thread_local! {
     /// One read at a time; one Quick Fix at a time.
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
-    static QUICK_FIXING: Cell<bool> = const { Cell::new(false) };
-    /// The number of the newest Quick Fix: one stopped for a newer one mustn't end that one too.
-    static NEWEST_FIX: Cell<u64> = const { Cell::new(0) };
+    /// The Quick Fix that's running, by its number (`Turn`).
+    static QUICK_FIXING: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// A Quick Fix's turn, from the press until its answer has landed. Only the one whose turn it is ends
+/// it, and dropping this ends it: whatever becomes of a press (nothing to read, another read under way,
+/// a check nobody hears from again), the next one works.
+struct Turn(u64);
+
+impl Turn {
+    /// None while another is running.
+    fn take() -> Option<Turn> {
+        thread_local!(static LAST: Cell<u64> = const { Cell::new(0) });
+        if QUICK_FIXING.get().is_some() {
+            return None;
+        }
+        let mine = LAST.get() + 1;
+        LAST.set(mine);
+        QUICK_FIXING.set(Some(mine));
+        Some(Turn(mine))
+    }
+}
+
+/// Whether it's still the turn of Quick Fix number `n`.
+fn running(n: u64) -> bool {
+    QUICK_FIXING.get() == Some(n)
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mine = self.0;
+        // dropped: Iris is quitting, with nothing left to end.
+        let _ = QUICK_FIXING.try_with(|q| {
+            if q.get() == Some(mine) {
+                q.set(None);
+            }
+        });
+    }
 }
 
 /// True while a text capture or Quick Fix (including its clipboard paste lease) is in flight.
 pub fn is_busy() -> bool {
-    CAPTURING.with(|c| c.get()) || QUICK_FIXING.with(|q| q.get())
+    CAPTURING.with(|c| c.get()) || QUICK_FIXING.get().is_some()
 }
 
 #[cfg(test)]
 pub(crate) fn pretend_quick_fix(running: bool) {
-    QUICK_FIXING.with(|q| q.set(running));
+    QUICK_FIXING.set(running.then_some(0));
 }
 
 /// The open shortcut: the panel for the text box you're in (`target`, under test: the app a
@@ -98,11 +135,12 @@ fn open_panel_unchecked(target: Option<i32>, cx: &mut App) {
     let cold = brain::get(cx).is_some_and(|b| !live::engine_ready_for_chosen(&b, cx));
     prewarm_for(bundle.as_deref(), false, cx);
     let pressed = Instant::now();
-    capture_resolved(target, pid, bundle, cx, move |captured, cx| {
-        // No panel there (`terminals`): the fix, to be pasted by the person.
+    capture_resolved(target, pid, bundle, false, cx, move |captured, went_on, cx| {
+        // No panel there (`terminals`): the fix, to be pasted by the person. Only the read tells, so its
+        // turn begins here and not at the press.
         if textbridge::keeps_the_keyboard(&captured) {
-            if !QUICK_FIXING.with(|q| q.replace(true)) {
-                fix_read(captured, live::open_panel().map(|h| h.window_id()), pressed, cx);
+            if let Some(turn) = Turn::take() {
+                fix_read(captured, Pressed { turn, at: pressed, panel_before: live::open_panel().map(|h| h.window_id()), went_on }, cx);
             }
             return;
         }
@@ -143,39 +181,71 @@ pub fn quick_fix(target: Option<i32>, cx: &mut App) {
 fn quick_fix_unchecked(target: Option<i32>, cx: &mut App) {
     let (pid, bundle) = resolve_target_fast(target);
     prewarm_for(bundle.as_deref(), true, cx);
-    if QUICK_FIXING.with(|q| q.replace(true)) {
-        return;
-    }
-    // A read for the panel is in flight: `capture` would refuse this one and Quick Fix would
-    // stay taken until Iris restarts.
-    if CAPTURING.with(|c| c.get()) {
-        QUICK_FIXING.with(|q| q.set(false));
-        return;
-    }
-    let pressed = Instant::now();
+    let Some(turn) = Turn::take() else { return };
+    let at = Instant::now();
     let panel_before = live::open_panel().map(|h| h.window_id());
-    capture_resolved(target, pid, bundle, cx, move |captured, cx| fix_read(captured, panel_before, pressed, cx));
+    capture_resolved(target, pid, bundle, true, cx, move |captured, went_on, cx| fix_read(captured, Pressed { turn, at, panel_before, went_on }, cx));
+}
+
+/// A press that asked for a fix without a panel.
+struct Pressed {
+    turn: Turn,
+    at: Instant,
+    /// The panel open then, if any.
+    panel_before: Option<gpui::WindowId>,
+    /// Looks out for typing since the box was read. None where nothing asks it (a terminal's fix is only
+    /// copied), or when it couldn't begin.
+    went_on: Option<WentOn>,
+}
+
+impl Pressed {
+    /// Asked at every step where the answer could land, since seconds may have gone by: nothing does
+    /// when a newer Quick Fix is running, or the panel's shortcut was pressed meanwhile.
+    fn gave_way(&self, cx: &mut App) -> bool {
+        if !running(self.turn.0) {
+            // The note and the box are the newer one's.
+            news("quick fix gave way to a newer one");
+            return true;
+        }
+        let panel = panel_took_over(self.panel_before);
+        if panel {
+            notes_live::dismiss(cx);
+            news("quick fix landing left alone (panel)");
+        }
+        panel
+    }
+
+    /// What they've done since the box was read.
+    fn since(&self, c: &Captured) -> Since {
+        if textbridge::under_test() {
+            return if pretend(&PRETEND_TYPED) { Since::WentOn } else { Since::Nothing };
+        }
+        WentOn::since(self.went_on.as_ref(), !c.can_replace)
+    }
 }
 
 /// Fixes what was read, with no panel unless a person should look.
-fn fix_read(captured: Captured, panel_before: Option<gpui::WindowId>, pressed: Instant, cx: &mut App) {
-    let mine = NEWEST_FIX.with(|n| n.replace(n.get() + 1)) + 1;
+fn fix_read(captured: Captured, press: Pressed, cx: &mut App) {
+    let (mine, panel_before) = (press.turn.0, press.panel_before);
     if let Some(cached) = live::get_cached_answer(&captured.text, &Mode::fix(), cx) {
         let changed = cached.changed_words();
-        finish_quick_fix(captured, cached, changed, mine, panel_before, pressed, cx);
+        finish_quick_fix(captured, cached, changed, press, cx);
         return;
     }
     let c = captured.clone();
     let frame_for_toast = captured.field_frame;
     let finished = std::rc::Rc::new(Cell::new(false));
     let finished_cb = finished.clone();
+    let mut press = Some(press);
     // Dispatch inference FIRST so LLM prefill runs ahead of any toast window creation.
     brain::check(&captured.text, &Mode::fix(), false, move |event, cx| match event {
         Event::Partial(_) | Event::PartialPatch(_) => {}
         Event::Finished(answer, changed) => {
             finished_cb.set(true);
             live::put_cached_answer(&c.text, &Mode::fix(), answer.clone(), cx);
-            finish_quick_fix(c.clone(), answer, changed, mine, panel_before, pressed, cx);
+            if let Some(press) = press.take() {
+                finish_quick_fix(c.clone(), answer, changed, press, cx);
+            }
         }
         // Something asked for since took its place (the panel, or another tone in one open already):
         // nothing went wrong and nothing is said, and the next Quick Fix works. When it was the next
@@ -183,43 +253,69 @@ fn fix_read(captured: Captured, panel_before: Option<gpui::WindowId>, pressed: I
         Event::Stopped(_) => {
             finished_cb.set(true);
             news("quick fix stopped for a newer check");
-            if NEWEST_FIX.with(|n| n.get()) == mine {
-                QUICK_FIXING.with(|q| q.set(false));
+            if running(mine) {
                 notes_live::dismiss(cx);
             }
+            press = None;
         }
         Event::Failed(problem) => {
             finished_cb.set(true);
-            QUICK_FIXING.with(|q| q.set(false));
-            if panel_took_over(panel_before) {
-                notes_live::dismiss(cx);
-                news("quick fix landing left alone (panel)");
-                return;
-            }
+            let Some(press) = press.take().filter(|press| !press.gave_way(cx)) else { return };
             let c = c.clone();
             // Another try can work when the check itself failed: show the panel with the failure
             // and Try again right away (in Fix mode) rather than silently starting a fresh check.
             if problem.check_failed && problem.can_retry && !textbridge::keeps_the_keyboard(&c) {
-                notes_live::dismiss(cx);
-                let frame = c.field_frame;
-                show_with(c, frame, move |captured, cx| OpeningView::with_problem(captured, problem, cx), cx);
+                unless_moved_on(c, press, cx, move |c, moved_on, cx| {
+                    if moved_on.is_some() {
+                        // No answer is kept to go back to: what went wrong is the news, and it waits.
+                        news("quick fix failed, said in a note");
+                        return say_problem(&problem, &c, cx);
+                    }
+                    notes_live::dismiss(cx);
+                    let frame = c.field_frame;
+                    show_with(c, frame, move |captured, cx| OpeningView::with_problem(captured, problem, cx), cx);
+                });
             } else {
-                let told = Told::already(); // told: brain::deliver
-                notes_live::show(Message::problem(&problem.lead, &problem.detail, told), None, c.field_frame, cx);
+                drop(press);
+                say_problem(&problem, &c, cx);
             }
         }
     });
     // Defer the "checking…" popup by 120 ms so instant clean (`✓`) or fast fixes finish
     // without ever creating a popup window or Metal/D3D11 swapchain.
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+        cx.background_executor().timer(Duration::from_millis(120)).await;
         if finished.get() {
             return;
         }
         let _ = cx.update(|cx| {
-            if !finished.get() && !panel_took_over(panel_before) && QUICK_FIXING.with(|q| q.get()) {
+            if !finished.get() && !panel_took_over(panel_before) && running(mine) {
                 notes_live::show(Message::checking(), Some("checking"), frame_for_toast, cx);
             }
+        });
+    })
+    .detach();
+}
+
+fn say_problem(problem: &brain::Problem, c: &Captured, cx: &mut App) {
+    let told = Told::already(); // told: brain::deliver
+    notes_live::show(Message::problem(&problem.lead, &problem.detail, told), None, c.field_frame, cx);
+}
+
+/// Before the panel opens for a Quick Fix: whether the person has moved on, since it takes the keyboard.
+/// Its turn lasts until `then`, which hears why the panel shouldn't open, if it shouldn't.
+fn unless_moved_on(c: Captured, press: Pressed, cx: &mut App, then: impl FnOnce(Captured, Option<LeftWhy>, &mut App) + 'static) {
+    cx.spawn(async move |cx| {
+        let c_check = c.clone();
+        // Asks Accessibility who is in front, off this thread: the other app may be slow to answer.
+        let in_front = cx.background_executor().spawn(async move { still_in_front(&c_check) }).await;
+        let _ = cx.update(|cx| {
+            if press.gave_way(cx) {
+                return;
+            }
+            let moved_on = moved_on(in_front, press.since(&c));
+            drop(press);
+            then(c, moved_on, cx);
         });
     })
     .detach();
@@ -229,47 +325,37 @@ fn finish_quick_fix(
     c: Captured,
     answer: crate::model::Answer,
     changed: usize,
-    mine: u64,
-    panel_before: Option<gpui::WindowId>,
-    pressed: Instant,
+    press: Pressed,
     cx: &mut App,
 ) {
-    if panel_took_over(panel_before) {
-        QUICK_FIXING.with(|q| q.set(false));
-        notes_live::dismiss(cx);
-        news("quick fix landing left alone (panel)");
+    if press.gave_way(cx) {
         return;
     }
     let unchanged = answer.verdict == Some(Verdict::Unchanged);
     let heavy = answer.verdict == Some(Verdict::Heavy);
     if unchanged {
-        QUICK_FIXING.with(|q| q.set(false));
+        drop(press);
         news("quick fix landing clean");
         notes_live::show(Message::looks_good(), Some("clean"), c.field_frame, cx);
     } else if textbridge::keeps_the_keyboard(&c) {
         news("quick fix landing copy");
         let frame = c.field_frame;
-        // Held up for seconds, it can outlive its turn: by then the one running may be a newer one.
         live::put_on_clipboard_then(answer.text, cx, move |landed, cx| {
-            if NEWEST_FIX.with(|n| n.get()) == mine {
-                QUICK_FIXING.with(|q| q.set(false));
-            }
-            if panel_took_over(panel_before) {
-                notes_live::dismiss(cx);
+            if press.gave_way(cx) {
                 return;
             }
+            drop(press);
             notes_live::show(landed.map_or_else(Message::not_copied, |()| Message::copied()), None, frame, cx);
         });
     } else if heavy || !c.can_replace || answer.translated {
-        QUICK_FIXING.with(|q| q.set(false));
-        news("quick fix landing panel");
-        notes_live::dismiss(cx);
-        let frame = c.field_frame;
-        show_with(c, frame, move |captured, cx| OpeningView::with_answer(captured, answer, cx), cx);
-    } else if c.element_known() {
+        unless_moved_on(c, press, cx, move |c, moved_on, cx| match moved_on {
+            Some(why) => leave_alone(why, false, &c, cx),
+            None => show_answer(c, answer, cx),
+        });
+    } else if c.element_known() && !pretend(&PRETEND_COPIED) {
         // Check `still_holds` off the main thread so Accessibility / UIA IPCs never
         // block the UI thread (or self-deadlock Windows AccessKit if Iris has focus).
-        // Keep `QUICK_FIXING` armed until the paste lease finishes so nothing cuts in.
+        // Its turn lasts until the paste lease finishes so nothing cuts in.
         let text = answer.text.clone();
         let keep = answer.keep.clone();
         cx.spawn(async move |cx| {
@@ -284,42 +370,144 @@ fn finish_quick_fix(
                 })
                 .await;
             let _ = cx.update(|cx| {
-                if panel_took_over(panel_before) {
-                    QUICK_FIXING.with(|q| q.set(false));
-                    notes_live::dismiss(cx);
-                    news("quick fix landing left alone (panel)");
-                } else if let Err(why) = still_there {
-                    QUICK_FIXING.with(|q| q.set(false));
-                    news("quick fix landing left alone");
-                    notes_live::show(Message::left_alone(left_alone(why, &c)), None, c.field_frame, cx);
+                if press.gave_way(cx) {
+                    return;
+                }
+                if let Err(why) = still_there {
+                    drop(press);
+                    leave_alone(why, true, &c, cx);
                 } else {
                     news("quick fix landing paste");
-                    replace_and_say_then(c, text, keep, vec![], Said::Fixed(changed), cx, || {
-                        QUICK_FIXING.with(|q| q.set(false));
-                    });
+                    replace_and_say_then(c, text, keep, vec![], Said::Fixed(changed), cx, move || drop(press));
                 }
             });
         })
         .detach();
-    } else if pressed.elapsed().as_secs_f64() >= 4.0 {
-        QUICK_FIXING.with(|q| q.set(false));
-        news("quick fix landing left alone");
-        notes_live::show(Message::left_alone(left_alone(LeftWhy::TooLate, &c)), None, c.field_frame, cx);
     } else {
-        news("quick fix landing paste");
-        replace_and_say_then(c, answer.text.clone(), answer.keep.clone(), vec![], Said::Fixed(changed), cx, || {
-            QUICK_FIXING.with(|q| q.set(false));
-        });
+        // Asks Accessibility who is in front, off this thread, as above.
+        cx.spawn(async move |cx| {
+            let c_check = c.clone();
+            let in_front = cx.background_executor().spawn(async move { still_in_front(&c_check) }).await;
+            let _ = cx.update(|cx| {
+                if press.gave_way(cx) {
+                    return;
+                }
+                let landing = unseen(press.at.elapsed(), moved_on(in_front, press.since(&c)));
+                match landing {
+                    Unseen::Paste => {
+                        news("quick fix landing paste");
+                        replace_and_say_then(c, answer.text, answer.keep, vec![], Said::Fixed(changed), cx, move || drop(press));
+                    }
+                    Unseen::Show => {
+                        drop(press);
+                        left_alone(LeftWhy::TooLate, &c);
+                        show_answer(c, answer, cx);
+                    }
+                    Unseen::Leave(why) => {
+                        drop(press);
+                        leave_alone(why, true, &c, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
+}
+
+/// Where a Quick Fix lands when the box was read by copying: nothing can tell whether the same words
+/// are still there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unseen {
+    /// Nobody has touched anything, and it's soon: they surely are.
+    Paste,
+    /// The person can tell: the panel shows them the answer, and Replace.
+    Show,
+    /// They've gone on, to another app or with their typing, however soon: a paste would land where
+    /// they are now, or pull them back. So would Replace on a panel, which takes the keyboard as well.
+    Leave(LeftWhy),
+}
+
+/// Why nothing should take the keyboard, or be pasted, where the person is now.
+fn moved_on(in_front: bool, since: Since) -> Option<LeftWhy> {
+    match since {
+        _ if !in_front => Some(LeftWhy::OtherWindow),
+        Since::WentOn => Some(LeftWhy::WentOn),
+        Since::Unknown => Some(LeftWhy::NotWatched),
+        Since::Nothing => None,
+    }
+}
+
+fn unseen(took: Duration, moved_on: Option<LeftWhy>) -> Unseen {
+    if let Some(why) = moved_on {
+        Unseen::Leave(why)
+    } else if took < UNCHECKED {
+        Unseen::Paste
+    } else {
+        Unseen::Show
+    }
+}
+
+/// How long after the press Quick Fix still pastes into a box it can't look at again.
+const UNCHECKED: Duration = Duration::from_secs(4);
+
+/// The panel, for a Quick Fix a person should look at before it's pasted.
+fn show_answer(c: Captured, answer: crate::model::Answer, cx: &mut App) {
+    news("quick fix landing panel");
+    notes_live::dismiss(cx);
+    let frame = c.field_frame;
+    show_with(c, frame, move |captured, cx| OpeningView::with_answer(captured, answer, cx), cx);
+}
+
+/// Pastes nothing, or shows nothing, and says why by the text.
+fn leave_alone(why: LeftWhy, to_paste: bool, c: &Captured, cx: &mut App) {
+    news("quick fix landing left alone");
+    let left = Left { why, to_paste, selected: c.scope == textbridge::Scope::Selection };
+    notes_live::show(Message::left_alone(left, crate::hotkey::quick_fix_that_works(), left_alone(why, c)), None, c.field_frame, cx);
 }
 
 fn left_alone(why: LeftWhy, c: &Captured) -> Told {
     record::told(Line::LeftAlone { why, app: AppName::of(c.app_name.as_deref()) })
 }
 
+/// Whether the app Quick Fix read is still the one the person is in. Setup's practice box is Iris's own,
+/// written to without the keyboard, so it always counts. Under test the app never is in front, so
+/// `pretend moved-on` says when they left.
+fn still_in_front(c: &Captured) -> bool {
+    if c.own {
+        return true;
+    }
+    if textbridge::under_test() { !pretend(&PRETEND_MOVED_ON) } else { textbridge::still_in_front(c) }
+}
+
+static PRETEND_COPIED: AtomicBool = AtomicBool::new(false);
+static PRETEND_MOVED_ON: AtomicBool = AtomicBool::new(false);
+static PRETEND_TYPED: AtomicBool = AtomicBool::new(false);
+
+fn pretend(what: &AtomicBool) -> bool {
+    textbridge::under_test() && what.load(Ordering::Relaxed)
+}
+
+/// Under test: `read-by-copying`, Quick Fix can't look at the box again, as in an app that hides its
+/// text; `moved-on`, and the person is in another app by the time the answer comes; `typed-on`, or
+/// has typed or clicked in the same one.
+pub fn pretend_quick(what: &str) -> bool {
+    let (copied, moved, typed) = match what {
+        "read-by-copying" => (true, false, false),
+        "moved-on" => (true, true, false),
+        "typed-on" => (true, false, true),
+        "read-as-usual" => (false, false, false),
+        _ => return false,
+    };
+    PRETEND_COPIED.store(copied, Ordering::Relaxed);
+    PRETEND_MOVED_ON.store(moved, Ordering::Relaxed);
+    PRETEND_TYPED.store(typed, Ordering::Relaxed);
+    true
+}
+
 /// What a paste says once it lands.
 pub enum Said {
-    Replaced,
+    /// From the panel. `keys_taken`: something else took the keyboard while it was open.
+    Replaced { keys_taken: bool },
     Fixed(usize),
 }
 
@@ -342,14 +530,19 @@ fn replace_and_say_then(
 ) {
     let frame = captured.field_frame;
     let watched = captured.clone();
-    crate::paste::replace_then(captured, text, cx, move |went, cx| {
+    // Quick Fix never took the keyboard, so when the app hasn't got it any more, the person has gone.
+    let from = match said {
+        Said::Replaced { keys_taken } => crate::paste::Asked::Panel { keys_taken },
+        Said::Fixed(_) => crate::paste::Asked::QuickFix,
+    };
+    crate::paste::replace_then(captured, text, from, cx, move |went, cx| {
         on_done();
         let undo = crate::app::with_settings(|s| s.shows("undoKeys"));
         if went == crate::paste::Went::Pasted {
             // Watch for a word put back (`LearnWords`).
             crate::learn_words::watch(watched, keep, cx);
             let m = match said {
-                Said::Replaced => Message::replaced(undo),
+                Said::Replaced { .. } => Message::replaced(undo),
                 Said::Fixed(n) => Message::fixed(n, undo),
             };
             notes_live::show(m, Some("undo"), frame, cx);
@@ -388,27 +581,30 @@ fn panel_took_over(before: Option<gpui::WindowId>) -> bool {
 
 /// Reads the text box off the main thread (Accessibility / UIA calls block on the other app),
 /// reusing the already-resolved `(pid, bundle)` from `resolve_target_fast`, then hands what it
-/// read to `then` on the main thread; a problem is said by the text instead.
+/// read to `then` on the main thread; a problem is said by the text instead, and `then` is dropped.
+/// `look_out`: for typing from then on, which only a Quick Fix asks about.
 fn capture_resolved(
     target: Option<i32>,
     pid: Option<i32>,
     bundle_id: Option<String>,
+    look_out: bool,
     cx: &mut App,
-    then: impl FnOnce(Captured, &mut App) + 'static,
+    then: impl FnOnce(Captured, Option<WentOn>, &mut App) + 'static,
 ) {
     if CAPTURING.with(|c| c.replace(true)) {
         return;
     }
     let job = Job::start(Doing::Read);
+    let watch = move || look_out.then(WentOn::watch).flatten();
     // Setup's practice box, in Iris's own window: read directly.
     if let Some(captured) = crate::live_setup::own_capture(target, cx) {
         CAPTURING.with(|c| c.set(false));
         read_done(job, &captured);
-        return then(captured, cx);
+        return then(captured, watch(), cx);
     }
     let Some(pid) = pid else {
         CAPTURING.with(|c| c.set(false));
-        QUICK_FIXING.with(|q| q.set(false));
+        drop(then);
         explain(CaptureError::NothingToCheck(Nothing::NoApp), None, job, cx);
         return;
     };
@@ -420,7 +616,7 @@ fn capture_resolved(
     #[cfg(any(target_os = "macos", windows))]
     if crate::app::with_settings(|s| s.is_excluded(bundle_id.as_deref())) {
         CAPTURING.with(|c| c.set(false));
-        QUICK_FIXING.with(|q| q.set(false));
+        drop(then);
         let (app_name, bundle_id) = textbridge::app_info(pid);
         show_excluded(pid, app_name.as_deref(), bundle_id.as_deref(), None, job, cx);
         return;
@@ -434,7 +630,7 @@ fn capture_resolved(
         let read = cx
             .background_executor()
             .spawn(async move {
-                let read = textbridge::capture_checked(pid, explicit_target, &excluded);
+                let read = textbridge::capture_checked(pid, explicit_target, &excluded).map(|captured| (captured, watch()));
                 // Its name only when there was nothing to read: the place is what a report needs then.
                 #[cfg(target_os = "macos")]
                 let pid = textbridge::READ_IN.load(std::sync::atomic::Ordering::SeqCst);
@@ -446,7 +642,7 @@ fn capture_resolved(
             CAPTURING.with(|c| c.set(false));
             let (read, name) = read;
             match read {
-                Ok(mut captured) => {
+                Ok((mut captured, went_on)) => {
                     // From Iris's own window (words selected in Settings): where it is, asked here
                     // on the main thread, never through Accessibility (`textbridge`'s `Element::app`).
                     #[cfg(target_os = "macos")]
@@ -462,7 +658,7 @@ fn capture_resolved(
                         captured.can_replace = false;
                     }
                     if crate::app::with_settings(|s| s.is_excluded(captured.bundle_id.as_deref())) {
-                        QUICK_FIXING.with(|q| q.set(false));
+                        drop(then);
                         show_excluded(
                             captured.pid,
                             captured.app_name.as_deref(),
@@ -474,10 +670,10 @@ fn capture_resolved(
                         return;
                     }
                     read_done(job, &captured);
-                    then(captured, cx)
+                    then(captured, went_on, cx)
                 }
                 Err(e) => {
-                    QUICK_FIXING.with(|q| q.set(false));
+                    drop(then);
                     explain(e, name, job, cx)
                 }
             }
@@ -693,10 +889,27 @@ fn said_away(cx: &mut App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{QUICK_FIXING, fix_read, is_busy};
-    use crate::brain::stand_in::{captured, hear, start, stopped};
-    use gpui::TestAppContext;
-    use std::time::Instant;
+    use super::{CAPTURING, LeftWhy, Pressed, QUICK_FIXING, Turn, Unseen, capture_resolved, fix_read, is_busy, moved_on, running, still_in_front, unseen};
+    use crate::brain::stand_in::{captured, failed, finished, hear, start, stopped};
+    use crate::live;
+    use crate::went_on::{Since, WentOn};
+    use gpui::{App, TestAppContext};
+    use std::time::{Duration, Instant};
+
+    fn pressed() -> Pressed {
+        Pressed { turn: Turn::take().expect("nothing is running"), at: Instant::now(), panel_before: None, went_on: WentOn::watch() }
+    }
+
+    /// Another Quick Fix has begun, though the one running hasn't ended.
+    fn newer_one_begins() -> Turn {
+        QUICK_FIXING.set(None);
+        Turn::take().unwrap()
+    }
+
+    fn nothing_shown(cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty() && !live::panel_on_its_way(), "nothing of the old one is shown");
+    }
 
     /// Quick Fix stopped by a panel that was open before it (its next tone, or Try again) opens no
     /// second panel and says nothing, and the next Quick Fix works. It did nothing more until Iris
@@ -705,29 +918,131 @@ mod tests {
     fn a_stopped_quick_fix_ends_quietly_and_the_next_one_works(cx: &mut TestAppContext) {
         let helper = cx.update(start);
         for n in 1..=2 {
-            QUICK_FIXING.with(|q| q.set(true));
-            cx.update(|cx| fix_read(captured("i has a apple."), None, Instant::now(), cx));
+            cx.update(|cx| fix_read(captured("i has a apple."), pressed(), cx));
             assert_eq!(helper.checks().len(), n);
             assert!(is_busy());
             cx.update(|cx| hear(stopped(helper.newest()), cx));
             assert!(!is_busy());
-            cx.run_until_parked();
-            assert!(cx.windows().is_empty(), "no panel, no message");
+            nothing_shown(cx);
         }
     }
 
-    /// The panel's shortcut over something unreadable forgets the Quick Fix running, so a second
-    /// one can start. The first, stopped for it, must leave it running.
+    /// However an old one ends, a newer one goes on running, and has the note and the box to itself.
     #[gpui::test]
-    fn a_quick_fix_stopped_for_the_next_one_leaves_it_running(cx: &mut TestAppContext) {
+    fn a_quick_fix_that_ends_after_a_newer_one_began_lands_nowhere(cx: &mut TestAppContext) {
         let helper = cx.update(start);
-        QUICK_FIXING.with(|q| q.set(true));
-        cx.update(|cx| fix_read(captured("i has a apple."), None, Instant::now(), cx));
-        let first = helper.newest();
-        cx.update(|cx| fix_read(captured("teh end"), None, Instant::now(), cx));
-        cx.update(|cx| hear(stopped(first), cx));
-        assert!(is_busy(), "the second one still runs");
-        cx.update(|cx| hear(stopped(helper.newest()), cx));
+        for how in ["stopped", "failed", "finished"] {
+            cx.update(|cx| fix_read(captured("i has a apple."), pressed(), cx));
+            let newer = newer_one_begins();
+            let old = helper.newest();
+            cx.update(|cx| hear(match how {
+                "stopped" => stopped(old),
+                "failed" => failed(old),
+                _ => finished(old, "fix", "I have an apple."),
+            }, cx));
+            nothing_shown(cx);
+            assert!(running(newer.0), "{how}: the newer one still runs");
+            drop(newer);
+            assert!(!is_busy());
+        }
+    }
+
+    /// Between its answer and the paste, a Quick Fix asks the other app who is in front. One that begins
+    /// meanwhile has the box, and "checking…" isn't said for the old one either.
+    #[gpui::test]
+    fn a_quick_fix_about_to_land_gives_way_to_a_newer_one(cx: &mut TestAppContext) {
+        let helper = cx.update(start);
+        cx.update(|cx| fix_read(captured("i has a apple."), pressed(), cx));
+        let mut answer = finished(helper.newest(), "fix", "I have an apple.");
+        answer["result"]["verdict"] = serde_json::Value::Null;
+        cx.update(|cx| hear(answer, cx));
+        assert!(is_busy(), "it's asking");
+        let newer = newer_one_begins();
+        nothing_shown(cx);
+        assert!(running(newer.0));
+        drop(newer);
+        cx.update(|cx| fix_read(captured("teh end"), pressed(), cx));
+        let newer = newer_one_begins();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        nothing_shown(cx);
+        drop(newer);
+    }
+
+    /// The panel's shortcut finding nothing to read, or anything else ending without having begun it,
+    /// leaves the Quick Fix that's running alone: a second one could start over it.
+    #[gpui::test]
+    fn a_failed_read_ends_only_the_quick_fix_it_was_for(cx: &mut TestAppContext) {
+        let _helper = cx.update(start);
+        let read = |cx: &mut App, turn: Option<Turn>| capture_resolved(None, None, None, true, cx, move |_, _, _| drop(turn));
+        let fixing = Turn::take().unwrap();
+        cx.update(|cx| read(cx, None));
+        assert!(running(fixing.0) && Turn::take().is_none(), "it's still its turn");
+        drop(fixing);
+        cx.update(|cx| read(cx, Some(Turn::take().unwrap())));
+        assert!(!is_busy(), "a Quick Fix with nothing to read is over");
+    }
+
+    /// The answers a person should look at first are the slowest ones, and the panel takes the keyboard:
+    /// it doesn't open over somebody who has gone on. Nor does the one with Try again, which says what
+    /// went wrong in a note instead. (Here the app Iris read is never in front.)
+    #[gpui::test]
+    fn no_panel_opens_over_somebody_who_has_moved_on(cx: &mut TestAppContext) {
+        let helper = cx.update(start);
+        for how in ["heavy", "translated", "read-only", "failed"] {
+            let mut c = captured("i has a apple.");
+            c.text = format!("{how}: i has a apple."); // an answer that's kept would come at once
+            c.can_replace = how != "read-only";
+            cx.update(|cx| fix_read(c, pressed(), cx));
+            let mut answer = finished(helper.newest(), "fix", "I have an apple.");
+            answer["result"]["verdict"] = if how == "heavy" { "heavy".into() } else { serde_json::Value::Null };
+            answer["result"]["translated"] = (how == "translated").into();
+            cx.update(|cx| hear(if how == "failed" { failed(helper.newest()) } else { answer }, cx));
+            assert!(is_busy(), "{how}: it's asking who is in front");
+            cx.run_until_parked();
+            assert!(live::open_panel().is_none() && !live::panel_on_its_way(), "{how}: a panel opened");
+            assert!(!is_busy(), "{how}: and the next Quick Fix works");
+        }
+    }
+
+    /// However a press is lost, the next one works.
+    #[gpui::test]
+    fn no_way_to_lose_a_quick_fix_leaves_it_running(cx: &mut TestAppContext) {
+        let helper = cx.update(start);
+        // Another read is under way, so this one never begins.
+        CAPTURING.set(true);
+        let turn = Turn::take().unwrap();
+        cx.update(|cx| capture_resolved(None, None, None, true, cx, move |_, _, _| drop(turn)));
+        CAPTURING.set(false);
         assert!(!is_busy());
+        // Its check is called off, and nobody hears of it again.
+        cx.update(|cx| fix_read(captured("i has a apple."), pressed(), cx));
+        assert!(is_busy());
+        crate::brain::cancel(helper.newest());
+        assert!(!is_busy());
+    }
+
+    /// Setup's practice box takes its fix whichever window is in front: nothing is pasted anywhere.
+    #[test]
+    fn the_practice_box_is_always_there() {
+        let mut c = captured("i has a apple.");
+        assert!(!still_in_front(&c));
+        c.own = true;
+        assert!(still_in_front(&c));
+    }
+
+    /// A finished answer is never thrown away because it took long: it's shown, for the person to
+    /// paste. And however soon it comes, it's never put in another app they've gone on to, or where
+    /// they're typing now.
+    #[test]
+    fn an_answer_nobody_can_check_lands_only_where_nobody_has_touched_anything() {
+        for (secs, untouched) in [(0.3, Unseen::Paste), (3.9, Unseen::Paste), (4.0, Unseen::Show), (60.0, Unseen::Show)] {
+            let took = Duration::from_secs_f32(secs);
+            assert_eq!(unseen(took, moved_on(true, Since::Nothing)), untouched);
+            assert_eq!(unseen(took, moved_on(true, Since::WentOn)), Unseen::Leave(LeftWhy::WentOn));
+            assert_eq!(unseen(took, moved_on(true, Since::Unknown)), Unseen::Leave(LeftWhy::NotWatched));
+            for since in [Since::Nothing, Since::WentOn, Since::Unknown] {
+                assert_eq!(unseen(took, moved_on(false, since)), Unseen::Leave(LeftWhy::OtherWindow));
+            }
+        }
     }
 }

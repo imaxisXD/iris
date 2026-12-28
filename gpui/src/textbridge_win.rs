@@ -790,16 +790,23 @@ pub fn look_after_paste(c: &Captured) -> PasteLook {
     }
 }
 
+/// The Mac's question (Spotlight over an app): here a window that has the keyboard is the one in front.
+pub fn somebody_over(_c: &Captured) -> bool {
+    false
+}
+
+/// Whether the window Iris read is still the one in front.
+pub fn still_in_front(c: &Captured) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    let root = unsafe { GetAncestor(fg, GA_ROOT) };
+    (c.window == 0 || root.0 as isize == c.window || fg.0 as isize == c.window) && has_keyboard(c.pid)
+}
+
 /// Whether the box Iris read has the keyboard and holds the same text, or why that
 /// can't be told.
 fn holds(c: &Captured, whole_box: bool) -> Result<bool, LeftWhy> {
     let expected_el = c.element.clone().ok_or(LeftWhy::NoAnswer)?;
-    let fg = unsafe { GetForegroundWindow() };
-    let root = unsafe { GetAncestor(fg, GA_ROOT) };
-    if c.window != 0 && root.0 as isize != c.window && fg.0 as isize != c.window {
-        return Err(LeftWhy::OtherWindow);
-    }
-    if !has_keyboard(c.pid) {
+    if !still_in_front(c) {
         return Err(LeftWhy::OtherWindow);
     }
     let expected_text = c.text.clone();
@@ -811,7 +818,7 @@ fn holds(c: &Captured, whole_box: bool) -> Result<bool, LeftWhy> {
                     || (now.CurrentControlType().map(|t| t.0) == Ok(50030 /* Document */)
                         && el.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false))
             }
-            Err(_) => false,
+            Err(_) => return Err(LeftWhy::NoAnswer),
         };
         if !focused_match {
             return Err(LeftWhy::OtherBox);
@@ -1170,15 +1177,15 @@ fn ctrl(letter: u16) {
     unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 }
 
-/// Ctrl+A (for the whole box) then Ctrl+V, to the window in front, checking it's still the
-/// app's before Ctrl+V so a switch during the 35 ms gap never pastes into another window.
-pub fn select_all_and_paste(pid: i32, whole: bool) -> bool {
+/// Ctrl+A (for the whole box) then Ctrl+V, to the window in front, asking whether it's still `there`
+/// before Ctrl+V so a switch during the 35 ms gap never pastes into another window.
+pub fn select_all_and_paste(there: impl Fn() -> bool, whole: bool) -> bool {
     wait_for_keys_up();
     if whole {
         ctrl(b'A' as u16);
         std::thread::sleep(std::time::Duration::from_millis(35));
     }
-    if !has_keyboard(pid) {
+    if !there() {
         return false;
     }
     ctrl(b'V' as u16);
@@ -1190,12 +1197,12 @@ pub fn console_in_front() -> bool {
     is_console(unsafe { GetForegroundWindow() })
 }
 
-/// Ctrl+A alone, to the window in front.
-pub fn select_all(pid: i32) -> bool {
+/// Ctrl+A alone, to the window in front, and whether it's still `there`.
+pub fn select_all(there: impl Fn() -> bool) -> bool {
     wait_for_keys_up();
     ctrl(b'A' as u16);
     std::thread::sleep(std::time::Duration::from_millis(35));
-    has_keyboard(pid)
+    there()
 }
 
 /// Fast-path `WM_COPY` for classic Win32 Edit/RichEdit controls: copies immediately with zero

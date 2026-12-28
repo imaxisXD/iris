@@ -49,9 +49,10 @@ pub const MAX_WHY_CHARS: usize = 160;
 pub const MAX_NOTE_CHARS: usize = 140;
 pub const MAX_NOTES: usize = 5;
 
-/// Normal background poll cadence: 4 hours + up to 2 hours random jitter.
-pub const CHECK_INTERVAL_MIN_SECS: u64 = 4 * 3600;
-pub const CHECK_JITTER_MAX_SECS: u64 = 2 * 3600;
+/// A running Iris asks about once an hour: 50 minutes and up to 20 more, so copies don't all ask at once.
+/// Never more than after a failure (`FAILURE_BASE_SECS` and its own jitter).
+pub const CHECK_INTERVAL_MIN_SECS: u64 = 50 * 60;
+pub const CHECK_JITTER_MAX_SECS: u64 = 20 * 60;
 /// Minimum gap between ETag conditional checks triggered by app launch or system wake
 /// (matches GitHub raw CDN's 5-minute `Cache-Control: max-age=300`).
 pub const LAUNCH_OR_WAKE_COOLDOWN_SECS: u64 = 5 * 60;
@@ -61,6 +62,9 @@ pub const SLEEP_DETECT_JUMP_SECS: u64 = 180;
 /// Failure backoff: 1 h, 2 h, 4 h, 8 h, 16 h, capped at 24 h.
 pub const FAILURE_BASE_SECS: u64 = 3600;
 pub const FAILURE_MAX_SECS: u64 = 24 * 3600;
+/// How long the hourly checks leave a quiet download alone after trying it: one that GitHub fails isn't
+/// asked for again every hour.
+pub const QUIET_DOWNLOAD_AGAIN_SECS: u64 = 4 * 3600;
 /// Soft updates nudge once per version, then wait 7 days on dismiss/snooze (resets on a newer release).
 pub const SOFT_NUDGE_COOLDOWN_SECS: u64 = 7 * 86_400;
 /// Recommended updates re-nudge every 24 h if ignored, or stay quiet 48 h when the user clicks Later.
@@ -922,8 +926,23 @@ pub fn next_check_delay(last_check_epoch: Option<u64>, now_epoch: u64, consecuti
     }
 }
 
+/// How long the watcher sleeps before it looks at the clock again. Never longer than one ordinary gap: a
+/// check that got through meanwhile (at wake, or asked for) ends the long wait after failures, and a watcher
+/// still asleep for that one would miss the hours after it. `told_of_wake`: a Mac says when it wakes up;
+/// elsewhere Iris has to look for itself, every half hour.
+pub fn watcher_sleep(delay_secs: u64, told_of_wake: bool) -> u64 {
+    let longest = if told_of_wake { CHECK_INTERVAL_MIN_SECS + CHECK_JITTER_MAX_SECS } else { 30 * 60 };
+    delay_secs.clamp(60, longest)
+}
+
+/// Whether to download `target` ahead of time now. `last_try`: the version last tried, and when.
+/// `hourly`: this comes from an hourly check, not from a start, a wake or somebody asking.
+pub fn quiet_download_due(last_try: Option<(&SemVer, u64)>, target: &SemVer, now_epoch: u64, hourly: bool) -> bool {
+    !hourly || last_try.is_none_or(|(version, at)| version != target || now_epoch < at || now_epoch - at >= QUIET_DOWNLOAD_AGAIN_SECS)
+}
+
 /// Returns `true` when an app launch or system wake should perform a lightweight ETag check now
-/// instead of waiting out the 4–6 hour steady-state interval.
+/// instead of waiting for the next hourly one.
 ///
 /// Always due when there is no cached policy yet, right after updating (`just_updated`), or if the
 /// clock jumped backwards (`now < last`). Otherwise enforces `LAUNCH_OR_WAKE_COOLDOWN_SECS` (5 min)
@@ -1159,8 +1178,11 @@ mod tests {
     #[test]
     fn schedule_handles_backoff_and_backward_clock_skew() {
         assert_eq!(next_check_delay(None, 1000, 0, 0.5), 0);
-        // Normal 4h + 1h jitter = 5h; 1h elapsed -> 4h left.
-        assert_eq!(next_check_delay(Some(10_000), 13_600, 0, 0.5), 4 * 3600);
+        // About once an hour: 50 to 70 minutes, an hour in the middle. 20 minutes on, 40 are left.
+        assert_eq!(next_check_delay(Some(10_000), 10_000, 0, 0.0), 50 * 60);
+        assert_eq!(next_check_delay(Some(10_000), 10_000, 0, 0.5), 60 * 60);
+        assert_eq!(next_check_delay(Some(10_000), 10_000, 0, 1.0), 70 * 60);
+        assert_eq!(next_check_delay(Some(10_000), 10_000 + 20 * 60, 0, 0.5), 40 * 60);
         // Clock jumped backwards -> check now!
         assert_eq!(next_check_delay(Some(50_000), 40_000, 0, 0.5), 0);
         // Failure backoff grows 1h -> 2h -> 4h ... capped at 24h.
@@ -1174,6 +1196,79 @@ mod tests {
     }
 
     #[test]
+    fn iris_never_asks_more_often_when_github_fails() {
+        for j in 0..=10 {
+            let jitter = j as f64 / 10.0;
+            let mut before = next_check_delay(Some(10_000), 10_000, 0, jitter);
+            for failures in 1..12 {
+                let wait = next_check_delay(Some(10_000), 10_000, failures, jitter);
+                assert!(wait >= before, "{failures} failures, jitter {jitter}: {wait} after {before}");
+                before = wait;
+            }
+        }
+    }
+
+    /// Runs the watcher as `update_watch::init` does, a day long, and says when it asked. `fails` and
+    /// `also_asked`: at which seconds GitHub fails, and when another check gets through.
+    fn a_day(told_of_wake: bool, fails: impl Fn(u64) -> bool, also_asked: &[u64]) -> Vec<u64> {
+        let (mut now, mut last, mut failures, mut asked) = (1_000_000, Some(1_000_000), 0, vec![]);
+        let mut rng = fastrand::Rng::with_seed(7);
+        let start = now;
+        while now < start + 86_400 {
+            let next = now + watcher_sleep(next_check_delay(last, now, failures, rng.f64()), told_of_wake);
+            for at in also_asked.iter().map(|at| start + at).filter(|at| (now..next).contains(at)) {
+                (last, failures) = (Some(at), 0);
+            }
+            now = next;
+            if next_check_delay(last, now, failures, rng.f64()) == 0 {
+                failures = if fails(now - start) { failures + 1 } else { 0 };
+                last = Some(now);
+                asked.push(now - start);
+            }
+        }
+        asked
+    }
+
+    #[test]
+    fn a_running_iris_asks_about_once_an_hour_all_day() {
+        for told_of_wake in [true, false] {
+            let asked = a_day(told_of_wake, |_| false, &[]);
+            assert!((19..=26).contains(&asked.len()), "{} times a day", asked.len());
+            for (a, b) in std::iter::once(&0).chain(&asked).zip(&asked) {
+                assert!((50 * 60..=75 * 60).contains(&(b - a)), "{} s between two", b - a);
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_that_gets_through_ends_the_long_wait_after_failures() {
+        // GitHub fails for the first 8 hours: a handful of tries. Then somebody presses Check for updates.
+        let back = 8 * 3600;
+        for told_of_wake in [true, false] {
+            let asked = a_day(told_of_wake, |at| at < back, &[back]);
+            assert!(asked.iter().filter(|&&at| at < back).count() <= 4, "{asked:?}");
+            let next = asked.iter().find(|&&at| at > back).unwrap();
+            // The watcher wakes from the sleep it was in, at most one gap long, and waits what is left.
+            assert!(next - back <= 80 * 60, "{} s later", next - back);
+        }
+        assert_eq!(watcher_sleep(16 * 3600, true), 70 * 60);
+        assert_eq!(watcher_sleep(16 * 3600, false), 30 * 60);
+        assert_eq!(watcher_sleep(0, true), 60);
+    }
+
+    #[test]
+    fn a_quiet_download_that_failed_isnt_tried_every_hour() {
+        let (new, newer) = (SemVer::parse("0.9.1").unwrap(), SemVer::parse("0.9.2").unwrap());
+        let tried = Some((&new, 10_000));
+        assert!(quiet_download_due(None, &new, 10_000, true));
+        assert!(!quiet_download_due(tried, &new, 10_000 + 3600, true));
+        assert!(quiet_download_due(tried, &new, 10_000 + QUIET_DOWNLOAD_AGAIN_SECS, true));
+        assert!(quiet_download_due(tried, &newer, 10_000 + 3600, true), "another version is another download");
+        assert!(quiet_download_due(tried, &new, 10_000 + 3600, false), "a start, a wake or a press tries as before");
+        assert!(quiet_download_due(tried, &new, 9_000, true), "the clock was set back");
+    }
+
+    #[test]
     fn launch_or_wake_check_respects_cooldown_and_handles_edge_cases() {
         // No cached policy or just updated -> always due immediately, even right after a check.
         assert!(launch_or_wake_check_due(Some(10_000), false, false, 10_005));
@@ -1181,7 +1276,7 @@ mod tests {
         assert!(launch_or_wake_check_due(None, true, false, 10_005));
         // Cached policy checked < 5 min ago -> skip redundant CDN request.
         assert!(!launch_or_wake_check_due(Some(10_000), true, false, 10_000 + LAUNCH_OR_WAKE_COOLDOWN_SECS - 1));
-        // Cached policy checked >= 5 min ago (well under 4-6 h steady interval) -> due on launch/wake.
+        // Cached policy checked >= 5 min ago (well under the hourly gap) -> due on launch/wake.
         assert!(launch_or_wake_check_due(Some(10_000), true, false, 10_000 + LAUNCH_OR_WAKE_COOLDOWN_SECS));
         assert!(launch_or_wake_check_due(Some(10_000), true, false, 10_000 + 600));
         // Backward clock jump -> check now rather than freezing.

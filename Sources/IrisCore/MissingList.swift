@@ -1,11 +1,14 @@
 import Foundation
 
-/// Lines of the writer's list that a tone's answer left out: more than half of them.
+/// What a tone's answer left out: more than half of the writer's list, or a good part of the
+/// sentences (`MissingText`).
 public struct LostLines: Equatable, Sendable {
     /// As the writer has them, bullets and all, so they can be looked for in what's pasted.
     public let lines: [String]
-    /// How many lines of the list there was anything to look for in.
+    /// How many lines of the list, or sentences, there was anything to look for in.
     public let of: Int
+    /// Sentences, not the lines of a list.
+    public var sentences = false
 }
 
 /// A tone says the same things another way, but the model sometimes answers a long list with its last
@@ -103,7 +106,7 @@ enum MissingList {
     }
 
     /// The numbers in a line, and its words of three letters or more that aren't in every other line.
-    private static func words(of text: some StringProtocol) -> [String] {
+    static func words(of text: some StringProtocol) -> [String] {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
             .replacingOccurrences(of: "(?<=[0-9]),(?=[0-9]{3})", with: "", options: .regularExpression)
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
@@ -129,7 +132,7 @@ enum MissingList {
     ]
 
     /// What an answer says, to look a word up in: "adaptors" is there when it says "adapter".
-    private struct Said {
+    struct Said {
         private let whole: Set<String>
         private let starts: Set<String>
 

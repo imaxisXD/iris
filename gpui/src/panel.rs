@@ -2183,6 +2183,7 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
         Note::Translated => Some("Translated, check it reads right"),
         Note::BigRewrite => Some("Big rewrite, read it first"),
         Note::ListMissing => Some(LIST_MISSING),
+        Note::TextMissing => Some(TEXT_MISSING),
         _ => None,
     };
     // A failed check's note is what says what went wrong, so it keeps its words: when it can't
@@ -2311,7 +2312,7 @@ pub(crate) fn footer(p: &Panel, look: &Look) -> Div {
             keys,
             p.tones.iter().filter(|t| !t.trim().is_empty()).count() != 1,
             tape,
-            matches!(f.note, Note::BigRewrite | Note::ListMissing),
+            matches!(f.note, Note::BigRewrite | Note::ListMissing | Note::TextMissing),
             tw - right_w - badge_w(words) - BESIDE_BADGE_GAP * 2.0,
         )
     });
@@ -2608,6 +2609,8 @@ fn key_hints(keys: &Keymap, next_tone: bool, try_again: bool, fixes: Option<bool
 
 /// Under a tone's answer that left most of the writer's list out.
 const LIST_MISSING: &str = "Most of your list is missing";
+/// Under one that skipped a good part of the sentences.
+const TEXT_MISSING: &str = "Part of your text is missing";
 
 /// The keys beside "read it first" and "check it reads right" that fit in `room` points with the
 /// app's tape, `tape` long whole. Another go comes before another tone here: it's what someone wants

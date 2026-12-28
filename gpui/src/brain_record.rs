@@ -45,7 +45,8 @@ pub fn heard(id: i64, event: &Event) {
             ms,
             chars: count(a.text.chars().count()),
             lines: count(a.text.lines().count()),
-            list_lost: a.lost_lines.is_some(),
+            list_lost: a.lost_lines.as_ref().is_some_and(|l| !l.sentences),
+            text_lost: a.lost_lines.as_ref().is_some_and(|l| l.sentences),
         },
         Event::Failed(p) => Line::CheckFailed { why: p.why, number: p.number, ms },
         Event::Stopped(_) => Line::CheckStopped { ms },
@@ -175,7 +176,7 @@ mod tests {
         began(1, "hi Priya\nsee u", &friendly());
         heard(1, &Event::Partial("Hi".into()));
         let mut answer = Answer::with(false, "Hi Priya".into(), vec![], None, false, vec![]);
-        answer.lost_lines = Some(crate::model::LostLines { lines: vec!["- Priya's cake".into()], of: 1 });
+        answer.lost_lines = Some(crate::model::LostLines { lines: vec!["- Priya's cake".into()], of: 1, sentences: false });
         heard(1, &Event::Finished(answer, 1));
         // A check that has ended can be let go of.
         cancelled(1);

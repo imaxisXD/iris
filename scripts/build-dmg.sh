@@ -24,11 +24,14 @@ if [[ "$APP" == "--picture" ]]; then
   (( $#shells )) || fail "Playwright's Chromium is missing (npx playwright install chromium-headless-shell)."
   WORK=$(mktemp -d)
   trap 'rm -rf "$WORK"' EXIT
+  SIZE=($(sed -nE 's/^picture = \(([0-9]+), ([0-9]+)\)$/\1 \2/p' scripts/dmg-settings.py))
+  (( $#SIZE == 2 )) || fail "scripts/dmg-settings.py doesn't say how big the picture is."
+  grep -q "width: $SIZE[1]px; height: $SIZE[2]px" "$ART/window.html" || fail "window.html isn't $SIZE[1] × $SIZE[2], as scripts/dmg-settings.py says."
   for scale in 1 2; do
     "$shells[-1]" --hide-scrollbars --allow-file-access-from-files --force-device-scale-factor=$scale \
-      --window-size=660,495 --virtual-time-budget=3000 --screenshot="$WORK/$scale.png" \
+      --window-size=$SIZE[1],$SIZE[2] --virtual-time-budget=3000 --screenshot="$WORK/$scale.png" \
       "file://$ART/window.html" >/dev/null 2>&1
-    [[ "$(sips -g pixelWidth "$WORK/$scale.png" | awk '/pixelWidth/{print $2}')" == $((660 * scale)) ]] \
+    [[ "$(sips -g pixelWidth -g pixelHeight "$WORK/$scale.png" | awk '/pixel/{print $2}' | xargs)" == "$((SIZE[1] * scale)) $((SIZE[2] * scale))" ]] \
       || fail "the picture came out the wrong size at ${scale}x."
   done
   # Both sizes in one file, as Finder wants them. JPEG inside: a third of the size, and it looks the same.

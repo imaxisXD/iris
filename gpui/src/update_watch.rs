@@ -41,6 +41,10 @@ pub struct WatchState {
     /// models are on disk yet): still owed, and run by `on_brain_ready` or the first heartbeat
     /// after setup completes.
     pub deferred_boot_check: bool,
+    /// The check under way is an hourly one, not one at a start, a wake or a press.
+    hourly: bool,
+    /// The version last downloaded ahead of time, or tried, and when.
+    quiet_try: Option<(update_policy::SemVer, u64)>,
     /// Under test: overrides the verdict via control socket (`update-policy <mode>`).
     pub test_override: Option<Verdict>,
     /// Under test: pretends offline for bypass testing (`update-offline on|off`).
@@ -95,6 +99,8 @@ pub fn state(cx: &mut App) -> Entity<WatchState> {
             crash_loop: false,
             just_updated: false,
             deferred_boot_check: false,
+            hourly: false,
+            quiet_try: None,
             test_override: None,
             test_offline: false,
             _watch_install: sub,
@@ -300,8 +306,7 @@ pub fn init(cx: &mut App) -> StartupReport {
                 local.consecutive_failures,
                 fastrand::f64(),
             );
-            let max_sleep = if cfg!(target_os = "macos") { 6 * 3600 } else { 30 * 60 };
-            let sleep_secs = delay_secs.clamp(60, max_sleep);
+            let sleep_secs = update_policy::watcher_sleep(delay_secs, cfg!(target_os = "macos"));
             cx.background_executor().timer(Duration::from_secs(sleep_secs)).await;
             let now_wall = update_feed::now_epoch();
             let wall_woke = update_policy::sleep_wake_detected(last_tick_wall.saturating_add(sleep_secs), now_wall);
@@ -316,7 +321,7 @@ pub fn init(cx: &mut App) -> StartupReport {
 }
 
 /// Checks the policy feed if wall-clock schedule says it's due (or on launch/wake after the short
-/// ETag cooldown so newly pushed hard updates don't wait 4–6 hours).
+/// ETag cooldown so newly pushed hard updates don't wait for the next hour).
 fn maybe_check_if_due(allow_immediate_boot: bool, cx: &mut App) {
     if !crate::app::with_settings(|s| s.auto_check_updates) {
         return;
@@ -351,12 +356,13 @@ fn maybe_check_if_due(allow_immediate_boot: bool, cx: &mut App) {
             now,
         );
     if delay == 0 || launch_or_wake_due {
+        st.update(cx, |v, _| v.hourly = !launch_or_wake_due);
         check_background(15, false, true, cx);
     } else if allow_immediate_boot {
         // Recent check (< 5 min): keep cached posture active and still deliver any due update card
         // (soft, recommended, or hard) if it hasn't been shown yet for this version.
         recompute_now(cx);
-        maybe_start_staging(cx);
+        maybe_start_staging(false, cx);
         if let Some(hard) = ambient_is_due(posture(cx).ambient) {
             show_ambient_nudge(hard, cx);
         }
@@ -400,7 +406,7 @@ pub fn check_background_then(
 }
 
 /// Fast pre-gate re-check (2 s budget) right before blocking an invocation, so a retracted or
-/// mistakenly flipped hard update clears within seconds instead of waiting 4 hours. With automatic
+/// mistakenly flipped hard update clears within seconds instead of waiting for the next hour. With automatic
 /// checks off it asks nobody ("it looks only when you ask"): the window it opens has Check again.
 pub fn pre_gate_recheck(cx: &mut App, then: impl FnOnce(Verdict, Posture, &mut App) + 'static) {
     let st = state(cx);
@@ -476,7 +482,8 @@ pub fn apply_outcome(outcome: CheckOutcome, allow_ambient_hint: bool, cx: &mut A
     crate::updater::forget_an_older_answer(cx);
 
     sync_flower_visibility(cx);
-    maybe_start_staging(cx);
+    let hourly = st.update(cx, |v, _| std::mem::take(&mut v.hourly));
+    maybe_start_staging(hourly, cx);
 
     if allow_ambient_hint {
         let p = posture(cx);
@@ -509,7 +516,7 @@ pub fn recompute_now(cx: &mut App) {
 /// hard update needs it, and runs any immediate boot check that arrived before `brain` was ready.
 pub fn on_brain_ready(cx: &mut App) {
     recompute_now(cx);
-    maybe_start_staging(cx);
+    maybe_start_staging(false, cx);
     if state(cx).read(cx).deferred_boot_check {
         maybe_check_if_due(true, cx);
     }
@@ -587,7 +594,7 @@ pub fn check_before_setup_download(cx: &mut App, proceed: impl FnOnce(&mut App) 
     .detach();
 }
 
-fn maybe_start_staging(cx: &mut App) {
+fn maybe_start_staging(hourly: bool, cx: &mut App) {
     let p = posture(cx);
     if !p.should_stage {
         return;
@@ -598,11 +605,17 @@ fn maybe_start_staging(cx: &mut App) {
     }
     let v = verdict(cx);
     let Some(target) = v.target().cloned() else { return };
+    let st = state(cx);
+    let now = update_feed::now_epoch();
+    if !update_policy::quiet_download_due(st.read(cx).quiet_try.as_ref().map(|(v, at)| (v, *at)), &target, now, hourly) {
+        return;
+    }
     let local_base = update_feed::local_asset_base();
     let Some(url) = update_policy::download_url(&target, update_policy::current_platform(), local_base.as_deref()) else {
         return;
     };
     let manual = update_policy::release_page_url(&target);
+    st.update(cx, |v, _| v.quiet_try = Some((target.clone(), now)));
     update_install::stage_quietly(target, url, manual, cx);
 }
 

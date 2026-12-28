@@ -61,8 +61,34 @@ pub enum Went {
     Nowhere(Told),
 }
 
+/// Who asks for the paste, which says who has the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// It never took the keyboard: an app that hasn't got it is left alone.
+    QuickFix,
+    /// The panel had it, so the app gets it back first. `keys_taken`: something else (Spotlight, Raycast)
+    /// took it from the panel while it was open.
+    Panel { keys_taken: bool },
+}
+
+impl Asked {
+    fn bring_back(self) -> bool {
+        self != Asked::QuickFix
+    }
+
+    fn taken(self) -> bool {
+        self == Asked::Panel { keys_taken: true }
+    }
+
+    /// The panel had the keyboard to itself until Replace, and has just let go of it: nobody else can have
+    /// it, though the Mac may go on naming the app before for a moment.
+    fn surely_free(self) -> bool {
+        self == Asked::Panel { keys_taken: false }
+    }
+}
+
 /// Pastes `text` over what `captured` read. `then` hears where it ended up.
-pub fn replace_then(captured: Captured, text: String, cx: &mut App, then: impl FnOnce(Went, &mut App) + 'static) {
+pub fn replace_then(captured: Captured, text: String, from: Asked, cx: &mut App, then: impl FnOnce(Went, &mut App) + 'static) {
     let job = Replacing { job: Job::start(Doing::Replace), app: AppName::of(captured.app_name.as_deref()) };
     // Iris's own box (setup's practice box): written directly, an edit of its own.
     if captured.own {
@@ -79,7 +105,7 @@ pub fn replace_then(captured: Captured, text: String, cx: &mut App, then: impl F
         if ok { job.pasted(true, cx, then) } else { copy_instead(text, job, why, cx, then) }
         return;
     }
-    in_turn(cx, move |cx| start_replace(captured, text, job, cx, then));
+    in_turn(cx, move |cx| start_replace(captured, text, from, job, cx, then));
 }
 
 /// A Replace on its way, for the record: how it ended, and in which app when it didn't work.
@@ -165,12 +191,20 @@ const SECOND_LOOKS_MS: [u64; 10] = [10, 10, 15, 20, 25, 35, 45, 60, 80, 100];
 #[cfg(windows)]
 const UNREADABLE_LOOKS: usize = 4;
 
-/// Mac, after a paste with the box's formatting in it: false when the box still holds exactly
-/// what Iris read 350 ms later. An app that knows its own copy by some mark, and pastes what it
-/// remembers in place of what's on the clipboard, would leave the person with nothing fixed.
+/// How long the box is given to show the paste, in looks (350 ms), and how much longer when that's all
+/// that can be done (850 ms).
 #[cfg(target_os = "macos")]
-fn took_the_formatting(captured: &Captured) -> bool {
-    [15u64, 20, 30, 45, 60, 80, 100].into_iter().any(|ms| {
+const LANDS_MS: [u64; 7] = [15, 20, 30, 45, 60, 80, 100];
+#[cfg(target_os = "macos")]
+const LANDS_LATE_MS: [u64; 6] = [100, 150, 150, 150, 150, 150];
+
+/// Mac, after a paste that may not have landed: false when the box still holds exactly what
+/// Iris read, all the looks long. One with the box's formatting in it is such a paste: an app that knows
+/// its own copy by some mark, and pastes what it remembers in place of what's on the clipboard,
+/// would leave the person with nothing fixed.
+#[cfg(target_os = "macos")]
+fn saw_it_land(captured: &Captured, looks_ms: &[u64]) -> bool {
+    looks_ms.iter().any(|&ms| {
         std::thread::sleep(Duration::from_millis(ms));
         textbridge::current_text(captured).map(textbridge::clean).as_deref() != Some(captured.text.as_str())
     })
@@ -223,7 +257,7 @@ fn see_it_land(captured: &Captured, ours: &mut isize, plain: Option<&str>) -> Re
                 if let Some(now) = plain.and_then(|text| textbridge::put_on_clipboard(text, true)) {
                     *ours = now;
                 }
-                if !textbridge::select_all_and_paste(captured.pid, true) {
+                if !textbridge::select_all_and_paste(|| textbridge::has_keyboard(captured.pid), true) {
                     news("paste: focus lost before pasting again");
                     return Err(ReplaceWhy::LostFocus);
                 }
@@ -233,10 +267,125 @@ fn see_it_land(captured: &Captured, ours: &mut isize, plain: Option<&str>) -> Re
     }
 }
 
-fn start_replace(captured: Captured, text: String, job: Replacing, cx: &mut App, then: impl FnOnce(Went, &mut App) + 'static) {
+/// The keyboard given back to the app when something else took it from the panel.
+///
+/// A window like Spotlight's has the keyboard without its app being the active one. A click on the panel
+/// takes it from there, and when the panel lets go the Mac gives it to nobody: the app is the active one
+/// already, so asking for it again does nothing, and ⌘V goes nowhere (macOS 27.3, measured). Going over to
+/// Iris and straight back is a real change of app, and gives it to the box again.
+#[cfg(any(target_os = "macos", test))]
+trait HandBack {
+    /// Whether the Mac names the app as the one with the keyboard.
+    async fn named(&self) -> bool;
+    fn iris_forward(&self);
+    fn iris_active(&self) -> bool;
+    fn app_forward(&self);
+    fn app_active(&self) -> bool;
+    fn app_running(&self) -> bool;
+    /// It's over, however it went: Iris isn't to be left the active app.
+    fn iris_has_passed(&self);
+    async fn wait(&self, ms: u64);
+}
+
+/// How long each way over may take, in looks 5 ms apart: 5 to 30 ms as a rule, 150 now and then.
+#[cfg(any(target_os = "macos", test))]
+const OVER_LOOKS: usize = 100;
+
+/// Whether the app has the keyboard again. False: nothing may be pasted.
+#[cfg(any(target_os = "macos", test))]
+async fn hand_back(mac: &impl HandBack) -> bool {
+    // Whatever took it has gone by itself, or the person went back to the app: nothing to do. The Mac
+    // takes a moment to name it. (Chrome and apps built like it are often never named, and go over.)
+    for _ in 0..8 {
+        if mac.named().await {
+            return true;
+        }
+        mac.wait(10).await;
+    }
+    // Each way is waited for by Iris's own word: the Mac says it has changed apps before it has, and going
+    // back too soon left the keyboard with nobody 3 times in 10.
+    if !mac.app_running() {
+        return false;
+    }
+    mac.iris_forward();
+    let over = until(mac, || mac.iris_active()).await;
+    // Also when it never got there: it may yet, with nobody waiting for it.
+    mac.app_forward();
+    let there = || !mac.iris_active() && mac.app_active();
+    until(mac, || there() || !mac.app_running()).await;
+    if there() {
+        mac.wait(30).await;
+    }
+    mac.iris_has_passed();
+    over && there()
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn until(mac: &impl HandBack, there: impl Fn() -> bool) -> bool {
+    for _ in 0..OVER_LOOKS {
+        if there() {
+            return true;
+        }
+        mac.wait(5).await;
+    }
+    false
+}
+
+/// The Mac itself, for the app `pid`.
+#[cfg(target_os = "macos")]
+struct TheMac<'a> {
+    pid: i32,
+    cx: &'a AsyncApp,
+}
+
+#[cfg(target_os = "macos")]
+impl HandBack for TheMac<'_> {
+    async fn named(&self) -> bool {
+        let pid = self.pid;
+        self.cx.background_executor().spawn(async move { textbridge::is_named(pid) }).await
+    }
+    fn iris_forward(&self) {
+        textbridge::iris_forward();
+    }
+    fn iris_active(&self) -> bool {
+        textbridge::iris_active()
+    }
+    fn app_forward(&self) {
+        textbridge::iris_gives_way_to(self.pid);
+    }
+    fn app_active(&self) -> bool {
+        textbridge::is_active(self.pid)
+    }
+    fn app_running(&self) -> bool {
+        textbridge::is_running(self.pid)
+    }
+    fn iris_has_passed(&self) {
+        textbridge::iris_has_passed();
+    }
+    async fn wait(&self, ms: u64) {
+        self.cx.background_executor().timer(Duration::from_millis(ms)).await;
+    }
+}
+
+fn start_replace(captured: Captured, text: String, from: Asked, job: Replacing, cx: &mut App, then: impl FnOnce(Went, &mut App) + 'static) {
     let pid = captured.pid;
     let whole = captured.scope == Scope::WholeField;
+    // From Iris's own Settings: the panel isn't told there when a window like Spotlight's takes the keyboard.
+    let own = pid == std::process::id() as i32;
+    let surely_free = from.surely_free() && !own;
     cx.spawn(async move |cx| {
+        // The clipboard kept from a new press of a shortcut before the going over, which takes a moment.
+        let borrow = if from.taken() { Some(cx.background_executor().spawn(async { textbridge::begin_replace_borrow() }).await) } else { None };
+        // Here, because only the main thread may change which app is active. Text from Iris's own Settings
+        // has no other app to go back to.
+        #[cfg(target_os = "macos")]
+        let handed_back = !from.taken() || own || {
+            let back = hand_back(&TheMac { pid, cx: &*cx }).await;
+            news(&format!("paste: something else had the keyboard; given back: {back}"));
+            back
+        };
+        #[cfg(not(target_os = "macos"))]
+        let handed_back = true;
         // Run ALL blocking clipboard, activation, focus polling, and synthetic paste work off
         // the GPUI main thread so promised/rich clipboard formats, Windows `OpenClipboard` waits,
         // and macOS `AXFocusedApplication` checks never stall the UI thread or wilting animation.
@@ -244,7 +393,7 @@ fn start_replace(captured: Captured, text: String, job: Replacing, cx: &mut App,
             .background_executor()
             .spawn(async move {
                 let leave = |text: &str| textbridge::put_on_clipboard(text, false).is_some();
-                let borrow = textbridge::begin_replace_borrow();
+                let borrow = borrow.unwrap_or_else(textbridge::begin_replace_borrow);
                 // The answer stays on the clipboard, for the person to paste.
                 if textbridge::shut_out(pid) {
                     return Err((borrow, false, (ReplaceWhy::KeptOut, "paste: the Mac keeps Iris out of this app now"), leave(&text)));
@@ -262,23 +411,35 @@ fn start_replace(captured: Captured, text: String, job: Replacing, cx: &mut App,
                 let Some(mut ours) = textbridge::put_on_clipboard(&text, true) else {
                     return Err((borrow, false, (ReplaceWhy::ClipboardHeld, "paste: clipboard write failed; aborting replace"), nowhere()));
                 };
+                // Nor may a window like Spotlight's stand over it, asked only when one can be there.
+                let there = || handed_back && textbridge::has_keyboard(pid) && (surely_free || !textbridge::somebody_over(&captured));
                 // Check focus IMMEDIATELY before calling `activate` or sleeping: Quick Fix never
                 // stole focus and macOS `give_up_keys` returns focus synchronously, avoiding an
                 // unnecessary 20 ms wait on every fast Replace/Quick Fix.
-                let mut has = textbridge::has_keyboard(pid);
-                if !has {
+                let mut has = there();
+                if !has && handed_back && from.bring_back() {
                     textbridge::activate(pid);
+                    let since = std::time::Instant::now();
                     for delay_ms in FOCUS_POLL_MS {
                         std::thread::sleep(Duration::from_millis(delay_ms));
-                        if textbridge::has_keyboard(pid) {
+                        if there() {
                             has = true;
+                            break;
+                        }
+                        // Each look at a window over the app takes 100 ms more.
+                        if !surely_free && since.elapsed() > Duration::from_millis(600) {
                             break;
                         }
                     }
                 }
                 if !has {
                     // Not transient any more: it's the person's to paste now.
-                    return Err((borrow, false, (ReplaceWhy::NotInFront, "paste: target app never regained keyboard"), leave(&text)));
+                    return Err((borrow, false, (ReplaceWhy::NotInFront, "paste: the app hasn't got the keyboard"), leave(&text)));
+                }
+                // With the panel open they may have clicked another box of the same app.
+                #[cfg(target_os = "macos")]
+                if from.taken() && textbridge::in_another_box(&captured) {
+                    return Err((borrow, true, (ReplaceWhy::OtherBox, "paste: another box has the keyboard"), leave(&text)));
                 }
                 // Windows: the app's menu bar may have taken the keyboard from the box.
                 #[cfg(windows)]
@@ -287,7 +448,7 @@ fn start_replace(captured: Captured, text: String, job: Replacing, cx: &mut App,
                 }
                 // The box's own copy, with only the words that changed changed. Everything is
                 // selected once: a second time selects the whole page in some apps (Notion).
-                if whole && !textbridge::select_all(pid) {
+                if whole && !textbridge::select_all(there) {
                     return Err((borrow, true, (ReplaceWhy::LostFocus, "paste: focus lost before paste"), leave(&text)));
                 }
                 let copy = textbridge::rich_copy(pid);
@@ -300,7 +461,7 @@ fn start_replace(captured: Captured, text: String, job: Replacing, cx: &mut App,
                     ours = now;
                 }
                 news(if rich.is_some() { "paste: sent with the box's formatting" } else { "paste: plain text" });
-                if !textbridge::select_all_and_paste(pid, false) {
+                if !textbridge::select_all_and_paste(there, false) {
                     return Err((borrow, true, (ReplaceWhy::LostFocus, "paste: focus lost before paste"), leave(&text)));
                 }
                 // A slow app answers the copy only now, writing the old text over the answer, and
@@ -308,7 +469,7 @@ fn start_replace(captured: Captured, text: String, job: Replacing, cx: &mut App,
                 if !answered && textbridge::clipboard_changed_within(ours, 400) {
                     news("paste: the app's copy came late");
                     let again = textbridge::put_on_clipboard(&text, whole);
-                    match again.filter(|_| whole && textbridge::select_all_and_paste(pid, true)) {
+                    match again.filter(|_| whole && textbridge::select_all_and_paste(there, true)) {
                         Some(now) => ours = now,
                         None => {
                             return Err((borrow, true, (ReplaceWhy::LateCopy, "paste: nothing was pasted"), leave(&text)));
@@ -326,19 +487,31 @@ fn start_replace(captured: Captured, text: String, job: Replacing, cx: &mut App,
                 } else {
                     false
                 };
-                // Mac: only a paste with formatting in it is watched; the words alone always land.
+                // Mac: only a paste with formatting in it is watched, or one after something else had the
+                // keyboard; the words alone always land.
                 #[cfg(target_os = "macos")]
-                let seen = rich.is_some() && can_see_it_land(whole, &captured.text, &text) && took_the_formatting(&captured);
+                let watched = (rich.is_some() || from.taken()) && can_see_it_land(whole, &captured.text, &text);
+                #[cfg(target_os = "macos")]
+                let mut seen = watched && saw_it_land(&captured, &LANDS_MS);
                 #[cfg(not(any(windows, target_os = "macos")))]
                 let seen = false;
                 #[cfg(target_os = "macos")]
-                if rich.is_some() && can_see_it_land(whole, &captured.text, &text) && !seen {
+                if watched && !seen && rich.is_some() {
                     news("paste: the box still holds the old text; pasting the words alone");
                     match textbridge::put_on_clipboard(&text, true) {
-                        Some(now) if textbridge::select_all_and_paste(pid, true) => ours = now,
+                        Some(now) if textbridge::select_all_and_paste(there, true) => ours = now,
                         _ => {
                             return Err((borrow, true, (ReplaceWhy::LostFocus, "paste: focus lost before pasting again"), leave(&text)));
                         }
+                    }
+                }
+                // Looked at for longer, never pasted again: a slow app may only be late, and the keys may
+                // have gone somewhere Iris can't tell.
+                #[cfg(target_os = "macos")]
+                if watched && !seen && from.taken() {
+                    seen = saw_it_land(&captured, &LANDS_LATE_MS);
+                    if !seen {
+                        return Err((borrow, true, (ReplaceWhy::Untouched, "paste: the box still holds the old text"), leave(&text)));
                     }
                 }
                 Ok((borrow, saved, ours, seen))
@@ -379,7 +552,8 @@ fn start_replace(captured: Captured, text: String, job: Replacing, cx: &mut App,
 #[cfg(test)]
 mod tests {
     // Named, not `super::*`: gpui's own `test` macro would shadow `#[test]`.
-    use super::{after_paste, can_see_it_land, AfterPaste};
+    use super::{after_paste, can_see_it_land, hand_back, AfterPaste, Asked, HandBack, OVER_LOOKS};
+    use std::cell::{Cell, RefCell};
 
     #[test]
     fn a_box_that_changed_or_cannot_be_read_is_taken_as_pasted() {
@@ -409,5 +583,105 @@ mod tests {
         // The same text, whatever the line ends: an untouched box would say nothing.
         assert!(!can_see_it_land(true, "one\ntwo", "one\r\ntwo\n"));
         assert!(can_see_it_land(true, "one\ntwo", "one\r\ntwo!"));
+    }
+
+    /// A Mac that does what it's told, `late` looks later, unless one of the ways over never happens.
+    #[derive(Default)]
+    struct Mac {
+        names_it_after: Option<usize>,
+        iris_never: bool,
+        app_never: bool,
+        app_quits: bool,
+        late: usize,
+        looks: Cell<usize>,
+        front: Cell<&'static str>,
+        did: RefCell<Vec<&'static str>>,
+    }
+
+    impl HandBack for Mac {
+        async fn named(&self) -> bool {
+            self.looks.set(self.looks.get() + 1);
+            self.names_it_after.is_some_and(|n| self.looks.get() > n)
+        }
+        fn iris_forward(&self) {
+            self.did.borrow_mut().push("iris");
+            self.looks.set(0);
+            if !self.iris_never {
+                self.front.set("iris");
+            }
+        }
+        fn iris_active(&self) -> bool {
+            // It leaves as late as it comes.
+            if self.front.get() == "app" { self.looks.get() < self.late } else { self.front.get() == "iris" && self.looks.get() >= self.late }
+        }
+        fn app_forward(&self) {
+            assert!(self.iris_active() || self.looks.get() >= OVER_LOOKS, "went back before it had gone over");
+            self.did.borrow_mut().push("app");
+            self.looks.set(0);
+            if !self.app_never && !self.app_quits {
+                self.front.set("app");
+            }
+        }
+        fn app_active(&self) -> bool {
+            self.front.get() == "app"
+        }
+        fn app_running(&self) -> bool {
+            !(self.app_quits && self.did.borrow().contains(&"app"))
+        }
+        fn iris_has_passed(&self) {
+            self.did.borrow_mut().push("passed");
+        }
+        async fn wait(&self, _: u64) {
+            self.looks.set(self.looks.get() + 1);
+        }
+    }
+
+    /// Nothing here ever waits for anything else, so one look at the future is enough.
+    fn ends(mac: &Mac) -> bool {
+        let mut going = std::pin::pin!(hand_back(mac));
+        match going.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            std::task::Poll::Ready(back) => back,
+            std::task::Poll::Pending => panic!("it waited"),
+        }
+    }
+
+    #[test]
+    fn the_keyboard_goes_over_to_iris_and_back_to_the_app() {
+        for late in [0, 1, 30, OVER_LOOKS - 1] {
+            let mac = Mac { late, ..Default::default() };
+            assert!(ends(&mac), "{late}");
+            assert_eq!(*mac.did.borrow(), ["iris", "app", "passed"]);
+        }
+    }
+
+    #[test]
+    fn an_app_that_has_the_keyboard_again_is_left_as_it_is() {
+        for after in [0, 6] {
+            let mac = Mac { names_it_after: Some(after), ..Default::default() };
+            assert!(ends(&mac));
+            assert!(mac.did.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn nothing_is_pasted_when_the_keyboard_never_came_back() {
+        for mac in [
+            Mac { iris_never: true, ..Default::default() },
+            Mac { app_never: true, ..Default::default() },
+            Mac { app_quits: true, ..Default::default() },
+            Mac { late: OVER_LOOKS + 1, ..Default::default() },
+        ] {
+            assert!(!ends(&mac));
+            // However it went, Iris isn't left with it.
+            assert_eq!(*mac.did.borrow(), ["iris", "app", "passed"]);
+        }
+    }
+
+    #[test]
+    fn only_a_panel_that_kept_the_keyboard_skips_the_looks() {
+        let (kept, taken) = (Asked::Panel { keys_taken: false }, Asked::Panel { keys_taken: true });
+        assert_eq!([kept, taken, Asked::QuickFix].map(Asked::surely_free), [true, false, false]);
+        assert_eq!([kept, taken, Asked::QuickFix].map(Asked::taken), [false, true, false]);
+        assert_eq!([kept, taken, Asked::QuickFix].map(Asked::bring_back), [true, true, false]);
     }
 }

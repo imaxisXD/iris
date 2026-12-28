@@ -2353,6 +2353,8 @@ pub(crate) mod stand_in {
             field_frame: None,
             can_replace: true,
             own: false,
+            #[cfg(target_os = "macos")]
+            named: None,
         }
     }
 }

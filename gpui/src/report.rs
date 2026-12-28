@@ -414,13 +414,13 @@ fn words(line: &Line, doing: Option<&Doing>) -> (String, Option<String>) {
             MoveEnd::Failed => "moving the model failed",
         }),
 
-        Line::CheckDone { first_ms, ms, chars, lines, list_lost } => {
+        Line::CheckDone { first_ms, ms, chars, lines, list_lost, text_lost } => {
             let first = first_ms.map_or(String::new(), |f| format!("first words {}, ", seconds(f)));
             let lost = match doing {
                 Some(Doing::Check { lines: before, .. }) if lines < before => format!(", {} out", many(*lines, "line")),
                 _ => String::new(),
             };
-            let list = if *list_lost { ", a list left out" } else { "" };
+            let list = if *list_lost { ", a list left out" } else if *text_lost { ", part of the text left out" } else { "" };
             (job(format!("{first}done {}, {} out{lost}{list}", seconds(*ms), chars)), None)
         }
         Line::CheckFailed { why, number, ms } => (job(format!("{} ({})", check_why(*why), seconds(*ms))), error(number)),
@@ -433,7 +433,9 @@ fn words(line: &Line, doing: Option<&Doing>) -> (String, Option<String>) {
             LeftWhy::OtherBox => "Quick Fix pasted nothing: another text box was in use",
             LeftWhy::NoAnswer => "Quick Fix pasted nothing: the app didn't say what the box holds",
             LeftWhy::Changed => "Quick Fix pasted nothing: the text had changed",
-            LeftWhy::TooLate => "Quick Fix pasted nothing: it took over 4 seconds and the box couldn't be checked",
+            LeftWhy::TooLate => "Quick Fix didn't paste by itself: it took over 4 seconds and the box couldn't be checked",
+            LeftWhy::WentOn => "Quick Fix pasted nothing: a key or a click came before its answer",
+            LeftWhy::NotWatched => "Quick Fix pasted nothing: watching for typing didn't start",
         }),
         Line::Replaced { ms, seen } => (format!("replaced the text in {}{}", seconds(*ms), if *seen { ", and saw it change" } else { "" }), None),
         Line::NotReplaced { why, app: _, copied } => {
@@ -445,6 +447,7 @@ fn words(line: &Line, doing: Option<&Doing>) -> (String, Option<String>) {
                 ReplaceWhy::LostFocus => "the app stopped taking keys",
                 ReplaceWhy::LateCopy => "the app's own copy came late",
                 ReplaceWhy::Untouched => "the box didn't change",
+                ReplaceWhy::OtherBox => "another box had the keyboard",
                 ReplaceWhy::BoxRefused => "the box didn't take it",
             };
             (format!("couldn't replace the text: {why}; the answer {}", if *copied { "was copied instead" } else { "wasn't copied either" }), None)
@@ -557,7 +560,7 @@ pub fn sample() -> Report {
         e(190, None, Line::Opened { version: Version::read("0.17.0"), before: Before::Closed }),
         e(182, None, Line::ModelReady { model, ms: 9_000, runs: Runs::Card }),
         e(170, Some(1), Line::Started(Doing::Check { tone: Tone::Fix, chars: 180, lines: 2 })),
-        e(168, Some(1), Line::CheckDone { first_ms: Some(400), ms: 1_400, chars: 176, lines: 2, list_lost: false }),
+        e(168, Some(1), Line::CheckDone { first_ms: Some(400), ms: 1_400, chars: 176, lines: 2, list_lost: false, text_lost: false }),
         e(160, Some(2), Line::Started(friendly)),
         e(159, Some(2), Line::CheckFailed { why: CheckWhy::HelperStopped, number: None, ms: 600 }),
         e(159, None, stop(Next::Again)),
@@ -600,7 +603,8 @@ pub fn every_line() -> Vec<Line> {
         Line::HelperNotStarted { error: Some(2) },
         Line::HelperGarbled { bytes: 80 },
         Line::Downloaded { model: m, seconds: 400 },
-        Line::CheckDone { first_ms: Some(300), ms: 1200, chars: 90, lines: 3, list_lost: true },
+        Line::CheckDone { first_ms: Some(300), ms: 1200, chars: 90, lines: 3, list_lost: true, text_lost: false },
+        Line::CheckDone { first_ms: Some(300), ms: 1200, chars: 900, lines: 3, list_lost: false, text_lost: true },
         Line::CheckStopped { ms: 90 },
         Line::ReadDone { ms: 12, by_copying: true },
         Line::Replaced { ms: 60, seen: true },
@@ -636,9 +640,9 @@ pub fn every_line() -> Vec<Line> {
     let mut reads = vec![ReadWhy::NotAllowed, ReadWhy::NotInThisApp, ReadWhy::BeingAsked, ReadWhy::Password, ReadWhy::TurnedOff];
     reads.extend(nothings.map(ReadWhy::Nothing));
     all.extend(reads.into_iter().map(|why| Line::ReadFailed { why, ms: 400, app: app.clone() }));
-    all.extend([LeftWhy::OtherWindow, LeftWhy::OtherBox, LeftWhy::NoAnswer, LeftWhy::Changed, LeftWhy::TooLate].map(|why| Line::LeftAlone { why, app: app.clone() }));
+    all.extend([LeftWhy::OtherWindow, LeftWhy::OtherBox, LeftWhy::NoAnswer, LeftWhy::Changed, LeftWhy::TooLate, LeftWhy::WentOn, LeftWhy::NotWatched].map(|why| Line::LeftAlone { why, app: app.clone() }));
     all.extend([ReplaceWhy::KeptOut, ReplaceWhy::ClipboardHeld, ReplaceWhy::NotInFront, ReplaceWhy::MenuOpen, ReplaceWhy::LostFocus, ReplaceWhy::LateCopy, ReplaceWhy::Untouched,
-        ReplaceWhy::BoxRefused].map(|why| Line::NotReplaced { why, app: app.clone(), copied: true }));
+        ReplaceWhy::OtherBox, ReplaceWhy::BoxRefused].map(|why| Line::NotReplaced { why, app: app.clone(), copied: true }));
     all.extend([UpdateWhy::NoDownload, UpdateWhy::NoRoom, UpdateWhy::NoFolder, UpdateWhy::NotWhole, UpdateWhy::NotSigned, UpdateWhy::NotNewer, UpdateWhy::NeedsNewerSystem,
         UpdateWhy::AsAdministrator, UpdateWhy::NotInApplications, UpdateWhy::HelperBlocked, UpdateWhy::HelperNotReady, UpdateWhy::StillOpen, UpdateWhy::NotSwapped,
         UpdateWhy::Installer, UpdateWhy::Unfinished, UpdateWhy::HelperSlow, UpdateWhy::Busy].map(|why| Line::UpdateFailed { to: v.clone(), step: UpdateStep::Installing, why, number: Some(5), free_gb: Some(41) }));

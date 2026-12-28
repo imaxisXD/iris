@@ -22,6 +22,7 @@ mod host_level;
 mod hotkey;
 mod keycap;
 mod keys;
+mod went_on;
 mod words;
 mod icon_moves;
 mod icons;
@@ -623,6 +624,10 @@ pub fn open_opening_sized(
         if keys {
             let focus = view.read(cx).focus.clone();
             window.focus(&focus, cx);
+            // Windows gives the keyboard to one window at a time, and the paste brings the app's back.
+            if cfg!(target_os = "macos") {
+                view.update(cx, |v, cx| v.watch_the_keyboard(window, cx));
+            }
             // Once it's on screen: a window not shown yet can't take the keyboard.
             #[cfg(windows)]
             window.on_next_frame(|window, _| take_keyboard(window));

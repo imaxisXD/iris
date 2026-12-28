@@ -133,8 +133,9 @@ pub fn begin_replace_borrow() -> ReplaceBorrow {
 fn wait_for_replace_borrow() {
     wait_for_copy_restore();
     let (lock, cvar) = &REPLACE_BORROW;
-    // Covers `paste::start_replace`'s worst-case hold (focus wait, select-all, 450ms restore).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+    // Covers `paste::start_replace`'s worst-case hold (the keyboard handed back, focus wait, select-all,
+    // the box watched, 450ms restore).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3_000);
     let mut count = lock.lock().unwrap();
     while *count > 0 {
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
@@ -369,6 +370,7 @@ mod other {
     pub fn capture(_pid: i32) -> Result<Captured, CaptureError> { Err(CaptureError::NothingToCheck(Nothing::NoText)) }
     pub fn capture_checked(_pid: i32, _explicit_target: bool, _excluded: &[String]) -> Result<Captured, CaptureError> { Err(CaptureError::NothingToCheck(Nothing::NoText)) }
     pub fn still_holds(_c: &Captured) -> Result<(), LeftWhy> { Err(LeftWhy::NoAnswer) }
+    pub fn still_in_front(_c: &Captured) -> bool { false }
     impl Captured {
         pub fn element_known(&self) -> bool { false }
     }
@@ -386,8 +388,9 @@ mod other {
     pub fn clipboard_is_empty() -> bool { false }
     pub fn activate(_pid: i32) {}
     pub fn has_keyboard(_pid: i32) -> bool { false }
-    pub fn select_all_and_paste(_pid: i32, _whole: bool) -> bool { false }
-    pub fn select_all(_pid: i32) -> bool { false }
+    pub fn select_all_and_paste(_there: impl Fn() -> bool, _whole: bool) -> bool { false }
+    pub fn select_all(_there: impl Fn() -> bool) -> bool { false }
+    pub fn somebody_over(_c: &Captured) -> bool { false }
     pub fn read_rich() -> crate::rich::Rich { Default::default() }
     pub fn put_rich_on_clipboard(_text: &str, _rich: Option<&crate::rich::Rich>, _transient: bool) -> Option<isize> { None }
     pub fn copy_shortcut() {}
@@ -578,6 +581,9 @@ mod mac {
         /// Iris's own box (setup's practice box): read and written directly, never through
         /// Accessibility or the clipboard.
         pub own: bool,
+        /// The app Accessibility named as the one with the keyboard when Iris began to read. Not always
+        /// `pid`: a box can live in another app than the one that's named.
+        pub named: Option<i32>,
     }
 
     pub fn is_trusted() -> bool {
@@ -765,6 +771,7 @@ mod mac {
                 }
             }
         }
+        let named = if explicit_target && !under_test() { focused_application_pid() } else { Some(pid) };
         super::READ_IN.store(pid, std::sync::atomic::Ordering::SeqCst);
         // Before anything is read or copied: from an app the Mac keeps Iris out of, both come back
         // empty, which would look like there was nothing to read.
@@ -824,7 +831,7 @@ mod mac {
         let tidy = |text: String| if terminal.is_some() { terminals::selected(text) } else { text };
         if let Some(text) = read.text.clone().filter(|_| take != Some(Take::Copy)).map(tidy) {
             let frame = resolve_frame();
-            return Ok(Captured { pid, app_name, bundle_id, element: read.element, text, scope: read.scope.unwrap_or(Scope::WholeField), field_frame: frame, can_replace, own: false });
+            return Ok(Captured { pid, app_name, bundle_id, element: read.element, text, scope: read.scope.unwrap_or(Scope::WholeField), field_frame: frame, can_replace, own: false, named });
         }
         // Copying borrows the clipboard and presses ⌘C: never under test.
         if under_test() {
@@ -839,7 +846,7 @@ mod mac {
             Copied::Selection => (tidy(copied), can_replace),
         };
         let frame = resolve_frame();
-        Ok(Captured { pid, app_name, bundle_id, element: None, text, scope: Scope::Selection, field_frame: frame, can_replace, own: false })
+        Ok(Captured { pid, app_name, bundle_id, element: None, text, scope: Scope::Selection, field_frame: frame, can_replace, own: false, named })
     }
 
     pub(super) fn is_known_chromium_bundle(id: &str) -> bool {
@@ -1329,7 +1336,12 @@ mod mac {
     /// must never paste over something else). Lightweight check: 1 batched multi-attr AX IPC.
     pub fn still_holds(c: &Captured) -> Result<(), LeftWhy> {
         let Some(element) = &c.element else { return Err(LeftWhy::NoAnswer) };
-        let Some(now) = Element::app(c.pid).and_then(|app| focused_element(&app)) else { return Err(LeftWhy::OtherBox) };
+        // First: an app goes on telling which box it had last after the person has left it. Under test
+        // it's never the one in front.
+        if !under_test() && !still_in_front(c) {
+            return Err(LeftWhy::OtherWindow);
+        }
+        let Some(now) = Element::app(c.pid).and_then(|app| focused_element(&app)) else { return Err(LeftWhy::NoAnswer) };
         if !now.same(element) {
             return Err(LeftWhy::OtherBox);
         }
@@ -1349,6 +1361,62 @@ mod mac {
             Some(text) if text == c.text => Ok(()),
             Some(_) => Err(LeftWhy::Changed),
         }
+    }
+
+    /// Whether the person is still in the app Iris read, for a box that can't be looked at again.
+    /// Asks Accessibility: call it off the main thread.
+    pub fn still_in_front(c: &Captured) -> bool {
+        has_keyboard(c.pid) && !somebody_over(c)
+    }
+
+    /// Whether a window that takes the keyboard without making its app the active one (Spotlight, Raycast,
+    /// 1Password's Quick Access) has opened over the app Iris read: a paste would land in it.
+    /// `has_keyboard` can't tell, and mustn't: the panel's Replace has only just given the keyboard back
+    /// then, and for a moment the Mac still names the app that had it before. For the same reason a yes is
+    /// looked at twice here. Chrome and apps built like it often name nobody, which is a no.
+    pub fn somebody_over(c: &Captured) -> bool {
+        let over = || is_over(focused_application_pid(), c.pid, c.named, can_own_text_box);
+        autoreleasepool(|_| {
+            over() && {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                over()
+            }
+        })
+    }
+
+    /// `now`: the app the Mac names. `named`: the one it named when `pid`'s box was read.
+    pub(super) fn is_over(now: Option<i32>, pid: i32, named: Option<i32>, can_own: impl Fn(i32) -> bool) -> bool {
+        now.is_some_and(|now| now != pid && Some(now) != named && can_own(now))
+    }
+
+    /// Whether another box of the app has the keyboard than the one Iris read: the person clicked it with the
+    /// panel open, and the answer would go in there. A no whenever that isn't certain.
+    pub fn in_another_box(c: &Captured) -> bool {
+        let Some(read) = &c.element else { return false };
+        let other = || {
+            let Some(now) = Element::app(c.pid).and_then(|app| app.element("AXFocusedUIElement")) else { return false };
+            unsafe { AXUIElementSetMessagingTimeout(now.0, AX_TIMEOUT) };
+            is_another_box(now.same(read), &now.role(), || {
+                let about = |e: &Element| {
+                    let a = e.attrs_batch(&["AXRole", "AXValue", "AXPosition", "AXSize"]);
+                    cf_str(&a[0]).map(|_| (cf_str(&a[1]), frame_from_attrs(&a[2], &a[3])))
+                };
+                about(read).map(|was| Some(was) == about(&now))
+            })
+        };
+        autoreleasepool(|_| {
+            other() && {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                other()
+            }
+        })
+    }
+
+    /// `same`: the Mac calls them the same. `role`: of the one with the keyboard now; a page or a button has it
+    /// for a moment on its way to a box. `alike`: whether the two hold the same words in the same place, and
+    /// none when the one Iris read is no longer there: a page may draw its box anew.
+    pub(super) fn is_another_box(same: bool, role: &str, alike: impl FnOnce() -> Option<bool>) -> bool {
+        !same && matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox") && alike() == Some(false)
     }
 
     /// What the box holds now.
@@ -1491,6 +1559,108 @@ mod mac {
         })
     }
 
+    /// Whether Accessibility names `pid` as the app with the keyboard. Asks it: off the main thread.
+    pub fn is_named(pid: i32) -> bool {
+        autoreleasepool(|_| focused_application_pid() == Some(pid))
+    }
+
+    pub fn is_running(pid: i32) -> bool {
+        autoreleasepool(|_| running(pid).is_some_and(|app| !app.isTerminated()))
+    }
+
+    pub fn is_active(pid: i32) -> bool {
+        autoreleasepool(|_| running(pid).is_some_and(|app| app.isActive()))
+    }
+
+    fn iris() -> Option<Retained<objc2_app_kit::NSApplication>> {
+        objc2::MainThreadMarker::new().map(objc2_app_kit::NSApplication::sharedApplication)
+    }
+
+    /// Whether Iris is the active app, by its own word (`paste::hand_back`). On the main thread, as the
+    /// two below.
+    pub fn iris_active() -> bool {
+        iris().is_some_and(|iris| iris.isActive())
+    }
+
+    pub fn iris_forward() {
+        if let Some(iris) = iris() {
+            stand_down(&iris);
+            #[allow(deprecated)]
+            iris.activateIgnoringOtherApps(true);
+        }
+    }
+
+    pub fn iris_gives_way_to(pid: i32) {
+        if let (Some(iris), Some(app)) = (iris(), running(pid)) {
+            iris.yieldActivationToApplication(&app);
+        }
+        activate(pid);
+    }
+
+    /// Iris has been over, whether or not the app came back. Still the active one, it goes: out of sight,
+    /// which is what makes the Mac pick the app behind it, and its windows straight back where they were.
+    pub fn iris_has_passed() {
+        if let Some(iris) = iris().filter(|iris| iris.isActive()) {
+            iris.hide(None);
+            iris.unhideWithoutActivation();
+        }
+        stand_again();
+    }
+
+    thread_local! {
+        /// Iris's own windows (Settings, setup) while it goes over and back, front to back, each with the
+        /// windows that stood in front of it, the nearest first.
+        static STOOD: std::cell::RefCell<Vec<(Retained<objc2_app_kit::NSWindow>, Vec<isize>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Being the active app brings its last window up over everybody's: Settings, left open at the back,
+    /// came up over whatever it was behind. It goes a level down for the moment.
+    fn stand_down(iris: &objc2_app_kit::NSApplication) {
+        let order = ordinary_windows();
+        let windows = iris.windows();
+        let stood = order
+            .iter()
+            .enumerate()
+            .filter_map(|(at, number)| {
+                let w = windows.iter().find(|w| w.windowNumber() == *number)?;
+                w.setLevel(objc2_app_kit::NSNormalWindowLevel - 1);
+                Some((w, order[..at].iter().rev().copied().collect()))
+            })
+            .collect();
+        STOOD.with(|s| *s.borrow_mut() = stood);
+    }
+
+    /// And back to where it was: under the nearest of the windows it was under that's still there.
+    fn stand_again() {
+        for (w, over) in STOOD.with(|s| s.take()) {
+            if !w.isVisible() {
+                w.setLevel(objc2_app_kit::NSNormalWindowLevel);
+                continue;
+            }
+            let there = ordinary_windows();
+            w.setLevel(objc2_app_kit::NSNormalWindowLevel);
+            if let Some(over) = over.into_iter().find(|n| there.contains(n)) {
+                w.orderWindow_relativeTo(objc2_app_kit::NSWindowOrderingMode::Below, over);
+            }
+        }
+    }
+
+    /// The numbers of everybody's ordinary windows on the screen, front to back.
+    fn ordinary_windows() -> Vec<isize> {
+        use core_graphics::window::{copy_window_info, kCGNullWindowID, kCGWindowLayer, kCGWindowListOptionOnScreenOnly, kCGWindowNumber};
+        let Some(all) = copy_window_info(kCGWindowListOptionOnScreenOnly, kCGNullWindowID) else { return vec![] };
+        let number = |w: &CFDictionary<CFString, CFType>, key| {
+            let key = unsafe { CFString::wrap_under_get_rule(key) };
+            w.find(&key).and_then(|v| v.downcast::<core_foundation::number::CFNumber>()).and_then(|n| n.to_i64())
+        };
+        all.iter()
+            .filter_map(|w| {
+                let w: CFDictionary<CFString, CFType> = unsafe { TCFType::wrap_under_get_rule(*w as _) };
+                (number(&w, unsafe { kCGWindowLayer }) == Some(0)).then(|| number(&w, unsafe { kCGWindowNumber }).map(|n| n as isize)).flatten()
+            })
+            .collect()
+    }
+
     /// Whether `pid` has the keyboard (any one sign: active, owns the menu bar, or has focus).
     pub fn has_keyboard(pid: i32) -> bool {
         autoreleasepool(|_| {
@@ -1545,25 +1715,31 @@ mod mac {
         }
     }
 
-    /// ⌘A (for the whole box) then ⌘V, to the app in front — re-checking keyboard ownership
-    /// before ⌘V so a focus switch during the 35 ms gap never pastes into another app.
-    pub fn select_all_and_paste(pid: i32, whole: bool) -> bool {
+    /// ⌘A (for the whole box) then ⌘V, to the app in front, asking whether it's still `there` before
+    /// each so a focus switch, also one during the 35 ms gap, never sends them to another app.
+    pub fn select_all_and_paste(there: impl Fn() -> bool, whole: bool) -> bool {
         if whole {
+            if !there() {
+                return false;
+            }
             post_shortcut(crate::keys::edit_keys().select_all);
             std::thread::sleep(std::time::Duration::from_millis(35));
         }
-        if !has_keyboard(pid) {
+        if !there() {
             return false;
         }
         post_shortcut(crate::keys::edit_keys().paste);
         true
     }
 
-    /// ⌘A alone, to the app in front.
-    pub fn select_all(pid: i32) -> bool {
+    /// ⌘A alone, to the app in front if it's `there`, and whether it still is.
+    pub fn select_all(there: impl Fn() -> bool) -> bool {
+        if !there() {
+            return false;
+        }
         post_shortcut(crate::keys::edit_keys().select_all);
         std::thread::sleep(std::time::Duration::from_millis(35));
-        has_keyboard(pid)
+        there()
     }
 
     /// ⌘C to the app in front.
@@ -1575,6 +1751,35 @@ mod mac {
     /// adaptively, and keeps watching for a further second if the app answers late.
     fn copy_selection(expected_pid: i32) -> Option<(String, String)> {
         copy_selection_with(expected_pid, 300, copy_shortcut, clean)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod over_tests {
+    use super::mac::{is_another_box, is_over};
+
+    #[test]
+    fn another_box_is_only_one_that_surely_is() {
+        assert!(is_another_box(false, "AXTextArea", || Some(false)) && is_another_box(false, "AXTextField", || Some(false)));
+        assert!(!is_another_box(true, "AXTextArea", || Some(false)), "the one Iris read");
+        assert!(!is_another_box(false, "AXTextArea", || Some(true)), "the same one by another name");
+        assert!(!is_another_box(false, "AXTextArea", || None), "the one Iris read was drawn anew");
+        for role in ["AXWebArea", "AXButton", "AXWindow", ""] {
+            assert!(!is_another_box(false, role, || Some(false)), "{role}: on its way to a box");
+        }
+    }
+
+    /// What a real macOS 27.3 names: Spotlight and the emoji picker while the app under them stays the
+    /// active one, and nobody at all in VS Code.
+    #[test]
+    fn a_window_over_the_app_is_told_from_the_app_itself() {
+        const APP: i32 = 10;
+        let can_own = |pid| pid != 99;
+        assert!(is_over(Some(20), APP, Some(APP), can_own) && is_over(Some(20), APP, None, can_own));
+        assert!(!is_over(Some(APP), APP, Some(APP), can_own));
+        assert!(!is_over(None, APP, Some(APP), can_own) && !is_over(None, APP, None, can_own), "it names nobody");
+        assert!(!is_over(Some(20), APP, Some(20), can_own), "the box lives in another app than the one it names");
+        assert!(!is_over(Some(99), APP, Some(APP), can_own), "a helper with no windows");
     }
 }
 

@@ -6,13 +6,21 @@
   points in scripts/dmg-settings.py; add ?icons to see where they land.
   After changing it, draw it again with scripts/build-dmg.sh --picture.
   "SEND IT!!" to "Please send it." is Iris's own answer (Professional, the Fast model).
-  The note at the bottom is true while Iris has no Apple Developer ID. Take it out once releases
-  are notarized: macOS opens those without a warning.
+  Steps 2 and 3 are true while Iris has no Apple Developer ID. Take them out, and shorten the
+  window again, once releases are notarized: macOS opens those without a warning.
+  - What to press is written at the very bottom because people open the Applications folder next,
+    and it opens over this window: only the last strip stays in sight (seen on macOS 27.3).
+  - The wrong button is named, never called "the blue one": which button is blue is macOS's to change.
+  - Open Anyway comes twice: in System Settings, then once more in the pop-up that follows. Never
+    "twice!", which reads as a double-click.
+  - From Applications, in so many words: the Iris in this window is still there to be opened.
+  - Its height is also in scripts/dmg-settings.py; build-dmg.sh --picture reads it from there.
 -->
 <style>
   @font-face { font-family: hand; src: url(../../Sources/Iris/Resources/Fonts/NothingYouCouldDo-Regular.ttf) }
+  @font-face { font-family: mono; font-weight: 100 800; src: url(../../Sources/Iris/Resources/Fonts/MartianMono-Variable.ttf) }
   * { margin: 0 }
-  body { width: 660px; height: 495px; overflow: hidden; position: relative; color: #2a1a16;
+  body { width: 660px; height: 690px; overflow: hidden; position: relative; color: #2a1a16;
          background: url(page.jpg) 0 0 / 100% 100%; font-family: hand }
   body > * { position: absolute; white-space: nowrap }
   .big { font-size: 26.5px; -webkit-text-stroke: .95px }
@@ -20,6 +28,16 @@
   .strip { font-size: 19.5px; -webkit-text-stroke: .8px; line-height: 1 }
   .new { padding: 4px 8px 6px; background: #f3a9ca;
          clip-path: polygon(0 12%, 30% 0, 70% 8%, 100% 0, 98% 55%, 100% 94%, 55% 100%, 20% 92%, 1% 100%) }
+  .num { font-size: 34px; line-height: 1; -webkit-text-stroke: 2px }
+  .step { font-size: 16.5px; line-height: 23px; -webkit-text-stroke: .7px }
+  .step mark { background: #f3a9ca; color: inherit; padding: 0 5px 2px; margin: 0 -3px;
+               clip-path: polygon(0 14%, 40% 4%, 100% 0, 98% 60%, 100% 96%, 50% 100%, 1% 94%) }
+  .under { padding-bottom: 3px; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 110 6' preserveAspectRatio='none'%3E%3Cpath d='M1 3.6C24 1.8 48 4.4 70 2.8S98 2 109 3.4' fill='none' stroke='%232a1a16' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E") 0 100% / 100% 6px no-repeat }
+  /* macOS's own pop-up and settings row, cut down to what matters and drawn in the pen. */
+  .mac { background: #fffdf8; color: #2a1a16; font: 500 9.5px/14px mono; box-shadow: 0 1px 3px #2a1a1630 }
+  .mac > * { position: absolute; white-space: nowrap }
+  .mac b { font-weight: 700; font-size: 10px }
+  .mac svg { left: 0; top: 0; overflow: visible; fill: none; stroke: #2a1a16; stroke-width: 1.3; stroke-linecap: round }
   .icon { width: 112px; height: 112px; background: #0003; display: none }
 </style>
 <div class="big" style="left:36px; top:17px; transform:rotate(-.6deg)">hi! thank you so much for giving Iris a try</div>
@@ -29,8 +47,31 @@
 <div class="strip" style="left:304px; top:108px; transform:rotate(-4deg)">SEND IT!!</div>
 <div class="strip new" style="left:402px; top:99px; transform:rotate(-4deg)">Please send it.</div>
 <img src="../../gpui/assets/journal/signature.png" style="left:566px; top:62px; width:84px; transform:rotate(-3deg)">
-<div class="note" style="left:266px; top:321px; font-size:17px; line-height:22px; text-align:center; transform:rotate(-4deg)">just drag<br>and drop</div>
-<div class="note" style="left:34px; top:426px">your Mac will say no the first time. that’s normal! go to System Settings,<br>Privacy &amp; Security, and press Open Anyway.</div>
+<div class="note" style="left:293px; top:320px; font-size:17px; line-height:22px; transform:rotate(-4deg)">just drag<br>and drop</div>
+<svg style="left:259px; top:321px; transform:rotate(-4deg)" width="22" height="32" fill="none" stroke="#2a1a16" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10C7 8 10 6 12 3C12 11 11.5 20 11 28M4 28.500C9 27.6 14 28.4 19 27.7"/></svg>
+<div class="big" style="left:36px; top:430px; font-size:19px; -webkit-text-stroke-width:.85px; transform:rotate(-.4deg)">open Iris from <span class="under">Applications</span>. your Mac says no. that’s normal!</div>
+<div class="mac" style="left:92px; top:509px; width:166px; height:74px; transform:rotate(-1deg)">
+  <b style="left:0; right:0; top:8px; text-align:center">“Iris” Not Opened</b>
+  <span style="left:0; right:0; top:29px; text-align:center">Move to Trash</span>
+  <span style="left:0; right:0; top:52px; text-align:center">Done</span>
+  <svg width="166" height="74"><path d="M3 2C50 .5 116 2.5 164 1.500M164.5 0C163.5 24 165.5 50 164 74M166 72.500C112 74.5 52 72 1 73.500M2 75C.5 50 3 24 1.5 0"/>
+    <path d="M14 27C60 26 106 28 153 26.500M152 26C153 32 151.5 38 152.5 44M154 43.500C106 45 60 42.5 13 44M14 45C13 38 15 32 13.5 26"/>
+    <path d="M14 50C60 51 106 49 153 50.500M152 49C153 55 151.5 61 152.5 67M154 66.500C106 65.5 60 68 13 66.500M14 68C13 61 15 55 13.5 49"/>
+    <path stroke-width="2.2" d="M58 61C54 47 110 44 115 57C118 70 60 73 55 61C53 51 96 46 111 52"/></svg>
+  <img src="strike.png" style="left:38px; top:23px; width:92px; height:25px; opacity:.72; transform:rotate(-2deg)">
+</div>
+<div class="num" style="left:46px; top:597px; transform:rotate(-2deg)">2</div>
+<div class="step" style="left:80px; top:595px; transform:rotate(-1deg)">press <mark>Done</mark><span style="margin-left:4px">,</span> not the other<br>one. it throws Iris away!</div>
+<div class="mac" style="left:366px; top:502px; width:166px; height:65px; transform:rotate(.8deg)">
+  <b style="left:0; right:0; top:6px; text-align:center">System Settings</b>
+  <span style="left:12px; top:27px">“Iris”<br>blocked</span>
+  <span style="left:77px; width:78px; top:34px; text-align:center">Open Anyway</span>
+  <svg width="166" height="65"><path d="M3 1.5C50 3 116 .5 164 2M164.5 0C163 22 165.5 44 164 65M166 63.5C112 62.5 52 65.5 1 64M2 66C3 44 .5 22 1.5 0"/>
+    <path d="M78 32C104 31 130 33 155 31.5M154 31C155 37 153.5 43 154.5 50M156 49.5C130 50.5 104 48.5 77 49.5M78 51C77 44 79 38 77.5 31"/>
+    <path stroke-width="2.2" d="M76 44C70 25 150 22 160 38C165 55 84 60 73 45C69 33 130 24 154 30"/></svg>
+</div>
+<div class="num" style="left:360px; top:592px; transform:rotate(1deg)">3</div>
+<div class="step" style="left:388px; top:578px; font-size:15.7px; transform:rotate(.6deg)">Settings, Privacy &amp; Security.<br>scroll down, <mark>Open Anyway</mark>.<br>again when asked, + password.</div>
 <div class="icon" style="left:99px; top:234px"></div>
 <div class="icon" style="left:453px; top:234px"></div>
 <script>if (location.search === "?icons") document.querySelectorAll(".icon").forEach(i => i.style.display = "block")</script>

@@ -136,13 +136,14 @@ pub fn build(name: &str, at: f64, scale: f32, paper_h: &Rc<Cell<f32>>) -> Option
             col.into_any_element()
         }
         // `rewrite-break-<demo|worst|scripts|empty|one|narrow>`: a big rewrite's bottom row beside the names
-        // apps really have; `list-break-…`: the same for a tone that left most of a list out.
+        // apps really have; `list-break-…` and `text-break-…`: the same for a tone
+        // that left most of a list, or part of the text, out.
         // `IRIS_PLATFORM=windows` for Windows' wider keys.
         #[cfg(feature = "tooling")]
-        _ if name.starts_with("rewrite-break-") || name.starts_with("list-break-") => {
+        _ if name.starts_with("rewrite-break-") || name.starts_with("list-break-") || name.starts_with("text-break-") => {
             let mut col = div().flex().flex_col().gap(px(14.0)).p(px(24.0)).size_full().bg(crate::riso::col(crate::riso::hue::GROUND));
             let (what, kind) = name.split_once("-break-")?;
-            for (label, w, p) in warning_break(what == "list", kind)? {
+            for (label, w, p) in warning_break(what, kind)? {
                 panel::set_width(w);
                 let look = panel::Look { scale, icon: &crate::app_icon, pick: None, fix: None, act: None, update_strip: None, preparing_elapsed: None, late_from: None, waking_exit: None };
                 col = col.child(div().flex().flex_col().gap(px(4.0))
@@ -1317,11 +1318,11 @@ fn update_failed_break() -> Vec<(&'static str, f32, Box<dyn Fn() -> crate::setti
     ]
 }
 
-/// The rows of `rewrite-break-<kind>` and `list-break-<kind>`: what each one tries, how wide the paper is, and the panel.
+/// The rows of `rewrite-break-<kind>`, `list-break-<kind>` and `text-break-<kind>`: what each one tries, how wide the paper is, and the panel.
 #[cfg(feature = "tooling")]
-fn warning_break(list: bool, kind: &str) -> Option<Vec<(String, f32, crate::model::Panel)>> {
+fn warning_break(what: &str, kind: &str) -> Option<Vec<(String, f32, crate::model::Panel)>> {
     use crate::model::{Note, Panel};
-    let note = if list { Note::ListMissing } else { Note::BigRewrite };
+    let note = match what { "list" => Note::ListMissing, "text" => Note::TextMissing, _ => Note::BigRewrite };
     let big = crate::model::states().into_iter().map(|s| s.panel).find(|p| p.footer().note == note)?;
     let beside = |app: &str| Panel { app_name: Some(app.into()), ..big.clone() };
     let named = |apps: &[&str]| apps.iter().map(|a| (format!("“{a}”"), panel::WIDTH, beside(a))).collect::<Vec<_>>();

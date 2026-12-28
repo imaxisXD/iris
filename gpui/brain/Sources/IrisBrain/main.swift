@@ -131,7 +131,7 @@ func encode(_ r: RewriteResult) -> [String: Any] {
         "segments": r.segments.map(encode), "translated": r.translated,
         "latencyMs": r.latencyMs, "changedWords": r.changedWords,
     ]
-    if let lost = r.lostLines { out["lostLines"] = ["lines": lost.lines, "of": lost.of] }
+    if let lost = r.lostLines { out["lostLines"] = ["lines": lost.lines, "of": lost.of, "sentences": lost.sentences] }
     if let v = r.verdict {
         switch v {
         case .unchanged: out["verdict"] = "unchanged"

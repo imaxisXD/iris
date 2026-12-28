@@ -512,6 +512,26 @@ pub fn tap_listener_ready() -> bool {
     listener_status() == ListenerStatus::Ready
 }
 
+/// Quick Fix's own shortcut, if pressing it now would work: to be named in a message that says to press it.
+pub fn quick_fix_that_works() -> Option<Trigger> {
+    let quick = crate::app::with_settings(|s| s.quick_fix_shortcut)?;
+    let taken = conflicts().iter().flatten().any(|c| c.action == Action::QuickFix);
+    reaches_iris(quick, taken, tap_listener_ready()).then_some(quick)
+}
+
+/// Whether something else has the shortcut, or it's one that needs a listener that isn't running.
+fn reaches_iris(shortcut: Trigger, taken: bool, listening: bool) -> bool {
+    !taken && (listening || !shortcut.needs_tap_listener())
+}
+
+/// How long ago a key (not Control and the like on its own) or a mouse button was last pressed, as the
+/// Mac counts them. From macOS 27 it hears of one up to half a second late, and says it was up to half
+/// a second longer ago than it was.
+#[cfg(target_os = "macos")]
+pub fn seconds_since_a_press() -> f64 {
+    mac_tap::min_seconds_since_interfering()
+}
+
 /// Starts the Tap twice / Hold listener again if it isn't running, and leaves the keys pressed
 /// together alone: they go on working while someone is trying them. It has to try: once Input
 /// Monitoring is turned on, macOS 27.3 lets the listener start at once, yet goes on answering
@@ -806,7 +826,7 @@ mod mac_tap {
         }
     }
 
-    fn min_seconds_since_interfering() -> f64 {
+    pub(super) fn min_seconds_since_interfering() -> f64 {
         let mut best = f64::INFINITY;
         for state in [K_CG_EVENT_SOURCE_COMBINED, K_CG_EVENT_SOURCE_HID] {
             for kind in [K_CG_EVENT_KEY_DOWN, K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_DOWN] {
@@ -2317,6 +2337,15 @@ pub fn listen() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shortcut_that_cannot_work_now_is_not_one_to_name() {
+        let (tap, keys) = (crate::keys::quick_fix_default_trigger(), Trigger::Keys(KeyCombo::QUICK_FIX));
+        assert!(tap.needs_tap_listener());
+        assert!(reaches_iris(tap, false, true) && !reaches_iris(tap, false, false));
+        assert!(reaches_iris(keys, false, false), "keys pressed together need no listener");
+        assert!(!reaches_iris(keys, true, true) && !reaches_iris(tap, true, true));
+    }
 
     #[test]
     fn reopening_is_only_asked_for_when_it_would_help() {

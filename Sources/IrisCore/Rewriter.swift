@@ -76,7 +76,7 @@ public struct RewriteResult: Equatable, Sendable {
     /// The draft was mostly another language: Fix translated it, and a tone wrote it in English.
     public let translated: Bool
     /// The lines of the draft's list that aren't in the answer, when that's most of them
-    /// (`MissingList`): worth a look before it's pasted.
+    /// (`MissingList`), or a good part of its sentences (`MissingText`): worth a look before it's pasted.
     public let lostLines: LostLines?
     public let latencyMs: Int
 
@@ -575,7 +575,7 @@ public struct Rewriter: Checker {
             of: text, in: ToneNumbers.keepingNumbers(of: text, in: FixGuard.replacingAddedDashes(
                 in: FixGuard.removingAddedEmoji(from: finalText, keeping: text), keeping: text)))
         let foreign = mode.isFix ? fixForeign : await (foreignTask?.value ?? false)
-        let lost = !foreign && MissingList.keepsEverything(mode) ? MissingList.lost(from: toned, of: text) : nil
+        let lost = !foreign && MissingList.keepsEverything(mode) ? MissingList.lost(from: toned, of: text) ?? MissingText.lost(from: toned, of: text) : nil
         return RewriteResult(mode: mode, original: text, text: toned, segments: WordDiff.diff(text, toned),
                              verdict: nil, translated: foreign, lostLines: lost, latencyMs: latency)
     }

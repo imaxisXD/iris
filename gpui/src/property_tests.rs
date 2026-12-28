@@ -233,7 +233,7 @@ fn prop_panel_footer_priority_and_single_tone_tab_rule() {
             3 => Phase::Done(Answer::fix("hi", "hello", Some(DiffVerdict::Heavy), rng.bool())),
             4 => {
                 let mut a = Answer::tone("hi", "Hello!", rng.bool());
-                a.lost_lines = rng.bool().then(|| crate::model::LostLines { lines: vec!["- one".into()], of: 1 });
+                a.lost_lines = rng.bool().then(|| crate::model::LostLines { lines: vec!["- one".into()], of: 1, sentences: false });
                 Phase::Done(a)
             }
             _ => Phase::Failed(Failure { note: "ran out of time".into(), can_retry: rng.bool(), report: rng.bool() }),

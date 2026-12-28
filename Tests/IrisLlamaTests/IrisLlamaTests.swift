@@ -754,10 +754,21 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
     // fixed: such a process can't be handed one.
     static let crashFile = FileManager.default.temporaryDirectory.appendingPathComponent("iris-crash-mark-test.txt")
 
+    /// Makes the process about to crash like the helper, before it arms the mark. On Windows Swift Testing
+    /// gives that process handlers of its own, which end it on the spot. The C runtime turns a fault into
+    /// a SIGSEGV for whoever asked for one, before Windows gets to hand it to the mark, so the mark was
+    /// never asked. Nobody asks in the helper.
+    static func crashLikeTheHelper() {
+        #if os(Windows)
+        for sig in [SIGSEGV, SIGABRT] { _ = signal(sig, nil) }  // nil is SIG_DFL
+        #endif
+    }
+
     @Test func aCrashDuringALoadLeavesItsWord() async throws {
         defer { try? FileManager.default.removeItem(at: Self.crashFile) }
         try Data("model=fast\ngpu=1\n".utf8).write(to: Self.crashFile)
         await #expect(processExitsWith: .failure) {
+            LoadingBreadcrumbTests.crashLikeTheHelper()
             iris_crash_mark_arm(LoadingBreadcrumbTests.crashFile.path)
             abort()
         }
@@ -765,6 +776,7 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
 
         try Data("model=fast\ngpu=1\n".utf8).write(to: Self.crashFile)
         await #expect(processExitsWith: .failure) {
+            LoadingBreadcrumbTests.crashLikeTheHelper()
             iris_crash_mark_arm(LoadingBreadcrumbTests.crashFile.path)
             UnsafeMutablePointer<Int>(bitPattern: 8)!.pointee = 1
         }
@@ -773,6 +785,7 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         // After the load it's nobody's business, and with the file gone nothing makes a new one.
         try Data("model=fast\ngpu=1\n".utf8).write(to: Self.crashFile)
         await #expect(processExitsWith: .failure) {
+            LoadingBreadcrumbTests.crashLikeTheHelper()
             iris_crash_mark_arm(LoadingBreadcrumbTests.crashFile.path)
             iris_crash_mark_disarm()
             abort()
@@ -780,6 +793,7 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         #expect(LlamaLoadMark(text: try String(contentsOf: Self.crashFile, encoding: .utf8))?.crashed == false)
         try FileManager.default.removeItem(at: Self.crashFile)
         await #expect(processExitsWith: .failure) {
+            LoadingBreadcrumbTests.crashLikeTheHelper()
             iris_crash_mark_arm(LoadingBreadcrumbTests.crashFile.path)
             abort()
         }

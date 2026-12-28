@@ -829,6 +829,28 @@ pub fn engine_ready_for_chosen(brain: &Entity<crate::brain::Brain>, cx: &App) ->
     matches!(&b.engine, crate::brain::Engine::Ready(m) if model_id.is_empty() || m == &model_id)
 }
 
+/// Whether the panel has had the keyboard to itself since it opened. Spotlight, Raycast or the like
+/// opened over it takes the keyboard and keeps it when Replace is clicked, so the app doesn't get it
+/// back by itself then (`paste::hand_back`). In every other Replace the panel has had it all along.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeysHeld {
+    had: bool,
+    taken: bool,
+}
+
+impl KeysHeld {
+    /// `has`: whether the panel has the keyboard now. `leaving`: it's on its way out, and lets go itself.
+    fn now(&mut self, has: bool, leaving: bool) {
+        self.taken |= self.had && !has && !leaving;
+        self.had |= has;
+    }
+
+    /// Something took it, even if the panel has it again since: clicking Replace gives it back to the panel.
+    pub(crate) fn taken(self) -> bool {
+        self.taken
+    }
+}
+
 /// The live moment.
 pub struct OpeningView {
     pub start: Instant,
@@ -850,6 +872,8 @@ pub struct OpeningView {
     /// still writing.
     pub(crate) answered: Option<Instant>,
     pub focus: FocusHandle,
+    /// Whether anything has taken the keyboard from the panel since it opened.
+    pub(crate) keys_held: KeysHeld,
     pub paper_h: Rc<Cell<f32>>,
     pub feed: RigFeed,
     /// Active check under way with the brain (foreground, parked in background while viewing a
@@ -1144,6 +1168,19 @@ impl OpeningView {
         v
     }
 
+    /// Notices anything that takes the keyboard from the panel while it's open.
+    pub(crate) fn watch_the_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys_held.now(window.is_window_active(), false);
+        cx.observe_window_activation(window, |v, window, _| {
+            let before = v.keys_held.taken();
+            v.keys_held.now(window.is_window_active(), v.went.is_some());
+            if v.keys_held.taken() && !before {
+                news("panel lost the keyboard");
+            }
+        })
+        .detach();
+    }
+
     fn new_blank(cx: &mut Context<Self>) -> OpeningView {
         crate::panel::scroll_from_the_top();
         let feed = RigFeed::new();
@@ -1186,6 +1223,7 @@ impl OpeningView {
             typing: Typing::default(),
             answered: None,
             focus: cx.focus_handle(),
+            keys_held: KeysHeld::default(),
             paper_h: Rc::new(Cell::new(173.0)),
             feed,
             in_flight: None,
@@ -1939,7 +1977,7 @@ impl OpeningView {
         {
             // The text as it's shown, the fixes turned off left out of it.
             let (text, kept) = (text.into_owned(), self.panel.kept_words());
-            crate::flow::replace_and_say(captured, text, self.panel.keep(), kept, crate::flow::Said::Replaced, cx);
+            crate::flow::replace_and_say(captured, text, self.panel.keep(), kept, crate::flow::Said::Replaced { keys_taken: self.keys_held.taken() }, cx);
         }
         news(if replaced { "panel replaced" } else { "panel put away" });
         // Replaced: the paste's keys must reach the app, not the panel (`close(immediately:)`).
@@ -2530,12 +2568,28 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        AnswerMemo, ColdWake, INITIAL_BLOOM_HOLD_SECS, INITIAL_FIRST_WORDS_SECS, MEMO_LIMIT, MEMO_LIMIT_LIGHT, NEARLY_DONE_BYTES,
+        AnswerMemo, ColdWake, INITIAL_BLOOM_HOLD_SECS, INITIAL_FIRST_WORDS_SECS, KeysHeld, MEMO_LIMIT, MEMO_LIMIT_LIGHT, NEARLY_DONE_BYTES,
         RevealAction, RevealGate, TAB_FIRST_WORDS_SECS, TAB_SWITCH_HOLD_SECS, ToneSwitchDecision, WakingClock, memo_key, memo_limit,
         next_prefetch_target, plan_tone_switch, step_waits,
     };
     use crate::brain::Mode;
     use crate::model::{Answer, Phase, TIMED_OUT};
+
+    #[test]
+    fn only_something_else_taking_the_keyboard_counts_as_taken() {
+        let after = |looks: &[(bool, bool)]| {
+            let mut keys = KeysHeld::default();
+            looks.iter().for_each(|&(has, leaving)| keys.now(has, leaving));
+            keys.taken()
+        };
+        // An ordinary Replace: it comes a moment after the window, and the panel lets go of it itself.
+        assert!(!after(&[(false, false), (true, false), (false, true)]));
+        // Never had it at all, as under test.
+        assert!(!after(&[(false, false), (false, false)]));
+        // Spotlight, and the click that brings it back to the panel.
+        assert!(after(&[(false, false), (true, false), (false, false)]));
+        assert!(after(&[(true, false), (false, false), (true, false), (false, true)]));
+    }
 
     #[test]
     fn reveal_gate_disabled_passes_every_partial_immediately() {

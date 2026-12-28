@@ -467,7 +467,7 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
                 #[cfg(feature = "tooling")]
                 crate::update_install::pretend_can_self_update();
                 cfg!(feature = "tooling")
-            } else if crate::terminals::pretend(what) || crate::live::pretend_copy(what) {
+            } else if crate::terminals::pretend(what) || crate::live::pretend_copy(what) || crate::flow::pretend_quick(what) {
                 true
             } else if crate::app_access::pretend(what) {
                 crate::app::notify_settings();
@@ -475,7 +475,7 @@ pub(crate) fn command(line: &str, cx: &mut App) -> String {
             } else {
                 crate::live_setup::pretend(what)
             };
-            if ok { cx.refresh_windows(); "ok".into() } else { "error: pretend untrusted|trusted|no-model|downloading|read-only|in-terminal|listener-blocked|listener-accessibility|listener-ok|can-update|copy-<held|fails|off>|conflict-<who>|layout-<name>|app-by-app|app-closed|app-asking|app-open|reach-<every|some>|granted|off|download|download-<state>|place-<state>".into() }
+            if ok { cx.refresh_windows(); "ok".into() } else { "error: pretend untrusted|trusted|no-model|downloading|read-only|read-by-copying|moved-on|typed-on|read-as-usual|in-terminal|listener-blocked|listener-accessibility|listener-ok|can-update|copy-<held|fails|off>|conflict-<who>|layout-<name>|app-by-app|app-closed|app-asking|app-open|reach-<every|some>|granted|off|download|download-<state>|place-<state>".into() }
         }
         // `pick-folder <path>`: what the next Change (where the model is kept) picks, in place of
         // the folder picker, which never opens under test.

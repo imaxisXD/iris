@@ -261,8 +261,13 @@ pub enum LeftWhy {
     NoAnswer,
     /// It holds something else now.
     Changed,
-    /// The box can't be looked at again, and too long had gone by.
+    /// The box can't be looked at again, and too long had gone by: the panel showed the answer.
     TooLate,
+    /// The person had typed or clicked since, and the box can't be looked at again, or the answer was one
+    /// for the panel.
+    WentOn,
+    /// The same, but Iris couldn't start looking out for typing.
+    NotWatched,
 }
 
 /// Why an answer didn't get into the text.
@@ -281,6 +286,8 @@ pub enum ReplaceWhy {
     LateCopy,
     /// The box still held the old text afterwards.
     Untouched,
+    /// Another box of the same app had the keyboard.
+    OtherBox,
     /// The box didn't take it (setup's practice box, or a test's).
     BoxRefused,
 }
@@ -629,8 +636,9 @@ pub enum Line {
     Card(CardWhat),
     ModelPlace(MoveEnd),
 
-    /// `list_lost`: most of the writer's list isn't in the answer, and Iris said so.
-    CheckDone { first_ms: Option<u32>, ms: u32, chars: u32, lines: u32, list_lost: bool },
+    /// `list_lost`: most of the writer's list isn't in the answer, and Iris said so. `text_lost`: the
+    /// same of a good part of the sentences.
+    CheckDone { first_ms: Option<u32>, ms: u32, chars: u32, lines: u32, list_lost: bool, #[serde(default)] text_lost: bool },
     CheckFailed { why: CheckWhy, number: Option<i32>, ms: u32 },
     /// Something newer took its place, or it was closed.
     CheckStopped { ms: u32 },
@@ -678,7 +686,7 @@ impl Line {
             Line::Keys(why) => *why != KeysWhy::Listening,
             Line::Addon { what, .. } => !matches!(what, AddonWhat::Coming | AddonWhat::Here | AddonWhat::InUse),
             Line::ModelPlace(end) => *end != MoveEnd::Moved && *end != MoveEnd::Stopped,
-            Line::CheckDone { list_lost, .. } => *list_lost,
+            Line::CheckDone { list_lost, text_lost, .. } => *list_lost || *text_lost,
             Line::Closed
             | Line::Slept { .. }
             | Line::LeftOut { .. }

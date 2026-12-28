@@ -19,7 +19,7 @@ use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::parts::*;
 use crate::pen::{self, Pen};
-use crate::record::Told;
+use crate::record::{LeftWhy, Told};
 use crate::riso::{self, Img as Pixels, Plate, Rgb8, Rng, col, hue, ink};
 
 /// `Toast.Kind`.
@@ -54,6 +54,16 @@ impl Fix {
             Fix::StopAsking | Fix::SetAlways => crate::app_access::Help::StopAsking(app),
         }
     }
+}
+
+/// A Quick Fix's answer that didn't land (`Message::left_alone`).
+#[derive(Clone, Copy, Debug)]
+pub struct Left {
+    pub why: LeftWhy,
+    /// It was to be pasted; else the panel was to show it.
+    pub to_paste: bool,
+    /// Iris read what was selected, not the whole box.
+    pub selected: bool,
 }
 
 /// `Message`: everything a message by your text says. The words are the Swift app's.
@@ -141,9 +151,28 @@ impl Message {
         Message { hold: 120.0, ..Self::new("checking…", Some("Reading the box you're in."), Kind::Neutral) }
     }
 
-    /// Quick Fix finished after the box changed, so it pasted nothing.
-    pub fn left_alone(_: Told) -> Message {
-        Message { hold: 4.0, ..Self::new("left it alone", Some("Your text changed while Iris was checking, so it pasted nothing."), Kind::Neutral) }
+    /// Quick Fix finished and left the text alone: the box changed, the person had gone somewhere else, or
+    /// nothing could tell whether the same words were still there. The answer is kept, so pressing `quick`
+    /// has it after all. `quick` is Quick Fix's own shortcut when it works now; None when it's turned off or
+    /// can't be heard (the menu bar slip has it too).
+    pub fn left_alone(left: Left, quick: Option<crate::store::Trigger>, _: Told) -> Message {
+        let so = if left.to_paste { "pasted nothing" } else { "didn't show its answer" };
+        let detail = match left.why {
+            LeftWhy::Changed => format!("Your text changed while Iris was checking, so it {so}."),
+            LeftWhy::OtherWindow => format!("You'd gone to another window, so Iris {so}."),
+            LeftWhy::OtherBox => format!("You'd gone to another box, so Iris {so}."),
+            LeftWhy::WentOn => format!("You'd typed or clicked since, so Iris {so}."),
+            LeftWhy::TooLate | LeftWhy::NoAnswer | LeftWhy::NotWatched => format!("Iris couldn't tell if your text was still the same, so it {so}."),
+        };
+        let first = match left.why {
+            LeftWhy::OtherWindow | LeftWhy::OtherBox => Some("Go back to your text, then "),
+            LeftWhy::WentOn if left.selected => Some("Select your text again, then "),
+            // The whole box, and that's where they are.
+            LeftWhy::WentOn => Some("When you're ready, "),
+            _ => None,
+        };
+        let extra = first.map(|first| format!("{first}{}.", quick.map_or("use Quick Fix".into(), crate::keys::press_in_words)));
+        Message { hold: if extra.is_some() { 6.0 } else { 4.0 }, extra, ..Self::new("left it alone", Some(&detail), Kind::Neutral) }
     }
 
     /// The shortcut in an app Iris is turned off in: its name and icon when known.
@@ -225,6 +254,8 @@ impl Message {
 pub fn states() -> Vec<(&'static str, Message)> {
     let (app, icon) = turned_off_app();
     let told = Told::already(); // told: pictures of messages, nothing happened
+    let tap = Some(crate::keys::quick_fix_default_trigger());
+    let left = |why| Left { why, to_paste: true, selected: true };
     vec![
         ("replaced", Message::replaced(true)),
         ("replaced-no-undo", Message::replaced(false)),
@@ -236,7 +267,7 @@ pub fn states() -> Vec<(&'static str, Message)> {
         ("checking", Message::checking()),
         ("turned-off-app", Message::turned_off(Some(app), icon, told)),
         ("turned-off-unknown", Message::turned_off(None, None, told)),
-        ("left-alone", Message::left_alone(told)),
+        ("left-alone", Message::left_alone(left(LeftWhy::Changed), tap, told)),
         ("password", Message::password(told)),
         ("nothing-to-read", Message::nothing_to_read(&crate::keys::caps(crate::keys::open_default()).iter().map(String::as_str).collect::<Vec<_>>())),
         ("empty", Message::problem("nothing to fix", "The box is empty. Type something, then try again.", told)),
@@ -250,6 +281,17 @@ pub fn states() -> Vec<(&'static str, Message)> {
         ("mac-asking", Message::mac_asking(Some("TextEdit"), told)),
         ("asked-before", Message::asked_before(Some("TextEdit"), told)),
         ("not-copied", Message::not_copied(told)),
+        ("left-alone-window", Message::left_alone(left(LeftWhy::OtherWindow), tap, told)),
+        ("left-alone-box", Message::left_alone(left(LeftWhy::OtherBox), tap, told)),
+        ("left-alone-unsure", Message::left_alone(left(LeftWhy::NoAnswer), tap, told)),
+        ("left-alone-typed", Message::left_alone(left(LeftWhy::WentOn), tap, told)),
+        ("left-alone-typed-keys", Message::left_alone(left(LeftWhy::WentOn), Some(crate::store::Trigger::Keys(crate::store::KeyCombo::QUICK_FIX)), told)),
+        ("left-alone-typed-hold", Message::left_alone(left(LeftWhy::WentOn), Some(crate::store::Trigger::Hold(crate::store::SingleKey::RightOption)), told)),
+        ("left-alone-typed-off", Message::left_alone(left(LeftWhy::WentOn), None, told)),
+        ("left-alone-typed-box", Message::left_alone(Left { selected: false, ..left(LeftWhy::WentOn) }, tap, told)),
+        ("left-alone-window-answer", Message::left_alone(Left { to_paste: false, ..left(LeftWhy::OtherWindow) }, tap, told)),
+        ("left-alone-typed-answer", Message::left_alone(Left { to_paste: false, ..left(LeftWhy::WentOn) }, tap, told)),
+        ("left-alone-unsure-answer", Message::left_alone(Left { to_paste: false, ..left(LeftWhy::NotWatched) }, tap, told)),
     ]
 }
 
@@ -1021,6 +1063,44 @@ fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn left(why: LeftWhy) -> Left {
+        Left { why, to_paste: true, selected: true }
+    }
+
+    /// Only a text that changed is said to have changed, and only an answer that was to be pasted, not
+    /// pasted.
+    #[test]
+    fn a_box_left_alone_says_why() {
+        let tap = Some(crate::keys::quick_fix_default_trigger());
+        let said = |left| spoken(&Message::left_alone(left, tap, Told::already())); // told: words only
+        assert!(said(left(LeftWhy::Changed)).contains("Your text changed"));
+        for why in [LeftWhy::OtherWindow, LeftWhy::OtherBox, LeftWhy::NoAnswer, LeftWhy::TooLate, LeftWhy::WentOn, LeftWhy::NotWatched] {
+            let (pasting, showing) = (said(left(why)), said(Left { to_paste: false, ..left(why) }));
+            assert!(!pasting.contains("changed") && pasting.contains("pasted nothing"), "{pasting}");
+            assert!(!showing.contains("pasted") && showing.contains("didn't show its answer"), "{showing}");
+        }
+        assert!(said(left(LeftWhy::OtherWindow)).contains("another window") && said(left(LeftWhy::OtherBox)).contains("another box"));
+        assert!(!said(left(LeftWhy::NotWatched)).contains("typed"), "nobody knows that");
+    }
+
+    /// The way back names Quick Fix's own shortcut, whichever kind it is, and doesn't ask for a selection
+    /// where the whole box was read.
+    #[test]
+    fn a_box_left_alone_names_the_shortcut() {
+        use crate::store::{KeyCombo, SingleKey, Trigger};
+        let extra = |left, quick| Message::left_alone(left, quick, Told::already()).extra; // told: words only
+        let whole = Left { selected: false, ..left(LeftWhy::WentOn) };
+        for t in [Trigger::Keys(KeyCombo::QUICK_FIX), crate::keys::quick_fix_default_trigger(), Trigger::Hold(SingleKey::RightOption)] {
+            let press = crate::keys::press_in_words(t);
+            assert_eq!(extra(left(LeftWhy::WentOn), Some(t)).unwrap(), format!("Select your text again, then {press}."));
+            assert_eq!(extra(whole, Some(t)).unwrap(), format!("When you're ready, {press}."));
+            assert_eq!(extra(left(LeftWhy::OtherWindow), Some(t)).unwrap(), format!("Go back to your text, then {press}."));
+            assert_eq!(extra(left(LeftWhy::Changed), Some(t)), None);
+        }
+        assert_eq!(extra(left(LeftWhy::WentOn), None).unwrap(), "Select your text again, then use Quick Fix.");
+        assert_eq!(extra(whole, None).unwrap(), "When you're ready, use Quick Fix.");
+    }
 
     /// The paper's size against the Swift messages (`Iris --toast-states`, measured off the
     /// PNGs at 2×): within a point.

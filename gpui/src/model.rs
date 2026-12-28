@@ -803,14 +803,24 @@ pub enum Verdict {
     Unchanged,
 }
 
-/// Lines of the writer's list that a tone's answer left out: more than half of them
-/// (`MissingList` in the engine).
+/// What a tone's answer left out: more than half of the writer's list, or a good part of the
+/// sentences (`MissingList` and `MissingText` in the engine).
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct LostLines {
     /// As the writer has them, bullets and all.
     pub lines: Vec<String>,
-    /// How many lines of the list there was anything to look for in.
+    /// How many lines of the list, or sentences, there was anything to look for in.
     pub of: usize,
+    /// Sentences, not the lines of a list.
+    #[serde(default)]
+    pub sentences: bool,
+}
+
+impl LostLines {
+    /// Whether `gone` of them still missing is worth saying (`MissingText.fewest` and `part`).
+    fn too_many(&self, gone: usize) -> bool {
+        if self.sentences { gone >= 4 && gone * 20 >= self.of * 3 } else { gone * 2 > self.of }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -821,7 +831,7 @@ pub struct Answer {
     /// Fix's verdict on how much changed; none for a tone.
     pub verdict: Option<Verdict>,
     pub translated: bool,
-    /// What this tone's answer left out of the writer's list, if that's most of it.
+    /// What this tone's answer left out, when that's most of the writer's list or a good part of the text.
     pub lost_lines: Option<LostLines>,
     /// Words Iris changed that the writer might put back (`reasons::could_be_meant`): (from, to).
     pub keep: Vec<(String, String)>,
@@ -1086,6 +1096,8 @@ pub enum Note {
     BigRewrite,
     /// A tone left most of the writer's list out. The answer stays as it came: they decide.
     ListMissing,
+    /// The same for a good part of the sentences.
+    TextMissing,
     /// The keys at hand. `fixes`: ↓ goes to the first fix (or a tone's change), to turn it off, or
     /// back on once they're all off (`Footer::left`).
     Keys { next_tone: bool, try_again: bool, fixes: bool },
@@ -1227,14 +1239,15 @@ impl Panel {
             .collect()
     }
 
-    /// Whether most of the writer's list is missing from what Replace would paste. Turning the
-    /// change that took it out off brings it back, and then there's nothing to say.
-    fn list_missing(&self) -> bool {
-        let Some(lost) = self.answer().and_then(|a| a.lost_lines.as_ref()) else { return false };
-        let Some(text) = self.text() else { return false };
+    /// Whether most of the writer's list, or a good part of the text, is missing from what Replace
+    /// would paste. Turning the change that took it out off brings it back, and then there's nothing to say.
+    fn missing(&self) -> Option<Note> {
+        let lost = self.answer()?.lost_lines.as_ref()?;
+        let text = self.text()?;
         // The whole line: "- 5" isn't back because "- 50" is there.
         let back = |line: &String| text.match_indices(line.as_str()).any(|(at, _)| !text[at + line.len()..].starts_with(char::is_alphanumeric));
-        lost.lines.iter().filter(|line| !back(line)).count() * 2 > lost.of
+        let gone = lost.lines.iter().filter(|line| !back(line)).count();
+        lost.too_many(gone).then_some(if lost.sentences { Note::TextMissing } else { Note::ListMissing })
     }
 
     pub fn footer(&self) -> Footer {
@@ -1276,9 +1289,9 @@ impl Panel {
                 Copied::Failed => Note::Problem(NOT_COPIED.into()),
                 _ => Note::Copied,
             }
-        } else if picked.is_none() && self.list_missing() {
+        } else if let Some(missing) = self.missing().filter(|_| picked.is_none()) {
             // Also when another go came out the same: it's still missing, and Replace is right there.
-            Note::ListMissing
+            missing
         } else if let Some(r) = &self.retry_note {
             Note::Retry(r.clone())
         } else if clean {
@@ -1315,13 +1328,25 @@ pub const SLACK: (&str, &str) = ("Slack", "com.tinyspeck.slackmacgap");
 pub const LONG: (&str, &str) = ("T3 Code (Nightly) Preview Edition", "com.t3tools.t3code");
 
 #[cfg(any(test, feature = "tooling"))]
+pub const STORY: &str = "The van is booked for Friday morning. Sam has the keys and the forms. We load the chairs before nine. The lift is broken again. Please take the back stairs. The caretaker wants a list of names. I will send it tonight. Lunch is on me. Call me if anything changes.";
+/// What a tone kept of `STORY`: its first line, and its last.
+#[cfg(any(test, feature = "tooling"))]
+pub const STORY_KEPT: &str = "The van is booked for Friday morning. Sam has the keys and the forms. Call me if anything changes.";
+#[cfg(any(test, feature = "tooling"))]
 pub const LIST: &str = "Parts for tuesday\n- 4 brake pads\n- 2 oil filters\n- wiper blades\n- 1 fan belt\n- spark plugs x8\n- coolant 5l\ncall me if anything is missing";
 
 impl LostLines {
     /// Every "- " line of `draft` gone, as the engine says it.
     pub fn all_of(draft: &str) -> LostLines {
         let lines: Vec<String> = draft.lines().filter(|l| l.starts_with("- ")).map(Into::into).collect();
-        LostLines { of: lines.len(), lines }
+        LostLines { of: lines.len(), lines, sentences: false }
+    }
+
+    /// Every sentence of `draft` but those in `kept` gone, as the engine says it.
+    pub fn sentences_of(draft: &str, kept: &str) -> LostLines {
+        let all: Vec<String> = draft.lines().flat_map(|l| l.split_inclusive(". ")).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let of = all.len();
+        LostLines { of, lines: all.into_iter().filter(|s| !kept.contains(s.as_str())).collect(), sentences: true }
     }
 }
 
@@ -1382,6 +1407,12 @@ pub fn states() -> Vec<State> {
         Phase::Done(a)
     };
 
+    let text_lost = || {
+        let mut a = Answer::tone(STORY, STORY_KEPT, false);
+        a.lost_lines = Some(LostLines::sentences_of(STORY, STORY_KEPT));
+        Phase::Done(a)
+    };
+
     vec![
         s("Fix · checking", base(original, Phase::Generating("hey, I".into()))),
         s("Fix · fixed · Slack", base(original, minor())),
@@ -1431,6 +1462,8 @@ pub fn states() -> Vec<State> {
         s("Fix · can only copy · couldn't copy", Panel { can_replace: false, copied: Copied::Failed, ..base(original, minor()) }),
         s(&format!("{tone} · most of the list missing"), toned(base(LIST, list_lost()))),
         s(&format!("{tone} · most of the list missing · long app name"), long(toned(base(LIST, list_lost())))),
+        s(&format!("{tone} · part of the text missing"), toned(base(STORY, text_lost()))),
+        s(&format!("{tone} · part of the text missing · long app name"), long(toned(base(STORY, text_lost())))),
     ]
 }
 
@@ -1477,7 +1510,7 @@ mod tests {
     #[test]
     fn every_state_shows_what_the_swift_check_expects() {
         let mut s = states();
-        assert_eq!(s.len(), 42);
+        assert_eq!(s.len(), 44);
         let f = s[8].panel.footer();
         assert_eq!((f.note, f.action), (Note::LooksGood, Action::Done));
         assert_eq!(f.app, Some(AppLabel::NothingToChange("Slack".into())));
@@ -1521,6 +1554,27 @@ mod tests {
         // Every change off: the writer's own text, and nothing to say about it.
         (0..p.changes().len()).for_each(|i| { p.toggle(i); });
         assert!(matches!(p.footer(), Footer { note: Note::Keys { .. }, action: Action::Done, .. }));
+    }
+
+    /// Sentences a tone skipped: said in words of their own, until they're back.
+    #[test]
+    fn missing_sentences_are_said_until_theyre_back() {
+        let mut p = states().into_iter().map(|s| s.panel).find(|p| p.footer().note == Note::TextMissing).unwrap();
+        assert_eq!((p.footer().action, p.text().unwrap().as_ref()), (Action::Replace, STORY_KEPT), "the answer is left as it came");
+        p.retry_note = Some("Came out the same".into());
+        assert_eq!(p.footer().note, Note::TextMissing, "another go didn't bring them back");
+        p.retry_note = None;
+        assert_eq!(p.changes().len(), 1, "{:?}", p.changes());
+        p.toggle(0);
+        assert!(p.text().unwrap() == STORY && matches!(p.footer().note, Note::Keys { .. }));
+    }
+
+    /// Four sentences of twenty-six are worth saying, and three aren't, nor four of twenty-seven.
+    #[test]
+    fn a_few_missing_sentences_arent_said() {
+        let of = |of: usize, sentences| LostLines { lines: vec![], of, sentences };
+        assert!(of(26, true).too_many(4) && !of(8, true).too_many(3) && !of(27, true).too_many(4));
+        assert!(of(98, false).too_many(50) && !of(98, false).too_many(49));
     }
 
     /// `from` answered with `to`, every "- " line of it gone.

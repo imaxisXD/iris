@@ -409,6 +409,8 @@ pub fn own_capture(target: Option<i32>, cx: &mut App) -> Option<crate::textbridg
         field_frame,
         can_replace: true,
         own: true,
+        #[cfg(target_os = "macos")]
+        named: None,
     })
 }
 

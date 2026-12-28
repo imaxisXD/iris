@@ -54,6 +54,8 @@ const SPACES: (&str, &str) = ("Sam ,thanks", "Sam, thanks");
 const NAME: (&str, &str) = ("Abhijyan", "Abhijeet");
 pub const REWRITE_CUE: &str = "rewrite all of this";
 pub const LOSES_LIST_CUE: &str = "lose most of my list";
+/// A tone hands back the first and the last line alone.
+pub const LOSES_TEXT_CUE: &str = "skip most of this";
 pub const TIMEOUT_CUE: &str = "take too long";
 const REWRITTEN: &str = "Here is a completely different sentence that says the same thing in other words.";
 /// Drafts in another language the stand-in can "translate", so a translated answer reads as one.
@@ -319,15 +321,26 @@ pub fn answer(text: &str, mode: &Mode, translated: bool) -> (Answer, usize) {
         let keep = if text.contains(OWN.0) { vec![(OWN.0.into(), OWN.1.into())] } else { vec![] };
         return (Answer::with(true, fixed, segments, Some(verdict), false, keep), changed);
     }
-    let loses_list = !is_fix && mode.id != "concise" && !mode.id.starts_with("custom-") && text.to_lowercase().contains(LOSES_LIST_CUE);
+    let keeps_everything = !is_fix && mode.id != "concise" && !mode.id.starts_with("custom-");
+    let loses_list = keeps_everything && text.to_lowercase().contains(LOSES_LIST_CUE);
+    let loses_text = keeps_everything && text.to_lowercase().contains(LOSES_TEXT_CUE);
     if loses_list {
         fixed = fixed.trim_end().lines().last().unwrap_or_default().into();
     }
+    if loses_text {
+        let lines: Vec<&str> = fixed.trim_end().lines().collect();
+        fixed = format!("{}\n{}", lines[0], lines[lines.len() - 1]);
+    }
+    let lost = if loses_list {
+        Some(crate::model::LostLines::all_of(text))
+    } else {
+        loses_text.then(|| crate::model::LostLines::sentences_of(text, &fixed))
+    };
     let toned = if is_fix { fixed } else { format!("{}: {fixed}", mode.label) };
     let segments = crate::model::one_mark_each(crate::model::diff(text, &toned));
     let changed = changed_words(&segments);
     let mut answer = Answer::with(is_fix, toned, segments, None, translated, vec![]);
-    answer.lost_lines = loses_list.then(|| crate::model::LostLines::all_of(text));
+    answer.lost_lines = lost;
     (answer, changed)
 }
 

@@ -330,6 +330,23 @@ pub fn trigger_inline(t: Trigger) -> String {
     trigger_inline_for(os(), t)
 }
 
+/// What to do with a trigger, in a sentence, its keys by the words on them: the Mac's symbols are specks in
+/// small letters ("press control + option + G", "press Ctrl+Alt+G", "tap left control twice", "hold right option").
+pub fn press_in_words(t: Trigger) -> String {
+    press_in_words_for(os(), t)
+}
+
+fn press_in_words_for(os: Os, t: Trigger) -> String {
+    match t {
+        Trigger::Keys(k) if os == Os::Mac => {
+            format!("press {}", caps_for(os, k).into_iter().map(|c| cap_from_label(c).1).collect::<Vec<_>>().join(" + "))
+        }
+        Trigger::Keys(_) => format!("press {}", trigger_inline_for(os, t)),
+        Trigger::TapTwice(k) => format!("tap {} twice", single_key_side_word_for(os, k)),
+        Trigger::Hold(k) => format!("hold {}", single_key_side_word_for(os, k)),
+    }
+}
+
 /// The default friendly TapTwice suggestion for this OS (`RightOption` on Mac, `RightControl` on Windows).
 pub fn easy_tap_twice_for(os: Os) -> SingleKey {
     match os {
@@ -904,6 +921,13 @@ mod tests {
         assert_eq!(caps_for(Os::Windows, quick).join("+"), "Ctrl+Alt+Shift+G");
         let win_g = KeyCombo { key_code: carbon::KEY_G, modifiers: carbon::CONTROL | carbon::CMD };
         assert_eq!(caps_for(Os::Windows, win_g), ["Ctrl", "Win", "G"]);
+        let press = |os, t| press_in_words_for(os, t);
+        assert_eq!(press(Os::Mac, Trigger::Keys(KeyCombo::QUICK_FIX)), "press control + option + shift + G");
+        assert_eq!(press(Os::Windows, Trigger::Keys(KeyCombo::QUICK_FIX)), "press Ctrl+Alt+Shift+G");
+        assert_eq!(press(Os::Mac, quick_fix_default_trigger()), "tap left control twice");
+        assert_eq!(press(Os::Windows, quick_fix_default_trigger()), "tap left Ctrl twice");
+        assert_eq!(press(Os::Mac, Trigger::Hold(SingleKey::RightOption)), "hold right option");
+        assert_eq!(press(Os::Mac, Trigger::Hold(SingleKey::Fn)), "hold fn");
         assert_eq!(trigger_inline_for(Os::Mac, Trigger::TapTwice(SingleKey::RightOption)), "right ⌥ twice");
         assert_eq!(trigger_inline_for(Os::Mac, Trigger::Hold(SingleKey::LeftControl)), "hold left ⌃");
         assert_eq!(trigger_inline_for(Os::Windows, Trigger::TapTwice(SingleKey::RightControl)), "right Ctrl twice");

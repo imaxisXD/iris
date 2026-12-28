@@ -143,7 +143,7 @@ The model is downloaded once, from Hugging Face, during setup.
 
 ## Updates
 
-Iris looks for a new version on GitHub when it starts and every few hours, and tells you when there is one. Choose **Get the new Iris…** in its menu, then **Update & reopen**: Iris downloads the update, checks that it's genuine, installs it and opens again. Your settings, words and model stay.
+Iris looks for a new version on GitHub when it starts and about once an hour while it's open, and tells you when there is one. Choose **Get the new Iris…** in its menu, then **Update & reopen**: Iris downloads the update, checks that it's genuine, installs it and opens again. Your settings, words and model stay.
 
 For important fixes, Iris downloads the update ahead of time, so it's ready when you are. If your version has a serious problem, Iris can ask you to update before it checks more text.
 
@@ -217,7 +217,7 @@ The signing step gives your builds a stable identity, so the Accessibility permi
 swift test                                                # engine, rewriter and protector rules
 scripts/build-app.sh                                      # build build/Iris.app without installing it
 gpui/scripts/build-app.sh                                 # a development copy (Iris GPUI, on ⌃⌥I) beside the installed Iris
-(cd gpui && cargo run -- --snap <dir>)                    # draw all 42 panel states as pictures
+(cd gpui && cargo run -- --snap <dir>)                    # draw all 44 panel states as pictures
 ```
 
 Build through the scripts rather than `swift build` or `cargo build` alone: only Xcode's build system compiles MLX's Metal shaders, and the app needs its helper beside it. The look follows a risograph zine: printed paper, pen lines, a pink plate printed off register, brush lettering.
