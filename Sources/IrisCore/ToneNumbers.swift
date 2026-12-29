@@ -215,9 +215,14 @@ public enum ToneNumbers {
                     }
                 }
             }
-            let taken = amounts.map(\.range)
+            // Both scans follow the text. Once an amount ends before a word,
+            // it cannot overlap that word or any later one.
+            var next = 0
             let words = ToneNumbers.words(of: text).filter { word in
-                !taken.contains { $0.overlaps(word.range) }
+                while next < amounts.count && amounts[next].range.upperBound <= word.range.lowerBound {
+                    next += 1
+                }
+                return next == amounts.count || !amounts[next].range.overlaps(word.range)
             }.map(\.word)
             values.formUnion(ToneNumbers.spelledOut(words))
             countsInOtherWords = words.contains { ToneNumbers.hindiNumbers.contains($0) }

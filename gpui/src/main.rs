@@ -23,6 +23,11 @@ mod hotkey;
 mod keycap;
 mod keys;
 mod went_on;
+#[cfg(any(windows, test))]
+mod page_lines;
+#[cfg(any(windows, test))]
+mod whole_box;
+mod still_same;
 mod words;
 mod icon_moves;
 mod icons;
@@ -85,6 +90,7 @@ mod setup_proof;
 mod setup_sky;
 mod setup_storyboard;
 mod slip;
+mod source;
 mod star;
 mod stay_awake;
 mod store;

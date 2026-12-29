@@ -12,12 +12,14 @@ import yyjson
 /// all. So a new model can't be read wrongly here, only more slowly. `FlatTokenizerTests` compares the
 /// two libraries; run it on a new model's own files before pinning them (`IRIS_TOKENIZER_FILES`).
 ///
-/// It parts with swift-transformers in one thing, on purpose: it works on bytes, as the tokenizer the models
+/// It parts with swift-transformers in two things, on purpose. It works on bytes, as the tokenizer the models
 /// were trained with (Hugging Face's own) does. swift-transformers works on Swift strings, where an accent
 /// belongs to the character before it and two spellings of one letter are equal. So with an accent on its own
 /// after a space or a sign, letters like Å (U+212B) in Gemma, or "\r\r\n" in Qwen, it splits or joins the text
 /// differently, and it writes Gemma's word for "space, accent" with a ▁ in it. Here those come out as the
 /// models learned them. Ordinary text got the same ids from both in every language tried (18).
+/// And going back to text it writes the bytes a list of Gemma's words ends with, which swift-transformers
+/// leaves out, so an answer's last character arrives when it's one Gemma spells in bytes.
 ///
 /// Nothing changes after `init`, so any number of threads can use one, and each load has its own.
 final class FlatTokenizer: Sendable {
@@ -187,8 +189,9 @@ final class FlatTokenizer: Sendable {
                 }
             }
         }
-        // swift-transformers leaves out the bytes a list of Gemma's words ends with, and so does this.
-        if kind == .bytes { flush() }
+        // Also the bytes a list of Gemma's words ends with, which swift-transformers leaves out: they can be a
+        // whole character (🫨), and one still being spelled has to show as U+FFFD for `ScalarStreamDecoder` to wait.
+        flush()
         let decoded = String(decoding: text, as: UTF8.self)
         return tidiesSpaces ? Self.tidied(decoded) : decoded
     }

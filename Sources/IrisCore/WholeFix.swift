@@ -103,7 +103,7 @@ enum WholeFix {
                 let next = parts.indices.filter { $0 != j }.map { fits[i][$0] }.max() ?? 0
                 guard fits[i][j] - next >= clearlyBetter else { return nil }
             }
-            let text = old[j].number == nil ? now : old[j].mark + new[i].rest
+            let text = old[j].number == nil ? now : new[i].under(old[j].mark)
             // Two lines run together, or half of one.
             let had = words(was.core)
             guard abs(words(text) - had) <= 1 + had / 4 else { return nil }

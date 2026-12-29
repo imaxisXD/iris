@@ -14,7 +14,11 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 setup, version, key = Path(sys.argv[1]), sys.argv[2].lstrip("v"), Path(sys.argv[3])
 if setup.name not in ("Iris-Setup-x64.exe", "Iris-Setup-arm64.exe"):
     sys.exit(f"{setup.name}: a release's installer is Iris-Setup-x64.exe or Iris-Setup-arm64.exe (Iris looks for the manifest under that name)")
-sha = hashlib.sha256(setup.read_bytes()).hexdigest()
+digest = hashlib.sha256()
+with setup.open("rb") as installer:
+    for chunk in iter(lambda: installer.read(1 << 20), b""):
+        digest.update(chunk)
+sha = digest.hexdigest()
 manifest = f"iris windows release v1\nversion {version}\nsha256 {sha}\n".encode()
 private = load_pem_private_key(key.read_bytes(), password=None)
 (setup.parent / f"{setup.stem}.manifest").write_bytes(manifest)

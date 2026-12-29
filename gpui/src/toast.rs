@@ -19,7 +19,7 @@ use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::parts::*;
 use crate::pen::{self, Pen};
-use crate::record::{LeftWhy, Told};
+use crate::record::{LeftWhy, ReplaceWhy, Told};
 use crate::riso::{self, Img as Pixels, Plate, Rgb8, Rng, col, hue, ink};
 
 /// `Toast.Kind`.
@@ -134,6 +134,16 @@ impl Message {
     /// Copy on text that can't be edited where it is.
     pub fn copied() -> Message {
         Message { keys: crate::keys::command("V"), ..Self::new("copied", Some("Paste it where you need it."), Kind::Success) }
+    }
+
+    /// Replace pasted nothing: "copied", and why when the person can tell what happened.
+    pub fn copied_because(why: ReplaceWhy) -> Message {
+        let extra = match why {
+            ReplaceWhy::Changed => "Your text has changed since, so Iris left it alone.",
+            ReplaceWhy::NoLongerSelected => "That text isn't selected any more, so Iris left it alone.",
+            _ => return Self::copied(),
+        };
+        Message { hold: 6.0, extra: Some(extra.into()), ..Self::copied() }
     }
 
     /// The answer didn't get onto the clipboard: another app wouldn't let go of it.
@@ -292,6 +302,8 @@ pub fn states() -> Vec<(&'static str, Message)> {
         ("left-alone-window-answer", Message::left_alone(Left { to_paste: false, ..left(LeftWhy::OtherWindow) }, tap, told)),
         ("left-alone-typed-answer", Message::left_alone(Left { to_paste: false, ..left(LeftWhy::WentOn) }, tap, told)),
         ("left-alone-unsure-answer", Message::left_alone(Left { to_paste: false, ..left(LeftWhy::NotWatched) }, tap, told)),
+        ("copied-changed", Message::copied_because(ReplaceWhy::Changed)),
+        ("copied-not-selected", Message::copied_because(ReplaceWhy::NoLongerSelected)),
     ]
 }
 

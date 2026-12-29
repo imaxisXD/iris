@@ -282,6 +282,18 @@ pub enum ReplaceWhy {
     MenuOpen,
     /// The app lost the keyboard on the way.
     LostFocus,
+    /// Not everything in the box was selected, or nothing could tell, so a paste would have left the
+    /// old text beside the new.
+    NotSelected,
+    /// The editor holds more than it drew (a long note, a link's address), and the answer couldn't be put
+    /// in without losing it.
+    NotAllShown,
+    /// The app would have given a list in it other numbers (Obsidian).
+    ListNumbers,
+    /// The box holds other words than the answer was made from: somebody wrote on with the panel open.
+    Changed,
+    /// What the answer was made from isn't selected any more.
+    NoLongerSelected,
     /// The app's own copy came late, and pasting again didn't work.
     LateCopy,
     /// The box still held the old text afterwards.

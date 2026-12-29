@@ -14,14 +14,16 @@
 //! and its description ("Notepad") is its name.
 
 use super::*;
+use crate::page_lines::Piece;
 use crate::terminals::{Copied, Terminal};
+use crate::whole_box::{holds_all, nothing_written, Selected, TextBox};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use windows::core::{BSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, STILL_ACTIVE, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
@@ -30,21 +32,22 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern, TextUnit_Line, TreeScope_Descendants,
+    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character, TextUnit_Format, TextUnit_Line, TreeScope_Descendants, TreeScope_Subtree,
     UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId,
     UIA_NamePropertyId,
-    UIA_ProcessIdPropertyId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
+    UIA_ForegroundColorAttributeId, UIA_ProcessIdPropertyId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_INSERT, VK_LWIN,
-    VK_MENU, VK_RETURN, VK_SPACE, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_INSERT, VK_LWIN,
+    VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindow, GA_ROOT, GUITHREADINFO, SMTO_ABORTIFHUNG, SW_RESTORE, WM_COPY,
+    RealGetWindowClassW, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic, SendMessageTimeoutW,
+    SetForegroundWindow, ShowWindow, GA_ROOT, GUITHREADINFO, SMTO_ABORTIFHUNG, SW_RESTORE, WM_COPY, WM_GETTEXTLENGTH,
 };
 
 /// A UI Automation element (free-threaded: COM's multithreaded apartment).
@@ -674,7 +677,7 @@ fn read_focused(ua: &IUIAutomation, cache_req: Option<&IUIAutomationCacheRequest
             if let Ok(sel) = tp.GetSelection() {
                 if sel.Length().unwrap_or(0) > 0 {
                     if let Ok(range) = sel.GetElement(0) {
-                        if let Some(t) = bstr(range.GetText(-1)).filter(|t| !t.is_empty()) {
+                        if let Some(t) = text_of(ua, &el, tp, Some(&range)).filter(|t| !t.is_empty()) {
                             read.text = Some(t);
                             read.scope = Scope::Selection;
                             sel_range = Some(range);
@@ -683,9 +686,7 @@ fn read_focused(ua: &IUIAutomation, cache_req: Option<&IUIAutomationCacheRequest
                 }
             }
             if read.text.is_none() {
-                if let Ok(doc) = tp.DocumentRange() {
-                    read.text = bstr(doc.GetText(-1));
-                }
+                read.text = text_of(ua, &el, tp, None);
             }
         }
         if let Ok(vp) = el
@@ -730,6 +731,91 @@ fn read_focused(ua: &IUIAutomation, cache_req: Option<&IUIAutomationCacheRequest
         }
         Some(read)
     }
+}
+
+/// What a box says it holds, or `part` of it, with a page's lines put right (`page_lines`).
+unsafe fn text_of(ua: &IUIAutomation, el: &IUIAutomationElement, tp: &IUIAutomationTextPattern, part: Option<&IUIAutomationTextRange>) -> Option<String> {
+    unsafe {
+        let all = tp.DocumentRange().ok()?;
+        let said = bstr(part.unwrap_or(&all).GetText(-1))?;
+        if !said.contains('\n') || bstr(el.CurrentFrameworkId()).as_deref() != Some("Chrome") {
+            return Some(said);
+        }
+        let put_right = || {
+            let whole = if part.is_some() { bstr(all.GetText(-1))? } else { said.clone() };
+            let lines = crate::page_lines::lines(&whole, &pieces(ua, el)?)?;
+            let Some(part) = part else { return Some(lines.text()) };
+            // Where the part begins, by what's before it.
+            let before = all.Clone().ok()?;
+            before.MoveEndpointByRange(TextPatternRangeEndpoint_End, part, TextPatternRangeEndpoint_Start).ok()?;
+            let from = bstr(before.GetText(-1))?.chars().count();
+            let whole: Vec<char> = whole.chars().collect();
+            let mine: Vec<char> = said.chars().collect();
+            // The break it begins after is said with either side.
+            let from = [from, from + 1].into_iter().find(|&f| whole.get(f..f + mine.len()) == Some(&mine[..]))?;
+            Some(lines.part(from, from + mine.len()))
+        };
+        Some(put_right().unwrap_or(said))
+    }
+}
+
+/// More than any message is made of: reading them all would keep the person waiting.
+const MOST_PIECES: usize = 20_000;
+
+/// The pieces a page's box is made of, all asked for at once.
+unsafe fn pieces(ua: &IUIAutomation, el: &IUIAutomationElement) -> Option<Vec<Piece>> {
+    unsafe {
+        let ask = ua.CreateCacheRequest().ok()?;
+        ask.AddProperty(UIA_NamePropertyId).ok()?;
+        ask.AddProperty(UIA_ControlTypePropertyId).ok()?;
+        ask.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+        ask.SetTreeScope(TreeScope_Subtree).ok()?;
+        ask.SetTreeFilter(&ua.RawViewCondition().ok()?).ok()?;
+        let top = el.BuildUpdatedCache(&ask).ok()?;
+        let mut out = vec![];
+        for (part, child) in children(&top).iter().enumerate() {
+            collect(child, part, false, &mut out);
+            if out.len() > MOST_PIECES {
+                return None;
+            }
+        }
+        Some(out)
+    }
+}
+
+unsafe fn children(el: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
+    unsafe {
+        let Ok(list) = el.GetCachedChildren() else { return vec![] }; // dropped: it has none
+        (0..list.Length().unwrap_or(0)).filter_map(|i| list.GetElement(i).ok()).collect() // dropped: with one missing, the pieces don't spell the text
+    }
+}
+
+/// `alone`: it's all there is in its block.
+unsafe fn collect(el: &IUIAutomationElement, part: usize, alone: bool, out: &mut Vec<Piece>) {
+    unsafe {
+        let name = bstr(el.CachedName()).unwrap_or_default(); // dropped: it has no name
+        let place = el.CachedBoundingRectangle().ok().filter(|r| r.right > r.left && r.bottom > r.top).map(|r| [r.left, r.top, r.right, r.bottom]);
+        if el.CachedControlType().is_ok_and(|t| t.0 == 50020 /* Text */) {
+            out.push(Piece { empty_line: alone && name == "\n", text: name, part, unnamed: false, place });
+            return;
+        }
+        let inside = children(el);
+        if inside.is_empty() {
+            out.push(Piece { text: crate::page_lines::PICTURE.into(), part, empty_line: false, unnamed: name.is_empty(), place });
+        }
+        // A mark nobody sees beside it (Slate's) doesn't fill a line.
+        let filled = inside.iter().filter(|c| !bstr(c.CachedName()).is_some_and(|n| !n.is_empty() && n.chars().all(crate::rich::is_nothing))).count();
+        for child in &inside {
+            collect(child, part, filled == 1, out);
+        }
+    }
+}
+
+/// Whether the box is an editor whose own copy is its source, word for word: CodeMirror. It draws
+/// only the lines near the screen, and not all that's in them (`source`).
+pub fn holds_source(c: &Captured) -> bool {
+    let Some(el) = c.element.clone() else { return false };
+    on_uia(move |_, _| unsafe { bstr(el.raw().CurrentClassName()) }).flatten().is_some_and(|c| c.split_whitespace().any(|c| c == "cm-content"))
 }
 
 /// The first rectangle a text range covers on screen.
@@ -795,6 +881,195 @@ pub fn somebody_over(_c: &Captured) -> bool {
     false
 }
 
+/// The box Iris read, asked what's selected in it (`whole_box`).
+pub struct BoxOf<'a>(pub &'a Captured);
+
+impl TextBox for BoxOf<'_> {
+    fn selected(&self) -> Selected {
+        let Some(el) = self.0.element.clone() else { return Selected::Unknown };
+        let read = self.0.text.clone();
+        on_uia(move |ua, _| unsafe {
+            let Some(el) = the_box(ua, el.raw(), &read) else { return Selected::Elsewhere };
+            match what_is_selected(&el) {
+                Some(Selected::Nothing) | None => in_an_old_box(&el).or_else(|| what_is_selected(&el)).unwrap_or(Selected::Unknown),
+                Some(says) => says,
+            }
+        })
+        .unwrap_or(Selected::Unknown)
+    }
+
+    fn select_all(&self) {
+        let Some(el) = self.0.element.clone() else { return };
+        let read = self.0.text.clone();
+        let asked = on_uia(move |ua, _| unsafe {
+            let Some(el) = the_box(ua, el.raw(), &read) else { return false };
+            let el = &el;
+            let by_its_range = || el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?.DocumentRange()?.Select();
+            by_its_range().is_ok() || old_box(el).is_some_and(|hwnd| send(hwnd, EM_SETSEL, 0, -1).is_some())
+        });
+        crate::live::news(&format!("paste: the box asked to select everything itself: {}", asked == Some(true)));
+    }
+
+    fn ctrl_a(&self) {
+        wait_for_keys_up();
+        ctrl(b'A' as u16);
+        self.wait(35);
+    }
+
+    fn copies_all(&self) -> bool {
+        let before = clipboard_count();
+        if !has_keyboard(self.0.pid) {
+            return false;
+        }
+        copy_shortcut();
+        clipboard_changed_within(before, 800) && copied_all(self.0)
+    }
+
+    fn wait(&self, ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
+    fn clock(&self) -> u64 {
+        static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+        START.elapsed().as_millis() as u64
+    }
+}
+
+/// The box that was read, if it has the keyboard. A page may have made its box anew meanwhile (React
+/// does): the old one is gone, and the one with the keyboard holds the very text that was read.
+unsafe fn the_box(ua: &IUIAutomation, el: &IUIAutomationElement, read: &str) -> Option<IUIAutomationElement> {
+    unsafe {
+        let now = ua.GetFocusedElement().ok()?;
+        if has_the_keyboard(ua, &now, el) {
+            return Some(el.clone());
+        }
+        if el.CurrentProcessId().is_ok() {
+            return None;
+        }
+        let tp = now.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+        let text = text_of(ua, &now, &tp, None)?;
+        (text.replace("\r\n", "\n").replace('\r', "\n") == read).then_some(now)
+    }
+}
+
+/// `None` when the box doesn't say.
+unsafe fn what_is_selected(el: &IUIAutomationElement) -> Option<Selected> {
+    unsafe {
+        let tp = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+        let all = tp.DocumentRange().ok()?;
+        let ranges = tp.GetSelection().ok()?;
+        let n = ranges.Length().ok()?;
+        if n == 1 {
+            // The ends compared first: a long text needn't be read twice.
+            let one = ranges.GetElement(0).ok()?;
+            let ends = |a: &IUIAutomationTextRange, e, b: &IUIAutomationTextRange, f| a.CompareEndpoints(e, b, f);
+            use TextPatternRangeEndpoint_End as END;
+            use TextPatternRangeEndpoint_Start as START;
+            // Its text comes from elsewhere (its value).
+            if ends(&all, START, &all, END).is_ok_and(|o| o == 0) {
+                return None;
+            }
+            if let (Ok(_), Ok(from), Ok(to)) = (ends(&all, START, &all, END), ends(&one, START, &all, START), ends(&one, END, &all, END)) {
+                if from <= 0 && to >= 0 {
+                    return Some(Selected::All);
+                }
+                // Its ends are believed: the loose look below would take a word before them for a list's sign.
+                let left_out = |at_start: bool| {
+                    let rest = all.Clone().ok()?;
+                    if at_start { rest.MoveEndpointByRange(END, &one, START) } else { rest.MoveEndpointByRange(START, &one, END) }.ok()?;
+                    bstr(rest.GetText(-1))
+                };
+                if let (Some(before), Some(after)) = (left_out(true), left_out(false)) {
+                    let nothing = ends(&one, START, &one, END).is_ok_and(|o| o == 0);
+                    return Some(if !nothing && nothing_written(&before) && nothing_written(&after) { Selected::All } else { Selected::NotAll });
+                }
+            }
+        }
+        if n == 0 {
+            return Some(Selected::Nothing);
+        }
+        let mut selected = String::new();
+        for i in 0..n {
+            selected += &bstr(ranges.GetElement(i).ok()?.GetText(-1))?;
+        }
+        if selected.is_empty() {
+            return Some(Selected::NotAll);
+        }
+        let whole = bstr(all.GetText(-1)).filter(|t| !t.trim().is_empty())?;
+        Some(if holds_all(&whole, &selected) { Selected::All } else { Selected::NotAll })
+    }
+}
+
+/// Windows' own text box, whatever the app calls it: some (WinForms' with several lines) tell UI
+/// Automation their text and nothing about what's selected, but answer the old messages.
+unsafe fn old_box(el: &IUIAutomationElement) -> Option<HWND> {
+    let hwnd = unsafe { el.CurrentNativeWindowHandle() }.ok().filter(|h| !h.0.is_null())?;
+    let mut name = [0u16; 64];
+    let n = unsafe { RealGetWindowClassW(hwnd, &mut name) } as usize;
+    let kind = String::from_utf16_lossy(&name[..n]).to_ascii_lowercase();
+    (kind == "edit" || class_of(hwnd).to_ascii_lowercase().contains("richedit")).then_some(hwnd)
+}
+
+/// `None`: no answer in time.
+unsafe fn send(hwnd: HWND, message: u32, w: usize, l: isize) -> Option<usize> {
+    let mut answer = 0usize;
+    let sent = unsafe { SendMessageTimeoutW(hwnd, message, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 100, Some(&mut answer)) };
+    (sent.0 != 0).then_some(answer)
+}
+
+/// An `old_box` that counts its characters as its text has them. A rich one counts the ends of lines its
+/// own way.
+unsafe fn numbered_box(el: &IUIAutomationElement) -> Option<HWND> {
+    unsafe { old_box(el) }.filter(|h| !class_of(*h).to_ascii_lowercase().contains("richedit"))
+}
+
+/// What a `numbered_box` says is selected.
+unsafe fn in_an_old_box(el: &IUIAutomationElement) -> Option<Selected> {
+    unsafe {
+        let hwnd = numbered_box(el)?;
+        let (mut from, mut to) = (0u32, 0u32);
+        send(hwnd, EM_GETSEL, &mut from as *mut u32 as usize, &mut to as *mut u32 as isize)?;
+        let length = send(hwnd, WM_GETTEXTLENGTH, 0, 0)?;
+        Some(if length > 0 && from == 0 && to as usize >= length { Selected::All } else { Selected::NotAll })
+    }
+}
+
+/// Whether the box `el` is where the keyboard is, `now` being what Windows names: in a page the
+/// whole page, or a piece of the box (a line, a link).
+unsafe fn has_the_keyboard(ua: &IUIAutomation, now: &IUIAutomationElement, el: &IUIAutomationElement) -> bool {
+    unsafe {
+        ua.CompareElements(now, el).map(|x| x.as_bool()).unwrap_or(false)
+            || (now.CurrentControlType().map(|t| t.0) == Ok(50030 /* Document */)
+                && el.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false))
+            || is_inside(ua, now, el)
+    }
+}
+
+/// Whether `piece` is somewhere in `el`. Not another box in it.
+unsafe fn is_inside(ua: &IUIAutomation, piece: &IUIAutomationElement, el: &IUIAutomationElement) -> bool {
+    unsafe {
+        let Ok(tree) = ua.RawViewWalker() else { return false }; // dropped: not sure it's the box, so nothing is pasted, and that is recorded
+        let mut at = piece.clone();
+        for _ in 0..12 {
+            if matches!(at.CurrentControlType().map(|t| t.0), Ok(50004 /* Edit */ | 50003 /* ComboBox */ | 50030 /* Document */ | 50032 /* Window */)) {
+                return false;
+            }
+            let Ok(up) = tree.GetParentElement(&at) else { return false }; // dropped: the top was reached
+            if ua.CompareElements(&up, el).is_ok_and(|same| same.as_bool()) {
+                return true;
+            }
+            at = up;
+        }
+        false
+    }
+}
+
+/// Whether what the app has just copied is all the words Iris read.
+pub fn copied_all(c: &Captured) -> bool {
+    !matches!(terminals::copied(c.bundle_id.as_deref(), &copy_notes()), Copied::Line)
+        && clipboard_string().is_some_and(|t| holds_all(&c.text, &t))
+}
+
 /// Whether the window Iris read is still the one in front.
 pub fn still_in_front(c: &Captured) -> bool {
     let fg = unsafe { GetForegroundWindow() };
@@ -803,21 +1078,19 @@ pub fn still_in_front(c: &Captured) -> bool {
 }
 
 /// Whether the box Iris read has the keyboard and holds the same text, or why that
-/// can't be told.
+/// can't be told. What was selected is compared with what's selected, and a whole box with all of it:
+/// either in place of the other would put the answer beside the old text, or over newer words.
 fn holds(c: &Captured, whole_box: bool) -> Result<bool, LeftWhy> {
     let expected_el = c.element.clone().ok_or(LeftWhy::NoAnswer)?;
     if !still_in_front(c) {
         return Err(LeftWhy::OtherWindow);
     }
     let expected_text = c.text.clone();
+    let whole_box = whole_box || c.scope == Scope::WholeField;
     on_uia(move |ua, _| unsafe {
         let el = expected_el.raw();
         let focused_match = match ua.GetFocusedElement() {
-            Ok(now) => {
-                ua.CompareElements(&now, el).map(|x| x.as_bool()).unwrap_or(false)
-                    || (now.CurrentControlType().map(|t| t.0) == Ok(50030 /* Document */)
-                        && el.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false))
-            }
+            Ok(now) => has_the_keyboard(ua, &now, el),
             Err(_) => return Err(LeftWhy::NoAnswer),
         };
         if !focused_match {
@@ -829,14 +1102,15 @@ fn holds(c: &Captured, whole_box: bool) -> Result<bool, LeftWhy> {
                 && let Ok(sel) = tp.GetSelection()
                 && sel.Length().unwrap_or(0) > 0
                 && let Ok(range) = sel.GetElement(0)
-                && let Some(t) = bstr(range.GetText(-1)).filter(|t| !t.is_empty())
+                && let Some(t) = text_of(ua, el, &tp, Some(&range)).filter(|t| !t.is_empty())
             {
                 text = Some(t);
             }
-            if text.is_none()
-                && let Ok(doc) = tp.DocumentRange()
-            {
-                text = bstr(doc.GetText(-1));
+            if text.is_none() && !whole_box {
+                return Ok(false);
+            }
+            if text.is_none() {
+                text = text_of(ua, el, &tp, None);
             }
         }
         if text.as_deref().is_none_or(str::is_empty)
@@ -850,12 +1124,151 @@ fn holds(c: &Captured, whole_box: bool) -> Result<bool, LeftWhy> {
     .unwrap_or(Err(LeftWhy::NoAnswer))
 }
 
+/// Where the caret or the selection stood in the box, to put it back.
+pub enum Stood {
+    /// An old box's own numbers.
+    Between(u32, u32),
+    At(TextRange),
+}
+
+/// Kept on Iris's own UI Automation thread, in COM's multithreaded apartment.
+pub struct TextRange(IUIAutomationTextRange);
+unsafe impl Send for TextRange {}
+
+pub fn stands(c: &Captured) -> Option<Stood> {
+    let el = c.element.clone()?;
+    on_uia(move |_, _| unsafe {
+        let el = el.raw();
+        if let Some(hwnd) = numbered_box(el) {
+            let (mut from, mut to) = (0u32, 0u32);
+            send(hwnd, EM_GETSEL, &mut from as *mut u32 as usize, &mut to as *mut u32 as isize)?;
+            return Some(Stood::Between(from, to));
+        }
+        let ranges = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?.GetSelection().ok()?;
+        if ranges.Length().ok()? != 1 {
+            return None;
+        }
+        Some(Stood::At(TextRange(ranges.GetElement(0).ok()?.Clone().ok()?)))
+    })
+    .flatten()
+}
+
+/// Nothing was pasted, and everything is selected: the next key would wipe it. The caret goes back where it
+/// `stood`, or to the end of the text. Only in the box that was read, and only while it has the keyboard.
+pub fn unselect(c: &Captured, stood: Option<Stood>, there: impl Fn() -> bool) {
+    let Some(el) = c.element.clone() else { return };
+    let read = c.text.clone();
+    let left = there() && on_uia(move |ua, _| unsafe {
+        let Some(el) = the_box(ua, el.raw(), &read) else { return false };
+        match stood {
+            Some(Stood::Between(from, to)) => {
+                if let Some(hwnd) = numbered_box(&el) {
+                    send(hwnd, EM_SETSEL, from as usize, to as isize);
+                }
+            }
+            Some(Stood::At(range)) => drop(range.0.Select()), // dropped: looked at next, and a key does it then
+            None => {}
+        }
+        // A page hears of it a moment later.
+        for ms in [0, 20, 40] {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            let says = in_an_old_box(&el).or_else(|| what_is_selected(&el));
+            if matches!(says, Some(Selected::NotAll | Selected::Nothing)) {
+                return false;
+            }
+        }
+        true
+    }) == Some(true);
+    if left && there() {
+        wait_for_keys_up();
+        let press = |up: bool| {
+            let mut k = key(VK_RIGHT, up);
+            unsafe { k.Anonymous.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY };
+            k
+        };
+        unsafe { SendInput(&[press(false), press(true)], std::mem::size_of::<INPUT>() as i32) };
+    }
+    crate::live::news(&format!("paste: nothing left selected{}", if left { ", by a key" } else { "" }));
+}
+
+/// The box's text without what an app suggests writing next (Gmail's Smart Compose): one run of words right
+/// after the caret, in another colour than the words before it. What a person puts in, a name picked from a
+/// list too, stands before the caret.
+unsafe fn without_suggestion(tp: &IUIAutomationTextPattern) -> Option<String> {
+    unsafe {
+        let ranges = tp.GetSelection().ok()?;
+        let caret = (ranges.Length().ok()? == 1).then(|| ranges.GetElement(0).ok())??;
+        if caret.CompareEndpoints(TextPatternRangeEndpoint_Start, &caret, TextPatternRangeEndpoint_End).ok()? != 0 {
+            return None;
+        }
+        let (last, next) = (caret.Clone().ok()?, caret.Clone().ok()?);
+        last.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1).ok()?;
+        next.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Format, 1).ok()?;
+        let in_line = |r: &IUIAutomationTextRange| bstr(r.GetText(-1)).is_some_and(|t| !t.is_empty() && !t.contains(['\r', '\n']));
+        let colour = |r: &IUIAutomationTextRange| i32::try_from(&r.GetAttributeValue(UIA_ForegroundColorAttributeId).ok()?).ok(); // dropped: more than one, or it doesn't say
+        if !in_line(&last) || !in_line(&next) || colour(&last)? == colour(&next)? {
+            return None;
+        }
+        let (before, after) = (tp.DocumentRange().ok()?, tp.DocumentRange().ok()?);
+        before.MoveEndpointByRange(TextPatternRangeEndpoint_End, &next, TextPatternRangeEndpoint_Start).ok()?;
+        after.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &next, TextPatternRangeEndpoint_End).ok()?;
+        Some(bstr(before.GetText(-1))? + &bstr(after.GetText(-1))?)
+    }
+}
+
+/// What the box Iris read says now, asked as it was read (`still_same`).
+pub fn now_in(c: &Captured) -> crate::still_same::Now {
+    use crate::still_same::Now;
+    let Some(el) = c.element.clone() else { return Now::default() };
+    let (scope, read) = (c.scope, c.text.clone());
+    on_uia(move |ua, _| unsafe {
+        let el = el.raw();
+        // A page may have made its box anew: nobody can tell, here.
+        if el.CurrentProcessId().is_err() {
+            return Now::default();
+        }
+        let elsewhere = !super::under_test() && ua.GetFocusedElement().is_ok_and(|now| !has_the_keyboard(ua, &now, el));
+        if elsewhere {
+            return Now { elsewhere, ..Now::default() };
+        }
+        // As the page says it: its lines aren't put right (`page_lines`), for the ends of lines don't count.
+        let tp = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok(); // dropped: a box without one is asked for its value
+        if scope == Scope::Selection {
+            let selected = tp.as_ref().and_then(|tp| {
+                let ranges = tp.GetSelection().ok()?;
+                if ranges.Length().ok()? == 0 {
+                    return Some(String::new());
+                }
+                bstr(ranges.GetElement(0).ok()?.GetText(-1))
+            });
+            return Now { selected, ..Now::default() };
+        }
+        let mut all = tp.as_ref().and_then(|tp| bstr(tp.DocumentRange().ok()?.GetText(-1)));
+        let value = || bstr(el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?.CurrentValue());
+        if all.as_deref().is_none_or(str::is_empty) {
+            all = value();
+        } else if all.as_deref().is_some_and(|t| super::only_its_label(t, &bstr(el.CurrentName()).unwrap_or_default(), &value().unwrap_or_else(|| t.into()))) { // dropped: it has no name
+            all = None;
+        }
+        // Words the app suggests, in grey after the caret, came or went by themselves.
+        if let (Some(tp), Some(said)) = (&tp, &all)
+            && !crate::still_same::same_words(said, &read)
+            && let Some(own) = without_suggestion(tp).filter(|own| crate::still_same::same_words(own, &read))
+        {
+            crate::live::news("paste: a suggestion stands after the caret");
+            all = Some(own);
+        }
+        Now { all, ..Now::default() }
+    })
+    .unwrap_or_default() // dropped: it doesn't say, so it's pasted into as before
+}
+
 /// What the box holds now.
 pub fn current_text(c: &Captured) -> Option<String> {
     let el = c.element.clone()?;
-    on_uia(move |_, _| unsafe {
+    on_uia(move |ua, _| unsafe {
         if let Ok(tp) = el.raw().GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
-            return bstr(tp.DocumentRange().ok()?.GetText(-1)).map(|t| t.replace("\r\n", "\n"));
+            return text_of(ua, el.raw(), &tp, None).map(|t| t.replace("\r\n", "\n"));
         }
         bstr(el.raw().GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?.CurrentValue())
     })
@@ -1009,7 +1422,16 @@ fn clipboard_data(kind: u32) -> Option<Vec<u8>> {
 pub fn copy_notes() -> String {
     static KINDS: OnceLock<(u32, u32)> = OnceLock::new();
     let (zed, page) = *KINDS.get_or_init(|| (format("GPUI internal metadata"), format("Chromium Web Custom MIME Data Format")));
+    if line_formats().into_iter().any(|f| unsafe { IsClipboardFormatAvailable(f) }.is_ok()) {
+        return terminals::WHOLE_LINE.into();
+    }
     clipboard_data(zed).or_else(|| clipboard_data(page)).map(|d| super::wide(&d)).unwrap_or_default()
+}
+
+/// What Visual Studio, Notepad++ and other editors add to a copy of the whole line, made with nothing selected.
+fn line_formats() -> [u32; 2] {
+    static KINDS: OnceLock<[u32; 2]> = OnceLock::new();
+    *KINDS.get_or_init(|| [format("MSDEVLineSelect"), format("VisualStudioEditorOperationsLineCutCopyClipboardTag")])
 }
 
 /// The form of the app's copy a Replace can work in: "HTML Format", which browsers, Office and
@@ -1142,7 +1564,7 @@ pub fn has_keyboard(pid: i32) -> bool {
 
 /// Waits (up to a second) until Ctrl, Alt, Shift and Win are all up: keys sent while the
 /// shortcut is still held would combine with it. Whether they came up.
-fn wait_for_keys_up() -> bool {
+pub fn wait_for_keys_up() -> bool {
     for _ in 0..200 {
         let down = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0);
         if !down {
@@ -1177,14 +1599,9 @@ fn ctrl(letter: u16) {
     unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 }
 
-/// Ctrl+A (for the whole box) then Ctrl+V, to the window in front, asking whether it's still `there`
-/// before Ctrl+V so a switch during the 35 ms gap never pastes into another window.
-pub fn select_all_and_paste(there: impl Fn() -> bool, whole: bool) -> bool {
+/// Ctrl+V to the window in front, if it's still `there`.
+pub fn paste(there: impl Fn() -> bool) -> bool {
     wait_for_keys_up();
-    if whole {
-        ctrl(b'A' as u16);
-        std::thread::sleep(std::time::Duration::from_millis(35));
-    }
     if !there() {
         return false;
     }

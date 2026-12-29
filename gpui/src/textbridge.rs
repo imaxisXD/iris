@@ -300,6 +300,11 @@ fn only_its_label(text: &str, label: &str, value: &str) -> bool {
     value.is_empty() && !label.is_empty() && text.trim() == label.trim()
 }
 
+/// Whether the app's last copy is of a whole line, which some make when nothing is selected.
+pub fn copied_a_line(c: &Captured) -> bool {
+    matches!(terminals::copied(c.bundle_id.as_deref(), &copy_notes()), Copied::Line)
+}
+
 /// Whether anything is written to the clipboard after `count` within `max_ms`.
 pub fn clipboard_changed_within(count: isize, max_ms: u64) -> bool {
     std::iter::once(0u64).chain(copy_poll_schedule(max_ms)).any(|delay_ms| {
@@ -375,6 +380,8 @@ mod other {
         pub fn element_known(&self) -> bool { false }
     }
     pub fn current_text(_c: &Captured) -> Option<String> { None }
+    pub fn holds_source(_c: &Captured) -> bool { false }
+    pub fn now_in(_c: &Captured) -> crate::still_same::Now { Default::default() }
     pub fn write_for_test(_c: &Captured, _text: &str) -> bool { false }
     pub struct Clipboard;
     impl Clipboard {
@@ -390,6 +397,9 @@ mod other {
     pub fn has_keyboard(_pid: i32) -> bool { false }
     pub fn select_all_and_paste(_there: impl Fn() -> bool, _whole: bool) -> bool { false }
     pub fn select_all(_there: impl Fn() -> bool) -> bool { false }
+    pub struct Stood;
+    pub fn stands(_c: &Captured) -> Option<Stood> { None }
+    pub fn unselect(_c: &Captured, _stood: Option<Stood>, _there: impl Fn() -> bool) {}
     pub fn somebody_over(_c: &Captured) -> bool { false }
     pub fn read_rich() -> crate::rich::Rich { Default::default() }
     pub fn put_rich_on_clipboard(_text: &str, _rich: Option<&crate::rich::Rich>, _transient: bool) -> Option<isize> { None }
@@ -1347,15 +1357,14 @@ mod mac {
         }
         unsafe { AXUIElementSetMessagingTimeout(now.0, AX_TIMEOUT) };
         let attrs = now.attrs_batch(&["AXSelectedText", "AXValue", "AXPlaceholderValue"]);
-        let text = cf_str(&attrs[0])
-            .map(clean)
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                cf_str(&attrs[1])
-                    .map(clean)
-                    .filter(|v| !v.trim().is_empty())
-                    .filter(|v| Some(v) != cf_str(&attrs[2]).map(clean).as_ref())
-            });
+        let words = |i: usize| cf_str(&attrs[i]).map(clean).filter(|s| !s.trim().is_empty());
+        let all = words(1).filter(|v| Some(v) != cf_str(&attrs[2]).map(clean).as_ref());
+        // What was selected is compared with what's selected, and a whole box with all of it: either in
+        // place of the other would put the answer beside the old text, or over newer words.
+        let text = match c.scope {
+            Scope::Selection => words(0).or_else(|| all.map(|_| String::new())),
+            Scope::WholeField => all,
+        };
         match text {
             None => Err(LeftWhy::NoAnswer),
             Some(text) if text == c.text => Ok(()),
@@ -1424,12 +1433,165 @@ mod mac {
         c.element.as_ref()?.string("AXValue")
     }
 
+    /// What the box Iris read says now, asked as it was read (`still_same`).
+    pub fn now_in(c: &Captured) -> crate::still_same::Now {
+        let Some(e) = &c.element else { return Default::default() };
+        if in_another_box(c) {
+            return crate::still_same::Now { elsewhere: true, ..Default::default() };
+        }
+        autoreleasepool(|_| {
+            unsafe { AXUIElementSetMessagingTimeout(e.0, AX_TIMEOUT) };
+            let a = e.attrs_batch(&["AXSelectedText", "AXValue", "AXPlaceholderValue"]);
+            let [selected, all, hint] = [0, 1, 2].map(|i| cf_str(&a[i]).map(clean));
+            // Some boxes name no selection when there's none.
+            let selected = selected.or_else(|| all.is_some().then(String::new));
+            // Nothing is in it but its hint.
+            let mut all = all.filter(|t| Some(t) != hint.as_ref());
+            // Words the app suggests, in grey after the caret, came by themselves.
+            if c.scope == Scope::WholeField
+                && all.as_deref().is_some_and(|t| !crate::still_same::same_words(t, &c.text))
+                && let Some(own) = cf_str(&a[1]).and_then(|t| without_suggestion(e, &t, &c.text))
+            {
+                crate::live::news("paste: a suggestion stands after the caret");
+                all = Some(clean(own));
+            }
+            crate::still_same::Now { selected, all, elsewhere: false }
+        })
+    }
+
+    /// Whether the `count` characters after the one at `before` are in another colour than that one.
+    fn in_another_colour(e: &Element, before: isize, count: isize) -> bool {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFAttributedStringGetTypeID() -> core_foundation::base::CFTypeID;
+            fn CFAttributedStringGetLength(s: CFTypeRef) -> isize;
+            fn CFAttributedStringGetAttribute(s: CFTypeRef, at: isize, name: core_foundation::string::CFStringRef, range: *mut c_void) -> CFTypeRef;
+        }
+        let range = core_foundation::base::CFRange { location: before, length: count + 1 };
+        let range = unsafe { AXValueCreate(kAXValueTypeCFRange, &range as *const _ as *const c_void) };
+        if range.is_null() {
+            return false;
+        }
+        let range = unsafe { CFType::wrap_under_create_rule(range as _) };
+        let Some(said) = e.attr_for("AXAttributedStringForRange", &range).filter(|s| s.type_of() == unsafe { CFAttributedStringGetTypeID() }) else { return false };
+        if unsafe { CFAttributedStringGetLength(said.as_CFTypeRef()) } != count + 1 {
+            return false;
+        }
+        let name = CFString::new("AXForegroundColor");
+        let colour = |at: isize| {
+            let c = unsafe { CFAttributedStringGetAttribute(said.as_CFTypeRef(), at, name.as_concrete_TypeRef(), std::ptr::null_mut()) };
+            (!c.is_null()).then(|| unsafe { CFType::wrap_under_get_rule(c) })
+        };
+        let (Some(first), Some(own)) = (colour(1), colour(0)) else { return false };
+        first != own && (2..=count).all(|at| colour(at).as_ref() == Some(&first))
+    }
+
+    /// `now` without what an app suggests writing next (Gmail's Smart Compose), when it's what was read then:
+    /// words from the caret to the end of its line, in another colour (Safari) or a piece of text of their
+    /// own (Chrome). What a person writes joins the words before it, and the caret stands behind it.
+    fn without_suggestion(e: &Element, now: &str, read: &str) -> Option<String> {
+        const MOST: usize = 400;
+        let (at, selected) = value_of::<(isize, isize)>(&e.attr("AXSelectedTextRange")?, kAXValueTypeCFRange)?;
+        let at = usize::try_from(at).ok().filter(|_| selected == 0)?;
+        let units: Vec<u16> = now.encode_utf16().collect();
+        let off = |at: usize| crate::still_same::without_end_of_line(&units, at).filter(|(own, _)| crate::still_same::same_words(own, read));
+        if let Some((own, added)) = off(at)
+            && in_another_colour(e, at as isize - 1, added.encode_utf16().count() as isize)
+        {
+            return Some(own);
+        }
+        // Chrome leaves some ends of lines out when it counts. In a very long text there's no time to look
+        // at every line, and then it's a change.
+        let since = std::time::Instant::now();
+        let (own, added) = (at..=at + now.lines().count()).take_while(|_| since.elapsed() < std::time::Duration::from_millis(100)).find_map(off)?;
+        let before = ends_at_the_caret(e)?;
+        let line = format!("{before}{added}");
+        if before.trim().is_empty() || !now.lines().any(|l| l.ends_with(&line)) {
+            return None;
+        }
+        let since = std::time::Instant::now();
+        let (mut left, mut seen) = (vec![unsafe { Element::retain(e.0) }], 0);
+        while let Some(next) = left.pop() {
+            seen += 1;
+            if seen > MOST || since.elapsed() > std::time::Duration::from_millis(150) {
+                return None;
+            }
+            if next.role() == "AXStaticText" && next.string("AXValue").as_ref() == Some(&added) {
+                return Some(own);
+            }
+            left.extend(next.children());
+        }
+        None
+    }
+
+    /// The piece of text the caret stands at the end of.
+    fn ends_at_the_caret(e: &Element) -> Option<String> {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            fn AXTextMarkerRangeGetTypeID() -> core_foundation::base::CFTypeID;
+            fn AXTextMarkerRangeCopyStartMarker(range: CFTypeRef) -> CFTypeRef;
+            fn AXTextMarkerRangeCopyEndMarker(range: CFTypeRef) -> CFTypeRef;
+            fn AXTextMarkerRangeCreate(allocator: *const c_void, from: CFTypeRef, to: CFTypeRef) -> CFTypeRef;
+        }
+        let a_range = |r: &CFType| r.type_of() == unsafe { AXTextMarkerRangeGetTypeID() };
+        let owned = |t: CFTypeRef| (!t.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(t) });
+        let caret = e.attr("AXSelectedTextMarkerRange").filter(a_range)?;
+        let caret = owned(unsafe { AXTextMarkerRangeCopyStartMarker(caret.as_CFTypeRef()) })?;
+        let piece = e.attr_for("AXUIElementForTextMarker", &caret).filter(|p| p.type_of() == unsafe { AXUIElementGetTypeID() })?;
+        let whole = e.attr_for("AXTextMarkerRangeForUIElement", &piece).filter(a_range)?;
+        let end = owned(unsafe { AXTextMarkerRangeCopyEndMarker(whole.as_CFTypeRef()) })?;
+        let rest = owned(unsafe { AXTextMarkerRangeCreate(std::ptr::null(), caret.as_CFTypeRef(), end.as_CFTypeRef()) })?;
+        let rest = e.attr_for("AXStringForTextMarkerRange", &rest)?.downcast::<CFString>()?.to_string();
+        let piece = unsafe { Element::retain(piece.as_CFTypeRef() as AXUIElementRef) };
+        rest.is_empty().then(|| piece.string("AXValue")).flatten()
+    }
+
+    /// Whether the box is an editor whose own copy is its source, word for word: CodeMirror. It draws
+    /// only the lines near the screen, and not all that's in them (`source`).
+    pub fn holds_source(c: &Captured) -> bool {
+        c.element.as_ref().is_some_and(|e| classes_in(&e.attr("AXDOMClassList")).split_whitespace().any(|c| c == "cm-content"))
+    }
+
     /// Under test: the paste's last step done through Accessibility (no keyboard, no
     /// clipboard): the whole box replaced, or just the selection.
     pub fn write_for_test(c: &Captured, text: &str) -> bool {
         let Some(element) = &c.element else { return false };
         let attr = if c.scope == Scope::WholeField { "AXValue" } else { "AXSelectedText" };
         element.set(attr, &CFString::new(text).as_CFType())
+    }
+
+    /// Where the caret or the selection stood in the box, to put it back.
+    pub struct Stood(core_foundation::base::CFRange);
+
+    pub fn stands(c: &Captured) -> Option<Stood> {
+        let range = c.element.as_ref()?.attr("AXSelectedTextRange")?;
+        let (location, length) = value_of::<(isize, isize)>(&range, kAXValueTypeCFRange)?;
+        Some(Stood(core_foundation::base::CFRange { location, length }))
+    }
+
+    /// Nothing was pasted, and everything is selected: the next key would wipe it. The caret goes back where
+    /// it `stood`, or to the end of the text. Only in the box that was read, and only while it has the keyboard.
+    pub fn unselect(c: &Captured, stood: Option<Stood>, there: impl Fn() -> bool) {
+        let Some(e) = &c.element else { return };
+        if !there() || in_another_box(c) {
+            return;
+        }
+        if let Some(Stood(range)) = stood {
+            let value = unsafe { AXValueCreate(kAXValueTypeCFRange, &range as *const _ as *const c_void) };
+            if !value.is_null() {
+                e.set("AXSelectedTextRange", &unsafe { CFType::wrap_under_create_rule(value as _) });
+            }
+        }
+        // A page hears of it a moment later. One that doesn't say gets the key.
+        let left = ![0, 20, 40].into_iter().any(|ms| {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            e.string("AXSelectedText").is_some_and(|t| t.is_empty())
+        });
+        if left && there() {
+            const RIGHT_ARROW: u16 = 124;
+            post_key(RIGHT_ARROW, false);
+        }
+        crate::live::news(&format!("paste: nothing left selected{}", if left { ", by a key" } else { "" }));
     }
 
     /// Under test: selects everything in the box of app `pid`, as a person drags over it.
@@ -1703,13 +1865,17 @@ mod mac {
     /// A Mac that lets Iris into only some apps drops keys sent as the keyboard's own (`HID`)
     /// without a word, and takes them one step later, for the apps on its list.
     fn post_shortcut(key: u16) {
+        post_key(key, true);
+    }
+
+    fn post_key(key: u16, command: bool) {
         use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
         use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
         let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else { return };
         let to = if crate::app_access::only_some() { CGEventTapLocation::Session } else { CGEventTapLocation::HID };
         for down in [true, false] {
             if let Ok(e) = CGEvent::new_keyboard_event(source.clone(), key, down) {
-                e.set_flags(CGEventFlags::CGEventFlagCommand);
+                e.set_flags(if command { CGEventFlags::CGEventFlagCommand } else { CGEventFlags::CGEventFlagNull });
                 e.post(to);
             }
         }

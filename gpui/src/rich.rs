@@ -68,24 +68,21 @@ pub struct Edit {
     pub text: String,
 }
 
-fn is_space(c: char) -> bool {
+pub fn is_space(c: char) -> bool {
     c.is_whitespace() || c == '\u{A0}'
 }
 
 /// Characters one side may have and the other not: marks of width and attachments, never words.
-fn is_nothing(c: char) -> bool {
+pub fn is_nothing(c: char) -> bool {
     matches!(c, '\u{200B}' | '\u{2060}' | '\u{FEFF}' | '\u{FFFC}' | '\u{AD}')
 }
 
-/// The changes that turn `was` into `now`, placed on the spots of the rich copy. `None` when the
-/// copy isn't `was`, or a change can't be made inside it.
-pub fn plan(spots: &[Spot], was: &str, now: &str) -> Option<Vec<Edit>> {
-    // Where each character of `was` is in the copy. Spaces and line breaks are matched loosely
-    // (a new paragraph has no character of its own), everything else one for one.
-    let chars: Vec<char> = was.chars().collect();
+/// Where each character of `was` is in the copy, and the spot after the last. Spaces and
+/// line breaks are matched loosely (a new paragraph has no character of its own), everything else one for
+/// one.
+fn align(spots: &[Spot], chars: &[char]) -> Option<(Vec<Vec<usize>>, usize)> {
     let mut place: Vec<Vec<usize>> = vec![vec![]; chars.len()];
-    let mut s = 0;
-    let mut i = 0;
+    let (mut s, mut i) = (0, 0);
     while i < chars.len() {
         if is_nothing(chars[i]) {
             i += 1;
@@ -96,29 +93,57 @@ pub fn plan(spots: &[Spot], was: &str, now: &str) -> Option<Vec<Edit>> {
             while i < chars.len() && (is_space(chars[i]) || is_nothing(chars[i])) {
                 i += 1;
             }
+            let from = s;
             while s < spots.len() && (is_space(spots[s].ch) || is_nothing(spots[s].ch)) {
-                place[start].push(s);
                 s += 1;
+            }
+            // As many on both sides are one for one, so one of two can go.
+            if s - from == i - start {
+                (start..i).for_each(|i| place[i].push(from + i - start));
+            } else {
+                place[start].extend(from..s);
             }
             continue;
         }
-        while s < spots.len() && spots[s].ch != chars[i] && (is_space(spots[s].ch) || is_nothing(spots[s].ch)) {
+        while s < spots.len() && spots[s].ch != chars[i] {
+            if !is_space(spots[s].ch) && !is_nothing(spots[s].ch) {
+                break;
+            }
             s += 1;
         }
         // A list's own marker, which the box reads out and its copy leaves to the list.
         if spots.get(s).is_none_or(|spot| spot.ch != chars[i]) {
-            let end = list_marker(&chars, i)?;
-            i = end;
+            i = list_marker(chars, i)?;
             continue;
         }
         place[i].push(s);
         s += 1;
         i += 1;
     }
+    Some((place, s))
+}
+
+/// The changes that turn `was` into `now`, placed on the spots of the rich copy. `None` when the
+/// copy isn't `was`, or a change can't be made inside it.
+pub fn plan(spots: &[Spot], was: &str, now: &str) -> Option<Vec<Edit>> {
+    plan_lines(spots, was, now, Breaks::Paragraphs)
+}
+
+/// What a line break is in the copy, for a change that puts one in or takes one out.
+#[derive(Clone, Copy, PartialEq)]
+enum Breaks {
+    /// Joining or splitting lines would mean making or closing paragraphs, so no line may come or go.
+    Paragraphs,
+    /// The same, but empty lines that were to go may stay: a plain paste would lose them all.
+    EmptyOnesStay,
+}
+
+fn plan_lines(spots: &[Spot], was: &str, now: &str, breaks: Breaks) -> Option<Vec<Edit>> {
+    let chars: Vec<char> = was.chars().collect();
+    let (place, s) = align(spots, &chars)?;
     if spots[s..].iter().any(|spot| !is_space(spot.ch) && !is_nothing(spot.ch)) {
         return None;
     }
-
     let mut edits = vec![];
     let mut at = 0;
     let segments = diff(was, now);
@@ -138,31 +163,78 @@ pub fn plan(spots: &[Spot], was: &str, now: &str) -> Option<Vec<Edit>> {
             }
             index += 1;
         }
-        let mut from = at;
-        let mut to = at + out.chars().count();
-        at = to;
-        // Only what differs: "teh, " to "the, " is one word.
-        let mut new: Vec<char> = new.chars().collect();
-        while from < to && new.first() == Some(&chars[from]) && !chars[from].is_alphanumeric() {
-            from += 1;
-            new.remove(0);
-        }
-        while from < to && new.last() == Some(&chars[to - 1]) && !chars[to - 1].is_alphanumeric() {
-            to -= 1;
-            new.pop();
-        }
-        if from == to && new.is_empty() {
-            continue;
-        }
-        // Joining or splitting lines would mean making or closing paragraphs.
-        if new.contains(&'\n') || chars[from..to].contains(&'\n') {
+        let from = at;
+        at += out.chars().count();
+        let new: Vec<char> = new.chars().collect();
+        // Two changes on two sides of a line's end are two changes.
+        let (old_lines, new_lines) = (ends_of_lines(&chars[from..at]), ends_of_lines(&new));
+        if old_lines.len() != new_lines.len() {
+            let gone = new.is_empty() && old_lines.len() == 1 && old_lines[0].len() == at - from;
+            let still_apart = chars[..from].last() == Some(&'\n') || chars.get(at) == Some(&'\n');
+            if gone && still_apart && breaks == Breaks::EmptyOnesStay {
+                continue;
+            }
             return None;
         }
-        for (from, to, text) in word_by_word(&chars, from, to, &new) {
-            edits.push(edit(spots, &chars, &place, from, to, text)?);
+        let (mut a, mut b) = (from, 0);
+        for (old_end, new_end) in old_lines.into_iter().zip(new_lines) {
+            let (had, want) = (&chars[from + old_end.start..from + old_end.end], &new[new_end.clone()]);
+            let lines = |t: &[char]| t.iter().filter(|c| **c == '\n').count();
+            if lines(want) != lines(had) && (breaks == Breaks::Paragraphs || lines(want) > lines(had)) {
+                return None;
+            }
+            change(spots, &chars, &place, a..from + old_end.start, &new[b..new_end.start], &mut edits)?;
+            (a, b) = (from + old_end.end, new_end.end);
         }
+        change(spots, &chars, &place, a..at, &new[b..], &mut edits)?;
     }
     Some(edits)
+}
+
+/// The runs of spaces a text's lines end and begin with.
+fn ends_of_lines(t: &[char]) -> Vec<std::ops::Range<usize>> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < t.len() {
+        let start = i;
+        while i < t.len() && is_space(t[i]) {
+            i += 1;
+        }
+        if t[start..i].contains(&'\n') {
+            out.push(start..i);
+        }
+        i = i.max(start + 1);
+    }
+    out
+}
+
+/// `old` of what was read made `new`, in one line.
+fn change(spots: &[Spot], chars: &[char], place: &[Vec<usize>], old: std::ops::Range<usize>, new: &[char], edits: &mut Vec<Edit>) -> Option<()> {
+    let (mut from, mut to, mut new) = (old.start, old.end, new.to_vec());
+    // Only what differs: "teh, " to "the, " is one word.
+    while from < to && new.first() == Some(&chars[from]) && !chars[from].is_alphanumeric() {
+        from += 1;
+        new.remove(0);
+    }
+    while from < to && new.last() == Some(&chars[to - 1]) && !chars[to - 1].is_alphanumeric() {
+        to -= 1;
+        new.pop();
+    }
+    if from == to && new.is_empty() {
+        return Some(());
+    }
+    // More or fewer spaces before the first word of it.
+    let had = chars[from..to].iter().take_while(|c| is_space(**c)).count();
+    let want = new.iter().take_while(|c| is_space(**c)).count();
+    if had > 0 && want > 0 && had < to - from && want < new.len() && chars[from..from + had] != new[..want] {
+        edits.push(edit(spots, chars, place, from, from + had, new[..want].iter().collect())?);
+        from += had;
+        new.drain(..want);
+    }
+    for (from, to, text) in word_by_word(chars, from, to, &new) {
+        edits.push(edit(spots, chars, place, from, to, text)?);
+    }
+    Some(())
 }
 
 /// One change cut into changes of single words, so in "i <b>realy</b>" each new word lands on
@@ -207,19 +279,27 @@ fn word_by_word(chars: &[char], from: usize, to: usize, new: &[char]) -> Vec<(us
             };
         }
     }
-    let mut out = vec![];
+    let (mut out, mut both) = (vec![], false);
     let (mut i, mut j) = (0, 0);
     while i < n || j < m {
         let word = |j: usize| new[neu[j].0..neu[j].1].iter().collect::<String>();
         if i < n && j < m && cost[i][j] == cost[i + 1][j + 1] + unlike(i, j) {
+            // The space before it, when both words before were a pair too.
+            if both && chars[old[i - 1].1..old[i].0] != new[neu[j - 1].1..neu[j].0] {
+                out.push((old[i - 1].1, old[i].0, new[neu[j - 1].1..neu[j].0].iter().collect()));
+            }
+            both = true;
             if chars[old[i].0..old[i].1] != new[neu[j].0..neu[j].1] {
                 out.push((old[i].0, old[i].1, word(j)));
             }
             i += 1;
             j += 1;
-        } else if i < n && (j == m || cost[i][j] == cost[i + 1][j] + GAP) {
-            // With the space on one side of it.
-            out.push(if i > 0 { (old[i - 1].1, old[i].1, String::new()) } else { (old[i].0, old.get(i + 1).map_or(old[i].1, |w| w.0), String::new()) });
+            continue;
+        }
+        both = false;
+        if i < n && (j == m || cost[i][j] == cost[i + 1][j] + GAP) {
+            // With the space on one side of it, and never one that another word took.
+            out.push(if j > 0 { (old[i - 1].1, old[i].1, String::new()) } else { (old[i].0, old.get(i + 1).map_or(old[i].1, |w| w.0), String::new()) });
             i += 1;
         } else {
             out.push(if i > 0 { (old[i - 1].1, old[i - 1].1, format!(" {}", word(j))) } else { (old[0].0, old[0].0, format!("{} ", word(j))) });
@@ -230,7 +310,7 @@ fn word_by_word(chars: &[char], from: usize, to: usize, new: &[char]) -> Vec<(us
 }
 
 /// How unlike two words are, 0 to 1 (edit distance over length, in small letters).
-fn unlike(a: &[char], b: &[char]) -> f32 {
+pub fn unlike(a: &[char], b: &[char]) -> f32 {
     let low = |w: &[char]| w.iter().flat_map(|c| c.to_lowercase()).collect::<Vec<_>>();
     let (a, b) = (low(a), low(b));
     let mut row: Vec<usize> = (0..=b.len()).collect();
@@ -246,13 +326,15 @@ fn unlike(a: &[char], b: &[char]) -> f32 {
     row[b.len()] as f32 / a.len().max(b.len()).max(1) as f32
 }
 
-/// Whether the copy reads as `text`, word for word: the same characters, and a space where it
-/// has one. Line breaks and list markers belong to the paragraphs, so they may differ.
-fn reads_as(spots: &[Spot], text: &str) -> bool {
+/// How the copy reads as `text`: in how many places one has a space and the other hasn't, and the list
+/// markers only the text has. Line breaks belong to the paragraphs, so they may differ. `None` when the
+/// characters aren't the same.
+fn misses(spots: &[Spot], text: &str) -> Option<(usize, Vec<String>)> {
     let have: Vec<char> = spots.iter().map(|s| s.ch).filter(|c| !is_nothing(*c)).collect();
     let text: Vec<char> = text.chars().filter(|c| !is_nothing(*c)).collect();
     let (mut h, mut i) = (0, 0);
     let mut new_line = true;
+    let (mut spaces, mut markers) = (0, vec![]);
     loop {
         let (at, from) = (i, h);
         while i < text.len() && is_space(text[i]) {
@@ -263,26 +345,30 @@ fn reads_as(spots: &[Spot], text: &str) -> bool {
             h += 1;
         }
         if i == text.len() || h == have.len() {
-            return i == text.len() && h == have.len();
+            return (i == text.len() && h == have.len()).then_some((spaces, markers));
         }
         if have[h] != text[i] {
-            match list_marker(&text, i).filter(|_| new_line) {
-                Some(end) => i = end,
-                None => return false,
-            }
+            let end = list_marker(&text, i).filter(|_| new_line)?;
+            markers.push(text[i..end].iter().collect());
+            i = end;
             continue;
         }
-        if !new_line && (i > at) != (h > from) {
-            return false;
-        }
+        spaces += (!new_line && (i > at) != (h > from)) as usize;
         new_line = false;
         h += 1;
         i += 1;
     }
 }
 
+/// Whether what was made of the copy reads as the answer, as surely as the copy read as the text: no
+/// character, no space and no list marker is missing that wasn't before.
+fn reads_as(made: &[Spot], now: &str, copy: &[Spot], was: &str) -> bool {
+    let (Some(before), Some(after)) = (misses(copy, was), misses(made, now)) else { return false };
+    after.0 <= before.0 && after.1 == before.1
+}
+
 /// The end of "• ", "- " or "1. " at the start of a line of `was`.
-fn list_marker(chars: &[char], i: usize) -> Option<usize> {
+pub fn list_marker(chars: &[char], i: usize) -> Option<usize> {
     let line_start = chars[..i].iter().rev().take_while(|c| **c != '\n').all(|c| is_space(*c));
     if !line_start {
         return None;
@@ -291,10 +377,14 @@ fn list_marker(chars: &[char], i: usize) -> Option<usize> {
     if matches!(chars[i], '•' | '◦' | '▪' | '‣' | '●' | '○' | '■' | '-' | '*' | '–') {
         end += 1;
     } else {
-        while end < chars.len() && end - i < 4 && chars[end].is_ascii_alphanumeric() {
+        while end < chars.len() && end - i < 5 && chars[end].is_ascii_alphanumeric() {
             end += 1;
         }
-        if end == i || !matches!(chars.get(end), Some('.') | Some(')')) {
+        // "12." and "b)" and "iv.", never "No.".
+        let sign: String = chars[i..end].iter().collect::<String>().to_ascii_lowercase();
+        const ROMAN: [&str; 14] = ["ii", "iii", "iv", "vi", "vii", "viii", "ix", "xi", "xii", "xiii", "xiv", "xv", "xvi", "xx"];
+        let counts = sign.len() == 1 || (2..5).contains(&sign.len()) && sign.bytes().all(|b| b.is_ascii_digit()) || ROMAN.contains(&sign.as_str());
+        if !counts || !matches!(chars.get(end), Some('.') | Some(')')) {
             return None;
         }
         end += 1;
@@ -353,6 +443,10 @@ struct HtmlText {
     outer: Vec<std::ops::Range<usize>>,
     /// Has something a plain paste would lose.
     formatted: bool,
+    /// Has empty lines between its words.
+    empty_lines: bool,
+    /// Which only its own copy would keep: ProseMirror takes any number of line breaks in a plain paste for one.
+    own: bool,
 }
 
 /// `html` with the changes that turn `was` into `now` made inside it. `None` when there's nothing
@@ -362,10 +456,12 @@ pub fn carry_html(html: &str, was: &str, now: &str) -> Option<String> {
         return None;
     }
     let text = read_html(html)?;
-    if !text.formatted {
+    // Or that weren't read, so the answer hasn't got them (Chrome on a Mac, in a box made of lines).
+    let kept = text.empty_lines && (text.own || !has_empty_line(was));
+    if !text.formatted && !kept {
         return None;
     }
-    let edits = plan(&text.spots, was, now)?;
+    let edits = plan_lines(&text.spots, was, now, if kept { Breaks::EmptyOnesStay } else { Breaks::Paragraphs })?;
     // From the end, so earlier places stay where they are.
     let mut changes: Vec<(std::ops::Range<usize>, String)> = vec![];
     for e in &edits {
@@ -384,15 +480,20 @@ pub fn carry_html(html: &str, was: &str, now: &str) -> Option<String> {
     let mut out = String::with_capacity(html.len() + 64);
     let mut at = 0;
     for (range, new) in changes {
-        out.push_str(&html[at..range.start]);
+        // `None`: two changes to one place.
+        out.push_str(html.get(at..range.start)?);
         out.push_str(&new);
         at = range.end;
     }
     out.push_str(&html[at..]);
     // The last word: what will be pasted has to read exactly as the answer the person was shown.
-    // (A box whose copy never matched to the space, a table say, is judged by its words alone.)
-    let sure = !reads_as(&text.spots, was) || reads_as(&read_html(&out)?.spots, now);
-    sure.then(|| without_hidden_copies(&out)).flatten()
+    // (A box whose copy never matched to the space, a table say, may miss the same ones.)
+    reads_as(&read_html(&out)?.spots, now, &text.spots, was).then(|| without_hidden_copies(&out)).flatten()
+}
+
+fn has_empty_line(t: &str) -> bool {
+    let mut lines = t.trim().lines().map(|l| l.chars().all(|c| is_space(c) || is_nothing(c)));
+    lines.any(|empty| empty)
 }
 
 /// Some editors hide a second copy of the text, or a mark that says "this is mine", in the HTML
@@ -513,12 +614,14 @@ fn styled(style: &str) -> bool {
 
 fn read_html(html: &str) -> Option<HtmlText> {
     let bytes = html.as_bytes();
-    let mut out = HtmlText { spots: vec![], bytes: vec![], outer: vec![], formatted: false };
+    let mut out = HtmlText { spots: vec![], bytes: vec![], outer: vec![], formatted: false, empty_lines: false, own: html.contains("data-pm-slice") };
     // Open tags: (name, adds to depth).
     let mut open: Vec<(String, bool)> = vec![];
     let mut depth: u16 = 0;
     // Where a run of opening tags like <b><a …> began, while nothing has come after it.
     let mut dressing: Option<usize> = None;
+    // Where the paragraph that's open began, and where one ended that has no words.
+    let (mut paragraph, mut empty): (Option<usize>, Option<usize>) = (None, None);
     let mut i = 0;
     while i < html.len() {
         if bytes[i] == b'<' {
@@ -541,6 +644,13 @@ fn read_html(html: &str) -> Option<HtmlText> {
                 let start = end - tag.len();
                 if closing {
                     dressing = None;
+                    if matches!(name.as_str(), "p" | "div")
+                        && let Some(from) = paragraph.take()
+                        && out.spots[from..].iter().all(|s| is_space(s.ch) || is_nothing(s.ch))
+                        && out.spots[..from].iter().any(|s| !is_space(s.ch))
+                    {
+                        empty.get_or_insert(out.spots.len());
+                    }
                     if let Some(at) = open.iter().rposition(|(n, _)| *n == name) {
                         let dress = open[at..].iter().all(|(_, deep)| *deep);
                         for (_, deep) in open.drain(at..) {
@@ -560,7 +670,11 @@ fn read_html(html: &str) -> Option<HtmlText> {
                     i = tag_end(html, at)?;
                     continue;
                 }
+                if matches!(name.as_str(), "p" | "div") {
+                    paragraph = Some(out.spots.len());
+                }
                 if name == "img" {
+                    paragraph = None;
                     out.formatted = true;
                     for ch in attribute(tag, "alt").map(|a| decode(&a)).unwrap_or_default().chars() {
                         out.spots.push(Spot { ch, depth, fixed: true });
@@ -589,6 +703,7 @@ fn read_html(html: &str) -> Option<HtmlText> {
         out.outer.push(dressing.take().unwrap_or(i)..i + len);
         i += len;
     }
+    out.empty_lines = empty.is_some_and(|at| out.spots[at..].iter().any(|s| !is_space(s.ch)));
     Some(out)
 }
 
@@ -693,7 +808,6 @@ pub mod mac {
                 return None;
             }
             let mut edits = plan(&spots, was, now)?;
-            let was_sure = reads_as(&spots, was);
             // (where, how many UTF-16 units go, what comes, dressed as which spot)
             let mut changes: Vec<(usize, usize, String, usize)> = vec![];
             for e in edits.drain(..) {
@@ -721,7 +835,7 @@ pub mod mac {
             for (range, new) in dressed.iter().rev() {
                 text.replaceCharactersInRange_withAttributedString(*range, new);
             }
-            if was_sure && !reads_as(&self::spots(&text).0, now) {
+            if !reads_as(&self::spots(&text).0, now, &spots, was) {
                 return None;
             }
             let all = NSRange::new(0, text.length());
@@ -832,6 +946,111 @@ mod tests {
 
     fn carried(html: &str, was: &str, now: &str) -> String {
         carry_html(html, was, now).unwrap_or_else(|| "PLAIN".into())
+    }
+
+    #[test]
+    fn changes_on_two_sides_of_a_gap_are_two() {
+        let pm = "<p data-pm-slice=\"0 0 []\">teh</p><p></p><p>teh</p>";
+        assert_eq!(carry_html(pm, "teh\n\nteh", "the\n\nthe"), Some(pm.replace("teh", "the")));
+        assert_eq!(carried("<p><b>teh</b></p><p>teh</p>", "teh\nteh", "the\nthe"), "<p><b>the</b></p><p>the</p>");
+        // Lines that come or go are paragraphs to make or close.
+        assert_eq!(carry_html(pm, "teh\n\nteh", "the\n\none\n\nthe"), None);
+        assert_eq!(carry_html(pm, "teh\n\nteh", "the the"), None);
+        assert_eq!(carry_html(pm, "teh\n\nteh", "the\n\n\nthe"), None);
+    }
+
+    #[test]
+    fn words_put_in_before_a_changed_one_stay() {
+        assert_eq!(carried("<b>Send</b> it", "Send it", "Do not send it"), "Do not <b>send</b> it");
+        assert_eq!(carried("i <b>saw</b> teh cat", "i saw teh cat", "Yesterday I saw the cat"), "Yesterday I <b>saw</b> the cat");
+        // "No." is a word, not the number of a list.
+        assert_eq!(carry_html("<b>I</b> saw teh cat", "No. I saw teh cat", "No. I saw the cat"), None);
+        assert_eq!(carried("<b>I</b> saw teh cat", "I saw teh cat", "No. I saw the cat"), "No. <b>I</b> saw the cat");
+        // One of two spaces.
+        assert_eq!(carried("a&nbsp; <b>teh</b>", "a\u{A0} teh", "a the"), "a <b>the</b>");
+    }
+
+    /// Made-up boxes and made-up answers: what comes out says the answer, and has the tags it had.
+    #[test]
+    fn made_up_boxes_say_the_answer_and_keep_their_tags() {
+        const WORDS: [&str; 12] = ["teh", "cat", "saw", "Sam,", "it's", "R&D", "a", "No.", "घर", "end.", "(so)", "1)"];
+        let mut rng = fastrand::Rng::with_seed(0x0172_0006);
+        let mut went_in = 0;
+        for _ in 0..20_000 {
+            let own = rng.bool();
+            let (mut html, mut was) = (String::new(), String::new());
+            for line in 0..rng.usize(1..4) {
+                if line > 0 {
+                    let empty = if own { rng.usize(0..3) } else { 0 };
+                    html += &"<p></p>".repeat(empty);
+                    was += &"\n".repeat(empty + 1);
+                }
+                html += if own && line == 0 { "<p data-pm-slice=\"0 0 []\">" } else { "<p>" };
+                for w in 0..rng.usize(1..6) {
+                    let word = WORDS[rng.usize(0..WORDS.len())];
+                    let (open, close) = [("", ""), ("", ""), ("<b>", "</b>"), ("<i><a href=\"x\">", "</a></i>")][rng.usize(0..4)];
+                    let space = if w > 0 { " " } else { "" };
+                    html += &format!("{space}{open}{}{close}", super::escape(word));
+                    was += &format!("{space}{word}");
+                }
+                html += "</p>";
+            }
+            let now: Vec<String> = was.split('\n').map(|line| {
+                let mut words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+                for _ in 0..if words.is_empty() { 0 } else { rng.usize(0..4) } {
+                    let at = rng.usize(0..=words.len());
+                    let word = WORDS[rng.usize(0..WORDS.len())];
+                    match rng.usize(0..3) {
+                        0 => words.insert(at, word),
+                        1 if at < words.len() && words.len() > 1 => { words.remove(at); }
+                        _ if at < words.len() => words[at] = word,
+                        _ => {}
+                    }
+                }
+                words.join(" ")
+            }).collect();
+            let now = now.join("\n");
+            let Some(out) = carry_html(&html, &was, &now) else { continue };
+            went_in += 1;
+            let tags = |h: &str| h.split('<').skip(1).map(|t| t.split('>').next().unwrap().to_string()).collect::<Vec<_>>();
+            assert_eq!(tags(&out), tags(&html), "{html}\n{was:?}\n{now:?}\n{out}");
+            let mut text = out.replace("</p>", "\n");
+            while let Some(at) = text.find('<') {
+                let end = at + text[at..].find('>').unwrap();
+                text.replace_range(at..=end, "");
+            }
+            assert_eq!(text.trim_end_matches('\n').replace("&amp;", "&"), now, "{html}\n{was:?}\n{out}");
+        }
+        println!("{went_in} of 20000 went in");
+        assert!(went_in > 10_000, "{went_in}");
+    }
+
+    #[test]
+    fn prosemirror_keeps_its_empty_lines() {
+        let html = "<p data-pm-slice=\"0 0 []\">saw teh cat</p><p></p><p>and left</p>";
+        assert_eq!(carry_html(html, "saw teh cat\n\nand left", "Saw the cat\n\nand left").as_deref(), Some("<p data-pm-slice=\"0 0 []\">Saw the cat</p><p></p><p>and left</p>"));
+        // Two of them, one to go: both stay.
+        let two = html.replace("<p></p>", "<p></p><p></p>");
+        assert_eq!(carry_html(&two, "saw teh cat\n\n\nand left", "saw the cat\n\nand left"), Some(two.replace("teh", "the")));
+        // Nothing to lose without one, or in a box that keeps them from plain text.
+        assert_eq!(carry_html("<p data-pm-slice=\"0 0 []\">teh cat</p>", "teh cat", "the cat"), None);
+        assert_eq!(carry_html("<p>teh cat</p><p></p><p>end</p>", "teh cat\n\nend", "the cat\n\nend"), None);
+    }
+
+    /// Chrome on a Mac says no empty line of a box made of lines (Gmail's): only the copy has them. Safari
+    /// writes a look into every tag.
+    #[test]
+    fn empty_lines_that_werent_read_stay() {
+        let mail = "<div style=\"color: red\">hi sam</div><div style=\"color: red\"><br></div><div>i will send teh report</div><div>ana</div>";
+        let read = "hi sam\ni will send teh report\nana";
+        assert_eq!(carry_html(mail, read, &read.replace("teh", "the")), Some(mail.replace("teh", "the")));
+        // Read with them, a plain paste keeps them; and without one there's nothing to lose.
+        let read = "hi sam\n\ni will send teh report\nana";
+        assert_eq!(carry_html(mail, read, &read.replace("teh", "the")), None);
+        assert_eq!(carry_html("<div>teh one</div><div>two</div><div><br></div>", "teh one\ntwo", "the one\ntwo"), None);
+        assert_eq!(carry_html("<div>teh one</div><div><img src=\"a\"></div><div>two</div>", "teh one\ntwo", "the one\ntwo").as_deref(), Some("<div>the one</div><div><img src=\"a\"></div><div>two</div>"));
+        let pm = "<p data-pm-slice=\"0 0 []\" style=\"color: red\">hi sam</p><p style=\"color: red\"></p><p style=\"color: red\">teh report</p>";
+        assert_eq!(carry_html(pm, "hi sam\n\nteh report", "hi sam\n\nthe report"), Some(pm.replace("teh", "the")));
     }
 
     #[test]

@@ -445,6 +445,11 @@ fn words(line: &Line, doing: Option<&Doing>) -> (String, Option<String>) {
                 ReplaceWhy::NotInFront => "the app didn't come back to the front",
                 ReplaceWhy::MenuOpen => "a menu was open",
                 ReplaceWhy::LostFocus => "the app stopped taking keys",
+                ReplaceWhy::NotSelected => "the old text couldn't all be selected",
+                ReplaceWhy::NotAllShown => "the app held more text than it showed",
+                ReplaceWhy::ListNumbers => "the app would have numbered a list anew",
+                ReplaceWhy::Changed => "the text had changed since",
+                ReplaceWhy::NoLongerSelected => "the text wasn't selected any more",
                 ReplaceWhy::LateCopy => "the app's own copy came late",
                 ReplaceWhy::Untouched => "the box didn't change",
                 ReplaceWhy::OtherBox => "another box had the keyboard",
@@ -642,7 +647,7 @@ pub fn every_line() -> Vec<Line> {
     all.extend(reads.into_iter().map(|why| Line::ReadFailed { why, ms: 400, app: app.clone() }));
     all.extend([LeftWhy::OtherWindow, LeftWhy::OtherBox, LeftWhy::NoAnswer, LeftWhy::Changed, LeftWhy::TooLate, LeftWhy::WentOn, LeftWhy::NotWatched].map(|why| Line::LeftAlone { why, app: app.clone() }));
     all.extend([ReplaceWhy::KeptOut, ReplaceWhy::ClipboardHeld, ReplaceWhy::NotInFront, ReplaceWhy::MenuOpen, ReplaceWhy::LostFocus, ReplaceWhy::LateCopy, ReplaceWhy::Untouched,
-        ReplaceWhy::OtherBox, ReplaceWhy::BoxRefused].map(|why| Line::NotReplaced { why, app: app.clone(), copied: true }));
+        ReplaceWhy::OtherBox, ReplaceWhy::NotSelected, ReplaceWhy::NotAllShown, ReplaceWhy::ListNumbers, ReplaceWhy::Changed, ReplaceWhy::NoLongerSelected, ReplaceWhy::BoxRefused].map(|why| Line::NotReplaced { why, app: app.clone(), copied: true }));
     all.extend([UpdateWhy::NoDownload, UpdateWhy::NoRoom, UpdateWhy::NoFolder, UpdateWhy::NotWhole, UpdateWhy::NotSigned, UpdateWhy::NotNewer, UpdateWhy::NeedsNewerSystem,
         UpdateWhy::AsAdministrator, UpdateWhy::NotInApplications, UpdateWhy::HelperBlocked, UpdateWhy::HelperNotReady, UpdateWhy::StillOpen, UpdateWhy::NotSwapped,
         UpdateWhy::Installer, UpdateWhy::Unfinished, UpdateWhy::HelperSlow, UpdateWhy::Busy].map(|why| Line::UpdateFailed { to: v.clone(), step: UpdateStep::Installing, why, number: Some(5), free_gb: Some(41) }));

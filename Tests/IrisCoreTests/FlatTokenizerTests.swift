@@ -33,7 +33,7 @@ import Testing
             }
             for id in -2..<900 {
                 #expect(flat.convertIdToToken(id) == library.convertIdToToken(id), "\(id)")
-                #expect(flat.decode(tokenIds: [id]) == library.decode(tokenIds: [id]), "\(id)")
+                expectSameText(flat, library, [id])
             }
             #expect(flat.bosToken == library.bosToken && flat.eosToken == library.eosToken && flat.unknownToken == library.unknownToken)
             for text in Self.texts { expectSame(flat, library, text) }
@@ -51,9 +51,7 @@ import Testing
             }
             for _ in 0..<3000 {
                 let ids = (0..<random.next(upTo: 12)).map { _ in random.next(upTo: flat.tables.count + 3) }
-                for skip in [false, true] {
-                    #expect(flat.decode(tokenIds: ids, skipSpecialTokens: skip) == library.decode(tokenIds: ids, skipSpecialTokens: skip), "\(ids)")
-                }
+                for skip in [false, true] { expectSameText(flat, library, ids, skipping: skip) }
             }
         }
     }
@@ -98,6 +96,58 @@ import Testing
             let flat = try #require(FlatTokenizer(folder: folder, strict: false))
             #expect(flat.encode(text: "\r\r\n").map(flat.convertIdToToken) == ["ččĊ"])
         }
+    }
+
+    // MARK: An answer as it's written
+
+    /// Characters neither file has a word for, so the model spells them in bytes.
+    static let spelledOut = ["🫨", "hello 🫨", "hello 🫨🪿", "ꦧꦱ", "hello ꦧ hello", String(repeating: "hello ", count: 30) + "🫨",
+                             String(repeating: "o7", count: 40) + "🪿🫩 hello " + String(repeating: "l.", count: 30) + "🫨"]
+
+    /// Whole at every step, however many words come at once: the last character too, and one that's still being
+    /// spelled when the decoder lets go of the words before it (from 24 on).
+    @Test(arguments: Shape.allCases) func aCharacterSpelledInBytesArrivesWhole(_ shape: Shape) async throws {
+        try await withFiles(Files(shape)) { folder in
+            let flat = try #require(FlatTokenizer(folder: folder, strict: false))
+            for text in Self.spelledOut { expectArrivesWhole(text, from: flat) }
+        }
+    }
+
+    private func expectArrivesWhole(_ text: String, from flat: FlatTokenizer) {
+        let ids = flat.encode(text: text)
+        #expect(flat.decode(tokenIds: ids) == text)
+        for size in 1...40 {
+            let shown = stream(ids, of: flat, by: size)
+            #expect(shown.last == text, "\(size) at a time")
+            #expect(shown.allSatisfy { text.unicodeScalars.starts(with: $0.unicodeScalars) }, "\(size) at a time: \(shown)")
+        }
+    }
+
+    /// The model ran out of room partway through a character: what came before it, and no "\u{FFFD}".
+    @Test(arguments: Shape.allCases) func aCharacterCutShortShowsNothing(_ shape: Shape) async throws {
+        try await withFiles(Files(shape)) { folder in
+            let flat = try #require(FlatTokenizer(folder: folder, strict: false))
+            for before in ["", "hello ", "hello 🪿", String(repeating: "hello ", count: 30)] {
+                let start = flat.encode(text: before), ids = flat.encode(text: before + "🫨")
+                #expect(ids.count > start.count + 1)
+                for count in (start.count + 1)..<ids.count {
+                    for size in 1...40 {
+                        let shown = stream(Array(ids.prefix(count)), of: flat, by: size)
+                        #expect(shown.last == before, "\(count) of \(ids.count) words, \(size) at a time")
+                        #expect(shown.allSatisfy { before.hasPrefix($0) })
+                    }
+                }
+            }
+        }
+    }
+
+    /// What's on screen after each batch of words, and at the end.
+    private func stream(_ ids: [Int], of tokenizer: FlatTokenizer, by size: Int) -> [String] {
+        var decoder = ScalarStreamDecoder(tokenizer: tokenizer), shown = [""]
+        for start in stride(from: 0, to: ids.count, by: size) {
+            shown.append(shown.last! + (decoder.appendBatch(Array(ids[start..<min(start + size, ids.count)])) ?? ""))
+        }
+        return shown + [shown.last! + (decoder.flush() ?? "")]
     }
 
     // MARK: Anything else loads the old way
@@ -196,6 +246,7 @@ import Testing
             }
             #expect(different.isEmpty, "\(path)")
             for text in Self.texts { expectSame(flat, library, text) }
+            for text in Self.spelledOut { expectArrivesWhole(text, from: flat) }
             let messages: [[String: any Sendable]] = [["role": "system", "content": "Fix it."], ["role": "user", "content": "i has a apple"]]
             let ids = try flat.applyChatTemplate(messages: messages, tools: nil, additionalContext: ["enable_thinking": false])
             let expected = try library.applyChatTemplate(messages: messages, tools: nil, additionalContext: ["enable_thinking": false])
@@ -214,15 +265,32 @@ import Testing
         "hello . how ? yes ! a , b do n't it 's", String(repeating: " ", count: 6000), String(repeating: "hello", count: 1200), String(repeating: "l", count: 6000),
     ]
 
-    private func expectSame(_ flat: any Tokenizer, _ library: any Tokenizer, _ text: String) {
+    private func expectSame(_ flat: FlatTokenizer, _ library: any Tokenizer, _ text: String) {
         let ids = library.encode(text: text)
         #expect(flat.encode(text: text) == ids, "\(text.prefix(60).debugDescription)")
         #expect(flat.encode(text: text, addSpecialTokens: false) == library.encode(text: text, addSpecialTokens: false), "\(text.prefix(60).debugDescription)")
         // Answers are decoded as they grow, a word at a time.
         for count in ids.count > 60 ? [ids.count] : Array(0...ids.count) {
             let part = Array(ids.prefix(count))
-            #expect(Array(flat.decode(tokenIds: part).utf8) == Array(library.decode(tokenIds: part).utf8), "\(text.prefix(60).debugDescription), \(count) words")
+            expectSameText(flat, library, part)
         }
+    }
+
+    /// The one place where decoding differs on purpose: when a list ends with Gemma's words for single bytes,
+    /// swift-transformers leaves those bytes out, and Iris writes them just as swift-transformers does when
+    /// any word comes after them. Every other list has to come out the same.
+    private func expectSameText(_ flat: FlatTokenizer, _ library: any Tokenizer, _ ids: [Int], skipping skip: Bool = false) {
+        let text = Array(flat.decode(tokenIds: ids, skipSpecialTokens: skip).utf8)
+        let last = ids.last { id in
+            guard let word = library.convertIdToToken(id) else { return false }
+            return !(skip && ["<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>"].contains(word))
+        }.flatMap(library.convertIdToToken)
+        guard flat.kind == .characters, let last, last.count == 6, last.hasPrefix("<0x") else {
+            #expect(text == Array(library.decode(tokenIds: ids, skipSpecialTokens: skip).utf8), "\(ids)")
+            return
+        }
+        let followed = library.decode(tokenIds: ids + [library.convertTokenToId("h")!], skipSpecialTokens: skip)
+        #expect(text + Array("h".utf8) == Array(followed.utf8), "\(ids)")
     }
 
     private func both(_ folder: URL) async throws -> (flat: FlatTokenizer, library: any Tokenizer) {

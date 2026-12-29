@@ -244,6 +244,14 @@ public enum CurlDownload {
     }
     #endif
 
+    // Once curl has exited there is no work left for the pipe reader. On Linux a
+    // SIGTERM sent while the subshell is starting can leave it blocked in read.
+    #if os(Linux)
+    private static let stopPipeReader = "KILL"
+    #else
+    private static let stopPipeReader = "TERM"
+    #endif
+
     // POSIX death-pipe watchdog: duplicates stdin (the pipe from this process) to fd 3, runs
     // curl with stdin=/dev/null and fd 3 closed, and starts a subshell blocked in builtin `read`
     // on fd 3. The moment this process closes the pipe write-end (on cancel, exit, crash, or
@@ -259,7 +267,7 @@ public enum CurlDownload {
     exec 3<&-
     wait "$c"
     rc=$?
-    kill -TERM "$w" 2>/dev/null
+    kill -\(stopPipeReader) "$w" 2>/dev/null
     wait "$w" 2>/dev/null
     exit "$rc"
     """
@@ -387,8 +395,17 @@ public enum CurlDownload {
         // Ensure the child never inherits the write-end: only this process holds it open, so if
         // this process dies (even SIGKILL), EOF fires immediately in the child watchdog.
         _ = fcntl(deathPipe.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC)
+        let arguments = ["-c", posixWatchdogScript, "iris-curl", curl.path] + curlArgs
+        #if os(Linux)
+        // Swift worker threads can have SIGCHLD and SIGTERM blocked. A shell that inherits
+        // that mask can wait forever after curl exits, with its pipe watcher still running.
+        // Reset these signals in the child only, before starting the shell.
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        p.arguments = ["--default-signal=CHLD,TERM,INT", "/bin/sh"] + arguments
+        #else
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", posixWatchdogScript, "iris-curl", curl.path] + curlArgs
+        p.arguments = arguments
+        #endif
         p.standardInput = deathPipe
 
         let closeLock = NSLock()

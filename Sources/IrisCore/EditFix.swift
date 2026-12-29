@@ -462,79 +462,424 @@ public enum FixChunker {
 /// another part's number. It happens in a list under a heading, where the model's "§7" and the
 /// writer's "7." are different lines: one line would go, and its neighbour stand there twice.
 ///
-/// Careful on purpose: a text only leaves the part it was written for when another part fits it
-/// clearly better. A short or badly spelled line, items that look alike and the same item twice
-/// all keep their fix.
+/// It goes by the words. A text that has every word of its part, spelled better, is that part's, even
+/// when another line reads just like it ("Bred" and "Bread"). One that has a word of its own instead
+/// ("blue" for "red") isn't, when it's another line's text. As close to its own as to another ("run" and
+/// "rang", put right as "ran") it stays its own. And when it isn't plain whose it is, what the writer
+/// typed stays.
 enum FixPartMatch {
-    /// How much of the text the other part has to have...
+    /// How much of the text another part has to have...
     static let closeEnough = 0.75
-    /// ...and by how much it has to beat the part the text was written for.
+    /// ...and by how much it has to beat the part the text was written for, to have it reworded.
     static let clearlyCloser = 0.4
-    /// "thx" to "Thanks" shares next to nothing, so the same word further down proves nothing.
-    static let shortest = 5
-    /// The start of a line tells it from the others, and keeps a long one quick to compare.
+    /// Below this two lines have nothing to do with each other: not worth a closer look.
+    static let related = 0.3
+    /// The start of a line is enough to say how like another it is, and quick to compare. Whether a word is gone
+    /// from it (`Changes`) goes by all of it.
     static let read = 300
 
     /// The part `text`, written for part `k`, belongs to (both from 1), and how it reads there: under
     /// the writer's own number. Nil when it isn't part `k`'s and nothing says whose it is.
-    static func home(of text: String, writtenFor k: Int, in chunks: [FixChunk]) -> (part: Int, text: String)? {
-        let new = Line(text), own = Line(chunks[k - 1].core)
+    static func home(of text: String, writtenFor k: Int, in lines: [Line]) -> (part: Int, text: String)? {
+        let new = Line(text), own = lines[k - 1]
+        let changes = Changes(from: own, to: new)
+        // Its own words, spelled better, are its own unless the number says otherwise. Most fixes end here.
+        let isOwn = changes.count == 0 && (new.number == nil || new.number == own.number)
         let kept = likeness(new.letters, own.letters)
-        if kept <= 1 - clearlyCloser, !new.letters.isEmpty {
-            var best: (part: Int, line: Line, likeness: Double)?
-            // Its neighbours below first: that's where a slip in the counting lands.
-            for j in Array(k..<chunks.count) + Array(0..<(k - 1)) {
-                let line = Line(chunks[j].core), other = likeness(new.letters, line.letters, atLeast: closeEnough)
-                guard other >= closeEnough, other - kept >= clearlyCloser, other > best?.likeness ?? 0,
-                      other < 1 || own.letters.count > shortest else { continue }
-                best = (j + 1, line, other)
+        if !isOwn, !new.letters.isEmpty {
+            /// How many letters it takes to get to the text from a line that's this much like it.
+            func letters(from line: Line, _ like: Double) -> Int {
+                Int(((1 - like) * Double(max(line.letters.count, new.letters.count))).rounded())
             }
-            if let best { return (best.part, best.line.mark + new.rest) }
+            // Its own number is gone from it: a line that has the new one is as good as named.
+            let digits = figures(new.letters), isOtherNumber = !digits.isEmpty && digits != figures(own.letters)
+            // The parts it could be. Its neighbours below first: that's where a slip in the counting lands.
+            var others: [(part: Int, line: Line, likeness: Double, named: Bool)] = []
+            let least = max(related, min(kept, closeEnough))
+            for j in Array(k..<lines.count) + Array(0..<(k - 1)) {
+                let line = lines[j], like = likeness(new.letters, line.letters, atLeast: least)
+                guard like >= least else { continue }
+                let named = (new.number != nil && line.number == new.number && own.number != new.number)
+                    || (isOtherNumber && digits == figures(line.letters))
+                others.append((j + 1, line, like, named))
+            }
+            // The closest first, and of two alike the one whose number it has. The sort keeps their order.
+            others = others.enumerated().sorted {
+                ($1.element.likeness, $1.element.named ? 1 : 0, $0.offset) < ($0.element.likeness, $0.element.named ? 1 : 0, $1.offset)
+            }.map(\.element)
+            // The same words, spelled better: it can be that line.
+            for other in others where changes.count > 0 || (other.named && other.likeness >= kept) {
+                let its = Changes(from: other.line, to: new)
+                guard its.count == 0 else { continue }
+                let there = (other.part, new.under(other.line.mark))
+                if changes.count == 0 { return there }
+                let isCopy = other.line.words == new.words
+                if changes.areGrammar {
+                    // "run" that became "ran" is this line's own fix, however much the next line's "rang" looks like
+                    // it. With "ran" in the next line, or "blak" there for the "black" that "blue" became, or with that
+                    // line's number, it could be either's: both stay as typed.
+                    let isNearer = letters(from: other.line, other.likeness) < letters(from: own, kept)
+                    let isEithers = isCopy || (its.areTypos && (isNearer || changes.added.allSatisfy(other.line.words.contains)))
+                    return isEithers || (new.number != nil && new.number != own.number) ? nil : (k, text)
+                }
+                // "was" for "am" is its own fix too. With one word of it changed, or half its letters there still, the
+                // text doesn't go to a line it would only take a sign from ("ready?"), or one with "court" for the
+                // "courthouse" that stands here. It stays when it's far nearer to its own, and else both are as typed.
+                if changes.count < new.words.count, changes.count == 1 || kept >= 0.5 {
+                    if isCopy, changes.count == 1 || other.line.rest.lowercased() != new.rest.lowercased() { return nil }
+                    if !other.named {
+                        if letters(from: own, kept) + 1 < letters(from: other.line, other.likeness) { return (k, text) }
+                        if its.respelled.contains(where: own.words.contains) { return nil }
+                    }
+                }
+                // Another word than its own. Not when it would take a letter or an ending from a line that may be
+                // right as it is, unless nothing else in it is like its own.
+                return isCopy || its.areTypos || (kept < related && new.words.count > 1) ? there : nil
+            }
+            for other in others where changes.count > 0 && (other.likeness > kept || other.named) {
+                let isClose = other.likeness >= closeEnough
+                guard isClose || kept < related else { continue }
+                let its = Changes(from: other.line, to: new)
+                // A piece of the other line, which may end in the middle of a word, and nothing of its own.
+                if its.lost > 0, its.added.count <= 1, kept < related { return nil }
+                guard isClose else { continue }
+                let isFar = other.likeness - kept >= clearlyCloser
+                if its.count >= changes.count, !other.named {
+                    // As much of a change there as here: "took" is "take" put right, however near "tool" is.
+                    if changes.areGrammar || !isFar { continue }
+                    return nil
+                }
+                // Reworded, and far from its own. Never when that would take a word from the other line, or
+                // change a figure in it.
+                let isWhole = its.lost == 0 && figures(other.line.letters) == figures(new.letters)
+                return isFar && isWhole ? (other.part, new.under(other.line.mark)) : nil
+            }
         }
         // "7." that became the "8." of another line. A list the writer misnumbered may be put right.
         if let was = own.number, let now = new.number, was != now {
-            let numbers = chunks.map { Line($0.core).number }
+            let numbers = lines.map(\.number)
             if numbers.contains(now), numbers.filter({ $0 == was }).count == 1 {
-                return kept > 1 - clearlyCloser ? (k, own.mark + new.rest) : nil
+                return kept > 1 - clearlyCloser ? (k, new.under(own.mark)) : nil
             }
         }
         return (k, text)
     }
 
-    struct Line {
-        /// What stands in front, as the writer typed it: "7. ", "(7) ", "- ", or nothing.
+    /// A word without case and marks.
+    struct Word: Equatable, Sendable {
+        let letters: [Unicode.Scalar]
+        /// It has a digit, a sign or a picture in it.
+        let hasFigures: Bool
+        /// It's of a script that puts no spaces between words, so it can be a whole line.
+        let isUnspaced: Bool
+        /// It has a capital, and isn't the first of its line.
+        let isName: Bool
+
+        init(_ letters: [Unicode.Scalar], isName: Bool = false) {
+            self.letters = letters
+            self.isName = isName
+            hasFigures = letters.contains(where: FixPartMatch.isFigure)
+            isUnspaced = letters.contains(where: FixPartMatch.isUnspaced)
+        }
+
+        static func == (a: Word, b: Word) -> Bool { a.letters == b.letters }
+    }
+
+    struct Line: Sendable {
+        /// What stands in front, as the writer typed it: "7. ", "(b) ", "- [x] ", or nothing.
         let mark: String
-        /// The writer's own number in it.
-        let number: Int?
+        /// The writer's own number in it, or letter: "7", "b", "iv".
+        let number: String?
         /// The text after it.
         let rest: String
-        /// That text as far as it's read, without case, spaces and marks.
+        /// The words of that text, without case and marks.
+        let words: [Word]
+        /// The same without the spaces, as far as it's read.
         let letters: [Unicode.Scalar]
 
         init(_ text: String) {
             let all = Substring(text).unicodeScalars
             var after = all
-            if after.first == "(" { after.removeFirst() }
+            number = Self.takeNumber(from: &after)
+            if number == nil { Self.takeBullet(from: &after) }
+            if after.startIndex > all.startIndex {
+                after = after.drop { $0.properties.isWhitespace }
+            }
+            if number == nil, after.startIndex > all.startIndex { Self.takeBox(from: &after) }
+            mark = String(all[..<after.startIndex])
+            rest = String(after)
+            var words: [Word] = []
+            for word in after.split(whereSeparator: \.properties.isWhitespace) {
+                let plain = Self.plain(String(word).lowercased().unicodeScalars[...])
+                guard !plain.isEmpty else { continue }
+                let first = word.first { $0.properties.isAlphabetic }
+                words.append(Word(plain, isName: !words.isEmpty && first?.properties.isUppercase == true))
+            }
+            self.words = words
+            letters = Array(words.lazy.flatMap(\.letters).prefix(FixPartMatch.read))
+        }
+
+        /// This text behind another line's mark, which it may have already.
+        func under(_ mark: String) -> String { rest.hasPrefix(mark) ? rest : mark + rest }
+
+        /// "7." and "7)", not "7.5", "7:30" or "7 eggs"; "b)", "b. " and "iv) "; and the ones of a Japanese list.
+        private static func takeNumber(from text: inout Substring.UnicodeScalarView) -> String? {
+            var after = text
+            if let first = after.first, (0x2460...0x2473).contains(first.value) {
+                text.removeFirst()
+                return String(first.value - 0x245F)
+            }
+            let opened = after.first == "(" || after.first == "（"
+            if opened { after.removeFirst() }
             var value = 0, digits = 0
-            while digits < 4, let first = after.first, let digit = Character(first).wholeNumberValue, digit < 10 {
+            while digits < 4, let digit = after.first.flatMap(FixPartMatch.digit) {
                 value = value * 10 + digit
                 digits += 1
                 after.removeFirst()
             }
-            // "7." and "7)", not "7.5", "7:30" or "7 eggs".
-            let end = after.popFirst()
-            let isNumber = digits > 0 && (end == "." || end == ")")
-                && after.first.map { Character($0).wholeNumberValue == nil } ?? true
-            number = isNumber ? value : nil
-            if !isNumber { after = all.drop { "-*•·・–".unicodeScalars.contains($0) } }
-            if isNumber || after.startIndex > all.startIndex {
-                after = after.drop { $0.properties.isWhitespace }
+            if digits > 0 {
+                guard let end = after.popFirst(), ".)．）、".unicodeScalars.contains(end),
+                    after.first.flatMap(FixPartMatch.digit) == nil else { return nil }
+                text = after
+                return String(value)
             }
-            mark = String(all[..<after.startIndex])
-            rest = String(after)
-            letters = String(after.prefix(FixPartMatch.read)).lowercased().unicodeScalars
-                .filter(CharacterSet.alphanumerics.contains)
+            let letters = after.prefix { $0.properties.isAlphabetic && !$0.properties.isIdeographic }
+            guard letters.count == 1 || ((2...5).contains(letters.count)
+                && (letters.allSatisfy("ivx".unicodeScalars.contains) || letters.allSatisfy("IVX".unicodeScalars.contains)))
+            else { return nil }
+            after = after[letters.endIndex...]
+            guard let end = after.popFirst(), ".)．）".unicodeScalars.contains(end),
+                // "a)milk", but "e.g." and "(s)he" are words.
+                after.first.map({ $0.properties.isWhitespace || (end == ")" && !opened) }) ?? true else { return nil }
+            text = after
+            return String(letters).lowercased()
         }
+
+        /// "- ", "* ", "•" and the like. The minus of "-5 degrees" and the stars of "*important*" are text.
+        private static func takeBullet(from text: inout Substring.UnicodeScalarView) {
+            let round = text.drop { "•·・●○▪◦‣■□".unicodeScalars.contains($0) }
+            if round.startIndex > text.startIndex { text = round; return }
+            let after = text.drop { "-*–".unicodeScalars.contains($0) }
+            guard after.startIndex > text.startIndex, let next = after.first else { return }
+            // "-milk" is one too.
+            guard next.properties.isWhitespace || (text.index(after: text.startIndex) == after.startIndex
+                && next.properties.isAlphabetic && !after.contains("*")) else { return }
+            text = after
+        }
+
+        /// The box of a to-do, ticked or not.
+        private static func takeBox(from text: inout Substring.UnicodeScalarView) {
+            let box = Array(text.prefix(4))
+            guard box.count == 4, box[0] == "[", " xX".unicodeScalars.contains(box[1]), box[2] == "]", box[3] == " " else { return }
+            text = text.dropFirst(4)
+        }
+
+        /// A word's letters and figures. A point and a minus only count in a number: "1.5" isn't "15".
+        private static func plain(_ word: Substring.UnicodeScalarView) -> [Unicode.Scalar] {
+            let all = Array(word)
+            return all.indices.compactMap { i in
+                let c = all[i]
+                if (0x61...0x7A).contains(c.value) || (0x30...0x39).contains(c.value) { return c }
+                let isBeforeDigit = i + 1 < all.count && FixPartMatch.digit(all[i + 1]) != nil
+                let isAfterDigit = i > 0 && FixPartMatch.digit(all[i - 1]) != nil
+                if c == "." { return isAfterDigit && isBeforeDigit ? c : nil }
+                if c == "-" || c == "−" { return isBeforeDigit && i == 0 ? "-" : nil }
+                if let digit = FixPartMatch.digit(c) { return Unicode.Scalar(UInt8(48 + digit)) }
+                if c == "\u{FE0E}" || c == "\u{FE0F}" { return nil }
+                return CharacterSet.alphanumerics.contains(c) || FixPartMatch.isFigure(c) ? c : nil
+            }
+        }
+    }
+
+    /// A digit of any script's own numbers, but not 五, which is a word too.
+    private static func digit(_ c: Unicode.Scalar) -> Int? {
+        if c.isASCII { return (0x30...0x39).contains(c.value) ? Int(c.value) - 0x30 : nil }
+        return c.properties.numericType == .decimal ? c.properties.numericValue.map { Int($0) } : nil
+    }
+
+    private static func isFigure(_ c: Unicode.Scalar) -> Bool {
+        if c.isASCII {
+            switch c {
+            case "0"..."9", ".", "-", "+", "=", "<", ">", "$", "#", "%", "&", "@": return true
+            default: return false
+            }
+        }
+        switch c.properties.generalCategory {
+        case .mathSymbol, .currencySymbol, .otherSymbol: return true
+        default: return false
+        }
+    }
+
+    /// What it takes to get from a line to a corrected text, beyond spelling: words that are gone, new, or
+    /// another word than before.
+    struct Changes {
+        let count: Int
+        /// The ones that are gone with nothing in their place.
+        let lost: Int
+        /// The words the line hadn't, not even misspelled.
+        private(set) var added: [Word] = []
+        /// The words that were short and nearly the same, which can be another word ("car" for "cart").
+        private(set) var respelled: [Word] = []
+        /// Whether they can all be grammar: a small word more or less, or another form of a word ("ran" for "run").
+        private(set) var areGrammar = true
+        /// Whether every word spelled better was plainly misspelled: not "rang" for "ran", or "shops" for "shop".
+        private(set) var areTypos = true
+
+        init(from line: Line, to text: Line) {
+            var a = line.words[...], b = text.words[...]
+            while let x = a.first, x == b.first { a.removeFirst(); b.removeFirst() }
+            while let x = a.last, x == b.last { a.removeLast(); b.removeLast() }
+            let old = Array(a), new = Array(b)
+            // The cheapest way from each place on: every change is 1000, and one that loses a word 1 more.
+            var cost = [[Int]](repeating: [Int](repeating: 0, count: new.count + 1), count: old.count + 1)
+            for i in stride(from: old.count, through: 0, by: -1) {
+                for j in stride(from: new.count, through: 0, by: -1) {
+                    if i == old.count || j == new.count {
+                        cost[i][j] = (old.count - i) * 1001 + (new.count - j) * 1000
+                        continue
+                    }
+                    let x = old[i], y = new[j]
+                    if FixPartMatch.isSpelling(y, of: x) { cost[i][j] = cost[i + 1][j + 1]; continue }
+                    // "the the" may lose one.
+                    let isTwice = i > 0 && x == old[i - 1] && !x.hasFigures
+                    var best = min(cost[i + 1][j] + (isTwice ? 0 : 1001), cost[i][j + 1] + 1000,
+                                   cost[i + 1][j + 1] + (FixPartMatch.isShortened(y, from: x) ? 1001 : 1000))
+                    // "5:30" for "5 30", "a lot" for "alot", and "as soon as possible" for "asap".
+                    if let n = Self.joining(old[i...], into: y) { best = min(best, cost[i + n][j + 1]) }
+                    if let n = Self.joining(new[j...], into: x) { best = min(best, cost[i + 1][j + n]) }
+                    let initials = x.letters
+                    if (2...6).contains(initials.count), j + initials.count <= new.count,
+                        initials.indices.allSatisfy({ new[j + $0].letters[0] == initials[$0] }) {
+                        best = min(best, cost[i + 1][j + initials.count])
+                    }
+                    cost[i][j] = best
+                }
+            }
+            count = cost[0][0] / 1000
+            lost = cost[0][0] % 1000
+            // The same way once more, for what the changes are.
+            var i = 0, j = 0
+            while i < old.count || j < new.count {
+                let x = i < old.count ? old[i] : nil, y = j < new.count ? new[j] : nil
+                if let x, let y {
+                    if FixPartMatch.isSpelling(y, of: x) {
+                        areTypos = areTypos && FixPartMatch.isTypo(x, for: y)
+                        if x != y, x.letters.count <= 4 { respelled.append(y) }
+                        (i, j) = (i + 1, j + 1)
+                        continue
+                    }
+                    let step = cost[i][j] - cost[i + 1][j + 1]
+                    if step == 1000 || step == 1001 {
+                        added.append(y)
+                        areGrammar = areGrammar && !x.hasFigures && !y.hasFigures && !x.isUnspaced && !y.isUnspaced
+                            && !(x.isName && y.isName) && x.letters[0] == y.letters[0]
+                        (i, j) = (i + 1, j + 1)
+                        continue
+                    }
+                }
+                if let y, cost[i][j] == cost[i][j + 1] + 1000 {
+                    added.append(y)
+                    areGrammar = areGrammar && !y.hasFigures && !y.isUnspaced && y.letters.count <= 4
+                    j += 1
+                } else if let x, cost[i][j] == cost[i + 1][j] + 1001 {
+                    areGrammar = areGrammar && !x.hasFigures && !x.isUnspaced && x.letters.count <= 3
+                    i += 1
+                } else if x != nil, let y, let n = Self.joining(old[i...], into: y), cost[i][j] == cost[i + n][j + 1] {
+                    (i, j) = (i + n, j + 1)
+                } else if let x, y != nil, let n = Self.joining(new[j...], into: x), cost[i][j] == cost[i + 1][j + n] {
+                    (i, j) = (i + 1, j + n)
+                } else if i < old.count, cost[i][j] == cost[i + 1][j] {
+                    i += 1  // the second "the"
+                } else {
+                    j += old[i].letters.count  // "asap"
+                    i += 1
+                }
+            }
+        }
+
+        /// How many of these words, two or three, are `whole` when written as one.
+        private static func joining(_ words: ArraySlice<Word>, into whole: Word) -> Int? {
+            var rest = whole.letters[...], count = 0
+            for word in words.prefix(3) {
+                guard rest.starts(with: word.letters) else { return nil }
+                rest = rest.dropFirst(word.letters.count)
+                count += 1
+                if rest.isEmpty { return count > 1 ? count : nil }
+            }
+            return nil
+        }
+    }
+
+    /// Whether `word` can be `was` with its spelling put right: "Definitely" for "Definately", "Thanks" for
+    /// "thx", "Bread" for "Bred". Not "blue" for "red", "13" for "12", or a name for another ("Anna", "Anne").
+    static func isSpelling(_ word: Word, of was: Word) -> Bool {
+        let new = word.letters, old = was.letters
+        if new == old { return true }
+        if word.hasFigures {
+            guard was.hasFigures, figures(new) == figures(old) else { return false }
+        } else if was.hasFigures {
+            // "gr8" and "l8r", but "inv1" isn't "inv".
+            guard old.count <= 5, old.filter({ !isFigure($0) }) != new else { return false }
+        }
+        if was.isUnspaced || word.isUnspaced {
+            // In Japanese the small words are hiragana, and what the line is about is the rest.
+            func subject(_ letters: [Unicode.Scalar]) -> [Unicode.Scalar] { letters.filter { !(0x3041...0x309F).contains($0.value) } }
+            return !old.contains(where: isThaiOrLike) && subject(old) == subject(new) && likeness(old, new, atLeast: 0.8) >= 0.8
+        }
+        if old.count == 1 { return new.count <= 3 && new.contains(old[0]) }  // "u", "r", "n"
+        if old.count > 5 { return likeness(old, new, atLeast: 0.8) >= 0.8 }
+        guard new.count > 1, old[0] == new[0] || old[0] == new[1] else { return false }
+        let differ = old.count == new.count ? old.indices.filter { old[$0] != new[$0] } : []
+        if differ.count == 2, differ[1] == differ[0] + 1, old[differ[0]] == new[differ[1]], old[differ[1]] == new[differ[0]] { return true }
+        guard old[0] == new[0], new.count <= 2 * old.count + 1, differ.count != 1 else { return false }
+        // All of its letters but one, in order.
+        var row = [Int](repeating: 0, count: new.count + 1)
+        for x in old {
+            var before = 0
+            for (j, y) in new.enumerated() {
+                let above = row[j + 1]
+                row[j + 1] = x == y ? before + 1 : max(above, row[j])
+                before = above
+            }
+        }
+        return row[new.count] >= max(2, old.count - 1)
+    }
+
+    /// Whether `was`, which `word` puts right, was no word itself as far as one can tell without knowing the
+    /// language. A letter less ("rang", "ran") or another ending ("shop", "shops") makes a word of a word.
+    private static func isTypo(_ was: Word, for word: Word) -> Bool {
+        let old = was.letters, new = word.letters
+        if old == new || was.isUnspaced || word.isUnspaced { return true }
+        let same = zip(old, new).prefix { $0 == $1 }.count
+        let endings = ["", "s", "es", "d", "ed", "ing", "n", "en", "r", "er", "ly"].map { Array($0.unicodeScalars) }
+        if same > 1, endings.contains(Array(old[same...])), endings.contains(Array(new[same...])) { return false }
+        func single(_ letters: [Unicode.Scalar]) -> [Unicode.Scalar] {
+            letters.indices.filter { $0 == 0 || letters[$0] != letters[$0 - 1] }.map { letters[$0] }
+        }
+        // "Rob" is no "Robert" cut short, and "court" no "courthouse".
+        if same == old.count, new.count > old.count + 1 { return false }
+        return new.count >= old.count || single(old) == single(new)
+    }
+
+    /// What no spelling changes: the digits as they stand, and the signs and pictures in any order ("5$", "$5").
+    private static func figures(_ letters: [Unicode.Scalar]) -> [Unicode.Scalar] {
+        let all = letters.filter(isFigure)
+        func isNumber(_ c: Unicode.Scalar) -> Bool { c == "." || digit(c) != nil }
+        return all.filter(isNumber) + all.filter { !isNumber($0) }.sorted()
+    }
+
+    /// Whether one long word without spaces came back with a piece missing.
+    private static func isShortened(_ new: Word, from old: Word) -> Bool {
+        old.isUnspaced && new.letters.count + 2 <= old.letters.count
+    }
+
+    /// Scripts that put no spaces between words: Chinese, Japanese, Thai, Lao, Burmese, Khmer.
+    private static func isUnspaced(_ c: Unicode.Scalar) -> Bool {
+        c.properties.isIdeographic || (0x3041...0x30FF).contains(c.value) || isThaiOrLike(c)
+    }
+
+    private static func isThaiOrLike(_ c: Unicode.Scalar) -> Bool {
+        (0x0E00...0x0EFF).contains(c.value) || (0x1000...0x109F).contains(c.value) || (0x1780...0x17FF).contains(c.value)
     }
 
     /// The share of the longer one that stays when letters are added, dropped, changed or swapped:
@@ -551,8 +896,12 @@ enum FixPartMatch {
         }
         let n = endA - from, m = endB - from
         guard n > 0, m > 0 else { return 1 - Double(max(n, m)) / Double(longest) }
-        var before = [Int](repeating: 0, count: m + 1), last = Array(0...m), row = before
+        // Past this many differences it can't reach `atLeast` any more.
+        let most = Int((Double(longest) * (1 - atLeast)).rounded(.up))
+        var before = [Int](repeating: 0, count: m + 1), last = Array(0...m), row = before, least = 0
         for i in 1...n {
+            let leastBefore = least
+            least = i
             row[0] = i
             for j in 1...m {
                 let x = a[from + i - 1], y = b[from + j - 1]
@@ -561,7 +910,9 @@ enum FixPartMatch {
                     best = min(best, before[j - 2] + 1)
                 }
                 row[j] = best
+                least = min(least, best)
             }
+            if least > most, leastBefore > most { return 0 }
             (before, last, row) = (last, row, before)
         }
         return 1 - Double(last[m]) / Double(longest)
@@ -592,6 +943,8 @@ public struct FixEditStreamParser: Sendable {
 
     private var raw = ""
     private var updatedChunks: [FixChunk]
+    /// The parts as `FixPartMatch` reads them, once there's a fix to place.
+    private var lines: [FixPartMatch.Line] = []
     private var editedIndices: Set<Int> = []
     private var lastCommittedK = 0
     private var processedUTF8Offset = 0
@@ -933,9 +1286,10 @@ public struct FixEditStreamParser: Sendable {
         if newCore.unicodeScalars.contains(where: { $0.value == 0x2713 }) {
             return false
         }
+        if lines.isEmpty { lines = chunks.map { FixPartMatch.Line($0.core) } }
         // Another part's text would write over this one, and stand there twice. It goes to its own
         // part, unless that one has its fix already; what the writer typed here stays.
-        guard let (part, text) = FixPartMatch.home(of: newCore, writtenFor: k, in: chunks),
+        guard let (part, text) = FixPartMatch.home(of: newCore, writtenFor: k, in: lines),
               part == k || !editedIndices.contains(part), text != chunks[part - 1].core
         else { return true }
         let orig = chunks[part - 1]

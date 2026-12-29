@@ -12,6 +12,21 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.17.2 · Only the fix goes in
+date: 2026-12-29
+
+## In Obsidian, the rest of your note stays as it is
+Quick Fix and Replace now change only the words Iris changed. Your headings, lists, links and empty lines stay, and so does all of a long note, on screen or not. If a rewrite can't go in safely, Iris leaves your note alone, says “copied”, and the text is ready to paste.
+
+## Your fix takes the old text's place, in older apps too
+On a PC, some older apps have text boxes where Ctrl+A does nothing. Quick Fix and Replace now swap the whole text there. If Iris can't be sure of that, it leaves your text alone, says “copied”, and the fix is ready to paste.
+
+- If you go on writing in your text while Iris's panel is open, or click into another box, Replace no longer writes over your new words or into that box. Iris leaves your text alone, says “copied”, and the answer is ready to paste.
+- The empty lines between your paragraphs stay when Iris fixes your text in Chrome, and on a PC in Edge and apps built like them too.
+- In code editors like Notepad++, where Iris can only read what you select, Quick Fix now asks you to select some text first when nothing is.
+- In a list where some lines are nearly the same, Fix keeps every line in its own place, with the mark you put in front of it.
+- On a Mac with Best quality, an answer that ends with one of the newest emoji, or a letter of a rare script, now arrives with it.
+
 # 0.17.1 · Right where it goes
 date: 2026-12-28
 

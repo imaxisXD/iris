@@ -172,10 +172,13 @@ pub enum Copied {
     InTerminal,
 }
 
+/// The note for a copy of the whole line in the editors that say so by the kind of their copy (Windows).
+pub const WHOLE_LINE: &str = "whole line";
+
 /// `notes`: what the app wrote on the clipboard for itself (`copy_notes`).
 pub fn copied(app: Option<&str>, notes: &str) -> Copied {
     // VS Code and its kin; Zed.
-    if notes.contains(r#""isFromEmptySelection":true"#) || notes.contains(r#""is_entire_line":true"#) {
+    if notes == WHOLE_LINE || notes.contains(r#""isFromEmptySelection":true"#) || notes.contains(r#""is_entire_line":true"#) {
         Copied::Line
     } else if is_zed(app) && !notes.contains(r#""is_entire_line""#) {
         Copied::InTerminal

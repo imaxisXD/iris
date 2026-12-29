@@ -549,7 +549,11 @@ fn replace_and_say_then(
             crate::learn_words::offer(kept, frame, true, cx);
             crate::update_watch::on_replace_finished(cx);
         } else {
-            let m = if let crate::paste::Went::Nowhere(told) = went { Message::not_copied(told) } else { Message::copied() };
+            let m = match went {
+                crate::paste::Went::Nowhere(told) => Message::not_copied(told),
+                crate::paste::Went::Copied(why) => Message::copied_because(why),
+                crate::paste::Went::Pasted => return,
+            };
             notes_live::show(m, None, None, cx);
         }
     });

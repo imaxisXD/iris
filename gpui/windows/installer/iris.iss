@@ -54,7 +54,12 @@ UninstallDisplayName=Iris
 CloseApplications=force
 RestartApplications=no
 WizardStyle=modern
+; Only the disposable installer built inside a test VM trades size for lower memory use.
+#ifdef IrisVerify
+Compression=lzma2/fast
+#else
 Compression=lzma2/ultra64
+#endif
 SolidCompression=yes
 
 [Messages]
