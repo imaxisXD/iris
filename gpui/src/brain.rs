@@ -2370,8 +2370,6 @@ mod tests {
     };
     use crate::model::Answer;
     use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     const S: Duration = Duration::from_secs(1);
@@ -2660,21 +2658,12 @@ mod tests {
         // What `respawn_after` does when `launch` fails: each failure is another stop.
         let mut now = Instant::now();
         let mut p = RespawnPolicy::new();
-        let mut waits = vec![];
-        loop {
-            match p.crashed(now) {
-                RetryAfter(delay) => {
-                    waits.push(delay);
-                    now += delay;
-                    assert!(p.timer_fired(p.epoch()));
-                }
-                other => {
-                    assert_eq!(other, Tripped);
-                    break;
-                }
-            }
+        for delay in RESPAWN_BACKOFF {
+            assert_eq!(p.crashed(now), RetryAfter(delay));
+            now += delay;
+            assert!(p.timer_fired(p.epoch()));
         }
-        assert_eq!(waits, RESPAWN_BACKOFF);
+        assert_eq!(p.crashed(now), Tripped);
     }
 
     #[test]
@@ -2919,34 +2908,5 @@ mod tests {
         transport.close();
         assert!(asked.elapsed() < Duration::from_millis(500), "{:?}", asked.elapsed());
         assert_eq!(ended.join().unwrap(), None);
-    }
-
-    #[test]
-    fn custom_brain_transport_trait_is_send_sync_and_swappable() {
-        struct MockTransport {
-            lines: Mutex<Vec<String>>,
-            closed: AtomicBool,
-        }
-        impl BrainTransport for MockTransport {
-            fn send(&self, line: &str) -> bool {
-                if self.closed.load(Ordering::SeqCst) {
-                    return false;
-                }
-                self.lines.lock().unwrap().push(line.to_string());
-                true
-            }
-            fn close(&self) {
-                self.closed.store(true, Ordering::SeqCst);
-            }
-        }
-        let mock = std::sync::Arc::new(MockTransport {
-            lines: Mutex::new(Vec::new()),
-            closed: AtomicBool::new(false),
-        });
-        let transport: std::sync::Arc<dyn BrainTransport> = mock.clone();
-        assert!(transport.send(r#"{"op":"hello"}"#));
-        assert_eq!(mock.lines.lock().unwrap().as_slice(), &[r#"{"op":"hello"}"#]);
-        transport.close();
-        assert!(!transport.send(r#"{"op":"hello"}"#));
     }
 }

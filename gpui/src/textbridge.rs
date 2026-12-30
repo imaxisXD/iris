@@ -190,20 +190,38 @@ impl Drop for CopyRestoreGuard {
 /// the user's clipboard asynchronously off the critical path, and keeps watching for 1 s if the
 /// app answers late. With the words comes what the app wrote for itself (`copy_notes`).
 #[cfg(any(target_os = "macos", windows))]
-fn copy_selection_with(expected_pid: i32, max_ms: u64, copy: fn(), clean: fn(String) -> String) -> Option<(String, String)> {
+fn copy_selection_with(
+    expected_pid: i32,
+    max_ms: u64,
+    #[cfg(target_os = "macos")] copy: fn(),
+    #[cfg(windows)] copy: win::CopyKey,
+    clean: fn(String) -> String,
+) -> Result<(String, String), Nothing> {
     wait_for_replace_borrow();
     let generation = LATE_COPY_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     if !has_keyboard(expected_pid) {
-        return None;
+        return Err(Nothing::OtherApp);
     }
-    let saved = Clipboard::take();
-    let before = clipboard_count();
-    copy();
+    #[cfg(windows)]
+    let (mut saved, before) = win::SelectionCopy::start(expected_pid, generation, copy)?;
+    #[cfg(windows)]
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_ms + 1000);
+    #[cfg(target_os = "macos")]
+    let (saved, before) = {
+        let saved = Clipboard::take();
+        let before = clipboard_count();
+        copy();
+        (saved, before)
+    };
     // Check immediately once (0 ms) before sleeping so synchronous native `WM_COPY` completes
     // without even the first 4 ms poll delay, then poll adaptively up to `max_ms`.
     for delay_ms in std::iter::once(0u64).chain(copy_poll_schedule(max_ms)) {
         if delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        #[cfg(windows)]
+        if saved.input.interrupted() {
+            return Err(Nothing::NothingCopied);
         }
         let now_count = clipboard_count();
         if now_count != before {
@@ -223,6 +241,16 @@ fn copy_selection_with(expected_pid: i32, max_ms: u64, copy: fn(), clean: fn(Str
                 now_count = clipboard_count();
                 copied = read().or(copied);
             }
+            #[cfg(windows)]
+            if copied.is_none() {
+                // The editor can still be holding the clipboard open. Keep
+                // watching for the end of its write under the same deadline.
+                break;
+            }
+            #[cfg(windows)]
+            if !saved.is_reply(now_count, false) {
+                return Err(Nothing::NothingCopied);
+            }
             let still_focused = has_keyboard(expected_pid);
             // Restore the user's clipboard off the capture -> brain::check critical path;
             // `COPY_RESTORE` synchronizes with any immediate follow-up Replace or copy.
@@ -233,11 +261,14 @@ fn copy_selection_with(expected_pid: i32, max_ms: u64, copy: fn(), clean: fn(Str
                 if LATE_COPY_GEN.load(std::sync::atomic::Ordering::Acquire) == generation
                     && clipboard_count() == now_count
                 {
+                    #[cfg(windows)]
+                    saved.restore(now_count);
+                    #[cfg(target_os = "macos")]
                     saved.restore();
                 }
             });
             // Abort if another app took focus during copy so we never misattribute its text.
-            return still_focused.then_some(copied).flatten();
+            return still_focused.then_some(copied).flatten().ok_or(Nothing::NothingCopied);
         }
     }
     // An app answering copy after Iris stopped waiting would leave the selection on the
@@ -248,13 +279,21 @@ fn copy_selection_with(expected_pid: i32, max_ms: u64, copy: fn(), clean: fn(Str
             if LATE_COPY_GEN.load(std::sync::atomic::Ordering::Acquire) != generation {
                 return;
             }
-            if clipboard_count() != before {
+            #[cfg(windows)]
+            if std::time::Instant::now() >= deadline || saved.input.interrupted() {
+                return;
+            }
+            let count = clipboard_count();
+            if count != before {
+                #[cfg(windows)]
+                if !saved.restore_late(count) { continue; }
+                #[cfg(target_os = "macos")]
                 saved.restore();
                 return;
             }
         }
     });
-    None
+    Err(Nothing::NothingCopied)
 }
 
 /// The box's own copy of what's selected in it, formatting and all, for a Replace to change
@@ -1916,7 +1955,7 @@ mod mac {
     /// Copies the selection with ⌘C, restoring the clipboard asynchronously. Waits up to 300 ms
     /// adaptively, and keeps watching for a further second if the app answers late.
     fn copy_selection(expected_pid: i32) -> Option<(String, String)> {
-        copy_selection_with(expected_pid, 300, copy_shortcut, clean)
+        copy_selection_with(expected_pid, 300, copy_shortcut, clean).ok()
     }
 }
 

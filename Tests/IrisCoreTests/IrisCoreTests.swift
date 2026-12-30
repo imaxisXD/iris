@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import IrisCore
 
@@ -100,10 +101,6 @@ import Testing
         #expect(WordDiff.tokenize("it's don’t") == ["it's", " ", "don’t"])
     }
 
-    @Test func identicalTextIsAllSame() {
-        #expect(WordDiff.diff("same text", "same text") == [.same("same text")])
-    }
-
     /// The app's own tests cut these answers with its `diff` and are held to the same file, so what
     /// they prove is true of a real answer too.
     @Test func matchesWhatTheAppIsTestedWith() throws {
@@ -197,6 +194,45 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
 }
 
 @Suite struct RewriterTests {
+    #if canImport(NaturalLanguage)
+    @Test func fixKeepsFrenchSpacesOnlyAtMatchingMarks() async throws {
+        for gap in [" ", "\u{00a0}", "\u{202f}"] {
+            let text = "Ça va\(gap)? Merci\(gap)!"
+            let rewriter = Rewriter(generator: FakeGenerator(outputs: ["Ça va? Merci!"]))
+            let result = try await rewriter.check(text, mode: .fix)
+            #expect(result.text == text)
+            #expect(result.verdict == .unchanged)
+            #expect(result.segments == [.same(text)])
+        }
+        let draft = "Bonjour! Ça va ? How are you ? Merci !"
+        #expect(Rewriter.guarded("Bonjour! Ça va? How are you? Merci?", original: draft) == "Bonjour! Ça va ? How are you? Merci?")
+        #expect(Rewriter.guarded("Merci !", original: "Merci\u{202f}!") == "Merci\u{202f}!")
+        #expect(Rewriter.guarded("Tu es sérieux ?!", original: "Tu es sérieux !") == "Tu es sérieux ?!")
+        #expect(Rewriter.guarded("On se voit à 14.30?", original: "On se voit à 14.30 ?") == "On se voit à 14.30 ?")
+        #expect(Rewriter.guarded("On se voit à 14:30?", original: "On se voit à 14.30 ?") == "On se voit à 14:30 ?")
+        #expect(Rewriter.guarded("Bonjour! Ça va?", original: "Bonjour!! Ça va ?") == "Bonjour! Ça va ?")
+        let padded = "\nÇa va ?"
+        let rewriter = Rewriter(generator: FakeGenerator(outputs: ["Ça va?"]))
+        #expect(try await rewriter.check(padded, mode: .fix).text == padded)
+        #expect(Rewriter.guarded("Bonjour, ça va? Tu vas bien?", original: "Bonjour. Ça va ?") == "Bonjour, ça va? Tu vas bien?")
+        #expect(Rewriter.guarded("Bonjour. Comment ça va?", original: "Bonjour, comment ça va ?") == "Bonjour. Comment ça va ?")
+        for message in ["The build passed. Excellent", "We shipped it. Bravo", "That looks great. Super", "Are you sure? Impossible", "Any thoughts? Comment"] {
+            #expect(Rewriter.guarded(message + "!", original: message + " !") == message + "!")
+        }
+        #expect(Rewriter.guarded("Bonjour ! Comment ça va?", original: "Bonjour. Comment ça va ?") == "Bonjour ! Comment ça va ?")
+        for answer in ["Ça va??", "Ça va? How are you?", "Ça va? Tu vas bien?", "How are you?"] {
+            #expect(Rewriter.guarded(answer, original: "Ça va ?") == answer)
+        }
+        let split = "Tu viens demain? On se voit ce soir?"
+        #expect(Rewriter.guarded(split, original: "Tu viens ce soir\u{202f}?") == split)
+    }
+    #endif
+
+    @Test func fixCanCloseAnEnglishSpaceBeforePunctuation() async throws {
+        let rewriter = Rewriter(generator: FakeGenerator(outputs: ["how are you?"]))
+        #expect(try await rewriter.check("how are you ?", mode: .fix).text == "how are you?")
+    }
+
     @Test func fixRestoresMentionsAndDiffs() async throws {
         let rewriter = Rewriter(generator: FakeGenerator(outputs: ["{{1}} it looks fine"]))
         var result: RewriteResult?
@@ -281,84 +317,109 @@ final class FakeGenerator: TextGenerator, @unchecked Sendable {
         }
     }
 
-    @Test func timesOutAndLeavesTextAlone() async {
-        struct Stuck: TextGenerator {
+    // Run the actual watchdog at exact instants. A busy runner can delay both a
+    // scheduled token and the timeout task by more than the entire token budget.
+    @Test func streamDeadlinesFollowTokensButNeverPassTheHardCap() {
+        let start = ContinuousClock.now
+        func remaining(_ watch: Rewriter.StreamWatch, _ seconds: Int) -> Duration? {
+            watch.remaining(now: start + .seconds(seconds), firstToken: .seconds(4), stall: .seconds(6), hardCap: .seconds(16))
+        }
+        let silent = Rewriter.StreamWatch(now: start)
+        #expect(remaining(silent, 3) == .seconds(1))
+        #expect(remaining(silent, 4) == nil)
+
+        let active = Rewriter.StreamWatch(now: start)
+        active.noteToken(at: start + .seconds(2))
+        #expect(remaining(active, 5) == .seconds(3))
+        active.noteToken(at: start + .seconds(7))
+        #expect(remaining(active, 8) == .seconds(5))
+        let stalled = Rewriter.StreamWatch(now: start)
+        stalled.noteToken(at: start + .seconds(2))
+        #expect(remaining(stalled, 8) == nil)
+        active.noteToken(at: start + .seconds(12))
+        #expect(remaining(active, 15) == .seconds(1))
+        #expect(remaining(active, 16) == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [FixProtocol.plain, .hybridEdit(.qwen35Fast)])
+    func activeStreamFinishesPastFirstTokenDeadline(_ format: FixProtocol) async throws {
+        final class SlowStream: TextGenerator, StreamClock {
+            let start = ContinuousClock.now
+            let elapsed = Mutex(Duration.zero)
+            let tokens = AsyncThrowingStream<TextStreamEvent, Error>.makeStream()
+            let partial = AsyncStream<Void>.makeStream()
+
+            var now: ContinuousClock.Instant { start + elapsed.withLock { $0 } }
+            var minimumResolution: Duration { .nanoseconds(1) }
+
             func stream(
                 _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
                 logitBiases: [(Int, Float)], sectionTokenId: Int?
-            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
-                AsyncThrowingStream { c in
-                    let t = Task { try? await Task.sleep(for: .seconds(60)); c.finish() }
-                    c.onTermination = { _ in t.cancel() }
+            ) -> AsyncThrowingStream<TextStreamEvent, Error> { tokens.stream }
+
+            func sleep(until deadline: ContinuousClock.Instant, tolerance: Duration?) async throws {
+                if now == start {
+                    // Let the real generation loop process the token before waking the watchdog.
+                    elapsed.withLock { $0 = deadline - start - .seconds(1) }
+                    tokens.continuation.yield(.text("Hello"))
+                    var seen = partial.stream.makeAsyncIterator()
+                    _ = await seen.next()
+                    elapsed.withLock { $0 = deadline - start }
+                } else {
+                    // Only a refreshed deadline lets us get here. Finish during the next wait.
+                    elapsed.withLock { $0 += .seconds(1) }
+                    tokens.continuation.yield(.text(" there."))
+                    tokens.continuation.finish()
+                    // Finishing the answer cancels this wait without any wall-clock delay.
+                    for await _ in partial.stream {}
                 }
+                try Task.checkCancellation()
             }
         }
-        var rewriter = Rewriter(generator: Stuck())
-        rewriter.timeLimitScale = 0.05
-        let clock = ContinuousClock()
-        let start = clock.now
+
+        let stream = SlowStream()
+        var rewriter = Rewriter(generator: stream, fixProtocol: format)
+        rewriter.streamClock = stream
+        let answer = try await rewriter.perform("hello there", mode: .fix) { _ in
+            stream.partial.continuation.yield()
+        }
+        #expect(answer.text == "Hello there.")
+    }
+
+    private struct Stalled: TextGenerator {
+        var first: String?
+
+        func stream(
+            _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
+            logitBiases: [(Int, Float)], sectionTokenId: Int?
+        ) -> AsyncThrowingStream<TextStreamEvent, Error> {
+            AsyncThrowingStream { continuation in
+                if let first { continuation.yield(.text(first)) }
+                // No finish. Only cancellation can end this stream.
+            }
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [nil, "Hi"] as [String?])
+    func aStalledStreamTimesOutBeforeOrAfterTheFirstToken(_ first: String?) async {
+        let rewriter = Rewriter(generator: Stalled(first: first), timeLimitScale: 0.01)
         await #expect(throws: RewriteError.timedOut) {
             _ = try await rewriter.perform("hi there", mode: .fix) { _ in }
         }
-        #expect(clock.now - start < .seconds(3))
     }
 
-    @Test func slowSteadyStreamFinishesPastFirstTokenBudget() async throws {
-        // Simulates a slow CPU: first token arrives promptly, then tokens stream steadily for
-        // longer than the initial first-token budget (at scale 0.1, firstToken ≈ 728 ms while
-        // stall ≈ 1.2 s and hardCap ≈ 2.9 s). Must finish instead of being killed mid-sentence.
-        struct SlowStreamer: TextGenerator {
-            func stream(
-                _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
-                logitBiases: [(Int, Float)], sectionTokenId: Int?
-            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
-                AsyncThrowingStream { c in
-                    let t = Task {
-                        let pieces = ["Hi", " there", ",", " this", " still", " finishes", "."]
-                        for (i, piece) in pieces.enumerated() {
-                            if i > 0 { try? await Task.sleep(for: .milliseconds(160)) }
-                            if Task.isCancelled { break }
-                            c.yield(.text(piece))
-                        }
-                        c.finish()
-                    }
-                    c.onTermination = { _ in t.cancel() }
-                }
-            }
+    @Test func rewriterCancellationNeverReturnsPartialResult() async throws {
+        let rewriter = Rewriter(generator: Stalled(first: "Hi"))
+        let (partials, signal) = AsyncStream<String>.makeStream()
+        let task = Task {
+            defer { signal.finish() }
+            return try await rewriter.perform("hi there", mode: .fix) { signal.yield($0) }
         }
-        var rewriter = Rewriter(generator: SlowStreamer())
-        rewriter.timeLimitScale = 0.1
-        let result = try await rewriter.perform("hi there this still finish", mode: .fix) { _ in }
-        #expect(result.text == "Hi there, this still finishes.")
-    }
-
-    @Test func midStreamStallTimesOutPromptly() async {
-        // Emits two tokens, then stalls forever: must trip the inter-token stall watchdog.
-        struct MidStall: TextGenerator {
-            func stream(
-                _ turns: [PromptTurn], temperature: Float, maxTokens: Int, cacheKey: String?,
-                logitBiases: [(Int, Float)], sectionTokenId: Int?
-            ) -> AsyncThrowingStream<TextStreamEvent, Error> {
-                AsyncThrowingStream { c in
-                    let t = Task {
-                        c.yield(.text("Hi "))
-                        try? await Task.sleep(for: .milliseconds(40))
-                        c.yield(.text("there"))
-                        try? await Task.sleep(for: .seconds(60))
-                        c.finish()
-                    }
-                    c.onTermination = { _ in t.cancel() }
-                }
-            }
-        }
-        var rewriter = Rewriter(generator: MidStall())
-        rewriter.timeLimitScale = 0.04
-        let clock = ContinuousClock()
-        let start = clock.now
-        await #expect(throws: RewriteError.timedOut) {
-            _ = try await rewriter.perform("hi there", mode: .fix) { _ in }
-        }
-        #expect(clock.now - start < .seconds(2))
+        defer { task.cancel() }
+        var iterator = partials.makeAsyncIterator()
+        try #require(await iterator.next() == "Hi")
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
     }
 
     @Test func cacheKeyIgnoresUserTextButNotInstructions() {

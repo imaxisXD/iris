@@ -70,12 +70,13 @@ struct ModelPlaceTests {
         let efbig = NSError(domain: NSPOSIXErrorDomain, code: 27)
         #expect(ModelPlaceError.reading(efbig, at: here) == .cantHold(drive: "T7"))
 
+        // Free space comes from the live volume. Check the mapped error here
+        // and the words below with known sizes ("10.0 GB" also contains "0.0 GB").
         let oos = ModelPlaceError.reading(CocoaError(.fileWriteOutOfSpace), at: here)
-        #expect(oos != nil)
-        if let oos {
-            let failure = ModelFailure(oos)
-            #expect(!failure.sentence.contains("0.0 GB"))
-            #expect(!failure.sentence.contains("in Settings"))
+        if case .noRoom(let needed, _, let drive) = oos {
+            #expect(needed == nil && drive == "T7")
+        } else {
+            Issue.record("Expected .noRoom for Cocoa out of space")
         }
 
         // curl exit 23 (CURLE_WRITE_ERROR)
@@ -110,6 +111,7 @@ struct ModelPlaceTests {
         }
         #expect(ModelFailure(all[3]).sentence.contains("5.1 GB") && ModelFailure(all[3]).sentence.contains("1.2 GB"))
         #expect(ModelFailure(all[4]).sentence.contains("12 MB"))
+        #expect(ModelPlace.formatBytes(10_000_000_000) == "10.0 GB")
         for bytes: Int64 in [0, 1, 500_000, 10_000_000, 999_000_000, 1_000_000_000, 4_570_000_000] {
             #expect(ModelPlace.formatBytes(bytes) != "0.0 GB")
         }
@@ -265,8 +267,7 @@ struct CurlDownloadTests {
         printf '0123456789' > "$out"
         exit 0
         """
-        try Data(script.utf8).write(to: fakeCurl)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCurl.path)
+        try saveScript(script, to: fakeCurl)
 
         let got = try await CurlDownload.fetch(URL(string: "https://example.invalid/m.gguf")!, toPartOf: file, bytes: 10, curl: fakeCurl) { _ in }
         #expect(try Data(contentsOf: got) == Data("0123456789".utf8))
@@ -285,8 +286,7 @@ struct CurlDownloadTests {
         echo $$ > "\(pidFile.path)"
         exec /bin/sleep 30
         """
-        try Data(script.utf8).write(to: fakeCurl)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCurl.path)
+        try saveScript(script, to: fakeCurl)
 
         let task = Task {
             try await CurlDownload.fetch(URL(string: "https://example.invalid/slow.gguf")!, toPartOf: file, bytes: 100, curl: fakeCurl) { _ in }

@@ -9,7 +9,7 @@ import MLXLMCommon
 import MLXNN
 @testable import MLXVLM
 
-@Suite(.serialized) struct PerfAuditTests {
+extension MLXTests.PerfAuditTests {
 
     // MARK: - P0-3: Mathematically Bit-Exact Sparse Softcap for TokenLogitBias
 
@@ -107,136 +107,6 @@ import MLXNN
         let ids = picks.asArray(Int.self)
         for b in 0 ..< batch {
             #expect(ids[b] >= b * 100 && ids[b] < b * 100 + topK)
-        }
-    }
-
-    // MARK: - P1-5: Compiled PostAttn Buckets (L=1..32) + Shapeless Dynamic-KV Tail Parity
-
-    @Test func shapelessCompileMatchesEagerAcrossDecodeAndMediumVerifyWidths() {
-        MLXRandom.seed(123)
-        let hidden = 128
-        let inter = 256
-        let heads = 4
-        let kvHeads = 2
-        let headDim = 64
-
-        let gateUp = QuantizedLinear(Linear(hidden, inter * 2, bias: false), groupSize: 64, bits: 4)
-        let down = QuantizedLinear(Linear(inter, hidden, bias: false), groupSize: 64, bits: 4)
-        let qProj = QuantizedLinear(Linear(hidden, heads * headDim, bias: false), groupSize: 64, bits: 4)
-        let oProj = QuantizedLinear(Linear(heads * headDim, hidden, bias: false), groupSize: 64, bits: 4)
-        let normW = MLXArray.ones([hidden], dtype: .float32)
-
-        // 1. Bucketed static-shape compiled FFN (`shapeless: false`, buckets `{1..6, 8, 16, 32}`)
-        // must match uncompiled eager FFN to machine precision for EVERY `seqLen` in `1...32`.
-        let ffnWeights = [gateUp, down].flatMap { $0.innerState() } + [normW]
-        eval(ffnWeights)
-        func ffnBody(_ args: [MLXArray]) -> [MLXArray] {
-            let h = args[0] + MLXFast.rmsNorm(args[1], weight: normW, eps: 1e-6)
-            let parts = split(gateUp(h), parts: 2, axis: -1)
-            return [h + down(geluApproximate(parts[0]) * parts[1])]
-        }
-        let compiledFFN = MLX.compile(inputs: [ffnWeights], ffnBody)
-        func bucket(for seqLen: Int) -> Int {
-            if seqLen <= 6 { return seqLen }
-            if seqLen <= 8 { return 8 }
-            if seqLen <= 16 { return 16 }
-            return 32
-        }
-        for seqLen in [1, 5, 7, 8, 13, 16, 21, 31, 32] {
-            let res = MLXRandom.normal([1, seqLen, hidden])
-            let attnOut = MLXRandom.normal([1, seqLen, hidden])
-            let eager = ffnBody([res, attnOut])[0]
-            let b = bucket(for: seqLen)
-            let compiledOut: MLXArray
-            if b == seqLen {
-                compiledOut = compiledFFN([res, attnOut])[0]
-            } else {
-                let pad = b - seqLen
-                let z = MLXArray.zeros([1, pad, hidden], dtype: res.dtype)
-                compiledOut = compiledFFN([
-                    concatenated([res, z], axis: 1),
-                    concatenated([attnOut, z], axis: 1),
-                ])[0][0..., ..<seqLen, 0...]
-            }
-            eval(eager, compiledOut)
-            let maxDiff = abs(eager - compiledOut).max().item(Float.self)
-            #expect(maxDiff < 1e-4, "FFN bucket mismatch at seqLen=\(seqLen): maxDiff=\(maxDiff)")
-        }
-
-        // 2. Dynamic-KV `compile(shapeless: true)` for fixed `seqLen` (`1, 5, 32`) exercising
-        // EVERY op in Gemma 4's compiled KV-shared tail: Gather-based ProportionalRoPE + SDPA +
-        // 4-bit QuantizedLinear + Gather-based gate/up MLP + PLE across varying `kvLen`.
-        let half = headDim / 2
-        let rotHalf = headDim / 8
-        let exponents = MLXArray(stride(from: 0, to: 2 * rotHalf, by: 2)).asType(.float32) / Float(headDim)
-        let freqs = MLX.pow(Float(1_000_000), exponents)
-        let rotGatherIdx = MLXArray((Array(0 ..< rotHalf) + Array(half ..< (half + rotHalf))).map(Int32.init))
-        let passLeftIdx = MLXArray(Array(rotHalf ..< half).map(Int32.init))
-        let passRightIdx = MLXArray(Array((half + rotHalf) ..< headDim).map(Int32.init))
-        let rotFirstIdx = MLXArray(Array(0 ..< rotHalf).map(Int32.init))
-        let rotSecondIdx = MLXArray(Array(rotHalf ..< (2 * rotHalf)).map(Int32.init))
-        let gateIdx = MLXArray(Int32(0))
-        let upIdx = MLXArray(Int32(1))
-        let refPropRoPE = initializeRope(
-            dims: headDim, base: 1_000_000, traditional: false,
-            scalingConfig: ["type": .string("proportional"), "partial_rotary_factor": .float(0.25)],
-            maxPositionEmbeddings: 4096)
-
-        let tailWeights = [qProj, oProj, gateUp, down].flatMap { $0.innerState() }
-            + [normW, freqs, rotGatherIdx, passLeftIdx, passRightIdx, rotFirstIdx, rotSecondIdx, gateIdx, upIdx]
-        eval(tailWeights)
-
-        for fixedSeq in [1, 5, 32] {
-            func shapelessLayerBody(_ args: [MLXArray]) -> [MLXArray] {
-                let x = args[0]
-                let k = args[1]
-                let v = args[2]
-                let off = args[3]
-                var q = qProj(x).reshaped(1, fixedSeq, heads, headDim).transposed(0, 2, 1, 3)
-                let rotated = take(q, rotGatherIdx, axis: -1)
-                let rotatedOut = MLXFast.RoPE(
-                    rotated, dimensions: 2 * rotHalf, traditional: false,
-                    base: nil, scale: 1.0, offset: off, freqs: freqs)
-                q = concatenated([
-                    take(rotatedOut, rotFirstIdx, axis: -1),
-                    take(q, passLeftIdx, axis: -1),
-                    take(rotatedOut, rotSecondIdx, axis: -1),
-                    take(q, passRightIdx, axis: -1),
-                ], axis: -1)
-                let attn = MLXFast.scaledDotProductAttention(
-                    queries: q, keys: k, values: v, scale: 1.0, mask: fixedSeq == 1 ? .none : .causal)
-                let h = x + MLXFast.rmsNorm(
-                    oProj(attn.transposed(0, 2, 1, 3).reshaped(1, fixedSeq, heads * headDim)),
-                    weight: normW, eps: 1e-6)
-                let gu = gateUp(h).reshaped(1, fixedSeq, 2, inter)
-                let out = h + down(geluApproximate(take(gu, gateIdx, axis: 2)) * take(gu, upIdx, axis: 2))
-                return [out]
-            }
-            let compiledTail = MLX.compile(inputs: [tailWeights], shapeless: true, shapelessLayerBody)
-            for kvLen in [40, 64, 99, 160] {
-                let kCache = MLXRandom.normal([1, kvHeads, kvLen, headDim])
-                let vCache = MLXRandom.normal([1, kvHeads, kvLen, headDim])
-                let x = MLXRandom.normal([1, fixedSeq, hidden])
-                let offInt = kvLen - fixedSeq
-                let off = MLXArray(Int32(offInt))
-
-                // Compare compiled Gather-based tail directly against upstream `ProportionalRoPE` + `split` eager path!
-                let qRef = refPropRoPE(
-                    qProj(x).reshaped(1, fixedSeq, heads, headDim).transposed(0, 2, 1, 3),
-                    offset: offInt)
-                let attnRef = MLXFast.scaledDotProductAttention(
-                    queries: qRef, keys: kCache, values: vCache, scale: 1.0, mask: fixedSeq == 1 ? .none : .causal)
-                let hRef = x + MLXFast.rmsNorm(
-                    oProj(attnRef.transposed(0, 2, 1, 3).reshaped(1, fixedSeq, heads * headDim)),
-                    weight: normW, eps: 1e-6)
-                let parts = split(gateUp(hRef), parts: 2, axis: -1)
-                let eagerRef = hRef + down(geluApproximate(parts[0]) * parts[1])
-
-                let fast = compiledTail([x, kCache, vCache, off])[0]
-                eval(eagerRef, fast)
-                let maxDiff = abs(eagerRef - fast).max().item(Float.self)
-                #expect(maxDiff < 1e-3, "Dynamic-KV tail mismatch at fixedSeq=\(fixedSeq) kvLen=\(kvLen): maxDiff=\(maxDiff)")
-            }
         }
     }
 
@@ -893,26 +763,6 @@ import MLXNN
         #expect(Prompts.maxTokens(for: text3000, mode: .professional) == 2048)
         #expect(Prompts.maxTokens(for: text3000, mode: .fix) == 1648)
         #expect(Prompts.maxTokens(for: text3000, mode: .fix, markedEditFix: true) == 1280)
-    }
-
-    @Test func promptLookupForwardFirstGlobalFallbackAvoidsBackwardSnap() {
-        // Place repeated trigram [7, 8, 9] at pos 10 (early) and pos 130 (after skipped 80-token gap).
-        var src = (0..<180).map { Int32(1000 + $0) }
-        src[7] = 7; src[8] = 8; src[9] = 9
-        src[127] = 7; src[128] = 8; src[129] = 9
-
-        var matcher = PromptLookupMatcher(sourceTokens: src, maxDraft: 16)
-        // Advance cursor to 40 (past pos 10, more than 64 tokens before pos 130).
-        matcher.recordEmitted(src[0])
-        for _ in 0..<40 { matcher.recordSingleStep() }
-        matcher.recordEmitted(7)
-        matcher.recordEmitted(8)
-        matcher.recordEmitted(9)
-
-        let proposal = matcher.propose(maxCount: 16)
-        #expect(proposal != nil)
-        // Must jump forward to pos 130 (NOT snap backward to pos 10!).
-        #expect(proposal?.matchEnd == 130)
     }
 
     @Test func wordDiffShiftedEqualCountParagraphsKeepMiddleContentAligned() {

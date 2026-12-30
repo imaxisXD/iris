@@ -728,7 +728,12 @@ fn explain(e: CaptureError, name: Option<String>, job: Job, cx: &mut App) {
         CaptureError::SecureField => notes_live::show(Message::password(read_failed(job, ReadWhy::Password, None)), None, None, cx),
         CaptureError::NothingToCheck(why) => {
             let told = read_failed(job, ReadWhy::Nothing(why), name.as_deref());
-            notes_live::show(Message::nothing_to_read_trigger(crate::app::with_settings(|s| s.open_shortcut), told), None, None, cx)
+            let message = if why == Nothing::ClipboardHeld {
+                Message::not_copied(told)
+            } else {
+                Message::nothing_to_read_trigger(crate::app::with_settings(|s| s.open_shortcut), told)
+            };
+            notes_live::show(message, None, None, cx)
         }
         // `app_access`: allowed, but not in this app.
         CaptureError::NotAllowedHere { pid, app_name, asking } => {

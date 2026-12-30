@@ -23,7 +23,7 @@ use windows::core::{BSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, STILL_ACTIVE, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
@@ -47,7 +47,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     RealGetWindowClassW, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindow, GA_ROOT, GUITHREADINFO, SMTO_ABORTIFHUNG, SW_RESTORE, WM_COPY, WM_GETTEXTLENGTH,
+    SetForegroundWindow, ShowWindow, GA_ROOT, GUITHREADINFO, SMTO_ABORTIFHUNG, SW_RESTORE, WM_COPY, WM_GETTEXTLENGTH, WM_NULL,
 };
 
 /// A UI Automation element (free-threaded: COM's multithreaded apartment).
@@ -471,14 +471,17 @@ pub fn capture_checked(pid: i32, _explicit_target: bool, excluded: &[String]) ->
     if under_test() || terminal == Some(Terminal::App) || keys_do_more {
         return Err(CaptureError::NothingToCheck(if terminal.is_some() { Nothing::Terminal } else { Nothing::NoText }));
     }
-    let copied = if terminals::copies_with_insert(bundle_id.as_deref(), terminal) {
-        copy_with_insert(pid)
+    let copy = if terminals::copies_with_insert(bundle_id.as_deref(), terminal) {
+        CopyKey::Insert
     } else if terminal.is_some() {
-        copy_from_terminal(pid)
+        CopyKey::ShiftC
     } else {
-        copy_selection(pid)
+        CopyKey::C
     };
-    let Some((copied, notes)) = copied.filter(|c| !c.0.trim().is_empty()) else { return Err(CaptureError::NothingToCheck(Nothing::NothingCopied)) };
+    let (copied, notes) = super::copy_selection_with(pid, 400, copy, |s| s).map_err(CaptureError::NothingToCheck)?;
+    if copied.trim().is_empty() {
+        return Err(CaptureError::NothingToCheck(Nothing::NothingCopied));
+    }
     let editable = read.as_ref().is_none_or(|r| r.editable);
     match terminals::copied(bundle_id.as_deref(), &notes) {
         Copied::Line => Err(CaptureError::NothingToCheck(Nothing::WholeLine)),
@@ -1304,15 +1307,23 @@ fn open_clipboard() -> bool {
 
 impl Clipboard {
     pub fn take() -> Clipboard {
+        Self::snapshot(None).map_or_else(|| Clipboard(vec![]), |(saved, _)| saved)
+    }
+
+    fn snapshot(expected: Option<isize>) -> Option<(Clipboard, isize)> {
         // Held only until `restore`, so the ceiling is far above any real clipboard (an 8K
         // screenshot is about 130 MB) and only stops a runaway app-private blob.
         const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024 * 1024;
         let mut saved = vec![];
         let mut total = 0usize;
         if !open_clipboard() {
-            return Clipboard(saved);
+            return None;
         }
         unsafe {
+            if expected.is_some_and(|n| n != clipboard_count()) {
+                let _ = CloseClipboard(); // dropped: no data was read or changed
+                return None;
+            }
             let mut f = EnumClipboardFormats(0);
             while f != 0 {
                 // Skip GDI handles, owner-display, display, and private/GDI-object formats
@@ -1334,21 +1345,36 @@ impl Clipboard {
                 }
                 f = EnumClipboardFormats(f);
             }
+            // Rendering a promised format can advance the count. Read it before releasing the lock.
+            let count = clipboard_count();
+            let usable = expected.is_none() || !saved.is_empty() || clipboard_is_empty();
             let _ = CloseClipboard();
+            usable.then_some((Clipboard(saved), count))
         }
-        Clipboard(saved)
     }
 
     pub fn restore(&self) {
-        if !open_clipboard() {
-            return;
+        self.restore_if(|| true);
+    }
+
+    fn restore_if(&self, current: impl FnOnce() -> bool) {
+        if open_clipboard() {
+            if current() {
+                self.write_back();
+            }
+            let _ = unsafe { CloseClipboard() };
         }
+    }
+
+    /// Called with the clipboard open.
+    fn write_back(&self) {
         unsafe {
-            let _ = EmptyClipboard();
+            if EmptyClipboard().is_err() {
+                return;
+            }
             for (f, bytes) in &self.0 {
                 put(*f, bytes);
             }
-            let _ = CloseClipboard();
         }
     }
 }
@@ -1557,17 +1583,24 @@ pub fn activate(_pid: i32) {
 }
 
 pub fn has_keyboard(pid: i32) -> bool {
-    let mut front = 0u32;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut front)) };
-    front == pid as u32
+    window_pid(unsafe { GetForegroundWindow() }) == pid as u32
+}
+
+fn window_pid(window: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    pid
+}
+
+fn modifiers_down() -> bool {
+    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0)
 }
 
 /// Waits (up to a second) until Ctrl, Alt, Shift and Win are all up: keys sent while the
 /// shortcut is still held would combine with it. Whether they came up.
 pub fn wait_for_keys_up() -> bool {
     for _ in 0..200 {
-        let down = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0);
-        if !down {
+        if !modifiers_down() {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1622,30 +1655,33 @@ pub fn select_all(there: impl Fn() -> bool) -> bool {
     there()
 }
 
-/// Fast-path `WM_COPY` for classic Win32 Edit/RichEdit controls: copies immediately with zero
-/// `wait_for_keys_up()` stall and without injecting synthetic keyboard input.
-fn try_wm_copy_native() -> bool {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            return false;
-        }
-        let tid = GetWindowThreadProcessId(fg, None);
-        if tid == 0 {
-            return false;
-        }
-        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        if GetGUIThreadInfo(tid, &mut gui).is_err() || gui.hwndFocus.0.is_null() {
-            return false;
-        }
-        let cls = class_of(gui.hwndFocus).to_ascii_lowercase();
-        let is_classic_edit = cls == "edit" || cls.starts_with("richedit") || cls.starts_with("rich_edit");
-        if !is_classic_edit {
-            return false;
-        }
-        let before = clipboard_count();
-        let _ = SendMessageTimeoutW(gui.hwndFocus, WM_COPY, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 50, None);
-        clipboard_count() != before
+fn focused_control() -> Option<HWND> {
+    let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    unsafe { GetGUIThreadInfo(0, &mut gui) }.ok()?;
+    (!gui.hwndFocus.0.is_null()).then_some(gui.hwndFocus)
+}
+
+enum NativeCopy {
+    Unused,
+    Pending,
+    Copied,
+}
+
+fn native_copy(control: Option<HWND>) -> NativeCopy {
+    let Some(control) = control else { return NativeCopy::Unused };
+    let cls = class_of(control).to_ascii_lowercase();
+    if !(cls == "edit" || cls.starts_with("richedit") || cls.starts_with("rich_edit")) {
+        return NativeCopy::Unused;
+    }
+    let before = clipboard_count();
+    let sent = unsafe { SendMessageTimeoutW(control, WM_COPY, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 50, None) };
+    if clipboard_count() != before {
+        NativeCopy::Copied
+    } else if sent.0 == 0 {
+        // A timeout doesn't cancel the copy. It can finish while Ctrl is still held.
+        NativeCopy::Pending
+    } else {
+        NativeCopy::Unused
     }
 }
 
@@ -1654,38 +1690,182 @@ fn try_wm_copy_native() -> bool {
 /// fake `KEYUP` for physically held modifier keys and never sends bare `C` without `VK_CONTROL`
 /// (which could race with lifting Ctrl and overwrite the user's selection with `'c'`).
 pub fn copy_shortcut() {
-    if try_wm_copy_native() {
+    if matches!(native_copy(focused_control()), NativeCopy::Copied) {
         return;
     }
     wait_for_keys_up();
     ctrl(b'C' as u16);
 }
 
-/// Copies the selection with Ctrl+C, restoring the clipboard asynchronously. Waits adaptively
-/// up to 400 ms, and keeps watching a second more in case the app answers late (as the Mac does).
-/// Nothing when another window took the keyboard, before or during the copy.
-fn copy_selection(expected_pid: i32) -> Option<(String, String)> {
-    super::copy_selection_with(expected_pid, 400, copy_shortcut, |s| s)
+pub(super) enum CopyKey {
+    C,
+    Insert,
+    ShiftC,
 }
 
-/// Copies the selection with Ctrl+Insert (`terminals::copies_with_insert`).
-fn copy_with_insert(expected_pid: i32) -> Option<(String, String)> {
-    let keys = || {
-        wait_for_keys_up();
-        let inputs = [key(VK_CONTROL, false), key(VK_INSERT, false), key(VK_INSERT, true), key(VK_CONTROL, true)];
-        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    };
-    super::copy_selection_with(expected_pid, 400, keys, |s| s)
+fn clipboard_owner() -> Option<HWND> {
+    unsafe { GetClipboardOwner() }.ok()
 }
 
-/// Copies what's selected in a terminal in a page with Ctrl+Shift+C: Ctrl+C there stops the
-/// program when nothing is selected.
-fn copy_from_terminal(expected_pid: i32) -> Option<(String, String)> {
-    let keys = || {
-        wait_for_keys_up();
-        let c = VIRTUAL_KEY(b'C' as u16);
-        let inputs = [key(VK_CONTROL, false), key(VK_SHIFT, false), key(c, false), key(c, true), key(VK_SHIFT, true), key(VK_CONTROL, true)];
-        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    };
-    super::copy_selection_with(expected_pid, 400, keys, |s| s)
+/// EmptyClipboard waits for the old owner. Even an editor copying a whole line
+/// with nothing selected can then outlast both of Iris's copy deadlines.
+fn responsive(owner: Option<HWND>) -> bool {
+    owner.is_none_or(|window| unsafe { send(window, WM_NULL, 0, 0) }.is_some())
+}
+
+pub(super) struct SelectionCopy {
+    saved: Clipboard,
+    pid: i32,
+    control_pid: Option<u32>,
+    pub(super) input: CopyInput,
+    generation: u64,
+}
+
+/// The editor can also be the writer of the person's own Copy or Cut.
+/// Ignore keys already down for Iris's shortcut until they're released.
+pub(super) struct CopyInput {
+    held: [bool; 7],
+    ctrl: bool,
+    shift: bool,
+}
+
+impl CopyInput {
+    fn keys() -> [i16; 7] {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_APPS, VK_C, VK_DELETE, VK_LBUTTON, VK_RBUTTON, VK_X};
+        [VK_C, VK_X, VK_INSERT, VK_DELETE, VK_LBUTTON, VK_RBUTTON, VK_APPS].map(|k| unsafe { GetAsyncKeyState(k.0 as i32) })
+    }
+
+    fn start() -> Self {
+        let held = Self::keys().map(|k| k < 0);
+        let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
+        Self { held, ctrl, shift }
+    }
+
+    pub(super) fn interrupted(&mut self) -> bool {
+        // A quick chord can end between polls. Its modifier can already be
+        // up when Windows first reports the other key.
+        let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) };
+        let shift = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) };
+        let keys = Self::keys();
+        let [c, x, insert, delete, left, right, menu] = std::array::from_fn(|i| {
+            let pressed = !self.held[i] && keys[i] != 0;
+            self.held[i] &= keys[i] < 0;
+            pressed
+        });
+        let copy = (self.ctrl || ctrl != 0) && (c || x || insert);
+        let cut = (self.shift || shift != 0) && delete;
+        self.ctrl = ctrl < 0;
+        self.shift = shift < 0;
+        copy || cut || left || right || menu
+    }
+}
+
+impl SelectionCopy {
+    pub(super) fn start(pid: i32, generation: u64, copy: CopyKey) -> Result<(Self, isize), Nothing> {
+        let count = clipboard_count();
+        let owner = clipboard_owner();
+        // Check before reading delayed formats as well as immediately before Copy.
+        if !responsive(owner) || clipboard_owner() != owner {
+            return Err(Nothing::ClipboardHeld);
+        }
+        let (saved, before) = Clipboard::snapshot(Some(count)).ok_or(Nothing::ClipboardHeld)?;
+        let ready = || {
+            if !responsive(owner) || clipboard_owner() != owner || clipboard_count() != before {
+                return Err(Nothing::ClipboardHeld);
+            }
+            if !has_keyboard(pid) || LATE_COPY_GEN.load(std::sync::atomic::Ordering::Acquire) != generation {
+                return Err(Nothing::OtherApp);
+            }
+            Ok(focused_control())
+        };
+        // An embedded editor (WebView2) copies in the focused control's process.
+        let capture = |control_pid, input| Ok((Self { saved, pid, control_pid, generation, input }, before));
+        if matches!(copy, CopyKey::C) {
+            let control = ready()?;
+            let control_pid = control.map(window_pid);
+            let input = CopyInput::start();
+            if !matches!(native_copy(control), NativeCopy::Unused) {
+                return capture(control_pid, input);
+            }
+        }
+        if !wait_for_keys_up() {
+            return Err(Nothing::NothingCopied);
+        }
+        let control_pid = ready()?.map(window_pid);
+        if modifiers_down() {
+            return Err(Nothing::NothingCopied);
+        }
+        match copy {
+            CopyKey::C => ctrl(b'C' as u16),
+            CopyKey::Insert => ctrl(VK_INSERT.0),
+            CopyKey::ShiftC => copy_from_terminal(),
+        }
+        capture(control_pid, CopyInput::start())
+    }
+
+    fn current(&self, count: isize) -> bool {
+        LATE_COPY_GEN.load(std::sync::atomic::Ordering::Acquire) == self.generation && clipboard_count() == count
+    }
+
+    pub(super) fn is_reply(&mut self, count: isize, late: bool) -> bool {
+        // An editor may copy through a helper or without an owner window.
+        // After the timeout only the editor or its focused control can answer.
+        let known_writer = clipboard_owner().map(window_pid).is_some_and(|writer| {
+            writer != 0 && (writer == self.pid as u32 || Some(writer) == self.control_pid)
+        });
+        let on_time = !late && has_keyboard(self.pid) && unsafe { IsClipboardFormatAvailable(13) }.is_ok();
+        (known_writer || on_time) && !self.input.interrupted() && self.current(count)
+    }
+
+    pub(super) fn restore(&self, count: isize) {
+        // Keys and focus may move on after an accepted reply. A new Copy changes the count.
+        self.saved.restore_if(|| self.current(count));
+    }
+
+    pub(super) fn restore_late(&mut self, count: isize) -> bool {
+        // Don't block the watchdog while the editor adds formats. The next
+        // poll can see the completed write, still within the original deadline.
+        if unsafe { OpenClipboard(None) }.is_err() {
+            return false;
+        }
+        let settled = clipboard_count() == count;
+        // A picture or a file can also be the editor's reply to Iris's Copy.
+        if settled && self.is_reply(count, true) {
+            self.saved.write_back();
+        }
+        let _ = unsafe { CloseClipboard() }; // dropped: the clipboard won't be used again in this attempt
+        settled
+    }
+}
+
+/// Ctrl+Shift+C in a terminal in a page. Ctrl+C there can stop the program.
+fn copy_from_terminal() {
+    let c = VIRTUAL_KEY(b'C' as u16);
+    let inputs = [key(VK_CONTROL, false), key(VK_SHIFT, false), key(c, false), key(c, true), key(VK_SHIFT, true), key(VK_CONTROL, true)];
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+
+    #[test]
+    fn a_slow_owner_blocks_copy_and_a_slow_edit_can_still_answer() {
+        let owner = unsafe {
+            CreateWindowExW(Default::default(), windows::core::w!("EDIT"), None, Default::default(),
+                0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap()
+        };
+        assert!(responsive(Some(owner)));
+        // Join keeps the window alive without pumping its messages.
+        let handle = owner.0 as isize;
+        let (answers, copy) = std::thread::spawn(move || {
+            let window = Some(HWND(handle as _));
+            (responsive(window), native_copy(window))
+        }).join().unwrap();
+        unsafe { DestroyWindow(owner).unwrap() };
+        assert!(!answers);
+        assert!(matches!(copy, NativeCopy::Pending));
+    }
 }

@@ -1232,7 +1232,7 @@ fn length_of(file: &Path) -> u64 {
 }
 
 /// Waits before the next try, or until Cancel.
-fn pause(wait: Duration, cancelled: impl Fn() -> bool) {
+fn pause(wait: Duration, cancelled: &dyn Fn() -> bool) {
     let from = Instant::now();
     while from.elapsed() < wait && !cancelled() {
         std::thread::sleep(Duration::from_millis(50));
@@ -1312,9 +1312,21 @@ fn curl_once(url: &str, to: &Path, carry_on: bool, left: Duration, ctrl: Option<
 pub(crate) fn curl_download_tracked(
     url: &str,
     to: &Path,
+    free_disk: Option<u64>,
+    ctrl: Option<&DownloadControl>,
+    no_space_msg: &str,
+) -> Result<(), Halt> {
+    download_with_wait(url, to, free_disk, ctrl, no_space_msg, pause)
+}
+
+// Exercise real curl requests in tests without sleeping through the retry schedule.
+fn download_with_wait(
+    url: &str,
+    to: &Path,
     mut free_disk: Option<u64>,
     ctrl: Option<&DownloadControl>,
     no_space_msg: &str,
+    mut wait_for_retry: impl FnMut(Duration, &dyn Fn() -> bool),
 ) -> Result<(), Halt> {
     const OFFLINE: &str = "Couldn't reach GitHub. Check your connection and try again.";
     let cancelled = || ctrl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst));
@@ -1420,7 +1432,7 @@ pub(crate) fn curl_download_tracked(
         let Some(wait) = wait_before_next(idle, came, further.elapsed(), started.elapsed()) else {
             return Err(Halt::new(UpdateWhy::NoDownload, OFFLINE).numbered(last.0));
         };
-        pause(wait, cancelled);
+        wait_for_retry(wait, &cancelled);
     }
 }
 
@@ -1925,6 +1937,16 @@ mod tests {
     }
 
     fn fetch(url: &str, name: &str, before: Option<(&[u8], &str)>, ctrl: &super::DownloadControl) -> (Result<(), super::Halt>, Vec<u8>) {
+        fetch_with_wait(url, name, before, ctrl, |_, _| {})
+    }
+
+    fn fetch_with_wait(
+        url: &str,
+        name: &str,
+        before: Option<(&[u8], &str)>,
+        ctrl: &super::DownloadControl,
+        wait: impl FnMut(std::time::Duration, &dyn Fn() -> bool),
+    ) -> (Result<(), super::Halt>, Vec<u8>) {
         let dir = std::env::temp_dir().join(format!("iris-download-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1933,7 +1955,7 @@ mod tests {
             std::fs::write(&file, part).unwrap();
             std::fs::write(dir.join("Iris.tag"), format!("\"{tag}\"")).unwrap();
         }
-        let done = super::curl_download_tracked(url, &file, None, Some(ctrl), "no space");
+        let done = super::download_with_wait(url, &file, None, Some(ctrl), "no space", wait);
         let got = std::fs::read(&file).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         (done, got)
@@ -2047,7 +2069,9 @@ mod tests {
                 stop.store(begun.fetch_add(1, super::Ordering::SeqCst) >= 12, super::Ordering::SeqCst);
             }
         });
-        let said = fetch(&url, "for-ever", None, &ctrl).0.unwrap_err();
+        let mut waits = Vec::new();
+        let said = fetch_with_wait(&url, "for-ever", None, &ctrl, |wait, _| waits.push(wait.as_secs())).0.unwrap_err();
+        assert_eq!(waits, [1, 1, 1, 2, 4, 8]);
         assert!(said.words.starts_with("Couldn't reach GitHub"), "{said:?} {:?}", asked.lock().unwrap());
     }
 
@@ -2073,17 +2097,23 @@ mod tests {
     #[test]
     fn cancel_is_heard_between_two_tries() {
         let ctrl = control();
-        let stop = ctrl.cancelled.clone();
-        // Nobody's at this address: refused at once, so nearly all the time is waiting.
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            stop.store(true, super::Ordering::SeqCst);
+        let mut waits = 0;
+        let (result, _) = fetch_with_wait("http://127.0.0.1:1/Iris.zip", "cancel", None, &ctrl, |_, cancelled| {
+            waits += 1;
+            assert!(!cancelled());
+            ctrl.cancelled.store(true, super::Ordering::SeqCst);
+            assert!(cancelled());
         });
-        assert_eq!(fetch("http://127.0.0.1:1/Iris.zip", "cancel", None, &ctrl).0, Err(super::Halt::called_off()));
-        // Pressed during the longest wait: it doesn't sit it out.
-        let from = super::Instant::now();
-        super::pause(std::time::Duration::from_secs(60), || from.elapsed().as_millis() > 200);
-        assert!(from.elapsed().as_secs() < 30, "{:?}", from.elapsed());
+        assert_eq!(result, Err(super::Halt::called_off()));
+        assert_eq!(waits, 1);
+
+        // The real wait must check for Cancel again after sleeping.
+        let polls = std::cell::Cell::new(0);
+        super::pause(std::time::Duration::from_secs(1), &|| {
+            polls.set(polls.get() + 1);
+            polls.get() == 2
+        });
+        assert_eq!(polls.get(), 2);
     }
 
     #[test]

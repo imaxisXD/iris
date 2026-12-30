@@ -34,6 +34,9 @@ import Testing
         "HEADER_SHA256_" + String(fileName.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "_" })
     }
 
+    /// `CardPreparation.shapes` follows how this llama.cpp picks its programs. When the pin moves,
+    /// look at `CardPreparation.exactSizes` again, and only then change this. On a real card,
+    /// `GGML_VK_PIPELINE_STATS=_` names every program as it's built: none after "ready" is right.
     @Test func pinnedTagAndCommit() throws {
         let pin = try Self.pin()
         #expect(pin["LLAMA_TAG"] == "b12110")
@@ -50,7 +53,6 @@ import Testing
     @Test func everyHeaderMatchesItsPinnedHash() throws {
         let pin = try Self.pin()
         let files = try FileManager.default.contentsOfDirectory(atPath: Self.headers.path).filter { !$0.hasPrefix(".") }
-        #expect(!files.isEmpty)
         for file in files.sorted() {
             let key = Self.headerKey(file)
             guard let pinned = pin[key] else {
@@ -75,7 +77,6 @@ import Testing
     @Test func windowsRuntimeAllowlistIsExactlyTheNineteenDLLs() throws {
         let pin = try Self.pin()
         let list = try #require(pin["WIN_RUNTIME_ALLOWLIST"]).split(separator: " ").map(String.init)
-        #expect(list.count == 19)
         #expect(Set(list).count == list.count, "a DLL is listed twice")
         let coreAndGpu: Set = ["llama.dll", "ggml.dll", "ggml-base.dll", "libomp.dll", "ggml-vulkan.dll"]
         let variants: Set = [
@@ -83,8 +84,6 @@ import Testing
             "cascadelake", "icelake", "cooperlake", "zen4", "alderlake", "sapphirerapids",
         ]
         #expect(Set(list) == coreAndGpu.union(variants.map { "ggml-cpu-\($0).dll" }))
-        // Never a tool or server binary.
-        #expect(!list.contains { $0.hasSuffix(".exe") })
     }
 
     /// The ARM64 installer's DLLs: the four core ones and the one CPU backend upstream's ARM64
@@ -95,8 +94,6 @@ import Testing
         let list = try #require(pin["WIN_RUNTIME_ALLOWLIST_ARM64"]).split(separator: " ").map(String.init)
         #expect(Set(list).count == list.count, "a DLL is listed twice")
         #expect(Set(list) == ["llama.dll", "ggml.dll", "ggml-base.dll", "libomp.dll", "ggml-cpu.dll"])
-        #expect(!list.contains { $0.hasPrefix("ggml-cpu-") })
-        #expect(!list.contains { $0.hasSuffix(".exe") })
     }
 
     @Test func windowsZipsArePinnedByTagAndHash() throws {

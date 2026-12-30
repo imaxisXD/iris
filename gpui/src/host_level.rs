@@ -209,6 +209,7 @@ mod tests {
     #[test]
     fn stays_under_the_screen_saver() {
         assert_eq!(level(CALENDAR, BOX, &[w(CALENDAR, 998, POPOVER)]), Some(CEILING));
+        assert_eq!(level(CALENDAR, BOX, &[w(CALENDAR, CEILING, POPOVER)]), None);
         assert_eq!(level(CALENDAR, BOX, &[w(CALENDAR, 5000, POPOVER)]), None);
     }
 }

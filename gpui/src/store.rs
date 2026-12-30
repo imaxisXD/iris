@@ -966,20 +966,12 @@ mod tests {
         }
     }
 
-    /// Reads this Mac's Swift Iris settings (read-only): `cargo test print_swift_settings -- --ignored --nocapture`.
     #[test]
     fn reads_a_file_that_starts_with_a_byte_order_mark() {
         let s = Settings::parse(b"\xEF\xBB\xBF{\"onboarded\": true, \"glossary\": [\"Northwind\"]}").unwrap();
         assert!(s.onboarded);
         assert_eq!(s.glossary, vec!["Northwind".to_string()]);
         assert!(Settings::parse(b"\xEF\xBB\xBFnot json").is_err());
-    }
-
-    #[test]
-    #[ignore]
-    fn print_swift_settings() {
-        let s = from_swift_app();
-        println!("{s:#?}");
     }
 
     #[test]

@@ -51,33 +51,24 @@ struct WordDiffPropertyTests {
         }
     }
 
-    @Test func keptPlusAddedIsTheNewText() {
+    @Test func bothSidesReconstructExactly() {
         for (original, fixed) in Self.cases() {
-            let rebuilt = WordDiff.diff(original, fixed).map { segment -> String in
+            var before = "", after = ""
+            for segment in WordDiff.diff(original, fixed) {
                 switch segment {
-                case .same(let s), .added(let s): s
-                case .removed: ""
+                case .same(let s): before += s; after += s
+                case .removed(let s): before += s
+                case .added(let s): after += s
                 }
-            }.joined()
-            #expect(rebuilt == fixed, "diff(\(original.debugDescription), \(fixed.debugDescription))")
-        }
-    }
-
-    @Test func keptPlusRemovedIsTheOriginal() {
-        for (original, fixed) in Self.cases() {
-            let rebuilt = WordDiff.diff(original, fixed).map { segment -> String in
-                switch segment {
-                case .same(let s), .removed(let s): s
-                case .added: ""
-                }
-            }.joined()
-            #expect(rebuilt == original, "diff(\(original.debugDescription), \(fixed.debugDescription))")
+            }
+            #expect(before == original)
+            #expect(after == fixed)
         }
     }
 
     @Test func noChangeIsAllKept() {
         for (original, _) in Self.cases() {
-            #expect(WordDiff.diff(original, original).allSatisfy { if case .same = $0 { true } else { false } })
+            #expect(WordDiff.diff(original, original) == (original.isEmpty ? [] : [.same(original)]))
         }
     }
 }

@@ -12,12 +12,10 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
-use crate::host_level::{self, CEILING, HostWindow, POP_UP};
 use crate::hotkey::{GestureDetector, GestureOutcome};
 use crate::interact::DemoClock;
 use crate::keys::{Os, Problem};
 use crate::learn_words;
-use crate::live_slip;
 use crate::model::{self, Seg};
 use crate::opening::{self, Script, UNFOLD_ANYWAY};
 use crate::parts;
@@ -32,26 +30,6 @@ use crate::update_policy::{
 // =========================================================================
 // MARK: - Part A: Z3-Proved Rust Invariants (Property Checks)
 // =========================================================================
-
-/// PROVED-02: `host_level::level` strictly dominates the frontmost visible host window and never exceeds `CEILING`.
-#[test]
-fn proved02_host_level_strict_dominance_and_ceiling() {
-    let mut rng = fastrand::Rng::with_seed(0xA002_0001);
-    for _ in 0..400 {
-        let layer = rng.isize(POP_UP..CEILING);
-        let w = HostWindow { owner: 42, layer, bounds: [0.0, 0.0, 500.0, 500.0], alpha: 1.0 };
-        let l = host_level::level(42, (100.0, 100.0), &[w]).unwrap();
-        assert!(l > POP_UP && l <= CEILING && l > layer);
-
-        // Transparent window (alpha == 0) is always skipped.
-        let inv = HostWindow { alpha: 0.0, ..w };
-        assert_eq!(host_level::level(42, (100.0, 100.0), &[inv]), None);
-
-        // Window at or above CEILING is always skipped.
-        let high = HostWindow { layer: CEILING, ..w };
-        assert_eq!(host_level::level(42, (100.0, 100.0), &[high]), None);
-    }
-}
 
 /// PROVED-10 & PROVED-11: Wall-clock update scheduling never freezes on backward clock skew.
 #[test]
@@ -100,38 +78,6 @@ fn proved12_unsafe_non_bypass_under_active_release_posture() {
                 assert_eq!(p.gate, GatePolicy::Block { allow_bypass: false, bypass_reason: None });
             }
         }
-    }
-}
-
-/// PROVED-13: `meets_min_os` is reflexive, transitive, and fails closed on invalid strings.
-#[test]
-fn proved13_meets_min_os_preorder_and_fail_closed() {
-    let mut rng = fastrand::Rng::with_seed(0xA013_0001);
-    let make = |r: &mut fastrand::Rng| format!("{}.{}.{}", r.u64(10..26), r.u64(0..10), r.u64(0..100));
-    for _ in 0..300 {
-        let a = make(&mut rng);
-        let b = make(&mut rng);
-        let c = make(&mut rng);
-        assert!(update_policy::meets_min_os(&a, Some(&a)));
-        if update_policy::meets_min_os(&a, Some(&b)) && update_policy::meets_min_os(&b, Some(&c)) {
-            assert!(update_policy::meets_min_os(&a, Some(&c)));
-        }
-    }
-}
-
-/// PROVED-16: `live_slip::place_under_menubar` clamps paper inside `[vx+8, vx+vw-8]` whenever `vw >= slip_w + 16`.
-#[test]
-fn proved16_live_slip_placement_clamps_paper_on_screen() {
-    let mut rng = fastrand::Rng::with_seed(0xA016_0001);
-    for _ in 0..300 {
-        let vx = rng.f64() * 2000.0 - 1000.0;
-        let vw = 400.0 + rng.f64() * 1600.0;
-        let slip_w = 220.0 + rng.f32() * 140.0;
-        let ax = vx + rng.f64() * (vw + 400.0) - 200.0;
-        let pl = live_slip::place_under_menubar([ax, 0.0, 22.0, 22.0], [vx, 0.0, vw, 900.0], slip_w);
-        let left = f32::from(pl.origin.x) as f64 + 18.0;
-        let right = left + (f32::from(pl.size.width) as f64 - 36.0);
-        assert!(left >= vx + 8.0 - 0.5 && right <= vx + vw - 8.0 + 0.5);
     }
 }
 
@@ -359,17 +305,9 @@ fn ce_rs15_wrap_mono_orphan_pull_respects_max_width() {
     }
 }
 
-/// CE-RS-16 (FIXED / Z3 PROVED-33 & PROVED-35): `opening::place` keeps paper top `>= r.top` when
-/// `paper_h > r.bottom - r.top`, `notes_live::clamp_note_origin` keeps notes on negative-Y monitors
-/// above primary, and `slip::set_max_width` recovers from NaN.
+/// CE-RS-16: notes on a monitor above the main one, and recovery from a NaN slip width.
 #[test]
-fn ce_rs16_opening_top_priority_notes_multimonitor_and_slip_nan() {
-    let r_top: f32 = 25.0;
-    let r_bottom: f32 = 425.0;
-    let paper_h: f32 = 460.0;
-    let placed_top = 100.0f32.min(r_bottom - paper_h).max(r_top);
-    assert!(placed_top >= r_top);
-
+fn ce_rs16_notes_multimonitor_and_slip_nan() {
     // Secondary monitor stacked above primary (vy = -1080, vh = 1080): note stays on that monitor!
     let (nx, ny) = crate::notes_live::clamp_note_origin((400.0, -600.0), 280.0, 78.0, 14.0, [0.0, -1080.0, 1920.0, 1080.0]);
     assert!((-1080.0..=0.0 - 78.0).contains(&ny), "note teleported off upper monitor: y={ny}");

@@ -79,6 +79,18 @@ struct DownloadRetriesTests {
 }
 
 #if !os(Windows)
+/// Saves `script` ready to run. A program of its own writes it: were it this one, a test starting something
+/// at that moment would hand it the open file, and Linux won't run a file that's open for writing
+/// ("Text file busy").
+func saveScript(_ script: String, to file: URL) throws {
+    let writer = Process()
+    writer.executableURL = URL(fileURLWithPath: "/bin/sh")
+    writer.arguments = ["-c", #"printf %s "$1" > "$2" && chmod 755 "$2""#, "save", script, file.path]
+    try writer.run()
+    while writer.isRunning { usleep(1000) }
+    try #require(writer.terminationStatus == 0)
+}
+
 /// The trying again around curl, with a stand-in that does what the line is meant to do.
 struct CurlDownloadCarriesOnTests {
     private final class Waits: @unchecked Sendable {
@@ -95,7 +107,7 @@ struct CurlDownloadCarriesOnTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let curl = dir.appendingPathComponent("curl.sh")
         let cases = runs.enumerated().map { "\($0.offset + 1)) \($0.element) ;;" }.joined(separator: "\n")
-        try Data("""
+        try saveScript("""
         #!/bin/sh
         echo "$*" >> "\(dir.path)/calls"
         n=$(wc -l < "\(dir.path)/calls" | tr -d ' ')
@@ -108,8 +120,7 @@ struct CurlDownloadCarriesOnTests {
         \(cases)
         *) exit 99 ;;
         esac
-        """.utf8).write(to: curl)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: curl.path)
+        """, to: curl)
         return (dir, curl, dir.appendingPathComponent("m.gguf"))
     }
 

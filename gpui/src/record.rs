@@ -244,6 +244,8 @@ pub enum Nothing {
     NoText,
     /// The app shows no text, and copying brought none.
     NothingCopied,
+    /// Asking the app to copy would risk losing the previous clipboard item.
+    ClipboardHeld,
     /// Copying brought a whole line that nobody had selected.
     WholeLine,
     /// A menu had the keyboard.

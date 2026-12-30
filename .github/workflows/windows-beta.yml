@@ -124,10 +124,23 @@ jobs:
       #     Windows' three offered models (no model file needed for that);
       #  2. with the 18 DLLs beside it, as on a PC, its self-test loads llama.cpp and a CPU
       #     variant: the one this runner's CPU picks, then the plainest (x64) and AVX2 (haswell).
-      - uses: actions/setup-python@v7
+      # Both smoke scripts use only the standard library. Use the official
+      # embeddable build in the job's temp folder to avoid a machine-wide install.
+      - name: Get Python for the helper checks
         if: always()
-        with:
-          python-version: "3.13"
+        shell: pwsh
+        run: |
+          $version = "3.13.17"
+          # https://www.python.org/downloads/release/python-31317/
+          $sha256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38"
+          $url = "https://www.python.org/ftp/python/$version/python-$version-embed-amd64.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "python-$version"
+          Invoke-WebRequest -Uri $url -OutFile "$dir.zip" -MaximumRetryCount 3 -RetryIntervalSec 2
+          if ((Get-FileHash "$dir.zip" -Algorithm SHA256).Hash -ne $sha256) {
+            throw "Python $version failed verification. Check the Windows x64 embeddable package hash on python.org."
+          }
+          [IO.Compression.ZipFile]::ExtractToDirectory("$dir.zip", $dir)
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Build the Windows brain
         if: always()
         shell: pwsh

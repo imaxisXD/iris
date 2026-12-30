@@ -1330,7 +1330,6 @@ mod tests {
         let clean = clean_changes(&raw);
         assert_eq!(clean.len(), 7);
         assert_eq!(clean[0], "First real change");
-        assert_eq!(clean.len().saturating_sub(5), 2);
 
         // Blank-only changes must not trigger orphan button or ticks.
         let blank_only = Page {

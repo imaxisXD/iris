@@ -12,6 +12,14 @@ date: <YYYY-MM-DD>
 - <a small thing, also in this version>
 -->
 
+# 0.17.3 · Your copy stays yours
+date: 2026-12-31
+
+## On a PC, what you copy is there when you paste
+If you copy something new while Iris is still looking for your text, or the other app stops responding, Iris leaves your copy alone.
+
+- In short French replies on a Mac, like “Ça va ?”, Fix keeps the space you put before a question mark or an exclamation mark.
+
 # 0.17.2 · Only the fix goes in
 date: 2026-12-29
 

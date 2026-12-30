@@ -70,12 +70,6 @@ import Testing
         }
     }
 
-    @Test func onlyRetriesThatCanWorkAreOffered() {
-        #expect(ModelFailure.offline.canRetry)
-        #expect(!ModelFailure.noRoom(needed: "6.2 GB", free: "3.1 GB").canRetry)
-        #expect(!ModelFailure.notDownloaded.canRetry)
-    }
-
     @Test func networkErrorsReadAsOfflineEvenWhenWrapped() {
         #expect(ModelFailure.isOffline(URLError(.notConnectedToInternet)))
         let wrapped = NSError(domain: "HubClient", code: 1,

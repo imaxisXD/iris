@@ -9,7 +9,7 @@ import Testing
 
 /// The Mac's model with an add-on (`Qwen35Model.takeAddon`): one set of weights that answers in two ways.
 /// On a small made-up model, so nothing is downloaded.
-@Suite(.serialized) struct AddonModelTests {
+extension MLXTests.AddonModelTests {
 
     /// The model with its add-on says what the sums say it should, and the model without says to the
     /// last bit what it said before: both when it reads a prompt and word by word, where every layer

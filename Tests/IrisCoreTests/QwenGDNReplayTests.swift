@@ -6,7 +6,16 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 
-@Suite(.serialized) struct QwenGDNReplayTests {
+/// These suites allocate on the same MLX device. The random seed and peak
+/// memory counter belong to the process, so serialize across suites as well.
+@Suite(.serialized) struct MLXTests {
+    struct QwenGDNReplayTests {}
+    struct PerfAuditTests {}
+    struct AddonModelTests {}
+    struct HardeningTests {}
+}
+
+extension MLXTests.QwenGDNReplayTests {
 
     /// Verifies that MLXFast.gatedDeltaUpdate on Qwen 3.5 Tiny/Fast's exact geometry
     /// (16 key/value heads × 128×128 head dim) is strictly causal and bitwise identical
@@ -185,7 +194,7 @@ import MLXNN
         // A Mac that never ran this builds its GPU programs in the first reading, for a second or
         // two. The slow work is over by then, and the reading comes out too low.
         _ = try readingPeak(layers: 2, tokens: 500)
-        // The middle of five: other tests' memory comes and goes meanwhile.
+        // Take the median of five to smooth out differences in GPU scheduling.
         func middle(layers: Int) throws -> Int {
             try (0 ..< 5).map { _ in try readingPeak(layers: layers, tokens: 500) }.sorted()[2]
         }

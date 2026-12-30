@@ -508,13 +508,12 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
     @Test func idleShrinkControllerShrinksExpandedContextWhenQuietAndCancelsOnUrgent() async throws {
         struct MockCtxState {
             var nCtx: Int = 4096
-            var slots: Int = 2
             var shrinkRuns: Int = 0
         }
         let worker = InferenceWorker<MockCtxState>(name: "test.idle-shrink", state: MockCtxState())
         let controller = IdleShrinkController(delay: .milliseconds(40))
 
-        // 1. Expanding to 4096 and going quiet shrinks back to 2048 with full 6 prefix slots.
+        // 1. Expanding to 4096 and going quiet shrinks back to 2048.
         controller.schedule(
             isQuiet: { worker.isQuiet(idleFor: 0.01) },
             perform: {
@@ -523,20 +522,17 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
                           LlamaContextPlan.shouldShrinkContext(activeNCtx: state.nCtx)
                     else { return }
                     state.nCtx = LlamaContextPlan.initialDynamicContextTokens
-                    state.slots = 6
                     state.shrinkRuns += 1
                 }
             })
         #expect(await eventually(2.0) { !controller.isScheduled })
         let afterShrink = try await worker.run { state, _ in state }
         #expect(afterShrink.nCtx == 2048)
-        #expect(afterShrink.slots == 6)
         #expect(afterShrink.shrinkRuns == 1)
 
         // 2. Cancelling immediately when an urgent request arrives prevents the shrink from running!
         try await worker.run { state, _ in
             state.nCtx = 6144
-            state.slots = 0
         }
         let slowController = IdleShrinkController(delay: .milliseconds(120))
         slowController.schedule(
@@ -1276,13 +1272,6 @@ private func isCancellation(_ error: Error) -> Bool { error is CancellationError
         _ = try? await engine.ready()   // no model to load here: only what becomes of the broken one counts
         await engine.unload()
         #expect(runtime.isClosing)
-    }
-
-    /// `CardPreparation.shapes` follows how this llama.cpp picks its programs. When the pin moves,
-    /// look at `CardPreparation.exactSizes` again, and only then change this. On a real card,
-    /// `GGML_VK_PIPELINE_STATS=_` names every program as it's built: none after "ready" is right.
-    @Test func whatACardIsPreparedForWasCountedAgainstThisLlama() {
-        #expect(LlamaPin.tag == "b12110")
     }
 
     @Test func sha256MatchesIrisCoresForEveryLength() {

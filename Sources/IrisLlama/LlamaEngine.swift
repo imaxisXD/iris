@@ -432,9 +432,14 @@ public actor LlamaEngine {
     /// drive never leaves a stale `loading.breadcrumb` that disables Vulkan GPU offload.
     private var clearBreadcrumbBeforeNextStart: Bool = false
 
-    private static func clearLoadingBreadcrumb() {
-        let breadcrumb = modelsDirectory.appendingPathComponent("loading.breadcrumb")
-        try? FileManager.default.removeItem(at: breadcrumb)
+    // A test simulating a missing drive must never clear the running helper's mark.
+    private let breadcrumbDirectory: URL?
+
+    init(breadcrumbDirectory: URL? = nil) { self.breadcrumbDirectory = breadcrumbDirectory }
+
+    private func clearLoadingBreadcrumb() {
+        let notes = LoadingBreadcrumb(modelsDirectory: breadcrumbDirectory ?? Self.modelsDirectory)
+        try? FileManager.default.removeItem(at: notes.url)
     }
 
     public var preferredModel: LlamaModel { preferred }
@@ -586,7 +591,7 @@ public actor LlamaEngine {
         if let place, !place.isThere {
             // The chosen drive is currently away: any leftover loading.breadcrumb from a crash
             // while mmap'd off this drive must not disable the GPU when the drive returns.
-            Self.clearLoadingBreadcrumb()
+            clearLoadingBreadcrumb()
             clearBreadcrumbBeforeNextStart = true
         }
         if case .failed(.away) = state {
@@ -632,7 +637,7 @@ public actor LlamaEngine {
         // The chosen folder's drive isn't connected: say that, never "not downloaded", and never
         // start a download anywhere else (even on `load` with `allowDownload: false` at launch).
         do { try ModelPlace.chosen?.checkThere() } catch {
-            Self.clearLoadingBreadcrumb()
+            clearLoadingBreadcrumb()
             clearBreadcrumbBeforeNextStart = true
             set(.failed(ModelFailure(llama: error)), for: model)
             throw error
@@ -662,7 +667,7 @@ public actor LlamaEngine {
             try Task.checkCancellation()
             set(.loading, for: model)
             if clearBreadcrumbBeforeNextStart {
-                Self.clearLoadingBreadcrumb()
+                clearLoadingBreadcrumb()
                 clearBreadcrumbBeforeNextStart = false
             }
             await lettingGo?.value
@@ -692,7 +697,7 @@ public actor LlamaEngine {
             // On a drive the person chose, it may be the drive: gone, full, or not Iris's to write to.
             let resolved = ModelPlace.chosen.flatMap { ModelPlaceError.reading(error, at: $0) } ?? error
             if resolved is ModelPlaceError {
-                Self.clearLoadingBreadcrumb()
+                clearLoadingBreadcrumb()
                 clearBreadcrumbBeforeNextStart = true
             }
             set(.failed(ModelFailure(llama: resolved)), for: model)

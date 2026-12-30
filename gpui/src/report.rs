@@ -506,6 +506,7 @@ fn read_why(why: ReadWhy) -> String {
             Nothing::Terminal => "a terminal with nothing selected",
             Nothing::MaybeTerminal => "it may be a terminal, so Iris didn't copy",
             Nothing::NoText => "the app shows no text, and Iris didn't copy there",
+            Nothing::ClipboardHeld => "another app held the clipboard",
             Nothing::NothingCopied => "the app shows no text, and copying brought none",
             Nothing::WholeLine => "nothing was selected",
             Nothing::MenuOpen => "a menu was open",
@@ -641,7 +642,7 @@ pub fn every_line() -> Vec<Line> {
         CheckWhy::Moving, CheckWhy::HelperStopped, CheckWhy::DriveAway, CheckWhy::Engine, CheckWhy::Unknown];
     check_whys.extend(model_whys.map(CheckWhy::Model));
     all.extend(check_whys.into_iter().map(|why| Line::CheckFailed { why, number: Some(-1), ms: 700 }));
-    let nothings = [Nothing::NoApp, Nothing::OtherApp, Nothing::Terminal, Nothing::MaybeTerminal, Nothing::NoText, Nothing::NothingCopied, Nothing::WholeLine, Nothing::MenuOpen];
+    let nothings = [Nothing::NoApp, Nothing::OtherApp, Nothing::Terminal, Nothing::MaybeTerminal, Nothing::NoText, Nothing::NothingCopied, Nothing::ClipboardHeld, Nothing::WholeLine, Nothing::MenuOpen];
     let mut reads = vec![ReadWhy::NotAllowed, ReadWhy::NotInThisApp, ReadWhy::BeingAsked, ReadWhy::Password, ReadWhy::TurnedOff];
     reads.extend(nothings.map(ReadWhy::Nothing));
     all.extend(reads.into_iter().map(|why| Line::ReadFailed { why, ms: 400, app: app.clone() }));

@@ -79,8 +79,8 @@ private final class PC {
 
     func wait(days: Double) { now += days * 86400 }
 
-    /// What becomes of a preparation. The last three are what a card does every time.
-    enum Preparing { case finishes, cutOff, crashes, crashesUnnoted, crashesSideBySide, endsWithoutAWord }
+    /// What becomes of a preparation.
+    enum Preparing { case finishes, cutOff, crashes, crashesUnnoted, crashesSideBySide }
     enum After: Equatable { case onProcessor, ended, ready(prepared: Bool) }
 
     /// A start whose load finishes and whose card is then prepared, in the order `LlamaRuntime.start`
@@ -100,7 +100,7 @@ private final class PC {
             model: "fast", repack: false, gpu: false, commit: commit, id: "prep\(loads)", card: card,
             preparing: sessions, pid: helper).text)
         switch ends {
-        case .cutOff, .endsWithoutAWord: return .ended
+        case .cutOff: return .ended
         case .crashes: end(.crashed); return .ended
         case .crashesUnnoted: end(.crashedUnnoted); return .ended
         case .crashesSideBySide where sessions > 1: end(.crashed); return .ended
@@ -166,19 +166,22 @@ private final class PC {
     fileprivate func aBadCardIsTriedAgainMoreAndMoreRarely(end: PC.End) {
         let pc = PC()
         var stops: [Double] = []
-        var inARow = 0
-        for start in 0 ..< 365 * 4 {
-            pc.now = Date(timeIntervalSince1970: 1_800_000_000 + Double(start) * 6 * 3600)
-            inARow = 0
+        // Check both sides of each deadline and the last start of the year.
+        let retryDays: [Double] = [1, 8, 38, 128, 218, 308]
+        let start = pc.now
+        let checks = retryDays.flatMap { [$0 - 0.25, $0, $0 + 0.25] }
+        for day in [0] + checks + [364.75] {
+            pc.now = start + day * 86400
+            var inARow = 0
             // The app starts the helper again at once, as often as it stops.
             while pc.start(end) {
-                stops.append(Double(start) / 4)
+                stops.append(day)
                 inARow += 1
                 #expect(inARow <= (stops.count <= 2 && end == .interrupted ? 2 : 1))
                 if inARow > 3 { return }
             }
         }
-        #expect(stops == (end == .interrupted ? [0, 0] : [0]) + [1, 8, 38, 128, 218, 308])
+        #expect(stops == (end == .interrupted ? [0, 0] : [0]) + retryDays)
     }
 
     // MARK: A crash only Iris saw (`helper_exit.rs`)
@@ -355,18 +358,18 @@ private final class PC {
         #expect(pc.startAndPrepare(.crashes) == .ended, "one more go, one at a time")
         #expect(pc.startAndPrepare(.crashes) == .onProcessor)
         #expect(pc.record.timesOff == 1)
-        // A year of four starts a day: tried again ever more rarely, and never in use unproven.
-        var stops = 2, inARow = 0, most = 0
-        for _ in 0 ..< 365 * 4 {
+        // A crash is recorded by the next start, six hours after the failed trial.
+        let yearEnd = pc.now + 365 * 86400
+        for interval in [1, 7, 30, 90, 90, 90] {
+            pc.wait(days: Double(interval) - 0.25)
+            #expect(pc.startAndPrepare(.crashes) == .onProcessor)
             pc.wait(days: 0.25)
-            switch pc.startAndPrepare(.crashes) {
-            case .ended: stops += 1; inARow += 1; most = max(most, inARow)
-            case .onProcessor: inARow = 0
-            case .ready: Issue.record("on the card, which crashes at work it was never asked for"); return
-            }
+            #expect(pc.startAndPrepare(.crashes) == .ended)
+            pc.wait(days: 0.25)
+            #expect(pc.startAndPrepare(.crashes) == .onProcessor)
         }
-        #expect(stops == 8, "\(stops) stops in a year")
-        #expect(most == 1)
+        pc.now = yearEnd
+        #expect(pc.startAndPrepare(.crashes) == .onProcessor)
     }
 
     /// Closing Iris in the trial's preparation says nothing about the card, so the trial isn't over: it's
@@ -392,7 +395,7 @@ private final class PC {
         }
         let silent = givenUpOn()
         var stops = 0
-        while silent.startAndPrepare(.endsWithoutAWord) == .ended, stops < 50 { stops += 1 }
+        while silent.startAndPrepare(.cutOff) == .ended, stops < 50 { stops += 1 }
         #expect(stops == 3, "inside what the app allows")
     }
 
@@ -402,14 +405,6 @@ private final class PC {
         #expect(pc.startAndPrepare(.crashesSideBySide) == .ended)
         #expect(pc.startAndPrepare(.crashesSideBySide) == .ready(prepared: true))
         #expect(pc.files.isEmpty)
-    }
-
-    /// An ending nobody can tell from Iris being closed: three of them, and it isn't prepared again.
-    @Test func aCardThatEndsWithoutAWordThereCostsThreeStops() {
-        let pc = PC()
-        var stops = 0
-        while pc.startAndPrepare(.endsWithoutAWord) == .ended, stops < 50 { stops += 1 }
-        #expect(stops == 3)
     }
 
     @Test func anOldFlagOnACardThatCrashesWhileItIsPrepared() {
@@ -583,26 +578,6 @@ private final class PC {
         let mark = try! String(contentsOf: pc.breadcrumb, encoding: .utf8)
         #expect(pc.start(.cancelled))
         pc.leave(mark)            // ended after it was counted and before its mark was replaced
-        #expect(pc.start())
-    }
-}
-
-/// The rule up to 0.15.2, kept to show that these tests tell the two apart: one unfinished load of
-/// the same model writes a flag, and the flag is never removed.
-@Suite struct LlamaCardOldRuleTests {
-    @Test func theOldRuleLostTheCardForGood() {
-        let pc = PC()
-        var flag = false
-        func oldStart(_ left: LlamaLoadMark?) -> Bool {
-            if let left, left.model == "fast", left.gpu, left.commit ?? pc.commit == pc.commit { flag = true }
-            return !flag
-        }
-        let mark = LlamaLoadMark(model: "fast", repack: false, gpu: true, commit: pc.commit)
-        #expect(oldStart(nil))
-        #expect(!oldStart(mark))
-        for _ in 0 ..< 100 { #expect(!oldStart(nil)) }
-        // The same evening with today's Iris: interrupted once, then used as always.
-        pc.leave(mark.text)
         #expect(pc.start())
     }
 

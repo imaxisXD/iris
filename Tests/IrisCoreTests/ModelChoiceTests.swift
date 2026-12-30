@@ -191,7 +191,7 @@ import MLX
     }
 }
 
-@Suite struct HardeningTests {
+extension MLXTests.HardeningTests {
     @Test func suppressTokensClampsOutOfRangeIDsWithoutTrapping() {
         #expect(SuppressTokensProcessor(tokenIds: [-1, Int(Int32.max) + 1, Int(UInt32.max) + 1]) == nil)
         let mixed = SuppressTokensProcessor(tokenIds: [42, Int(Int32.max) + 5, Int(UInt32.max) + 10])

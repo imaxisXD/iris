@@ -19,7 +19,7 @@ use crate::opening::{self, Room, Script};
 use crate::page;
 use crate::panel;
 use crate::parts;
-use crate::slip::{self, Command, Engine, Slip, Tail, TailEdge};
+use crate::slip::{self, Command, Engine, Slip, TailEdge};
 use crate::store::{KeyCombo, Settings, SingleKey, Trigger, carbon};
 use crate::tones::{self, ToneList};
 use crate::update_feed::LocalUpdateState;
@@ -368,9 +368,9 @@ fn prop_slip_width_rows_wrap_and_menubar_placement() {
         let vy = rng.f64() * 1000.0 - 500.0;
         let vw = 400.0 + rng.f64() * 2000.0;
         let vh = 300.0 + rng.f64() * 1200.0;
-        let ax = vx + rng.f64() * (vw + 200.0) - 100.0;
+        let ax = vx + rng.f64() * (vw + 400.0) - 200.0;
         let ay = vy;
-        let slip_w = 240.0 + rng.f32() * 120.0;
+        let slip_w = 220.0 + rng.f32() * 140.0;
         let pl = live_slip::place_under_menubar([ax, ay, 24.0, 22.0], [vx, vy, vw, vh], slip_w);
 
         let win_x = f32::from(pl.origin.x) as f64;
@@ -383,10 +383,6 @@ fn prop_slip_width_rows_wrap_and_menubar_placement() {
         let eff_slip_w = (slip_w.min(slip::max_width_for_screen(vw as f32)) as f64).max(120.0);
         assert!((pl.tail.offset as f64).abs() <= (eff_slip_w / 2.0 - 22.0).max(0.0) + 0.5);
     }
-
-    // Tail defaults finite.
-    let t = Tail { edge: TailEdge::Bottom, offset: f32::NAN };
-    assert_eq!(t.edge, TailEdge::Bottom);
 }
 
 // MARK: - BUG-049, BUG-051, BUG-057, BUG-058: Opening placement, arrival_is_full, panel sizing
@@ -655,6 +651,7 @@ fn prop_update_policy_semver_os_url_and_sanitize() {
         let b = (rng.u64(10..27), rng.u64(0..10), rng.u64(0..30000));
         let sa = format!("{}.{}.{}", a.0, a.1, a.2);
         let sb = format!("{}.{}.{}", b.0, b.1, b.2);
+        assert!(update_policy::meets_min_os(&sa, Some(&sa)));
         assert_eq!(update_policy::meets_min_os(&sa, Some(&sb)), a >= b);
     }
 

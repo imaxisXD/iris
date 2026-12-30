@@ -286,16 +286,19 @@ import Testing
 
     /// Whether `task` ends within a few seconds. One that never does mustn't hang the tests too.
     private func ends<T>(_ task: Task<T, Error>) async -> Bool {
-        let ended = Flag()
-        Task { _ = await task.result; ended.up() }
-        for _ in 0 ..< 1000 where !ended.isUp { try? await Task.sleep(for: .milliseconds(10)) }
-        return ended.isUp
-    }
-    private final class Flag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var flag = false
-        func up() { lock.withLock { flag = true } }
-        var isUp: Bool { lock.withLock { flag } }
+        let (events, signal) = AsyncStream<Void>.makeStream()
+        Task {
+            _ = await task.result
+            signal.yield(())
+            signal.finish()
+        }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(10))
+            signal.finish()
+        }
+        defer { timeout.cancel() }
+        var iterator = events.makeAsyncIterator()
+        return await iterator.next() != nil
     }
 
     /// Gets round to waiting only when the request has long ended, as on a busy Mac.

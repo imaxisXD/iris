@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(NaturalLanguage)
+import NaturalLanguage
+#endif
 
 /// An event emitted by a streaming generator that also reports length-cap truncation.
 public enum TextStreamEvent: Equatable, Sendable {
@@ -145,6 +148,10 @@ public enum RewriteError: Error, Equatable, LocalizedError {
     public var errorDescription: String? { ProblemNote(self).detail }
 }
 
+/// Token timestamps and the watchdog must use the same time source.
+protocol StreamClock: Clock where Instant == ContinuousClock.Instant {}
+extension ContinuousClock: StreamClock {}
+
 /// Protect -> generate -> restore -> guard. One pipeline for Fix and for tones;
 /// only the prompt, temperature, and the guard differ.
 public struct Rewriter: Checker {
@@ -160,6 +167,7 @@ public struct Rewriter: Checker {
     public let fixProtocol: FixProtocol
     /// Scales the per-attempt time limit. Tests shrink it; CPU engines raise it.
     public var timeLimitScale: Double = 1
+    var streamClock: any StreamClock = ContinuousClock()
     /// Minimum milliseconds between streamed partial callbacks (coalesces burst tokens).
     public var partialIntervalMs: Int = 16
 
@@ -581,9 +589,64 @@ public struct Rewriter: Checker {
     }
 
     /// A Fix as the writer sees it: none of the model's own dashes, and every number the writer's.
-    private static func guarded(_ fixed: String, original: String) -> String {
-        NumberGuard.keepingNumbers(of: original, in: FixGuard.replacingAddedDashes(in: fixed, keeping: original))
+    static func guarded(_ fixed: String, original: String) -> String {
+        let answer = NumberGuard.keepingNumbers(of: original, in: FixGuard.replacingAddedDashes(in: fixed, keeping: original))
+        #if canImport(NaturalLanguage)
+        return keepingFrenchSpacing(of: original, in: answer)
+        #else
+        return answer
+        #endif
     }
+
+    #if canImport(NaturalLanguage)
+    /// Only a mark shared by the draft and the fix can reclaim its original space.
+    private static func keepingFrenchSpacing(of original: String, in answer: String) -> String {
+        let spaces = " \u{00a0}\u{202f}"
+        guard original != answer, original.contains("?") || original.contains("!"),
+              spaces.contains(where: { original.contains("\($0)?") || original.contains("\($0)!") }) else { return answer }
+        var draft = "", fixed = ""
+        var inserted = Set<Character>()
+        var restored = false
+        for segment in WordDiff.diff(original, answer) {
+            switch segment {
+            case .removed(let text):
+                draft += text
+            case .added(let text):
+                fixed += text
+                inserted.formUnion(text.filter { $0 == "?" || $0 == "!" })
+            case .same(let text):
+                // With two questions in place of one, the diff can match the second
+                // question mark to the first. Leave its spacing alone.
+                if let mark = text.first, mark == "?" || mark == "!", !inserted.contains(mark),
+                   let gap = draft.last, spaces.contains(gap),
+                   let last = fixed.last, last != gap, last != "?", last != "!",
+                   !last.isWhitespace || spaces.contains(last), endsInFrench(draft), endsInFrench(fixed) {
+                    if spaces.contains(last) { fixed.removeLast() }
+                    fixed.append(gap)
+                    restored = true
+                }
+                if !inserted.isEmpty, text.contains(where: { ".!?".contains($0) || $0.isNewline }) {
+                    inserted.removeAll()
+                }
+                draft += text
+                fixed += text
+            }
+        }
+        return restored ? fixed : answer
+    }
+
+    private static func endsInFrench(_ draft: String) -> Bool {
+        let context = String(draft.suffix(256))
+        let sentences = NLTokenizer(unit: .sentence)
+        sentences.string = context
+        let range = sentences.tokenRange(at: context.index(before: context.endIndex))
+        let sentence = String(context[range])
+        guard NLLanguageRecognizer.dominantLanguage(for: sentence) == .french else { return false }
+        // A single word like “Impossible” can also end a message in English.
+        return range.lowerBound == context.startIndex || FixGuard.wordCount(sentence) > 1
+            || NLLanguageRecognizer.dominantLanguage(for: context) == .french
+    }
+    #endif
 
     /// Runs sequential paragraph/line-aligned Hybrid Edit-only Fix windows on the same warm
     /// `fix-v2:<hash>` KV slot so 21+ line and long multi-paragraph drafts emit `✓` (1 token) on
@@ -881,7 +944,7 @@ public struct Rewriter: Checker {
 
     /// Tracks token arrival so an actively streaming check on a slow CPU isn't killed mid-sentence
     /// while a stuck or stalled stream still times out promptly.
-    private final class StreamWatch: @unchecked Sendable {
+    final class StreamWatch: @unchecked Sendable {
         private let lock = NSLock()
         private let started: ContinuousClock.Instant
         private var lastActivity: ContinuousClock.Instant
@@ -920,7 +983,7 @@ public struct Rewriter: Checker {
         firstTokenTimeout: Duration, stallTimeout: Duration, hardCap: Duration,
         body: @escaping @Sendable (StreamWatch) async throws -> T
     ) async throws -> T {
-        let watch = StreamWatch()
+        let watch = StreamWatch(now: streamClock.now)
         return try await withThrowingTaskGroup(of: T?.self) { group in
             group.addTask {
                 let result = try await body(watch)
@@ -929,8 +992,8 @@ public struct Rewriter: Checker {
                 return result
             }
             group.addTask {
-                while let wait = watch.remaining(now: .now, firstToken: firstTokenTimeout, stall: stallTimeout, hardCap: hardCap) {
-                    try await Task.sleep(for: wait)
+                while let wait = watch.remaining(now: streamClock.now, firstToken: firstTokenTimeout, stall: stallTimeout, hardCap: hardCap) {
+                    try await streamClock.sleep(for: wait)
                 }
                 return nil
             }
@@ -955,12 +1018,12 @@ public struct Rewriter: Checker {
             var wasCut = false
             var circles = Circles(draft: draft)
             var pendingDelta = ""
-            var lastEmit = ContinuousClock.Instant.now - .seconds(1)
+            var lastEmit = streamClock.now - .seconds(1)
             for try await event in generator.stream(request) {
                 try Task.checkCancellation()
                 // Only noted: the last letters can still come after it.
                 guard case .text(let delta) = event else { wasCut = true; continue }
-                let now = ContinuousClock.Instant.now
+                let now = streamClock.now
                 watch.noteToken(at: now)
                 output += delta
                 pendingDelta += delta
@@ -998,12 +1061,12 @@ public struct Rewriter: Checker {
             var parser = FixEditStreamParser(original: original, chunks: chunks, marked: marked)
             var wasTruncated = false
             var circles = Circles(draft: original)
-            var lastEmit = ContinuousClock.Instant.now - .seconds(1)
+            var lastEmit = streamClock.now - .seconds(1)
             writing: for try await event in generator.stream(request) {
                 try Task.checkCancellation()
                 switch event {
                 case .text(let delta):
-                    let now = ContinuousClock.Instant.now
+                    let now = streamClock.now
                     watch.noteToken(at: now)
                     let isNew = parser.ingest(delta)
                     if circles.started(in: parser.written) {

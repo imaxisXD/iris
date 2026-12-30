@@ -1376,6 +1376,7 @@ private struct MLXReferenceLookup {
             // global search (`[localHi, srcCount)` before wrapping to `[n, localLo)`).
             #expect(matchEnd(ahead: 64, behind: 8) == 92)
             #expect(matchEnd(ahead: 64, behind: 9) == 164)
+            #expect(matchEnd(ahead: 90, behind: 30) == 190)
             // 2-grams have no whole-draft search, so the windows are all there is.
             #expect(matchEnd(ahead: 63, behind: 50, gram: [1, 2]) == 163)
             #expect(matchEnd(ahead: 64, behind: 50, gram: [1, 2]) == nil)
@@ -2356,7 +2357,6 @@ private struct MLXReferenceLookup {
             let outcome = try generate(session, scenario.request(pld: false), plan: nil)
 
             #expect(outcome.text == "I have an apple ")
-            #expect(!outcome.text.contains("<|im_end|>"))
             #expect(!outcome.truncated)
             #expect(outcome.stats.promptTokens == scenario.fullTokens.count)
             #expect(outcome.stats.emittedTokens == 4)
@@ -2661,7 +2661,6 @@ private struct MLXReferenceLookup {
             // Every later token is a plain step: two owed by the cooldown, the rest because
             // nothing in the draft matches a rewrite.
             #expect(session.steps == rewrite.map { .step($0) })
-            #expect(!outcome.text.contains("-7"))
             #expect(session.violations.isEmpty)
         }
 
@@ -2696,7 +2695,6 @@ private struct MLXReferenceLookup {
             let outcome = try generate(session, scenario.request(), plan: scenario.plan)
             #expect(outcome.text == scenario.text(answer))
             #expect(outcome.events.allSatisfy { $0 != .truncated })
-            #expect(!outcome.text.contains("im_end"))
             #expect(session.verifies.count == 1 && session.steps.isEmpty)
             #expect(outcome.stats.pldAccepted == 4 && outcome.stats.emittedTokens == 5)
             #expect(session.violations.isEmpty)

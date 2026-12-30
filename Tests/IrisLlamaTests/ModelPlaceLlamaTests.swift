@@ -14,12 +14,12 @@ struct ModelPlaceLlamaTests {
     }
 
     @Test func loadAtLaunchWithDriveAwaySetsFailedAwayAndSamePathSetPlaceClearsIt() async throws {
-        let engine = LlamaEngine()
         let prevPlace = ModelPlace.chosen
         defer { ModelPlace.chosen = prevPlace }
 
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = LlamaEngine(breadcrumbDirectory: dir)
         let missing = dir.appendingPathComponent("Iris Models")
         let awayPlace = ModelPlace(folder: missing, drive: "drive D:")
 
@@ -37,12 +37,12 @@ struct ModelPlaceLlamaTests {
     }
 
     @Test func refreshClearsFailedAwayOnceDriveReturns() async throws {
-        let engine = LlamaEngine()
         let prevPlace = ModelPlace.chosen
         defer { ModelPlace.chosen = prevPlace }
 
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = LlamaEngine(breadcrumbDirectory: dir)
         let missing = dir.appendingPathComponent("Iris Models")
         let place = ModelPlace(folder: missing, drive: "drive E:")
 
@@ -61,12 +61,12 @@ struct ModelPlaceLlamaTests {
     }
 
     @Test func holdRefusesLoadAndConfigureEndsHold() async throws {
-        let engine = LlamaEngine()
         let prevPlace = ModelPlace.chosen
         defer { ModelPlace.chosen = prevPlace }
 
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = LlamaEngine(breadcrumbDirectory: dir)
         await engine.setPlace(ModelPlace(folder: dir, drive: "drive D:"))
 
         await engine.setHeld(true)
@@ -81,27 +81,18 @@ struct ModelPlaceLlamaTests {
     }
 
     @Test func pulledDriveClearsStaleLoadingBreadcrumb() async throws {
-        let engine = LlamaEngine()
         let prevPlace = ModelPlace.chosen
         defer { ModelPlace.chosen = prevPlace }
 
-        let breadcrumb = LlamaEngine.modelsDirectory.appendingPathComponent("loading.breadcrumb")
-        let existedBefore = FileManager.default.fileExists(atPath: breadcrumb.path)
-        let priorData = existedBefore ? try? Data(contentsOf: breadcrumb) : nil
-        defer {
-            if let priorData {
-                try? priorData.write(to: breadcrumb)
-            } else {
-                try? FileManager.default.removeItem(at: breadcrumb)
-            }
-        }
-
-        try FileManager.default.createDirectory(at: LlamaEngine.modelsDirectory, withIntermediateDirectories: true)
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = LlamaEngine(breadcrumbDirectory: dir)
+        let breadcrumb = dir.appendingPathComponent("loading.breadcrumb")
         try Data("model=tiny\nrepack=0\ngpu=1\n".utf8).write(to: breadcrumb)
         #expect(FileManager.default.fileExists(atPath: breadcrumb.path))
 
         // Setting a place whose drive is away clears the stale breadcrumb so GPU isn't disabled.
-        let away = ModelPlace(folder: URL(fileURLWithPath: "/nowhere-\(UUID().uuidString)/Iris Models"), drive: "drive F:")
+        let away = ModelPlace(folder: dir.appendingPathComponent("absent"), drive: "drive F:")
         await engine.setPlace(away)
         #expect(!FileManager.default.fileExists(atPath: breadcrumb.path))
     }
@@ -123,11 +114,11 @@ struct ModelPlaceLlamaTests {
         #expect(!FileManager.default.fileExists(atPath: part.path))
     }
 
-    @Test func knownFilesCarriesExactSizeAndSha256() {
+    @Test func knownFilesCarriesExactSizeAndSha256() throws {
         for model in LlamaModel.allCases {
             let files = model.knownFiles
             // Not its add-on: a damaged one would keep a good model from moving.
-            #expect(files.count == 1)
+            try #require(files.count == 1)
             #expect(model.addonPaths.allSatisfy(model.movedPaths.contains))
             #expect(files[0].path == model.fileName)
             #expect(files[0].bytes == model.downloadBytes)

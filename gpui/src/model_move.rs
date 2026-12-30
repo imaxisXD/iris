@@ -1596,9 +1596,11 @@ mod tests {
     #[test]
     fn nothing_outside_the_folders_is_ever_named() {
         assert!(safe("models--x/snapshots/r") && safe(".metadata/models--x/r.json"));
-        for bad in ["", "/etc/passwd", "../x", "a/../../b", "C:\\x"] {
-            assert!(!safe(bad) || cfg!(not(windows)) && bad == "C:\\x", "{bad}");
+        for bad in ["", "/etc/passwd", "../x", "a/../../b"] {
+            assert!(!safe(bad), "{bad}");
         }
+        #[cfg(windows)]
+        assert!(!safe("C:\\x"));
         assert!(own_tree("models--x") && own_tree(".metadata/models--x") && own_tree(".locks/models--x"));
         for bad in ["Documents", ".metadata", "models--x/snapshots", "a/models--x", ".cache/models--x"] {
             assert!(!own_tree(bad), "{bad}");

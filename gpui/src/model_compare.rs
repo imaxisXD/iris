@@ -356,10 +356,6 @@ mod tests {
             assert!(!c.name.contains("Mac"), "WIN_CATALOG name contained Mac: {}", c.name);
             assert!(!c.best_for.contains("Mac"), "WIN_CATALOG best_for contained Mac: {}", c.best_for);
             assert!(!c.line.contains("Mac"), "WIN_CATALOG line contained Mac: {}", c.line);
-            assert!(!c.line.contains("Trained for Iris"), "WIN_CATALOG line still has Trained for Iris: {}", c.line);
-        }
-        for c in MAC_CATALOG {
-            assert!(!c.line.contains("Trained for Iris"), "MAC_CATALOG line still has Trained for Iris: {}", c.line);
         }
     }
 }

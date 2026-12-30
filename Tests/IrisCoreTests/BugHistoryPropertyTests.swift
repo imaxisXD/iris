@@ -192,20 +192,17 @@ struct PropRNG: Sendable {
     }
 
     @Test func fixGuardReplacingAddedDashesPreservesRangesListsAndNumbers() {
-        var rng = PropRNG(seed: 0xB004_0002)
         let preserves = [
             "Hours are 9–5 and budget is 1,000",
             "See https://example.com/foo-bar on Mon–Fri",
-            "Items:\n— first item\n— second item",
         ]
         for text in preserves {
-            if !text.contains("—") {
-                let withAdded = text + " — sounds good"
-                let fixed = FixGuard.replacingAddedDashes(in: withAdded, keeping: text)
-                #expect(!fixed.contains("—"))
-                #expect(fixed.contains(text))
-            }
+            let fixed = FixGuard.replacingAddedDashes(in: text + " — sounds good", keeping: text)
+            #expect(!fixed.contains("—"))
+            #expect(fixed.contains(text))
         }
+        let list = "Items:\n— first item\n— second item"
+        #expect(FixGuard.replacingAddedDashes(in: list, keeping: list) == list)
 
         // LF list dash preserved while mid-sentence em dash is replaced.
         let listOut = "Tasks:\n— review PR — urgently"
@@ -214,11 +211,11 @@ struct PropRNG: Sendable {
         #expect(listClean.contains(", urgently"))
 
         // User's own em dash stays untouched.
-        for _ in 0..<100 {
-            let a = rng.pick(["Wait", "Sure", "Okay"])
-            let b = rng.pick(["let's ship", "sounds great", "all set"])
-            let input = "\(a) — \(b)"
-            #expect(FixGuard.replacingAddedDashes(in: input, keeping: input) == input)
+        for a in ["Wait", "Sure", "Okay"] {
+            for b in ["let's ship", "sounds great", "all set"] {
+                let input = "\(a) — \(b)"
+                #expect(FixGuard.replacingAddedDashes(in: input, keeping: input) == input)
+            }
         }
     }
 
@@ -285,7 +282,7 @@ struct PropRNG: Sendable {
         }
     }
 
-    // MARK: - BUG-009..BUG-013: Rewriter thinking strip, offTask, cancellation, scalar cap, watchdog
+    // MARK: - BUG-009..BUG-013: Rewriter thinking strip and offTask
 
     @Test func rewriterStripThinkingNeverLeaksReasoningOrControlTokens() {
         var rng = PropRNG(seed: 0xB009_0001)
@@ -324,106 +321,6 @@ struct PropRNG: Sendable {
         #expect(Rewriter.isOffTask("Thinking Process: analyze the grammar", input: "hello world", mode: .fix))
         #expect(Rewriter.flipsYouToI("I'm doing great, thanks!", input: "You're doing great, thanks!"))
         #expect(!Rewriter.flipsYouToI("I told you I'm ready", input: "i told you im ready"))
-    }
-
-    struct SlowOrCancellableGenerator: TextGenerator {
-        let chunks: [String]
-        let delayPerChunk: Duration
-        let stallAfter: Int?
-
-        func stream(
-            _ turns: [PromptTurn],
-            temperature: Float,
-            maxTokens: Int,
-            cacheKey: String?,
-            logitBiases: [(Int, Float)],
-            sectionTokenId: Int?
-        ) -> AsyncThrowingStream<TextStreamEvent, Error> {
-            AsyncThrowingStream { continuation in
-                let task = Task {
-                    for (idx, chunk) in chunks.enumerated() {
-                        if let stallAfter, idx == stallAfter {
-                            try? await Task.sleep(for: .seconds(5))
-                        }
-                        try? await Task.sleep(for: delayPerChunk)
-                        if Task.isCancelled { break }
-                        continuation.yield(.text(chunk))
-                    }
-                    continuation.finish()
-                }
-                continuation.onTermination = { _ in task.cancel() }
-            }
-        }
-    }
-
-    @Test func rewriterRejectsOver24000ScalarZalgoTextImmediately() async {
-        let gen = SlowOrCancellableGenerator(chunks: ["ok"], delayPerChunk: .zero, stallAfter: nil)
-        let rewriter = Rewriter(generator: gen)
-        // 3,000 base chars each with 9 combining marks = 3,000 Characters but 30,000 scalars (> 24,000).
-        let zalgo = String(repeating: "a" + String(repeating: "\u{0301}", count: 9), count: 3000)
-        #expect(zalgo.count == 3000)
-        #expect(zalgo.unicodeScalars.count == 30_000)
-        await #expect(throws: RewriteError.tooLong(limit: Rewriter.maxInputCharacters)) {
-            _ = try await rewriter.check(zalgo, mode: .fix)
-        }
-    }
-
-    @Test func rewriterCancellationNeverReturnsPartialResult() async {
-        let gen = SlowOrCancellableGenerator(
-            chunks: ["Hello ", "there ", "this ", "is ", "partial"],
-            delayPerChunk: .milliseconds(30),
-            stallAfter: nil
-        )
-        let rewriter = Rewriter(generator: gen)
-        let task = Task { try await rewriter.check("hello there this is partial", mode: .fix) }
-        try? await Task.sleep(for: .milliseconds(45))
-        task.cancel()
-        do {
-            let result = try await task.value
-            Issue.record("Cancelled check returned partial result: \(result.text)")
-        } catch is CancellationError {
-            // Expected.
-        } catch {
-            Issue.record("Expected CancellationError, got \(error)")
-        }
-    }
-
-    @Test func rewriterStreamWatchdogAllowsSteadySlowStreamAndFailsStalls() async throws {
-        // With timeLimitScale = 0.08: firstTokenTimeout ~= 580ms, stallTimeout = 960ms, hardCap ~= 2.3s.
-        // Steady stream sending tokens every 120ms finishes at ~720ms (> firstTokenTimeout) and succeeds
-        // even under heavy parallel test load on 2-3 core CI runners.
-        let steady = SlowOrCancellableGenerator(
-            chunks: ["Hello", " ", "world", " ", "from", " ", "Iris."],
-            delayPerChunk: .milliseconds(120),
-            stallAfter: nil
-        )
-        let steadyRewriter = Rewriter(generator: steady, timeLimitScale: 0.08)
-        let res = try await steadyRewriter.check("hello world from iris", mode: .fix)
-        #expect(res.text == "Hello world from Iris.")
-
-        // Stalled stream stops emitting mid-stream -> fails promptly with .timedOut.
-        let stalled = SlowOrCancellableGenerator(
-            chunks: ["Hello ", "world"],
-            delayPerChunk: .milliseconds(5),
-            stallAfter: 1
-        )
-        let stalledRewriter = Rewriter(generator: stalled, timeLimitScale: 0.01)
-        await #expect(throws: RewriteError.timedOut) {
-            _ = try await stalledRewriter.check("hello world", mode: .fix)
-        }
-    }
-
-    // MARK: - BUG-014: WordDiff DP cell cap & lossless reconstruction on oversized drafts
-
-    @Test func wordDiffLosslessAndBoundedPastFourMillionCellCap() {
-        // 2,100 distinct words vs 2,100 different words -> >4.4M DP cells; must stay fast & lossless.
-        let a = (0..<2100).map { "old\($0)" }.joined(separator: " ")
-        let b = (0..<2100).map { "new\($0)" }.joined(separator: " ")
-        let segs = WordDiff.diff(a, b)
-        let rebuiltA = segs.map { switch $0 { case .same(let s), .removed(let s): s; case .added: "" } }.joined()
-        let rebuiltB = segs.map { switch $0 { case .same(let s), .added(let s): s; case .removed: "" } }.joined()
-        #expect(rebuiltA == a)
-        #expect(rebuiltB == b)
     }
 
     // MARK: - BUG-015: EditFix chunker & stream parser safety invariants

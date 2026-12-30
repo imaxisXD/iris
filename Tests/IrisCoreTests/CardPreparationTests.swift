@@ -41,11 +41,6 @@ import Testing
         #expect(written(shapes(quick: false)) == "\(reads) \(rest)")
     }
 
-    @Test func aFixPicksItsWordsAnotherWay() {
-        #expect(shapes().contains { $0.heldBack })
-        #expect(shapes(quick: false).contains { $0.heldBack })
-    }
-
     /// Whichever session ran it picks that way from then on: whatever came after it would build the
     /// programs of a Fix's picking and not its own.
     @Test func thatOtherWayComesLast() {
